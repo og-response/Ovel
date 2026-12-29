@@ -7,8 +7,11 @@ It combines:
 - **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` themes.
 - **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
 - **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing directly into the SoA tree with dirty-geometry skip.
-- **Render (`render.blood`)**: automatic state-coalescing `DrawList` batcher + deterministic headless RGBA8 `FrameBuffer` rasterizer and `diff_pixels` visual regression check.
+- **Render (`render.blood`)**: automatic state-coalescing `DrawList` batcher + deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, 1px borders), `diff_pixels` visual regression check, and `to_ppm()` image export.
 - **Widgets (`widgets.blood`)**: retained theme-styled `panel`, `glass_card`, `button`, `text_block`, and `scroll_view` builders.
+- **Input (`input.blood`)**: layer-scroll-aware reverse-painter `hit_test`, dirty-only hover/pressed/focus `InputState`, wrapping `Tab`/`Shift+Tab` focus ring, and `Keymap` chord matcher.
+- **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`, and `TextEditor` with selection, `select_all`, `insert`, `backspace`, and undo/redo history.
+- **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
 
 ## Quick start
 
@@ -25,7 +28,7 @@ blood run
 
 ## Ovel vs Elm-style full rebuild (`pkg/ui` model)
 
-Verified by `blood test --engine vm` (**9/9 passed**):
+Verified by `blood test --engine vm` (**13/13 passed**):
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|

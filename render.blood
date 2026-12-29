@@ -169,14 +169,81 @@ pub fn FrameBuffer.fill_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32
     }
 }
 
+/// Draw a horizontal linear gradient rect (left `start_rgba` -> right `end_rgba`).
+pub fn FrameBuffer.fill_gradient_rect(
+    mut fb: FrameBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    start_rgba: u32,
+    end_rgba: u32,
+) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    let span = if w > 1i32 { (w - 1i32).to_u32() } else { 1u32 }
+    let py = y0
+    while py < y1 {
+        let px = x0
+        let row_off = py.to_u64() * fb.width.to_u64()
+        while px < x1 {
+            let t = ((px - x).to_u32() * 255u32) / span
+            let r = lerp_u8((start_rgba >> 24u32) & 255u32, (end_rgba >> 24u32) & 255u32, t)
+            let g = lerp_u8((start_rgba >> 16u32) & 255u32, (end_rgba >> 16u32) & 255u32, t)
+            let b = lerp_u8((start_rgba >> 8u32) & 255u32, (end_rgba >> 8u32) & 255u32, t)
+            fb.pixels[row_off + px.to_u64()] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+/// Draw a 1px crisp rectangle border.
+pub fn FrameBuffer.stroke_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, rgba: u32) {
+    if w <= 0i32 || h <= 0i32 { return }
+    fb.fill_rect(x, y, w, 1i32, rgba)
+    fb.fill_rect(x, y + h - 1i32, w, 1i32, rgba)
+    fb.fill_rect(x, y, 1i32, h, rgba)
+    fb.fill_rect(x + w - 1i32, y, 1i32, h, rgba)
+}
+
 /// Rasterize all commands in a `DrawList` to the headless framebuffer.
 pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
     let i: u64 = 0u64
     while i < dl.cmds.len() {
         let c = dl.cmds[i]
-        fb.fill_rect(c.x, c.y, c.w, c.h, c.color)
+        if c.kind == CMD_GRADIENT_BAR {
+            fb.fill_gradient_rect(c.x, c.y, c.w, c.h, c.color, c.color_end)
+        } else {
+            fb.fill_rect(c.x, c.y, c.w, c.h, c.color)
+        }
         i = i + 1u64
     }
+}
+
+/// Export framebuffer as P3 ASCII PPM image (viewable without external encoders).
+pub fn FrameBuffer.to_ppm(fb: FrameBuffer) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32u64 + fb.pixels.len() * 12u64)
+    buf.push_str("P3\n")
+    buf.push_u64(fb.width.to_u64())
+    buf.push_byte(32u8)
+    buf.push_u64(fb.height.to_u64())
+    buf.push_str("\n255\n")
+    let i: u64 = 0u64
+    while i < fb.pixels.len() {
+        let px = fb.pixels[i]
+        buf.push_u64(((px >> 24u32) & 255u32).to_u64())
+        buf.push_byte(32u8)
+        buf.push_u64(((px >> 16u32) & 255u32).to_u64())
+        buf.push_byte(32u8)
+        buf.push_u64(((px >> 8u32) & 255u32).to_u64())
+        buf.push_byte(10u8)
+        i = i + 1u64
+    }
+    try { buf.to_str()? } catch { _ => "" }
 }
 
 /// Count differing pixels between two framebuffers (visual regression check).

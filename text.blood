@@ -1,0 +1,220 @@
+/// Ovel Text — Shaping width cache, greedy word wrapper, and single/multi-line
+/// text editor with selection, caret motions, and undo/redo history.
+namespace ovel.text
+
+/// FNV-1a 64-bit hash over UTF-8 bytes for zero-alloc shaping cache lookup.
+pub fn hash_str(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        h = h ^ b[i].to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+        i = i + 1u64
+    }
+    h
+}
+
+/// Cached text measurement entry (width in px + line count).
+@derive(Copy, Eq, Show)
+pub struct ShapeMetrics {
+    width_px: u32
+    lines: u32
+}
+
+/// Shaping cache avoiding repeated width measurement for unchanged runs.
+pub struct ShapeCache {
+    keys: Vec<u64>
+    metrics: Vec<ShapeMetrics>
+    hits: u64
+    misses: u64
+}
+
+pub fn ShapeCache.new() -> ShapeCache {
+    ShapeCache {
+        keys: Vec.new<u64>()
+        metrics: Vec.new<ShapeMetrics>()
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+/// Measure monospace-estimated text run with cache lookup.
+pub fn ShapeCache.measure(mut c: ShapeCache, text: str, glyph_w_px: u32) -> ShapeMetrics {
+    let key = hash_str(text) ^ glyph_w_px.to_u64().wrapping_mul(2654435761u64)
+    let i: u64 = 0u64
+    while i < c.keys.len() {
+        if c.keys[i] == key {
+            c.hits = c.hits + 1u64
+            return c.metrics[i]
+        }
+        i = i + 1u64
+    }
+    let b: [u8] = text
+    let cur_w: u32 = 0u32
+    let max_w: u32 = 0u32
+    let lines: u32 = 1u32
+    let j: u64 = 0u64
+    while j < b.len() {
+        if b[j] == 10u8 {
+            if cur_w > max_w { max_w = cur_w }
+            cur_w = 0u32
+            lines = lines + 1u32
+        } else {
+            cur_w = cur_w + glyph_w_px
+        }
+        j = j + 1u64
+    }
+    if cur_w > max_w { max_w = cur_w }
+    let m = ShapeMetrics { width_px: max_w, lines: lines }
+    c.keys.push(key)
+    c.metrics.push(m)
+    c.misses = c.misses + 1u64
+    m
+}
+
+/// Line span produced by greedy word wrapping.
+@derive(Copy, Eq, Show)
+pub struct WrapLine {
+    start: u32
+    len: u32
+}
+
+pub fn wrap_text(text: str, max_cols: u64) -> Vec<WrapLine> {
+    let out = Vec.new<WrapLine>()
+    let b: [u8] = text
+    if b.len() == 0u64 || max_cols == 0u64 { return out }
+    let line_start: u64 = 0u64
+    let last_space: u64 = 0u64
+    let has_space: bool = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 10u8 {
+            out.push(WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+            line_start = i + 1u64
+            has_space = false
+        } else {
+            if ch == 32u8 {
+                last_space = i
+                has_space = true
+            }
+            if i - line_start >= max_cols {
+                let cut = if has_space { last_space } else { i }
+                out.push(WrapLine { start: line_start.to_u32(), len: (cut - line_start).to_u32() })
+                line_start = if has_space { cut + 1u64 } else { cut }
+                has_space = false
+            }
+        }
+        i = i + 1u64
+    }
+    if line_start < b.len() {
+        out.push(WrapLine { start: line_start.to_u32(), len: (b.len() - line_start).to_u32() })
+    }
+    out
+}
+
+/// Snapshot for undo/redo stack.
+struct EditorSnap {
+    text: str
+    cursor: u64
+    anchor: u64
+}
+
+/// Lightweight retained text editor with selection and undo/redo.
+pub struct TextEditor {
+    text: str
+    cursor: u64
+    anchor: u64
+    undo_stack: Vec<EditorSnap>
+    redo_stack: Vec<EditorSnap>
+}
+
+pub fn TextEditor.new(initial: str) -> TextEditor {
+    let n = initial.len()
+    TextEditor {
+        text: initial.clone()
+        cursor: n
+        anchor: n
+        undo_stack: Vec.new<EditorSnap>()
+        redo_stack: Vec.new<EditorSnap>()
+    }
+}
+
+fn push_undo(mut ed: TextEditor) {
+    ed.undo_stack.push(EditorSnap {
+        text: ed.text.clone()
+        cursor: ed.cursor
+        anchor: ed.anchor
+    })
+    ed.redo_stack.clear()
+}
+
+pub fn TextEditor.insert(mut ed: TextEditor, s: str) {
+    push_undo(mut ed)
+    let lo = if ed.cursor < ed.anchor { ed.cursor } else { ed.anchor }
+    let hi = if ed.cursor > ed.anchor { ed.cursor } else { ed.anchor }
+    let next = ""
+    let b: [u8] = ed.text
+    let buf = std.bytes.Bytes.with_capacity(b.len() + s.len())
+    buf.push_bytes(b[0u64..lo])
+    buf.push_str(s)
+    buf.push_bytes(b[hi..b.len()])
+    let res = try { buf.to_str()? } catch { _ => next }
+    ed.text = res
+    ed.cursor = lo + s.len()
+    ed.anchor = ed.cursor
+}
+
+pub fn TextEditor.backspace(mut ed: TextEditor) {
+    let lo = if ed.cursor < ed.anchor { ed.cursor } else { ed.anchor }
+    let hi = if ed.cursor > ed.anchor { ed.cursor } else { ed.anchor }
+    if lo == 0u64 && hi == 0u64 { return }
+    push_undo(mut ed)
+    let cut_lo = if lo == hi { lo - 1u64 } else { lo }
+    let b: [u8] = ed.text
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    buf.push_bytes(b[0u64..cut_lo])
+    buf.push_bytes(b[hi..b.len()])
+    let res = try { buf.to_str()? } catch { _ => "" }
+    ed.text = res
+    ed.cursor = cut_lo
+    ed.anchor = cut_lo
+}
+
+pub fn TextEditor.select_all(mut ed: TextEditor) {
+    ed.anchor = 0u64
+    ed.cursor = ed.text.len()
+}
+
+pub fn TextEditor.undo(mut ed: TextEditor) -> bool {
+    if ed.undo_stack.is_empty() { return false }
+    ed.redo_stack.push(EditorSnap {
+        text: ed.text.clone()
+        cursor: ed.cursor
+        anchor: ed.anchor
+    })
+    let snap = try { ed.undo_stack.pop()? } catch { _ => return false }
+    ed.text = snap.text
+    ed.cursor = snap.cursor
+    ed.anchor = snap.anchor
+    true
+}
+
+pub fn TextEditor.redo(mut ed: TextEditor) -> bool {
+    if ed.redo_stack.is_empty() { return false }
+    ed.undo_stack.push(EditorSnap {
+        text: ed.text.clone()
+        cursor: ed.cursor
+        anchor: ed.anchor
+    })
+    let snap = try { ed.redo_stack.pop()? } catch { _ => return false }
+    ed.text = snap.text
+    ed.cursor = snap.cursor
+    ed.anchor = snap.anchor
+    true
+}
+
+pub fn TextEditor.content(ed: TextEditor) -> str {
+    ed.text.clone()
+}

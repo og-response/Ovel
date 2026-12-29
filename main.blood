@@ -262,3 +262,103 @@ test "render: headless RGBA rasterizer and visual diff" {
     assert fb2.pixel_at(3u32, 3u32) != 0x7C5CFFFF
     assert ovel.render.diff_pixels(fb1, fb2) == 16u64
 }
+
+test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let sv = ovel.widgets.scroll_view(mut t, 0u32, theme, 300.0, 200.0)
+    let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
+    let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
+    t.x[b1.node_id.to_u64()] = 10.0
+    t.y[b1.node_id.to_u64()] = 10.0
+    t.x[b2.node_id.to_u64()] = 10.0
+    t.y[b2.node_id.to_u64()] = 120.0
+
+    let st = ovel.input.InputState.new()
+    // Hits b1 at (20, 20)
+    assert st.pointer_move(t, 20.0, 20.0) is .Some(_)
+    // Moving inside b1 does NOT trigger a redundant transition
+    assert st.pointer_move(t, 25.0, 25.0) is .None
+    assert st.pointer_down(t, 20.0, 20.0) == b1.node_id
+    assert st.pointer_up(t, 20.0, 20.0) is .Some(_)
+
+    // Scroll layer down by 100px: screen point (20, 30) now maps to y=130 -> hits b2!
+    t.scroll_layer(sv.layer_id, 0.0, 100.0)
+    assert ovel.input.hit_test(t, 20.0, 30.0) == b2.node_id
+
+    // Tab focus ring wraps cleanly
+    assert st.tab_focus(t, false) == b2.node_id
+    assert st.tab_focus(t, false) == b1.node_id
+    assert st.tab_focus(t, true) == b2.node_id
+
+    // Keymap chord resolution
+    let km = ovel.input.Keymap.new()
+    km.bind(ovel.input.MOD_CTRL, 107u32, 77u32) // Ctrl+K -> action 77
+    assert km.resolve(ovel.input.MOD_CTRL, 107u32) is .Some(_)
+    assert km.resolve(0u8, 107u32) is .None
+}
+
+test "text: shaping cache, word wrap, editor undo/redo" {
+    let cache = ovel.text.ShapeCache.new()
+    let m1 = cache.measure("hello\nworld!", 8u32)
+    let m2 = cache.measure("hello\nworld!", 8u32)
+    assert m1.lines == 2u32
+    assert m1.width_px == 48u32
+    assert m2 == m1
+    assert cache.misses == 1u64
+    assert cache.hits == 1u64
+
+    let lines = ovel.text.wrap_text("fast beautiful retained gpu ui", 12u64)
+    assert lines.len() >= 3u64
+
+    let ed = ovel.text.TextEditor.new("Ovel")
+    ed.insert(" UI")
+    assert ed.content() == "Ovel UI"
+    ed.backspace()
+    assert ed.content() == "Ovel U"
+    assert ed.undo()
+    assert ed.content() == "Ovel UI"
+    assert ed.undo()
+    assert ed.content() == "Ovel"
+    assert ed.redo()
+    assert ed.content() == "Ovel UI"
+    ed.select_all()
+    ed.insert("Blood")
+    assert ed.content() == "Blood"
+}
+
+test "overlay: modal stack and auto-pruning spring pool" {
+    let stack = ovel.overlay.OverlayStack.new()
+    let _ = stack.push(.Modal, 1u32, false, true)
+    let t_id = stack.push(.Tooltip, 2u32, true, true)
+    assert stack.len() == 2u64
+    assert stack.has_modal()
+    assert stack.on_escape() == .Some(t_id)
+    assert stack.len() == 1u64
+
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(0u32, ovel.core.KIND_GLASS, 0u16, 0.0, 0.0, 100.0, 100.0, 0x14182899, 0xFFFFFFFF)
+    let pool = ovel.overlay.AnimPool.new()
+    pool.animate_opacity(n, 0.0, 1.0)
+    assert pool.active_count() == 1u64
+
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let _ = pool.tick(mut t, 1.0 / 60.0)
+        i = i + 1u64
+    }
+    // Auto-pruned once settled -> 0 idle CPU!
+    assert pool.active_count() == 0u64
+    assert t.opacity[n.to_u64()] == 1.0
+}
+
+test "render: gradient bar, border stroke, and PPM image export" {
+    let fb = ovel.render.FrameBuffer.new(8u32, 4u32, 0x000000FF)
+    fb.fill_gradient_rect(0i32, 0i32, 8i32, 4i32, 0x000000FF, 0xFFFFFFFF)
+    assert fb.pixel_at(0u32, 0u32) == 0x000000FF
+    assert fb.pixel_at(7u32, 0u32) == 0xFFFFFFFF
+    fb.stroke_rect(0i32, 0i32, 8i32, 4i32, 0xA78BFAFF)
+    assert fb.pixel_at(0u32, 0u32) == 0xA78BFAFF
+    let ppm = fb.to_ppm()
+    assert ppm.starts_with("P3\n8 4\n255\n")
+}

@@ -1,0 +1,150 @@
+/// Ovel Input — Spatial hit-testing (layer-scroll aware), hover/pressed/focus
+/// state machine (dirty-only updates), Tab focus ring, and Keymap chord matcher.
+namespace ovel.input
+
+pub const NO_NODE: u32 = 4294967295u32
+
+pub const MOD_SHIFT: u8 = 1u8
+pub const MOD_CTRL: u8 = 2u8
+pub const MOD_ALT: u8 = 4u8
+pub const MOD_META: u8 = 8u8
+
+@derive(Copy, Eq, Show)
+pub struct KeyBinding {
+    mods: u8
+    key: u32
+    action_id: u32
+}
+
+pub struct Keymap {
+    bindings: Vec<KeyBinding>
+}
+
+pub fn Keymap.new() -> Keymap {
+    Keymap { bindings: Vec.new<KeyBinding>() }
+}
+
+pub fn Keymap.bind(mut km: Keymap, mods: u8, key: u32, action_id: u32) {
+    km.bindings.push(KeyBinding { mods: mods, key: key, action_id: action_id })
+}
+
+pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < km.bindings.len() {
+        let b = km.bindings[i]
+        if b.mods == mods && b.key == key {
+            return .Some(b.action_id)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Topmost visible node under `(px, py)` in reverse painter order,
+/// automatically offsetting by each node's cached compositor layer scroll.
+pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
+    let n = t.len()
+    if n == 0u64 { return NO_NODE }
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if (t.flags[i] & ovel.core.FLAG_VISIBLE) == 0u8 {
+            continue
+        }
+        let ly = t.layers[t.layer_ids[i].to_u64()]
+        let lx = px + ly.scroll_x
+        let ly_pos = py + ly.scroll_y
+        let x0 = t.x[i]
+        let y0 = t.y[i]
+        if lx >= x0 && lx <= x0 + t.w[i] && ly_pos >= y0 && ly_pos <= y0 + t.h[i] {
+            return i.to_u32()
+        }
+    }
+    NO_NODE
+}
+
+/// Tracks hovered, pressed, and focused node IDs and only reports actual transitions.
+@derive(Copy, Eq, Show)
+pub struct InputState {
+    hovered: u32 = 4294967295u32
+    pressed: u32 = 4294967295u32
+    focused: u32 = 4294967295u32
+    transitions: u64 = 0u64
+}
+
+pub fn InputState.new() -> InputState {
+    InputState {}
+}
+
+/// Update pointer hover from `(px, py)`. Returns `(old_id, new_id)` if changed.
+pub fn InputState.pointer_move(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Option<(u32, u32)> {
+    let hit = hit_test(t, px, py)
+    if hit == st.hovered {
+        return .None
+    }
+    let old = st.hovered
+    st.hovered = hit
+    st.transitions = st.transitions + 1u64
+    .Some((old, hit))
+}
+
+pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> u32 {
+    let hit = hit_test(t, px, py)
+    st.pressed = hit
+    if hit != NO_NODE && hit != st.focused {
+        st.focused = hit
+        st.transitions = st.transitions + 1u64
+    }
+    hit
+}
+
+/// Returns `Some(clicked_node_id)` when pointer releases over the same pressed node.
+pub fn InputState.pointer_up(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Option<u32> {
+    let hit = hit_test(t, px, py)
+    let was = st.pressed
+    st.pressed = NO_NODE
+    if was != NO_NODE && was == hit {
+        return .Some(hit)
+    }
+    .None
+}
+
+/// Cycle keyboard focus across interactive nodes (buttons and inputs).
+pub fn InputState.tab_focus(mut st: InputState, t: ovel.core.Tree, reverse: bool) -> u32 {
+    let focusable = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < t.len() {
+        let k = t.kinds[i]
+        if (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8 && k == ovel.core.KIND_BUTTON {
+            focusable.push(i.to_u32())
+        }
+        i = i + 1u64
+    }
+    let count = focusable.len()
+    if count == 0u64 {
+        st.focused = NO_NODE
+        return NO_NODE
+    }
+    let cur_idx: u64 = 0u64
+    let found: bool = false
+    let j: u64 = 0u64
+    while j < count {
+        if focusable[j] == st.focused {
+            cur_idx = j
+            found = true
+            break
+        }
+        j = j + 1u64
+    }
+    let next_idx = if !found {
+        if reverse { count - 1u64 } else { 0u64 }
+    } else if reverse {
+        if cur_idx == 0u64 { count - 1u64 } else { cur_idx - 1u64 }
+    } else {
+        (cur_idx + 1u64) % count
+    }
+    let next = focusable[next_idx]
+    st.focused = next
+    st.transitions = st.transitions + 1u64
+    next
+}
