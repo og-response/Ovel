@@ -1,0 +1,414 @@
+/// Head-to-head: the same scene built with Ovel and with Blood's own `pkg/ui`.
+///
+/// Scene: an 800x600 window with a header, a sidebar with a button, and a
+/// scrolling feed of `ROWS` text rows. Each frame kind runs `FRAMES` times;
+/// we report the median and 95th percentile time per frame, heap allocations
+/// over all frames, and the instances the last frame wrote for the GPU.
+///
+/// Both sides stop at GPU-ready instance buffers: `pkg/ui` at its headless
+/// window's frame buffers, Ovel at its draw list. Each framework runs with all
+/// rows and with a window of the visible rows. "window + CPU raster" adds Ovel's
+/// software rasterizer (the damaged area only), which `pkg/ui` leaves to the GPU.
+namespace ovel_compare
+
+const ROWS: u64 = 1000
+const FRAMES: u64 = 200
+const WIN_W: f32 = 800.0
+const WIN_H: f32 = 600.0
+const HOT: u64 = 10
+/// A visible row that streams text, the way a chat answer arrives.
+const STREAM_ROW: u64 = 11
+const STREAM_A: str = "Streaming answer, token A"
+const STREAM_B: str = "Streaming answer, token B"
+
+@derive(Copy, Show)
+struct Sample {
+    median_ns: u64
+    p95_ns: u64
+    allocs: u64
+    emitted: u64
+}
+
+priv fn summarize(mut ns: Vec<u64>, allocs: u64, emitted: u64) -> Sample {
+    ns.sort()
+    Sample { median_ns: ns[ns.len() / 2], p95_ns: ns[ns.len() * 95 / 100], allocs, emitted }
+}
+
+priv fn row_texts() -> Vec<str> {
+    let v = Vec.with_capacity<str>(ROWS)
+    for i in 0..ROWS {
+        v.push("Message $i: retained glass UI")
+    }
+    v
+}
+
+priv fn hot_level(tick: u64) -> u8 {
+    (40u64 + tick % 200u64).to_u8()
+}
+
+// ---------------------------------------------------------------- pkg/ui side
+
+struct Feed {
+    texts: Vec<str>
+    tick: u64
+    stream: u64
+    /// Build only the visible rows through `v.list`, as `pkg/ui` advises for long feeds.
+    virtual: bool
+    list: ui.VList
+}
+
+priv fn feed_row(s: Feed, i: u64, row_st: ui.StyleId, hot_st: ui.StyleId, h: f32, mut v: ui.View<u64>) {
+    let st = if i == HOT { hot_st } else { row_st }
+    v.row_ix(i, ui.Box { style: st, h: .Fixed(h) }, |mut v| {
+        if i == STREAM_ROW {
+            v.text("t", if s.stream % 2u64 == 0u64 { STREAM_A } else { STREAM_B }, ui.StyleId.none())
+        } else {
+            v.text("t", s.texts[i], ui.StyleId.none())
+        }
+    })
+}
+
+priv fn feed_draw(s: Feed, mut v: ui.View<u64>) {
+    let th = ui.Theme.dark()
+    let head_st = v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets.all(8.0) })
+    let side_st = v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets.all(8.0) })
+    let row_st = v.style(ui.Style { bg: .Some(th.surface), pad: ui.Insets.xy(4.0, 2.0) })
+    let hot_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(hot_level(s.tick), 80, 200, 1.0)), pad: ui.Insets.xy(4.0, 2.0) })
+    v.col("root", ui.Box { h: .Fill }, |mut v| {
+        v.row("head", ui.Box { style: head_st, h: .Fixed(40.0) }, |mut v| {
+            v.text("title", "Ovel workspace", ui.StyleId.none())
+        })
+        v.row("body", ui.Box { h: .Fill }, |mut v| {
+            v.col("side", ui.Box { style: side_st, w: .Fixed(240.0), h: .Fill }, |mut v| {
+                v.button("run", "Run", 1u64)
+            })
+            if s.virtual {
+                // The list has no gap, so each row takes the 22 pt that a row and its gap take below.
+                let at = s.list.shown()
+                v.list("feed", ui.Box { h: .Fill }, at, |mut v| {
+                    for i in at.first..at.end { feed_row(s, i, row_st, hot_st, 22.0, mut v) }
+                })
+            } else {
+                v.scroll("feed", ui.Box { gap: 4.0, h: .Fill, pad: ui.Insets.all(4.0) }, |mut v| {
+                    for i in 0..ROWS { feed_row(s, i, row_st, hot_st, 18.0, mut v) }
+                })
+            }
+        })
+    })
+}
+
+priv fn feed_on(mut _s: Feed, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+/// Instances this frame wrote to the GPU buffers: none when the frame was idle.
+priv fn ui_written(kind: ui.engine.FrameKind, sh: ui.Window) -> u64 {
+    if kind is .Idle { 0u64 } else { sh.core.fb.quads.len() + sh.core.fb.runs.len() }
+}
+
+/// One variant's samples for each frame kind.
+struct Runs {
+    cold: Sample
+    idle: Sample
+    color: Sample
+    text: Sample
+    scroll: Sample
+}
+
+priv fn feed_list() -> ui.VList {
+    let hs = Vec.with_capacity<i64>(ROWS)
+    let heads = Vec.with_capacity<bool>(ROWS)
+    for _ in 0..ROWS {
+        hs.push(ui.engine.units(22.0))
+        heads.push(false)
+    }
+    ui.VList.from(ROWS, 0u64, hs, heads, WIN_H - 40.0, 40.0)
+}
+
+priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
+    let app = Feed { texts: texts.clone(), tick: 0u64, stream: 0u64, virtual, list: feed_list() }
+    let w = ui.Scene.open<u64>(ROWS * 2u64 + 32u64, WIN_W, WIN_H)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let tx = ui.OutlineText {}
+    let ns = Vec.with_capacity<u64>(FRAMES)
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let kind = w.step_with(app, mut sh, tx, feed_draw)
+    ns.push(std.perf.now_ns() - t0)
+    let cold = summarize(mut ns, std.perf.heap_allocs() - a0, ui_written(kind, sh))
+    // Warm up: let buffers reach their working size.
+    for _ in 0..3u64 {
+        w.invalidate()
+        let _ = w.step_with(app, mut sh, tx, feed_draw)
+    }
+
+    ns.clear()
+    let a1 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let t = std.perf.now_ns()
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let idle = summarize(mut ns, std.perf.heap_allocs() - a1, ui_written(kind, sh))
+
+    ns.clear()
+    let a2 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let t = std.perf.now_ns()
+        app.tick = app.tick + 1u64
+        w.invalidate()
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let color = summarize(mut ns, std.perf.heap_allocs() - a2, ui_written(kind, sh))
+
+    ns.clear()
+    let a3 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let t = std.perf.now_ns()
+        app.stream = app.stream + 1u64
+        w.invalidate()
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let text = summarize(mut ns, std.perf.heap_allocs() - a3, ui_written(kind, sh))
+
+    ns.clear()
+    let a4 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let t = std.perf.now_ns()
+        if virtual {
+            // The app owns a virtual list's scroll, then redraws the new window of rows.
+            let _ = app.list.scroll_by(2.0)
+            w.invalidate()
+        } else {
+            w.input_with(mut app, .Pan { x: 400.0, y: 300.0, dy: 2.0 }, feed_draw, feed_on)
+        }
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, ui_written(kind, sh))
+
+    Runs { cold, idle, color, text, scroll }
+}
+
+// ------------------------------------------------------------------ Ovel side
+
+/// Ring slots behind a windowed feed: a 560 px viewport holds 26 rows of 22 px,
+/// plus `OVERSCAN` rows on each side.
+const POOL: u64 = 32
+const OVERSCAN: u64 = 2
+const ROW_PITCH: u64 = 22
+const ROW_X: f32 = 244.0
+const ROW_W: f32 = 552.0
+
+/// Window y of feed row `r`: 4 px of padding, then 18 px rows with 4 px gaps.
+priv fn row_y(r: u64) -> f32 {
+    44.0 + (r * ROW_PITCH).to_f32()
+}
+
+/// A built Ovel scene. All rows: `rows[r]` is the node of row `r`.
+/// Windowed: row `r` lives in ring slot `r % POOL`, and `bound[k]` is the row slot `k` shows.
+struct OvelFeed {
+    windowed: bool
+    rows: Vec<u32>
+    bound: Vec<u64>
+    heights: Vec<f32>
+    widths: Vec<f32>
+    layer: u16
+    scroll_px: u64
+    surface: u32
+}
+
+priv fn hot_rgba(tick: u64) -> u32 {
+    (hot_level(tick).to_u32() << 24u32) | 0x50C8FFu32
+}
+
+/// The same scene as `feed_draw`, built once into a retained tree.
+priv fn build_ovel(mut t: ovel.core.Tree, texts: Vec<str>, windowed: bool) -> OvelFeed {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let head = ovel.widgets.glass_card(mut t, ovel.core.NO_NODE, 0u16, theme, WIN_W, 40.0)
+    t.set_text(head.node_id, "Ovel workspace")
+    let side = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 240.0, WIN_H - 40.0)
+    t.move_to(side.node_id, 0.0, 40.0)
+    let btn = ovel.widgets.button(mut t, side.node_id, 0u16, theme, "Run", 60.0, 20.0)
+    t.move_to(btn.node_id, 8.0, 48.0)
+    let feed = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, WIN_W - 240.0, WIN_H - 40.0)
+    t.move_to(feed.node_id, 240.0, 40.0)
+    let n = if windowed { POOL } else { ROWS }
+    let f = OvelFeed {
+        windowed
+        rows: Vec.with_capacity<u32>(n)
+        bound: Vec.with_capacity<u64>(n)
+        heights: Vec.filled<f32>(n, 18.0)
+        widths: Vec.filled<f32>(n, ROW_W)
+        layer: feed.layer_id
+        scroll_px: 0u64
+        surface: theme.surface
+    }
+    for r in 0..n {
+        let bg = if r == HOT { hot_rgba(0u64) } else { theme.surface }
+        let id = t.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, ROW_X, row_y(r), ROW_W, 18.0, bg, theme.text)
+        t.set_text(id, texts[r])
+        f.rows.push(id)
+        f.bound.push(r)
+    }
+    relayout(mut t, f)
+    f
+}
+
+/// Lay the feed out again, as an app does when a row's text may change its height.
+/// Windowed rows sit at fixed offsets, so only all-rows feeds run the flex solver.
+priv fn relayout(mut t: ovel.core.Tree, f: OvelFeed) {
+    if f.windowed { return }
+    let spec = ovel.layout.FlexSpec { gap: 4.0, pad: ovel.layout.Insets.all(4.0) }
+    let rect = ovel.layout.Rect { x: 240.0, y: 40.0, w: WIN_W - 240.0, h: WIN_H - 40.0 }
+    let _ = ovel.layout.solve_flex(mut t, rect, spec, f.rows.view_of(), f.heights.view_of(), f.widths.view_of())
+}
+
+/// The node that shows row `r`; a windowed feed must have it in its window.
+priv fn node_of(f: OvelFeed, r: u64) -> u32 {
+    if !f.windowed { return f.rows[r] }
+    let k = r % POOL
+    assert f.bound[k] == r
+    f.rows[k]
+}
+
+/// Scroll the feed layer; a windowed feed then rebinds the slots whose row left the window.
+priv fn scroll_feed(mut t: ovel.core.Tree, texts: Vec<str>, mut f: OvelFeed, dy: u64) {
+    t.scroll_layer(f.layer, 0.0, dy.to_f32())
+    f.scroll_px = f.scroll_px + dy
+    if !f.windowed { return }
+    let win = ovel.ai.virtual_window(ROWS, ROW_PITCH, f.scroll_px, (WIN_H - 40.0).to_u64(), OVERSCAN)
+    for r in win.first..win.last {
+        let k = r % POOL
+        if f.bound[k] != r {
+            f.bound[k] = r
+            let id = f.rows[k]
+            t.set_text(id, texts[r])
+            t.move_to(id, ROW_X, row_y(r))
+            t.set_bg(id, if r == HOT { hot_rgba(0u64) } else { f.surface })
+        }
+    }
+}
+
+/// One frame. GPU path: commit, then re-encode or refresh the layer views, and
+/// return the instances written (the damage rect would become the scissor).
+/// Raster path: `HeadlessHost.step_frame`, returning the repainted pixels.
+priv fn ovel_frame(mut hs: ovel.host.HeadlessHost, raster: bool) -> u64 {
+    if raster { return hs.step_frame(1.0 / 60.0).damage_px }
+    let (_, st) = hs.tree.commit_frame()
+    let written = if st.nodes_encoded > 0u64 {
+        ovel.render.encode_tree(hs.tree, mut hs.draw_list)
+        hs.draw_list.instance_count()
+    } else {
+        if st.layers_shifted > 0u64 { hs.draw_list.update_views(hs.tree) }
+        0u64
+    }
+    hs.draw_list.damage = ovel.render.NO_CLIP
+    written
+}
+
+priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let hs = ovel.host.HeadlessHost.new(ovel.host.WindowSpec {
+        width: 800u32
+        height: 600u32
+        clear_rgba: theme.bg
+        transparent_glass: true
+    })
+    let ns = Vec.with_capacity<u64>(FRAMES)
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let f = build_ovel(mut hs.tree, texts, windowed)
+    let out = ovel_frame(mut hs, raster)
+    ns.push(std.perf.now_ns() - t0)
+    let cold = summarize(mut ns, std.perf.heap_allocs() - a0, out)
+
+    ns.clear()
+    let a1 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let s = std.perf.now_ns()
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let idle = summarize(mut ns, std.perf.heap_allocs() - a1, out)
+
+    ns.clear()
+    let hot = node_of(f, HOT)
+    let a2 = std.perf.heap_allocs()
+    for i in 0..FRAMES {
+        let s = std.perf.now_ns()
+        hs.tree.set_bg(hot, hot_rgba(i + 1u64))
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let color = summarize(mut ns, std.perf.heap_allocs() - a2, out)
+
+    ns.clear()
+    let stream = node_of(f, STREAM_ROW)
+    let a3 = std.perf.heap_allocs()
+    for i in 0..FRAMES {
+        let s = std.perf.now_ns()
+        hs.tree.set_text(stream, if i % 2u64 == 0u64 { STREAM_B } else { STREAM_A })
+        relayout(mut hs.tree, f)
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let text = summarize(mut ns, std.perf.heap_allocs() - a3, out)
+
+    ns.clear()
+    let a4 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let s = std.perf.now_ns()
+        scroll_feed(mut hs.tree, texts, mut f, 2u64)
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, out)
+
+    Runs { cold, idle, color, text, scroll }
+}
+
+// --------------------------------------------------------------------- report
+
+priv fn us(ns: u64) -> str {
+    let whole = ns / 1000u64
+    let frac = (ns % 1000u64) / 10u64
+    if frac < 10u64 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn line(frame: str, variant: str, x: Sample, unit: str) -> str {
+    "| $frame | $variant | ${us(x.median_ns)} | ${us(x.p95_ns)} | ${x.allocs} | ${x.emitted} $unit |\n"
+}
+
+priv fn block(frame: str, pick: (Runs) -> Sample, all: [Runs]) -> str {
+    let names = ["Ovel, all rows", "Ovel, window", "Ovel, window + CPU raster", "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"]
+    let units = ["inst", "inst", "px", "inst", "inst"]
+    let out = ""
+    for i in 0..all.len() {
+        out.push(line(frame, names[i], pick(all[i]), units[i]))
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let texts = row_texts()
+    let all = [
+        bench_ovel(texts, false, false)
+        bench_ovel(texts, true, false)
+        bench_ovel(texts, true, true)
+        bench_ui(texts, false)
+        bench_ui(texts, true)
+    ]
+    std.sys.Stdio.write_out("${ovel.version()} vs pkg/ui: $ROWS text rows, 800x600, $FRAMES frames per kind\n\n")?
+    std.sys.Stdio.write_out("| frame | variant | median us | p95 us | allocs | written |\n|---|---|---:|---:|---:|---:|\n")?
+    std.sys.Stdio.write_out(block("cold", |r| r.cold, all))?
+    std.sys.Stdio.write_out(block("idle", |r| r.idle, all))?
+    std.sys.Stdio.write_out(block("color", |r| r.color, all))?
+    std.sys.Stdio.write_out(block("text", |r| r.text, all))?
+    std.sys.Stdio.write_out(block("scroll", |r| r.scroll, all))?
+}

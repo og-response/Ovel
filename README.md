@@ -30,9 +30,45 @@ With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and
 blood run
 ```
 
-## Ovel vs Elm-style full rebuild (`pkg/ui` model)
+The workspace also holds `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), so `blood check` checks both packages.
 
-Verified by `blood test --engine vm` (**24/24 passed**):
+## Ovel vs real `pkg/ui` (`compare/`)
+
+`compare/main.blood` builds one scene in both frameworks: an 800×600 window with a header, a sidebar with a button, and a feed of 1,000 text rows. Each frame kind runs 200 times after a warm-up. Both sides stop at GPU-ready instance buffers: `pkg/ui` at its headless window's frame buffers (`Scene.step_with` with `OutlineText`), Ovel at its draw list.
+
+```powershell
+blood run ovel_compare.main --release
+```
+
+On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC headers only from a known system root, so when Visual Studio is not in a standard place, set `VCToolsInstallDir` to its `VC\Tools\MSVC\<version>\` folder first.
+
+Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and in Ovel a ring of 32 row nodes that `ovel.ai.virtual_window` rebinds as the feed scrolls.
+
+Median µs per frame, with heap allocations over the 200 frames in brackets. One release build on one Windows PC; three more runs stayed within about 10%, except cold, which is a single sample and moves by up to 50%.
+
+| Frame | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
+|---|---:|---:|---:|---:|---:|
+| cold (build + first frame) | 919 (1,113) | 1,693 (13) | **39** (67) | 239 (6) | 520 (67) |
+| idle | 0.0 (0) | 0.0 (0) | 0.0 (0) | 0.1 (0) | 0.0 (0) |
+| color | 210 (1) | 686 (0) | **6.8** (1) | 32 (0) | 21 (1) |
+| text | 212 (0) | 726 (0) | **6.8** (0) | 35 (0) | 23 (0) |
+| scroll | **0.1** (0) | 357 (0) | **0.1**, p95 6.9 (14) | 34 (0) | 311 (14) |
+
+What it shows:
+
+- Like for like, Ovel's change frames are 3–5× faster, and its scroll does not touch the instance buffers: only the layer offset moves.
+- Without a window, Ovel is 6× slower than `pkg/ui` with one. Any change makes `encode_tree` re-encode the whole tree: 26,910 instances for 1,000 rows, one per glyph.
+- `pkg/ui` makes 0 allocations on warm frames. Ovel stores an owned string per text node, so each row that scrolls into the window allocates once, and building 1,000 rows allocates over 1,000 times.
+
+What it does not show:
+
+- `pkg/ui` does more per frame: the accessibility tree, hit regions, focus and control ownership, and motion. Ovel keeps these in separate modules that this frame does not run.
+- Text work differs. `OutlineText` returns fixed metrics, and `pkg/ui` emits one run per string for the GPU host to shape later. Ovel emits one instance per glyph of a 5×7 bitmap font. Proportional text would cost Ovel more.
+- Nothing reaches a GPU or the screen. The CPU raster column adds Ovel's software rasterizer, which `pkg/ui` leaves to the GPU; it shows what painting pixels on the CPU costs.
+
+## Ovel vs a model of full rebuild
+
+The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test --engine vm` (**24/24 passed**):
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|
@@ -48,6 +84,8 @@ Verified by `blood test --engine vm` (**24/24 passed**):
 
 ## Known limits
 
+- When any node changes, `encode_tree` re-encodes every node: about 210 µs for a 1,000-row feed. Window long feeds (as `compare/` does) until encoding is incremental.
+- Each text node owns its string, so setting a new text allocates once.
 - Damage is one bounding rect per frame: two small changes far apart repaint the area between them too.
 - The font covers ASCII only; Cyrillic and other scripts draw as a box per character (editing and wrapping still handle them).
 - Text between two backgrounds starts a new batch, so a list of text rows costs two batches per row.
