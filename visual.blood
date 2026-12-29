@@ -1,0 +1,230 @@
+/// Ovel Visual — Variant B: Glass/backdrop blur, gradient text, multi-window
+/// shared glyph atlas pool, critically-damped spring solver, and Ovel themes.
+namespace ovel.visual
+
+/// Glass/backdrop blur material descriptor (compact 24-byte value type).
+@derive(Copy, Eq, Show)
+pub struct GlassSpec {
+    blur_px: u16
+    noise_pct: u8
+    saturation_pct: u8
+    tint_rgba: u32
+    border_rgba: u32
+    corner_radius_x10: u16
+    shadow_spread_x10: u16
+    sheen_angle_deg: u16
+    _pad: u16 = 0u16
+}
+
+/// Gradient text paint descriptor (zero-allocation shader uniform payload).
+@derive(Copy, Eq, Show)
+pub struct TextGradient {
+    start_rgba: u32
+    end_rgba: u32
+    angle_deg: f32
+    phase: f32
+}
+
+/// Ovel design system theme tokens.
+@derive(Copy, Eq, Show)
+pub struct Theme {
+    name_id: u8
+    bg: u32
+    surface: u32
+    surface_alt: u32
+    border: u32
+    text: u32
+    text_muted: u32
+    accent: u32
+    accent_2: u32
+    glass_blur: u16
+    glass_tint: u32
+}
+
+pub fn Theme.obsidian() -> Theme {
+    Theme {
+        name_id: 1u8
+        bg: 0x090A0FFF
+        surface: 0x12141DFF
+        surface_alt: 0x191C29FF
+        border: 0xFFFFFF1A
+        text: 0xF4F6FBFF
+        text_muted: 0x9AA3B8FF
+        accent: 0x7C5CFFFF
+        accent_2: 0x2CE6D8FF
+        glass_blur: 24u16
+        glass_tint: 0x12141DB8
+    }
+}
+
+pub fn Theme.pearl() -> Theme {
+    Theme {
+        name_id: 2u8
+        bg: 0xF7F8FCFF
+        surface: 0xFFFFFFFF
+        surface_alt: 0xEEF1F8FF
+        border: 0x0F172A18
+        text: 0x0F172AFF
+        text_muted: 0x5B6478FF
+        accent: 0x5B3FF5FF
+        accent_2: 0x0EA5E9FF
+        glass_blur: 18u16
+        glass_tint: 0xFFFFFFCC
+    }
+}
+
+pub fn Theme.ovel_glass() -> Theme {
+    Theme {
+        name_id: 3u8
+        bg: 0x070914FF
+        surface: 0x141828A8
+        surface_alt: 0x1E2540B8
+        border: 0xA8C8FF38
+        text: 0xF8FAFFFF
+        text_muted: 0xA9B7D6FF
+        accent: 0xA78BFAFF
+        accent_2: 0x38BDF8FF
+        glass_blur: 32u16
+        glass_tint: 0x14182899
+    }
+}
+
+pub fn GlassSpec.from_theme(t: Theme, radius_px: f32) -> GlassSpec {
+    GlassSpec {
+        blur_px: t.glass_blur
+        noise_pct: 3u8
+        saturation_pct: 140u8
+        tint_rgba: t.glass_tint
+        border_rgba: t.border
+        corner_radius_x10: (radius_px * 10.0).to_u16()
+        shadow_spread_x10: 240u16
+        sheen_angle_deg: 135u16
+    }
+}
+
+pub fn TextGradient.ovel(phase: f32) -> TextGradient {
+    TextGradient {
+        start_rgba: 0xA78BFAFF
+        end_rgba: 0x38BDF8FF
+        angle_deg: 120.0
+        phase: phase
+    }
+}
+
+/// Critically-damped spring state for fluid 120/240 Hz motion.
+@derive(Copy, Eq, Show)
+pub struct Spring {
+    value: f32
+    velocity: f32
+    target: f32
+    stiffness: f32
+    damping: f32
+}
+
+pub fn Spring.new(initial: f32, stiffness: f32, damping: f32) -> Spring {
+    Spring {
+        value: initial
+        velocity: 0.0
+        target: initial
+        stiffness: stiffness
+        damping: damping
+    }
+}
+
+pub fn Spring.snappy(initial: f32) -> Spring {
+    Spring.new(initial, 320.0, 28.0)
+}
+
+pub fn Spring.set_target(mut s: Spring, target: f32) {
+    s.target = target
+}
+
+/// Semi-implicit Euler step — branchless, zero-alloc, deterministic.
+pub fn Spring.step(mut s: Spring, dt_s: f32) -> f32 {
+    let force = (s.target - s.value) * s.stiffness
+    let drag = s.velocity * s.damping
+    let accel = force - drag
+    s.velocity = s.velocity + accel * dt_s
+    s.value = s.value + s.velocity * dt_s
+    s.value
+}
+
+pub fn Spring.is_settled(s: Spring, eps: f32) -> bool {
+    let dx = s.target - s.value
+    let dv = s.velocity
+    let adx = if dx < 0.0 { -dx } else { dx }
+    let adv = if dv < 0.0 { -dv } else { dv }
+    adx <= eps && adv <= eps
+}
+
+/// Shared-element transition snapshot between two screens/windows.
+@derive(Copy, Eq, Show)
+pub struct SharedTransition {
+    element_key: u64
+    from_window: u16
+    to_window: u16
+    progress: f32
+    from_x: f32
+    from_y: f32
+    to_x: f32
+    to_y: f32
+}
+
+pub fn SharedTransition.current_pos(tr: SharedTransition) -> (f32, f32) {
+    let t = tr.progress
+    let cx = tr.from_x + (tr.to_x - tr.from_x) * t
+    let cy = tr.from_y + (tr.to_y - tr.from_y) * t
+    (cx, cy)
+}
+
+/// Multi-window shared glyph/icon atlas pool.
+/// Multiple native windows reuse one cached entry per key instead of
+/// duplicating texture atlases per window.
+pub struct AtlasPool {
+    keys: Vec<u64>
+    ref_counts: Vec<u32>
+    windows: u16
+    hits: u64
+    misses: u64
+}
+
+pub fn AtlasPool.new() -> AtlasPool {
+    AtlasPool {
+        keys: Vec.new<u64>()
+        ref_counts: Vec.new<u32>()
+        windows: 0u16
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn AtlasPool.open_window(mut p: AtlasPool) -> u16 {
+    let id = p.windows
+    p.windows = p.windows + 1u16
+    id
+}
+
+pub fn AtlasPool.acquire(mut p: AtlasPool, key: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < p.keys.len() {
+        if p.keys[i] == key {
+            p.ref_counts[i] = p.ref_counts[i] + 1u32
+            p.hits = p.hits + 1u64
+            return i
+        }
+        i = i + 1u64
+    }
+    let slot = p.keys.len()
+    p.keys.push(key)
+    p.ref_counts.push(1u32)
+    p.misses = p.misses + 1u64
+    slot
+}
+
+pub fn AtlasPool.unique_entries(p: AtlasPool) -> u64 {
+    p.keys.len()
+}
+
+pub fn AtlasPool.hit_count(p: AtlasPool) -> u64 {
+    p.hits
+}

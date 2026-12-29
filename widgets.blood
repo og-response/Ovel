@@ -1,0 +1,37 @@
+/// Ovel Widgets — Compact retained UI widget builders styled with `ovel.visual.Theme`.
+namespace ovel.widgets
+
+/// Built-in semantic widget handles returned after creating retained nodes once.
+@derive(Copy, Eq, Show)
+pub struct WidgetHandle {
+    node_id: u32
+    layer_id: u16
+}
+
+pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn glass_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, 0.0, 0.0, w, h, theme.glass_tint, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label_len: u32, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, theme.accent, theme.text)
+    t.set_text_len(id, label_len)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn text_block(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, chars: u32, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
+    t.set_text_len(id, chars)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn scroll_view(mut t: ovel.core.Tree, parent: u32, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let layer = t.add_layer()
+    let id = t.add_node(parent, ovel.core.KIND_SCROLL, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}

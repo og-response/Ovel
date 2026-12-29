@@ -1,0 +1,211 @@
+/// Ovel AI & DevTools — Variant C: Streaming in-place Markdown patcher,
+/// O(1) virtual list windowing, and zero-alloc fuzzy command palette scorer.
+namespace ovel.ai
+
+pub const BLOCK_PARAGRAPH: u8 = 0u8
+pub const BLOCK_HEADING: u8 = 1u8
+pub const BLOCK_CODE: u8 = 2u8
+pub const BLOCK_LIST: u8 = 3u8
+pub const BLOCK_QUOTE: u8 = 4u8
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    kind: u8
+    start: u32
+    len: u32
+    revision: u32
+}
+
+/// Incremental streaming Markdown document.
+/// Finalized blocks are never re-parsed when new tokens arrive;
+/// only the trailing active block is touched.
+pub struct StreamDoc {
+    raw: str
+    blocks: Vec<BlockMeta>
+    in_code_fence: bool
+    bytes_reparsed: u64
+    append_count: u64
+}
+
+pub fn StreamDoc.new() -> StreamDoc {
+    StreamDoc {
+        raw: ""
+        blocks: Vec.new<BlockMeta>()
+        in_code_fence: false
+        bytes_reparsed: 0u64
+        append_count: 0u64
+    }
+}
+
+fn classify_line_head(b: [u8], pos: u64) -> u8 {
+    if pos >= b.len() {
+        return BLOCK_PARAGRAPH
+    }
+    let c = b[pos]
+    if c == 35u8 { return BLOCK_HEADING }   // '#'
+    if c == 96u8 { return BLOCK_CODE }      // '`'
+    if c == 45u8 { return BLOCK_LIST }      // '-'
+    if c == 62u8 { return BLOCK_QUOTE }     // '>'
+    BLOCK_PARAGRAPH
+}
+
+/// Append a streaming token delta and patch ONLY the affected trailing block.
+pub fn StreamDoc.append_delta(mut d: StreamDoc, chunk: str) {
+    let old_len = d.raw.len()
+    d.raw.push(chunk)
+    let added = chunk.len()
+    d.bytes_reparsed = d.bytes_reparsed + added
+    d.append_count = d.append_count + 1u64
+
+    let bytes: [u8] = d.raw
+    // Walk only the newly appended bytes (O(delta), never O(total)).
+    let pos = old_len
+    let end = bytes.len()
+    while pos < end {
+        let ch = bytes[pos]
+        if d.blocks.is_empty() {
+            let kind = classify_line_head(bytes, pos)
+            if kind == BLOCK_CODE { d.in_code_fence = true }
+            d.blocks.push(BlockMeta {
+                kind: kind
+                start: pos.to_u32()
+                len: 0u32
+                revision: 1u32
+            })
+        }
+        let last_idx = d.blocks.len() - 1u64
+        let last = d.blocks[last_idx]
+        if ch == 10u8 {
+            // Newline closes current block; next non-EOF byte starts a fresh block.
+            if pos + 1u64 < end {
+                let next_start = pos + 1u64
+                let kind = if d.in_code_fence {
+                    BLOCK_CODE
+                } else {
+                    classify_line_head(bytes, next_start)
+                }
+                d.blocks.push(BlockMeta {
+                    kind: kind
+                    start: next_start.to_u32()
+                    len: 0u32
+                    revision: 1u32
+                })
+            } else {
+                d.blocks[last_idx] = BlockMeta {
+                    kind: last.kind
+                    start: last.start
+                    len: last.len + 1u32
+                    revision: last.revision + 1u32
+                }
+            }
+        } else if last.len > 0u32 && bytes[(last.start + last.len - 1u32).to_u64()] == 10u8 {
+            let kind = if d.in_code_fence {
+                BLOCK_CODE
+            } else {
+                classify_line_head(bytes, pos)
+            }
+            d.blocks.push(BlockMeta {
+                kind: kind
+                start: pos.to_u32()
+                len: 1u32
+                revision: 1u32
+            })
+        } else {
+            d.blocks[last_idx] = BlockMeta {
+                kind: last.kind
+                start: last.start
+                len: last.len + 1u32
+                revision: last.revision + 1u32
+            }
+        }
+        pos = pos + 1u64
+    }
+}
+
+pub fn StreamDoc.block_count(d: StreamDoc) -> u64 {
+    d.blocks.len()
+}
+
+pub fn StreamDoc.total_bytes(d: StreamDoc) -> u64 {
+    d.raw.len()
+}
+
+pub fn StreamDoc.bytes_reparsed(d: StreamDoc) -> u64 {
+    d.bytes_reparsed
+}
+
+/// Virtual list visible window result (O(1) computation regardless of row count).
+@derive(Copy, Eq, Show)
+pub struct VirtualWindow {
+    first: u64
+    last: u64
+    total_height: u64
+    offset_px: u64
+}
+
+pub fn virtual_window(
+    total_rows: u64,
+    row_height_px: u64,
+    scroll_y_px: u64,
+    viewport_h_px: u64,
+    overscan: u64,
+) -> VirtualWindow {
+    if total_rows == 0u64 || row_height_px == 0u64 {
+        return VirtualWindow { first: 0u64, last: 0u64, total_height: 0u64, offset_px: 0u64 }
+    }
+    let raw_first = scroll_y_px / row_height_px
+    let first = if raw_first > overscan { raw_first - overscan } else { 0u64 }
+    let visible = (viewport_h_px + row_height_px - 1u64) / row_height_px
+    let raw_last = raw_first + visible + overscan
+    let last = if raw_last > total_rows { total_rows } else { raw_last }
+    VirtualWindow {
+        first: first
+        last: last
+        total_height: total_rows * row_height_px
+        offset_px: first * row_height_px
+    }
+}
+
+pub fn VirtualWindow.materialized(w: VirtualWindow) -> u64 {
+    if w.last > w.first { w.last - w.first } else { 0u64 }
+}
+
+/// Zero-allocation case-insensitive ASCII fuzzy scorer for Command Palette.
+/// Returns 0 if `query` is not a subsequence of `candidate`.
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn fuzzy_score(query: str, candidate: str) -> u64 {
+    let q: [u8] = query
+    let c: [u8] = candidate
+    if q.len() == 0u64 { return 1u64 }
+    let qi: u64 = 0u64
+    let ci: u64 = 0u64
+    let score: u64 = 0u64
+    let prev_match: bool = false
+
+    while qi < q.len() && ci < c.len() {
+        let qc = ascii_lower(q[qi])
+        let cc = ascii_lower(c[ci])
+        if qc == cc {
+            let bonus: u64 = 10u64
+            if ci == 0u64 { bonus = bonus + 20u64 }
+            if prev_match { bonus = bonus + 15u64 }
+            if ci > 0u64 {
+                let prev = c[ci - 1u64]
+                if prev == 32u8 || prev == 95u8 || prev == 47u8 || prev == 45u8 {
+                    bonus = bonus + 12u64
+                }
+            }
+            score = score + bonus
+            qi = qi + 1u64
+            prev_match = true
+        } else {
+            prev_match = false
+        }
+        ci = ci + 1u64
+    }
+
+    if qi == q.len() { score } else { 0u64 }
+}

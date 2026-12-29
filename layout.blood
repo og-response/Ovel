@@ -1,0 +1,131 @@
+/// Ovel Layout — Fast, zero-allocation Flex/Row/Column layout solver
+/// operating directly on `ovel.core.Tree` SoA buffers.
+namespace ovel.layout
+
+@derive(Copy, Eq, Show)
+pub enum Axis {
+    Row,
+    Column,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Insets {
+    top: f32 = 0.0
+    right: f32 = 0.0
+    bottom: f32 = 0.0
+    left: f32 = 0.0
+}
+
+pub fn Insets.all(v: f32) -> Insets {
+    Insets { top: v, right: v, bottom: v, left: v }
+}
+
+pub fn Insets.xy(x: f32, y: f32) -> Insets {
+    Insets { top: y, right: x, bottom: y, left: x }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlexSpec {
+    axis: Axis = .Column
+    align: Align = .Stretch
+    gap: f32 = 0.0
+    pad: Insets = Insets {}
+    w: f32 = 0.0
+    h: f32 = 0.0
+    fill_w: bool = false
+    fill_h: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayoutStats {
+    nodes_laid_out: u64
+    nodes_skipped: u64
+}
+
+/// Solves a container's direct children in one linear pass with zero heap allocations.
+/// Writes computed `(x, y, w, h)` directly into the SoA `ovel.core.Tree` columns.
+pub fn solve_flex(
+    mut t: ovel.core.Tree,
+    container_rect: Rect,
+    spec: FlexSpec,
+    child_ids: [u32],
+    child_main_sizes: [f32],
+    child_cross_sizes: [f32],
+) -> LayoutStats {
+    let n = child_ids.len()
+    let inner_x = container_rect.x + spec.pad.left
+    let inner_y = container_rect.y + spec.pad.top
+    let inner_w = container_rect.w - spec.pad.left - spec.pad.right
+    let inner_h = container_rect.h - spec.pad.top - spec.pad.bottom
+    let safe_w = if inner_w > 0.0 { inner_w } else { 0.0 }
+    let safe_h = if inner_h > 0.0 { inner_h } else { 0.0 }
+
+    let cursor: f32 = 0.0
+    let laid_out: u64 = 0u64
+    let skipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let id = child_ids[i].to_u64()
+        let main_sz = if i < child_main_sizes.len() { child_main_sizes[i] } else { 0.0 }
+        let cross_sz = if i < child_cross_sizes.len() { child_cross_sizes[i] } else { 0.0 }
+
+        let (nx, ny, nw, nh) = match spec.axis {
+            .Column => {
+                let cw = match spec.align {
+                    .Stretch => safe_w
+                    _ => if cross_sz > 0.0 { cross_sz } else { safe_w }
+                }
+                let cx = match spec.align {
+                    .Center => inner_x + (safe_w - cw) * 0.5
+                    .End => inner_x + (safe_w - cw)
+                    _ => inner_x
+                }
+                (cx, inner_y + cursor, cw, main_sz)
+            }
+            .Row => {
+                let ch = match spec.align {
+                    .Stretch => safe_h
+                    _ => if cross_sz > 0.0 { cross_sz } else { safe_h }
+                }
+                let cy = match spec.align {
+                    .Center => inner_y + (safe_h - ch) * 0.5
+                    .End => inner_y + (safe_h - ch)
+                    _ => inner_y
+                }
+                (inner_x + cursor, cy, main_sz, ch)
+            }
+        }
+
+        // Dirty-geometry check: skip writes when rect is unchanged.
+        if t.x[id] == nx && t.y[id] == ny && t.w[id] == nw && t.h[id] == nh {
+            skipped = skipped + 1u64
+        } else {
+            t.x[id] = nx
+            t.y[id] = ny
+            t.w[id] = nw
+            t.h[id] = nh
+            laid_out = laid_out + 1u64
+        }
+
+        cursor = cursor + main_sz + spec.gap
+        i = i + 1u64
+    }
+
+    LayoutStats { nodes_laid_out: laid_out, nodes_skipped: skipped }
+}

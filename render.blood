@@ -1,0 +1,192 @@
+/// Ovel Render — Compact GPU-ready command batcher + headless software rasterizer
+/// for visual regression testing inside `blood test --engine vm` without needing a window.
+namespace ovel.render
+
+pub const CMD_RECT: u8 = 0u8
+pub const CMD_GLASS_RECT: u8 = 1u8
+pub const CMD_GRADIENT_BAR: u8 = 2u8
+pub const CMD_TEXT_RUN: u8 = 3u8
+pub const CMD_LAYER_SHIFT: u8 = 4u8
+
+/// Compact draw command (24 bytes logical payload).
+@derive(Copy, Eq, Show)
+pub struct DrawCmd {
+    kind: u8
+    layer_id: u16
+    batch_count: u16
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    color: u32
+    color_end: u32
+}
+
+/// GPU-ready batched command list.
+pub struct DrawList {
+    cmds: Vec<DrawCmd>
+    raw_items: u64
+    batches_merged: u64
+}
+
+pub fn DrawList.new() -> DrawList {
+    DrawList {
+        cmds: Vec.new<DrawCmd>()
+        raw_items: 0u64
+        batches_merged: 0u64
+    }
+}
+
+pub fn DrawList.clear(mut dl: DrawList) {
+    dl.cmds.clear()
+    dl.raw_items = 0u64
+    dl.batches_merged = 0u64
+}
+
+/// Push a command with automatic state-batching: consecutive commands of the
+/// same kind, layer, and color are coalesced into one draw batch.
+pub fn DrawList.push(mut dl: DrawList, cmd: DrawCmd) {
+    dl.raw_items = dl.raw_items + 1u64
+    if !dl.cmds.is_empty() {
+        let last_idx = dl.cmds.len() - 1u64
+        let last = dl.cmds[last_idx]
+        if last.kind == cmd.kind
+            && last.layer_id == cmd.layer_id
+            && last.color == cmd.color
+            && last.color_end == cmd.color_end
+        {
+            dl.cmds[last_idx] = DrawCmd {
+                kind: last.kind
+                layer_id: last.layer_id
+                batch_count: last.batch_count + 1u16
+                x: last.x
+                y: last.y
+                w: last.w
+                h: last.h
+                color: last.color
+                color_end: last.color_end
+            }
+            dl.batches_merged = dl.batches_merged + 1u64
+            return
+        }
+    }
+    dl.cmds.push(cmd)
+}
+
+pub fn DrawList.batch_count(dl: DrawList) -> u64 {
+    dl.cmds.len()
+}
+
+pub fn DrawList.merged_count(dl: DrawList) -> u64 {
+    dl.batches_merged
+}
+
+/// Emit draw commands from an `ovel.core.Tree` using layer-grouped batching.
+pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
+    dl.clear()
+    let i: u64 = 0u64
+    let n = t.len()
+    while i < n {
+        let kind = match t.kinds[i] {
+            4u8 => CMD_GLASS_RECT
+            1u8 => CMD_TEXT_RUN
+            _ => CMD_RECT
+        }
+        dl.push(DrawCmd {
+            kind: kind
+            layer_id: t.layer_ids[i]
+            batch_count: 1u16
+            x: t.x[i].to_i32()
+            y: t.y[i].to_i32()
+            w: t.w[i].to_i32()
+            h: t.h[i].to_i32()
+            color: t.bg[i]
+            color_end: t.fg[i]
+        })
+        i = i + 1u64
+    }
+}
+
+/// Headless RGBA8 framebuffer for deterministic visual regression tests.
+pub struct FrameBuffer {
+    width: u32
+    height: u32
+    pixels: Vec<u32>
+}
+
+pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer {
+    let total = width.to_u64() * height.to_u64()
+    FrameBuffer {
+        width: width
+        height: height
+        pixels: Vec.filled<u32>(total, clear_rgba)
+    }
+}
+
+pub fn FrameBuffer.pixel_at(fb: FrameBuffer, x: u32, y: u32) -> u32 {
+    if x >= fb.width || y >= fb.height { return 0u32 }
+    fb.pixels[y.to_u64() * fb.width.to_u64() + x.to_u64()]
+}
+
+fn lerp_u8(a: u32, b: u32, t: u32) -> u32 {
+    (a * (255u32 - t) + b * t) / 255u32
+}
+
+fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
+    let dr = (dst >> 24u32) & 255u32
+    let dg = (dst >> 16u32) & 255u32
+    let db = (dst >> 8u32) & 255u32
+    let sr = (src >> 24u32) & 255u32
+    let sg = (src >> 16u32) & 255u32
+    let sb = (src >> 8u32) & 255u32
+    let rr = lerp_u8(dr, sr, alpha)
+    let rg = lerp_u8(dg, sg, alpha)
+    let rb = lerp_u8(db, sb, alpha)
+    (rr << 24u32) | (rg << 16u32) | (rb << 8u32) | 255u32
+}
+
+pub fn FrameBuffer.fill_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, rgba: u32) {
+    let alpha = rgba & 255u32
+    if alpha == 0u32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    let py = y0
+    while py < y1 {
+        let px = x0
+        let row_off = py.to_u64() * fb.width.to_u64()
+        while px < x1 {
+            let idx = row_off + px.to_u64()
+            fb.pixels[idx] = if alpha == 255u32 {
+                rgba
+            } else {
+                blend_rgba(fb.pixels[idx], rgba, alpha)
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+/// Rasterize all commands in a `DrawList` to the headless framebuffer.
+pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
+    let i: u64 = 0u64
+    while i < dl.cmds.len() {
+        let c = dl.cmds[i]
+        fb.fill_rect(c.x, c.y, c.w, c.h, c.color)
+        i = i + 1u64
+    }
+}
+
+/// Count differing pixels between two framebuffers (visual regression check).
+pub fn diff_pixels(a: FrameBuffer, b: FrameBuffer) -> u64 {
+    let n = if a.pixels.len() < b.pixels.len() { a.pixels.len() } else { b.pixels.len() }
+    let diffs: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if a.pixels[i] != b.pixels[i] { diffs = diffs + 1u64 }
+        i = i + 1u64
+    }
+    diffs
+}

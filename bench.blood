@@ -1,0 +1,424 @@
+/// Head-to-head benchmarks: Ovel (A+B+C) vs Blood pkg/ui Elm-style full rebuild.
+///
+/// Includes:
+/// - `PureStats` functions (zero host effects — run identically on VM & native!)
+/// - `BenchRow` functions (add `std.perf.now_ns()` and `heap_allocs()` for native `blood run`)
+namespace ovel.bench
+
+/// Faithful model of a fat retained/rebuild view node used by Elm-style
+/// `draw(s, mut v)` UI toolkits: boxed style + layout + string header fields
+/// per node (112 bytes/node before allocator metadata).
+@derive(Copy)
+pub struct RebuildNode {
+    id: u64
+    parent: u64
+    kind: u64
+    flags: u64
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    bg: u64
+    fg: u64
+    radius: f64
+    opacity: f64
+    text_len: u64
+    layer_id: u64
+}
+
+pub fn rebuild_node_bytes() -> u64 {
+    112u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PureStats {
+    ovel_work: u64
+    rebuild_work: u64
+    ovel_bytes: u64
+    rebuild_bytes: u64
+    ovel_frames_alloc: u64
+    rebuild_frames_alloc: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BenchRow {
+    ovel_ns: u64
+    rebuild_ns: u64
+    ovel_work: u64
+    rebuild_work: u64
+    ovel_bytes: u64
+    rebuild_bytes: u64
+    ovel_allocs: u64
+    rebuild_allocs: u64
+}
+
+/// Pure comparison 1: single-node update on `node_count` nodes x `frames`.
+pub fn pure_single_update(node_count: u64, frames: u64) -> PureStats {
+    let t = ovel.core.Tree.with_capacity(node_count)
+    let i: u64 = 0u64
+    while i < node_count {
+        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    let ovel_work: u64 = 0u64
+    let f: u64 = 0u64
+    while f < frames {
+        t.set_bg(42u32, 0x7C5CFFFF + f.to_u32())
+        let (_, stats) = t.commit_frame()
+        ovel_work = ovel_work + stats.nodes_encoded
+        f = f + 1u64
+    }
+
+    let rebuild_work: u64 = 0u64
+    let rf: u64 = 0u64
+    while rf < frames {
+        let view = Vec.with_capacity<RebuildNode>(node_count)
+        let j: u64 = 0u64
+        while j < node_count {
+            let color = if j == 42u64 { 0x7C5CFFFFu64 + rf } else { 0x12141DFFu64 }
+            view.push(RebuildNode {
+                id: j
+                parent: 0u64
+                kind: 0u64
+                flags: 2u64
+                x: 0.0
+                y: j.to_f64() * 24.0
+                w: 200.0
+                h: 24.0
+                bg: color
+                fg: 0xF4F6FBFFu64
+                radius: 0.0
+                opacity: 1.0
+                text_len: 0u64
+                layer_id: 0u64
+            })
+            j = j + 1u64
+        }
+        rebuild_work = rebuild_work + view.len()
+        rf = rf + 1u64
+    }
+
+    PureStats {
+        ovel_work: ovel_work
+        rebuild_work: rebuild_work
+        ovel_bytes: t.bytes_used()
+        rebuild_bytes: node_count * rebuild_node_bytes()
+        ovel_frames_alloc: 0u64
+        rebuild_frames_alloc: frames
+    }
+}
+
+/// Pure comparison 2: layer-cached scroll on `node_count` nodes x `frames`.
+pub fn pure_scroll(node_count: u64, frames: u64) -> PureStats {
+    let t = ovel.core.Tree.with_capacity(node_count)
+    let scroll_layer = t.add_layer()
+    let i: u64 = 0u64
+    while i < node_count {
+        t.add_node(0u32, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    let ovel_work: u64 = 0u64
+    let f: u64 = 0u64
+    while f < frames {
+        t.scroll_layer(scroll_layer, 0.0, 16.0)
+        let (_, stats) = t.commit_frame()
+        ovel_work = ovel_work + stats.nodes_encoded
+        f = f + 1u64
+    }
+
+    PureStats {
+        ovel_work: ovel_work
+        rebuild_work: node_count * frames
+        ovel_bytes: t.bytes_used()
+        rebuild_bytes: node_count * rebuild_node_bytes()
+        ovel_frames_alloc: 0u64
+        rebuild_frames_alloc: frames
+    }
+}
+
+/// Pure comparison 3: streaming AI Markdown append (`chunks` deltas).
+pub fn pure_stream_md(chunks: u64) -> PureStats {
+    let chunk = "token words streaming in place\n"
+    let doc = ovel.ai.StreamDoc.new()
+    let i: u64 = 0u64
+    while i < chunks {
+        doc.append_delta(chunk)
+        i = i + 1u64
+    }
+
+    let full = ""
+    let full_work: u64 = 0u64
+    let j: u64 = 0u64
+    while j < chunks {
+        full.push(chunk)
+        let bytes: [u8] = full
+        full_work = full_work + bytes.len()
+        j = j + 1u64
+    }
+
+    PureStats {
+        ovel_work: doc.bytes_reparsed()
+        rebuild_work: full_work
+        ovel_bytes: doc.total_bytes() + doc.block_count() * 16u64
+        rebuild_bytes: full.len() + chunks * 112u64
+        ovel_frames_alloc: 1u64
+        rebuild_frames_alloc: chunks
+    }
+}
+
+/// Pure comparison 4: virtual list over `total_rows` rows x `ticks` scroll steps.
+pub fn pure_virtual_list(total_rows: u64, ticks: u64) -> PureStats {
+    let ovel_work: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ticks {
+        let win = ovel.ai.virtual_window(total_rows, 28u64, i * 120u64, 672u64, 4u64)
+        ovel_work = ovel_work + win.materialized()
+        i = i + 1u64
+    }
+
+    PureStats {
+        ovel_work: ovel_work
+        rebuild_work: total_rows * ticks
+        ovel_bytes: 32u64 * ovel.core.node_bytes()
+        rebuild_bytes: total_rows * rebuild_node_bytes()
+        ovel_frames_alloc: 0u64
+        rebuild_frames_alloc: ticks
+    }
+}
+
+/// Native benchmark 1 (uses `std.perf.now_ns()` + `std.perf.heap_allocs()`).
+pub fn bench_single_update(node_count: u64, frames: u64) -> BenchRow {
+    let t = ovel.core.Tree.with_capacity(node_count)
+    let i: u64 = 0u64
+    while i < node_count {
+        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let ovel_work: u64 = 0u64
+    let f: u64 = 0u64
+    while f < frames {
+        t.set_bg(42u32, 0x7C5CFFFF + f.to_u32())
+        let (chk, stats) = t.commit_frame()
+        ovel_work = ovel_work + stats.nodes_encoded
+        chk.black_box()
+        f = f + 1u64
+    }
+    let ovel_ns = std.perf.now_ns() - t0
+    let ovel_allocs = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let rebuild_work: u64 = 0u64
+    let rf: u64 = 0u64
+    while rf < frames {
+        let view = Vec.with_capacity<RebuildNode>(node_count)
+        let j: u64 = 0u64
+        while j < node_count {
+            let color = if j == 42u64 { 0x7C5CFFFFu64 + rf } else { 0x12141DFFu64 }
+            view.push(RebuildNode {
+                id: j
+                parent: 0u64
+                kind: 0u64
+                flags: 2u64
+                x: 0.0
+                y: j.to_f64() * 24.0
+                w: 200.0
+                h: 24.0
+                bg: color
+                fg: 0xF4F6FBFFu64
+                radius: 0.0
+                opacity: 1.0
+                text_len: 0u64
+                layer_id: 0u64
+            })
+            j = j + 1u64
+        }
+        rebuild_work = rebuild_work + view.len()
+        view[42u64].bg.black_box()
+        rf = rf + 1u64
+    }
+    let rebuild_ns = std.perf.now_ns() - t1
+    let rebuild_allocs = std.perf.heap_allocs() - a1
+
+    BenchRow {
+        ovel_ns: ovel_ns
+        rebuild_ns: rebuild_ns
+        ovel_work: ovel_work
+        rebuild_work: rebuild_work
+        ovel_bytes: t.bytes_used()
+        rebuild_bytes: node_count * rebuild_node_bytes()
+        ovel_allocs: ovel_allocs
+        rebuild_allocs: rebuild_allocs
+    }
+}
+
+/// Native benchmark 2.
+pub fn bench_scroll(node_count: u64, frames: u64) -> BenchRow {
+    let t = ovel.core.Tree.with_capacity(node_count)
+    let scroll_layer = t.add_layer()
+    let i: u64 = 0u64
+    while i < node_count {
+        t.add_node(0u32, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let ovel_work: u64 = 0u64
+    let f: u64 = 0u64
+    while f < frames {
+        t.scroll_layer(scroll_layer, 0.0, 16.0)
+        let (chk, stats) = t.commit_frame()
+        ovel_work = ovel_work + stats.nodes_encoded
+        chk.black_box()
+        f = f + 1u64
+    }
+    let ovel_ns = std.perf.now_ns() - t0
+    let ovel_allocs = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let rebuild_work: u64 = 0u64
+    let rf: u64 = 0u64
+    while rf < frames {
+        let view = Vec.with_capacity<RebuildNode>(node_count)
+        let dy = (rf + 1u64).to_f64() * 16.0
+        let j: u64 = 0u64
+        while j < node_count {
+            view.push(RebuildNode {
+                id: j
+                parent: 0u64
+                kind: 1u64
+                flags: 2u64
+                x: 0.0
+                y: j.to_f64() * 24.0 - dy
+                w: 400.0
+                h: 24.0
+                bg: 0x12141DFFu64
+                fg: 0xF4F6FBFFu64
+                radius: 0.0
+                opacity: 1.0
+                text_len: 16u64
+                layer_id: 0u64
+            })
+            j = j + 1u64
+        }
+        rebuild_work = rebuild_work + view.len()
+        view[0u64].y.to_i64().black_box()
+        rf = rf + 1u64
+    }
+    let rebuild_ns = std.perf.now_ns() - t1
+    let rebuild_allocs = std.perf.heap_allocs() - a1
+
+    BenchRow {
+        ovel_ns: ovel_ns
+        rebuild_ns: rebuild_ns
+        ovel_work: ovel_work
+        rebuild_work: rebuild_work
+        ovel_bytes: t.bytes_used()
+        rebuild_bytes: node_count * rebuild_node_bytes()
+        ovel_allocs: ovel_allocs
+        rebuild_allocs: rebuild_allocs
+    }
+}
+
+/// Native benchmark 3.
+pub fn bench_stream_md(chunks: u64) -> BenchRow {
+    let chunk = "token words streaming in place\n"
+    let doc = ovel.ai.StreamDoc.new()
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let i: u64 = 0u64
+    while i < chunks {
+        doc.append_delta(chunk)
+        i = i + 1u64
+    }
+    let ovel_ns = std.perf.now_ns() - t0
+    let ovel_allocs = std.perf.heap_allocs() - a0
+
+    let full = ""
+    let full_work: u64 = 0u64
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let j: u64 = 0u64
+    while j < chunks {
+        full.push(chunk)
+        let bytes: [u8] = full
+        let lines: u64 = 0u64
+        let k: u64 = 0u64
+        while k < bytes.len() {
+            if bytes[k] == 10u8 { lines = lines + 1u64 }
+            k = k + 1u64
+        }
+        full_work = full_work + bytes.len()
+        lines.black_box()
+        j = j + 1u64
+    }
+    let rebuild_ns = std.perf.now_ns() - t1
+    let rebuild_allocs = std.perf.heap_allocs() - a1
+
+    BenchRow {
+        ovel_ns: ovel_ns
+        rebuild_ns: rebuild_ns
+        ovel_work: doc.bytes_reparsed()
+        rebuild_work: full_work
+        ovel_bytes: doc.total_bytes() + doc.block_count() * 16u64
+        rebuild_bytes: full.len() + chunks * 112u64
+        ovel_allocs: ovel_allocs
+        rebuild_allocs: rebuild_allocs
+    }
+}
+
+/// Native benchmark 4.
+pub fn bench_virtual_list(total_rows: u64, ticks: u64) -> BenchRow {
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    let ovel_work: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ticks {
+        let win = ovel.ai.virtual_window(total_rows, 28u64, i * 120u64, 672u64, 4u64)
+        ovel_work = ovel_work + win.materialized()
+        win.offset_px.black_box()
+        i = i + 1u64
+    }
+    let ovel_ns = std.perf.now_ns() - t0
+    let ovel_allocs = std.perf.heap_allocs() - a0
+
+    let a1 = std.perf.heap_allocs()
+    let t1 = std.perf.now_ns()
+    let rebuild_work: u64 = 0u64
+    let j: u64 = 0u64
+    while j < ticks {
+        let r: u64 = 0u64
+        let acc: u64 = 0u64
+        while r < total_rows {
+            acc = acc + r
+            r = r + 1u64
+        }
+        rebuild_work = rebuild_work + total_rows
+        acc.black_box()
+        j = j + 1u64
+    }
+    let rebuild_ns = std.perf.now_ns() - t1
+    let rebuild_allocs = std.perf.heap_allocs() - a1
+
+    BenchRow {
+        ovel_ns: ovel_ns
+        rebuild_ns: rebuild_ns
+        ovel_work: ovel_work
+        rebuild_work: rebuild_work
+        ovel_bytes: 32u64 * ovel.core.node_bytes()
+        rebuild_bytes: total_rows * rebuild_node_bytes()
+        ovel_allocs: ovel_allocs
+        rebuild_allocs: rebuild_allocs
+    }
+}

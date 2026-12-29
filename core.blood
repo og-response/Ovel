@@ -1,0 +1,258 @@
+/// Ovel Core — Variant A: Retained SoA node arena, dirty-region patch queue,
+/// and layer-cached scrolling with zero-GC, zero-pointer-chasing layout.
+namespace ovel.core
+
+/// Compact node kinds (1 byte).
+pub const KIND_BOX: u8 = 0u8
+pub const KIND_TEXT: u8 = 1u8
+pub const KIND_BUTTON: u8 = 2u8
+pub const KIND_SCROLL: u8 = 3u8
+pub const KIND_GLASS: u8 = 4u8
+pub const KIND_CANVAS: u8 = 5u8
+
+/// Node state bitflags (1 byte).
+pub const FLAG_DIRTY: u8 = 1u8
+pub const FLAG_VISIBLE: u8 = 2u8
+pub const FLAG_CLIP: u8 = 4u8
+pub const FLAG_LAYER_ROOT: u8 = 8u8
+
+/// Cached compositor layer: scrolling updates a single offset in O(1)
+/// without touching or re-encoding child nodes.
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    offset_gen: u64 = 0u64
+    dirty_children: u64 = 0u64
+}
+
+/// Compact per-node record using Structure-of-Arrays (SoA) via Blood's native
+/// `@derive(std.SoA)` or explicit parallel columns. We use explicit parallel
+/// `Vec` columns here so exact byte accounting and cache behavior are transparent
+/// across both VM and native backends.
+pub struct Tree {
+    parents: Vec<u32>
+    kinds: Vec<u8>
+    flags: Vec<u8>
+    layer_ids: Vec<u16>
+    x: Vec<f32>
+    y: Vec<f32>
+    w: Vec<f32>
+    h: Vec<f32>
+    bg: Vec<u32>
+    fg: Vec<u32>
+    radius: Vec<f32>
+    opacity: Vec<f32>
+    text_len: Vec<u32>
+    dirty_queue: Vec<u32>
+    layers: Vec<Layer>
+    frame_gen: u64
+    encoded_count: u64
+    skipped_noop: u64
+}
+
+/// Summary of one frame's retained patch pass.
+@derive(Copy, Eq, Show)
+pub struct PatchStats {
+    nodes_encoded: u64
+    nodes_total: u64
+    layers_shifted: u64
+    skipped_noop: u64
+}
+
+pub fn Tree.new() -> Tree {
+    let layers = Vec.new<Layer>()
+    layers.push(Layer {})
+    Tree {
+        parents: Vec.new<u32>()
+        kinds: Vec.new<u8>()
+        flags: Vec.new<u8>()
+        layer_ids: Vec.new<u16>()
+        x: Vec.new<f32>()
+        y: Vec.new<f32>()
+        w: Vec.new<f32>()
+        h: Vec.new<f32>()
+        bg: Vec.new<u32>()
+        fg: Vec.new<u32>()
+        radius: Vec.new<f32>()
+        opacity: Vec.new<f32>()
+        text_len: Vec.new<u32>()
+        dirty_queue: Vec.new<u32>()
+        layers: move layers
+        frame_gen: 1u64
+        encoded_count: 0u64
+        skipped_noop: 0u64
+    }
+}
+
+pub fn Tree.with_capacity(n: u64) -> Tree {
+    let layers = Vec.with_capacity<Layer>(4u64)
+    layers.push(Layer {})
+    Tree {
+        parents: Vec.with_capacity<u32>(n)
+        kinds: Vec.with_capacity<u8>(n)
+        flags: Vec.with_capacity<u8>(n)
+        layer_ids: Vec.with_capacity<u16>(n)
+        x: Vec.with_capacity<f32>(n)
+        y: Vec.with_capacity<f32>(n)
+        w: Vec.with_capacity<f32>(n)
+        h: Vec.with_capacity<f32>(n)
+        bg: Vec.with_capacity<u32>(n)
+        fg: Vec.with_capacity<u32>(n)
+        radius: Vec.with_capacity<f32>(n)
+        opacity: Vec.with_capacity<f32>(n)
+        text_len: Vec.with_capacity<u32>(n)
+        dirty_queue: Vec.with_capacity<u32>(64u64)
+        layers: move layers
+        frame_gen: 1u64
+        encoded_count: 0u64
+        skipped_noop: 0u64
+    }
+}
+
+pub fn Tree.len(t: Tree) -> u64 {
+    t.kinds.len()
+}
+
+pub fn Tree.dirty_len(t: Tree) -> u64 {
+    t.dirty_queue.len()
+}
+
+/// Exact compact data footprint in bytes per live node:
+/// parents(4) + kinds(1) + flags(1) + layer_ids(2) + x(4) + y(4) + w(4) + h(4)
+/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_len(4) = 44 bytes/node!
+pub fn node_bytes() -> u64 {
+    44u64
+}
+
+pub fn Tree.bytes_used(t: Tree) -> u64 {
+    t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
+}
+
+pub fn Tree.add_layer(mut t: Tree) -> u16 {
+    let id = t.layers.len().to_u16()
+    t.layers.push(Layer {})
+    id
+}
+
+pub fn Tree.add_node(
+    mut t: Tree,
+    parent: u32,
+    kind: u8,
+    layer_id: u16,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bg: u32,
+    fg: u32,
+) -> u32 {
+    let id = t.kinds.len().to_u32()
+    t.parents.push(parent)
+    t.kinds.push(kind)
+    t.flags.push(FLAG_VISIBLE | FLAG_DIRTY)
+    t.layer_ids.push(layer_id)
+    t.x.push(x)
+    t.y.push(y)
+    t.w.push(w)
+    t.h.push(h)
+    t.bg.push(bg)
+    t.fg.push(fg)
+    t.radius.push(0.0)
+    t.opacity.push(1.0)
+    t.text_len.push(0u32)
+    t.dirty_queue.push(id)
+    id
+}
+
+fn mark_dirty(mut t: Tree, id: u32) {
+    let idx = id.to_u64()
+    let f = t.flags[idx]
+    if (f & FLAG_DIRTY) == 0u8 {
+        t.flags[idx] = f | FLAG_DIRTY
+        t.dirty_queue.push(id)
+    }
+}
+
+/// Set background color only if changed; no-op writes enqueue zero work.
+pub fn Tree.set_bg(mut t: Tree, id: u32, color: u32) {
+    let idx = id.to_u64()
+    if t.bg[idx] == color {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.bg[idx] = color
+    mark_dirty(mut t, id)
+}
+
+/// Set text length (proxy for content patch) only if changed.
+pub fn Tree.set_text_len(mut t: Tree, id: u32, n: u32) {
+    let idx = id.to_u64()
+    if t.text_len[idx] == n {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.text_len[idx] = n
+    mark_dirty(mut t, id)
+}
+
+/// Set opacity only if changed.
+pub fn Tree.set_opacity(mut t: Tree, id: u32, alpha: f32) {
+    let idx = id.to_u64()
+    if t.opacity[idx] == alpha {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.opacity[idx] = alpha
+    mark_dirty(mut t, id)
+}
+
+/// Layer-cached scroll: O(1), touches ZERO child nodes.
+pub fn Tree.scroll_layer(mut t: Tree, layer_id: u16, dx: f32, dy: f32) {
+    let idx = layer_id.to_u64()
+    let cur = t.layers[idx]
+    t.layers[idx] = Layer {
+        scroll_x: cur.scroll_x + dx
+        scroll_y: cur.scroll_y + dy
+        offset_gen: t.frame_gen
+        dirty_children: cur.dirty_children
+    }
+}
+
+/// Drain only dirty nodes and return a checksum + patch statistics.
+/// Clean nodes are NEVER visited.
+pub fn Tree.commit_frame(mut t: Tree) -> (u64, PatchStats) {
+    let dirty_n = t.dirty_queue.len()
+    let checksum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dirty_n {
+        let id = t.dirty_queue[i].to_u64()
+        t.flags[id] = t.flags[id] & (255u8 ^ FLAG_DIRTY)
+        checksum = checksum.wrapping_add(t.bg[id].to_u64())
+        checksum = checksum.wrapping_add(t.text_len[id].to_u64())
+        checksum = checksum.wrapping_add(t.layer_ids[id].to_u64())
+        i = i + 1u64
+    }
+    t.dirty_queue.clear()
+    t.encoded_count = t.encoded_count + dirty_n
+
+    let layers_shifted: u64 = 0u64
+    let li: u64 = 0u64
+    while li < t.layers.len() {
+        let ly = t.layers[li]
+        if ly.offset_gen == t.frame_gen {
+            layers_shifted = layers_shifted + 1u64
+            checksum = checksum.wrapping_add(ly.scroll_y.to_i64().to_u64())
+        }
+        li = li + 1u64
+    }
+
+    let stats = PatchStats {
+        nodes_encoded: dirty_n
+        nodes_total: t.kinds.len()
+        layers_shifted: layers_shifted
+        skipped_noop: t.skipped_noop
+    }
+    t.frame_gen = t.frame_gen + 1u64
+    (checksum, stats)
+}

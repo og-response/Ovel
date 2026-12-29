@@ -1,0 +1,264 @@
+/// Ovel — Fast, minimal-memory, visual-first GPU UI framework in Blood.
+/// Combines:
+///   A) Retained SoA core + dirty queue + layer-cached scroll (ovel.core)
+///   B) Glass/backdrop blur, gradient text, multi-window atlas, springs (ovel.visual)
+///   C) Incremental streaming Markdown, virtual list, fuzzy palette (ovel.ai)
+namespace ovel
+
+pub fn version() -> str {
+    "Ovel 0.1.0 (Blood)"
+}
+
+fn fmt_row(name: str, r: ovel.bench.BenchRow) -> str {
+    let mem_ratio = if r.ovel_bytes > 0u64 { r.rebuild_bytes / r.ovel_bytes } else { 0u64 }
+    let work_label = if r.ovel_work == 0u64 {
+        "0 vs ${r.rebuild_work} (infinite)"
+    } else {
+        "${r.ovel_work} vs ${r.rebuild_work} (${r.rebuild_work / r.ovel_work}x less)"
+    }
+    let time_label = if r.ovel_ns > 0u64 {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns (${r.rebuild_ns / r.ovel_ns}x faster)"
+    } else {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns"
+    }
+    "[$name]\n  time:   $time_label\n  work:   $work_label\n  memory: ${r.ovel_bytes}B vs ${r.rebuild_bytes}B (${mem_ratio}x less)\n  allocs: ${r.ovel_allocs} vs ${r.rebuild_allocs}\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== ${version()} ===\n")?
+    std.sys.Stdio.write_out("Ovel SoA node: ${ovel.core.node_bytes()} B/node | Rebuild fat node: ${ovel.bench.rebuild_node_bytes()} B/node\n\n")?
+
+    let r1 = ovel.bench.bench_single_update(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("1. Single-node update (1000 nodes x 500 frames)", r1))?
+
+    let r2 = ovel.bench.bench_scroll(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("2. Layer-cached scroll (1000 nodes x 500 frames)", r2))?
+
+    let r3 = ovel.bench.bench_stream_md(200u64)
+    std.sys.Stdio.write_out(fmt_row("3. Streaming AI Markdown (200 chunks)", r3))?
+
+    let r4 = ovel.bench.bench_virtual_list(10000u64, 50u64)
+    std.sys.Stdio.write_out(fmt_row("4. Virtual list (10k rows x 50 ticks)", r4))?
+}
+
+test "A: retained core patches only dirty nodes" {
+    let t = ovel.core.Tree.with_capacity(100u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 20.0, 0x111111FF, 0xFFFFFFFF)
+        i = i + 1u64
+    }
+    let (_, init_stats) = t.commit_frame()
+    assert init_stats.nodes_encoded == 100u64
+
+    // No-op write enqueues zero work
+    t.set_bg(5u32, 0x111111FF)
+    let (_, noop_stats) = t.commit_frame()
+    assert noop_stats.nodes_encoded == 0u64
+    assert noop_stats.skipped_noop == 1u64
+
+    // Single mutation encodes exactly 1 node out of 100
+    t.set_bg(5u32, 0x7C5CFFFF)
+    let (_, one_stats) = t.commit_frame()
+    assert one_stats.nodes_encoded == 1u64
+}
+
+test "A: layer-cached scroll encodes zero nodes" {
+    let t = ovel.core.Tree.with_capacity(200u64)
+    let layer = t.add_layer()
+    let i: u64 = 0u64
+    while i < 200u64 {
+        t.add_node(0u32, ovel.core.KIND_TEXT, layer, 0.0, i.to_f32() * 20.0, 300.0, 20.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    t.scroll_layer(layer, 0.0, 120.0)
+    let (_, s) = t.commit_frame()
+    assert s.nodes_encoded == 0u64
+    assert s.layers_shifted == 1u64
+}
+
+test "A: compact SoA memory beats fat rebuild node" {
+    assert ovel.core.node_bytes() < ovel.bench.rebuild_node_bytes()
+    assert ovel.core.node_bytes() == 44u64
+}
+
+test "B: glass theme, gradient text, spring settles, shared atlas" {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let glass = ovel.visual.GlassSpec.from_theme(theme, 16.0)
+    assert glass.blur_px == 32u16
+
+    let grad = ovel.visual.TextGradient.ovel(0.5)
+    assert grad.start_rgba == 0xA78BFAFF
+
+    let sp = ovel.visual.Spring.snappy(0.0)
+    sp.set_target(100.0)
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let _ = sp.step(1.0 / 60.0)
+        i = i + 1u64
+    }
+    assert sp.is_settled(0.5)
+
+    let tr = ovel.visual.SharedTransition {
+        element_key: 7u64
+        from_window: 0u16
+        to_window: 1u16
+        progress: 0.5
+        from_x: 0.0
+        from_y: 0.0
+        to_x: 200.0
+        to_y: 100.0
+    }
+    let (cx, cy) = tr.current_pos()
+    assert cx == 100.0 && cy == 50.0
+
+    let pool = ovel.visual.AtlasPool.new()
+    let _ = pool.open_window()
+    let _ = pool.open_window()
+    let s1 = pool.acquire(42u64)
+    let s2 = pool.acquire(42u64)
+    assert s1 == s2
+    assert pool.unique_entries() == 1u64
+    assert pool.hit_count() == 1u64
+}
+
+test "C: streaming markdown, virtual list, fuzzy palette" {
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("# Title\n")
+    doc.append_delta("hello ")
+    doc.append_delta("world\n")
+    assert doc.block_count() == 2u64
+    assert doc.bytes_reparsed() == doc.total_bytes()
+
+    let win = ovel.ai.virtual_window(100000u64, 28u64, 28000u64, 672u64, 4u64)
+    assert win.materialized() == 32u64
+    assert win.total_height == 2800000u64
+
+    let good = ovel.ai.fuzzy_score("ovel", "Ovel Glass Theme")
+    let better = ovel.ai.fuzzy_score("og", "Ovel Glass")
+    let miss = ovel.ai.fuzzy_score("zzz", "Ovel Glass")
+    assert good > 0u64
+    assert better > 0u64
+    assert miss == 0u64
+}
+
+test "compare: ovel beats rebuild across all 4 workloads" {
+    let r1 = ovel.bench.pure_single_update(200u64, 50u64)
+    assert r1.ovel_work == 50u64
+    assert r1.rebuild_work == 10000u64
+    assert r1.rebuild_work / r1.ovel_work == 200u64
+    assert r1.ovel_bytes < r1.rebuild_bytes
+    assert r1.ovel_frames_alloc == 0u64
+
+    let r2 = ovel.bench.pure_scroll(200u64, 50u64)
+    assert r2.ovel_work == 0u64
+    assert r2.rebuild_work == 10000u64
+    assert r2.ovel_frames_alloc == 0u64
+
+    let r3 = ovel.bench.pure_stream_md(80u64)
+    assert r3.ovel_work < r3.rebuild_work
+    assert r3.ovel_bytes < r3.rebuild_bytes
+
+    let r4 = ovel.bench.pure_virtual_list(2000u64, 10u64)
+    assert r4.ovel_work == 316u64
+    assert r4.rebuild_work == 20000u64
+    assert r4.ovel_bytes < r4.rebuild_bytes
+}
+
+test "layout: zero-alloc flex solver skips unchanged geometry" {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let root = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 400.0, 300.0)
+    let a = ovel.widgets.glass_card(mut t, root.node_id, 0u16, theme, 0.0, 0.0)
+    let b = ovel.widgets.button(mut t, root.node_id, 0u16, theme, 8u32, 0.0, 0.0)
+    let c = ovel.widgets.text_block(mut t, root.node_id, 0u16, theme, 24u32, 0.0, 0.0)
+
+    let ids = Vec.new<u32>()
+    ids.push(a.node_id)
+    ids.push(b.node_id)
+    ids.push(c.node_id)
+    let main_sz = Vec.new<f32>()
+    main_sz.push(80.0)
+    main_sz.push(40.0)
+    main_sz.push(24.0)
+    let cross_sz = Vec.new<f32>()
+    cross_sz.push(0.0)
+    cross_sz.push(0.0)
+    cross_sz.push(0.0)
+
+    let spec = ovel.layout.FlexSpec {
+        axis: .Column
+        align: .Stretch
+        gap: 12.0
+        pad: ovel.layout.Insets.all(16.0)
+    }
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+
+    let s1 = ovel.layout.solve_flex(mut t, rect, spec, ids.view_of(), main_sz.view_of(), cross_sz.view_of())
+    assert s1.nodes_laid_out == 3u64
+    assert s1.nodes_skipped == 0u64
+    assert t.y[a.node_id.to_u64()] == 16.0
+    assert t.y[b.node_id.to_u64()] == 108.0
+    assert t.y[c.node_id.to_u64()] == 160.0
+    assert t.w[a.node_id.to_u64()] == 368.0
+
+    // Re-running layout with identical inputs skips all 3 writes!
+    let s2 = ovel.layout.solve_flex(mut t, rect, spec, ids.view_of(), main_sz.view_of(), cross_sz.view_of())
+    assert s2.nodes_laid_out == 0u64
+    assert s2.nodes_skipped == 3u64
+}
+
+test "render: automatic draw-call batching coalesces identical state" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let _ = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 100.0, 20.0)
+        i = i + 1u64
+    }
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // 50 identical panels collapse into a single draw batch!
+    assert dl.batch_count() == 1u64
+    assert dl.merged_count() == 49u64
+}
+
+test "render: headless RGBA rasterizer and visual diff" {
+    let dl = ovel.render.DrawList.new()
+    dl.push(ovel.render.DrawCmd {
+        kind: ovel.render.CMD_RECT
+        layer_id: 0u16
+        batch_count: 1u16
+        x: 2i32
+        y: 2i32
+        w: 4i32
+        h: 4i32
+        color: 0x7C5CFFFF
+        color_end: 0x7C5CFFFF
+    })
+    let fb1 = ovel.render.FrameBuffer.new(16u32, 16u32, 0x090A0FFF)
+    ovel.render.rasterize(dl, mut fb1)
+    assert fb1.pixel_at(0u32, 0u32) == 0x090A0FFF
+    assert fb1.pixel_at(3u32, 3u32) == 0x7C5CFFFF
+
+    // Glass alpha blend over background produces a different composite pixel
+    let fb2 = ovel.render.FrameBuffer.new(16u32, 16u32, 0x090A0FFF)
+    let dl2 = ovel.render.DrawList.new()
+    dl2.push(ovel.render.DrawCmd {
+        kind: ovel.render.CMD_GLASS_RECT
+        layer_id: 0u16
+        batch_count: 1u16
+        x: 2i32
+        y: 2i32
+        w: 4i32
+        h: 4i32
+        color: 0x7C5CFF80
+        color_end: 0x7C5CFF80
+    })
+    ovel.render.rasterize(dl2, mut fb2)
+    assert fb2.pixel_at(3u32, 3u32) != 0x090A0FFF
+    assert fb2.pixel_at(3u32, 3u32) != 0x7C5CFFFF
+    assert ovel.render.diff_pixels(fb1, fb2) == 16u64
+}
