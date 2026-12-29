@@ -567,11 +567,52 @@ test "showcase: end-to-end AI glass workspace via HeadlessHost" {
     assert r.first_frame_batches == 15u64
     // 6 rects + 86 glyphs (spaces cost nothing)
     assert r.first_frame_instances == 92u64
+    // The fade repaints the 160x16 header, not the 160x100 window.
+    assert r.fade_frame_damage_px == 2560u64
     assert r.idle_frame_dirty == 0u64
     assert r.idle_frame_encoded == 0u64
+    assert r.idle_frame_damage_px == 0u64
     assert r.scroll_frame_dirty == 0u64
     assert r.scroll_frame_encoded == 0u64
+    // The scroll repaints the 120x84 feed viewport only.
+    assert r.scroll_frame_damage_px == 10080u64
     assert r.scroll_pixels_changed > 0u64
     assert r.header_kept
     assert r.total_stream_blocks == 7u64
+    assert r.matches_full_redraw
+}
+
+test "render: damage covers only what changed, and a repaint equals a full redraw" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 8.0, 8.0)
+    let b = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    t.move_to(b.node_id, 10.0, 2.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.encode_tree(t, mut dl)
+    // First frame: everything.
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 256u64
+
+    // A new color damages that node only.
+    t.set_bg(b.node_id, 0xFF0000FF)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.damage == ovel.render.Clip { x0: 10i32, y0: 2i32, x1: 14i32, y1: 6i32 }
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 16u64
+    assert fb.pixel_at(11u32, 3u32) == 0xFF0000FF
+
+    // A move damages where it was and where it is.
+    t.move_to(b.node_id, 2.0, 10.0)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.damage == ovel.render.Clip { x0: 2i32, y0: 2i32, x1: 14i32, y1: 14i32 }
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    assert fb.pixel_at(11u32, 3u32) == 0x000000FF
+
+    // Nothing changed: nothing to repaint.
+    ovel.render.encode_tree(t, mut dl)
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 0u64
+
+    let full = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut full)
+    assert ovel.render.diff_pixels(fb, full) == 0u64
 }

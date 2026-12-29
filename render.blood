@@ -35,12 +35,35 @@ pub struct Batch {
     count: u32
 }
 
+/// How a node looked when it was last encoded: enough to tell whether its
+/// pixels changed. The rect is in content space, like the instances.
+@derive(Copy, Eq, Show)
+struct Drawn {
+    /// It drew anything (a background or text).
+    on: bool
+    layer_id: u16
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    color: u32
+    ink: u32
+    /// Hash of its text; 0 when it draws none.
+    text: u64
+}
+
 /// GPU-ready draw list: an instance buffer, the batches over it, and one
-/// transform + clip per layer.
+/// transform + clip per layer. It also tracks damage: the screen area whose
+/// pixels changed since the last `repaint`.
 pub struct DrawList {
     cmds: Vec<DrawCmd>
     batches: Vec<Batch>
     views: Vec<ovel.core.LayerView>
+    /// The views of the previous update, that is, where the last paint put each layer.
+    prev_views: Vec<ovel.core.LayerView>
+    /// Per node, what it looked like at the last encode.
+    drawn: Vec<Drawn>
+    damage: Clip
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
     /// Scratch for text layout, reused across nodes and frames.
@@ -52,15 +75,26 @@ pub fn DrawList.new() -> DrawList {
         cmds: Vec.new<DrawCmd>()
         batches: Vec.new<Batch>()
         views: Vec.new<ovel.core.LayerView>()
+        prev_views: Vec.new<ovel.core.LayerView>()
+        drawn: Vec.new<Drawn>()
+        damage: NO_CLIP
         alpha: Vec.new<f32>()
         lines: Vec.new<ovel.text.WrapLine>()
     }
 }
 
+/// Forget everything, damage history included: the next update repaints all.
 pub fn DrawList.clear(mut dl: DrawList) {
     dl.cmds.clear()
     dl.batches.clear()
     dl.views.clear()
+    dl.prev_views.clear()
+    dl.drawn.clear()
+    dl.damage = NO_CLIP
+}
+
+fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
+    dl.damage = dl.damage.union(c)
 }
 
 /// Append an instance. It joins the previous batch when kind and layer match;
@@ -98,14 +132,53 @@ pub fn DrawList.instance_count(dl: DrawList) -> u64 {
 }
 
 /// Refresh layer transforms and clips only: O(layers), no node is visited.
-/// A scroll-only frame calls this instead of `encode_tree`.
+/// A scroll-only frame calls this instead of `encode_tree`. A layer whose
+/// view changed damages its old and new clip: everything in it moved.
+/// Damage assumes each update is painted before the next one.
 pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.prev_views.clear()
+    let k: u64 = 0u64
+    while k < dl.views.len() {
+        dl.prev_views.push(dl.views[k])
+        k = k + 1u64
+    }
     dl.views.clear()
     let l: u64 = 0u64
     while l < t.layers.len() {
-        dl.views.push(t.layer_view(l.to_u16()))
+        let v = t.layer_view(l.to_u16())
+        if l >= dl.prev_views.len() {
+            dl.add_damage(view_pixels(v).2)
+        } else if dl.prev_views[l] != v {
+            dl.add_damage(view_pixels(dl.prev_views[l]).2)
+            dl.add_damage(view_pixels(v).2)
+        }
+        dl.views.push(v)
         l = l + 1u64
     }
+}
+
+/// Screen box of a node record under `views`, cut to its layer's clip.
+fn box_in(views: Vec<ovel.core.LayerView>, r: Drawn) -> Clip {
+    let l = r.layer_id.to_u64()
+    if !r.on || l >= views.len() { return NO_CLIP }
+    let (dx, dy, clip) = view_pixels(views[l])
+    let b = Clip { x0: r.x - dx, y0: r.y - dy, x1: r.x + r.w - dx, y1: r.y + r.h - dy }
+    b.intersect(clip)
+}
+
+/// Compare node `i` with how it looked at the last encode. If it changed,
+/// damage where it was (under the previous views) and where it is now.
+fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
+    if i >= dl.drawn.len() {
+        dl.drawn.push(rec)
+        dl.add_damage(box_in(dl.views, rec))
+        return
+    }
+    let old = dl.drawn[i]
+    if old == rec { return }
+    dl.add_damage(box_in(dl.prev_views, old))
+    dl.add_damage(box_in(dl.views, rec))
+    dl.drawn[i] = rec
 }
 
 fn cmd_kind(node_kind: u8) -> u8 {
@@ -140,9 +213,11 @@ fn DrawList.inherit_alpha(mut dl: DrawList, t: ovel.core.Tree) {
 
 /// Rebuild the instance buffer from the tree. Hidden, fully transparent and
 /// empty nodes cost nothing. Opacity and visibility pass down to children,
-/// and the result scales the color alpha.
+/// and the result scales the color alpha. Each node is compared with how it
+/// looked last time, so only what changed on screen is damaged.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
-    dl.clear()
+    dl.cmds.clear()
+    dl.batches.clear()
     dl.update_views(t)
     dl.inherit_alpha(t)
     let i: u64 = 0u64
@@ -150,22 +225,39 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     while i < n {
         let a = dl.alpha[i]
         let color = scale_alpha(t.bg[i], a)
-        if (color & 255u32) != 0u32 && t.w[i] > 0.0 && t.h[i] > 0.0 {
+        let ink = scale_alpha(t.fg[i], a)
+        let x = t.x[i].to_i32()
+        let y = t.y[i].to_i32()
+        let w = t.w[i].to_i32()
+        let h = t.h[i].to_i32()
+        let fill = (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
+        if fill {
             dl.push(DrawCmd {
                 kind: cmd_kind(t.kinds[i])
                 layer_id: t.layer_ids[i]
-                x: t.x[i].to_i32()
-                y: t.y[i].to_i32()
-                w: t.w[i].to_i32()
-                h: t.h[i].to_i32()
+                x: x
+                y: y
+                w: w
+                h: h
                 color: color
-                color_end: scale_alpha(t.fg[i], a)
+                color_end: ink
             })
         }
-        let ink = scale_alpha(t.fg[i], a)
-        if (ink & 255u32) != 0u32 && t.has_text(i.to_u32()) {
+        let text = (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
+        if text {
             dl.encode_text(t, i, ink)
         }
+        dl.note_drawn(i, Drawn {
+            on: fill || text
+            layer_id: t.layer_ids[i]
+            x: x
+            y: y
+            w: w
+            h: h
+            color: color
+            ink: ink
+            text: if text { ovel.text.hash_str(t.texts[t.text_slot[i].to_u64()]) } else { 0u64 }
+        })
         i = i + 1u64
     }
 }
@@ -225,6 +317,41 @@ pub struct Clip {
     y1: i32
 }
 
+/// The empty area.
+pub const NO_CLIP: Clip = Clip { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }
+
+pub fn Clip.is_empty(c: Clip) -> bool {
+    c.x0 >= c.x1 || c.y0 >= c.y1
+}
+
+pub fn Clip.intersect(a: Clip, b: Clip) -> Clip {
+    let c = Clip {
+        x0: std.num.max(a.x0, b.x0)
+        y0: std.num.max(a.y0, b.y0)
+        x1: std.num.min(a.x1, b.x1)
+        y1: std.num.min(a.y1, b.y1)
+    }
+    if c.is_empty() { NO_CLIP } else { c }
+}
+
+/// Smallest rect that holds both.
+pub fn Clip.union(a: Clip, b: Clip) -> Clip {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Clip {
+        x0: std.num.min(a.x0, b.x0)
+        y0: std.num.min(a.y0, b.y0)
+        x1: std.num.max(a.x1, b.x1)
+        y1: std.num.max(a.y1, b.y1)
+    }
+}
+
+/// Pixels inside; call it on a clip already cut to a framebuffer.
+pub fn Clip.area(c: Clip) -> u64 {
+    if c.is_empty() { return 0u64 }
+    (c.x1 - c.x0).to_u64() * (c.y1 - c.y0).to_u64()
+}
+
 /// Headless RGBA8 framebuffer for deterministic visual regression tests.
 pub struct FrameBuffer {
     width: u32
@@ -268,6 +395,21 @@ pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
     while i < fb.pixels.len() {
         fb.pixels[i] = rgba
         i = i + 1u64
+    }
+}
+
+/// Set every pixel of `area` (cut to the buffer) to `rgba`, without blending.
+pub fn FrameBuffer.clear_rect(mut fb: FrameBuffer, area: Clip, rgba: u32) {
+    let v = area.intersect(fb.bounds())
+    let py = v.y0
+    while py < v.y1 {
+        let row_off = py.to_u64() * fb.width.to_u64()
+        let px = v.x0
+        while px < v.x1 {
+            fb.pixels[row_off + px.to_u64()] = rgba
+            px = px + 1i32
+        }
+        py = py + 1i32
     }
 }
 
@@ -382,25 +524,49 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
     }
 }
 
+/// A layer view in pixels: offset and clip. Float-to-int stops at the type's
+/// limits, so an unclipped edge stays huge.
+fn view_pixels(v: ovel.core.LayerView) -> (i32, i32, Clip) {
+    let clip = Clip { x0: v.x0.to_i32(), y0: v.y0.to_i32(), x1: v.x1.to_i32(), y1: v.y1.to_i32() }
+    (v.dx.to_i32(), v.dy.to_i32(), clip)
+}
+
 /// Pixel offset and clip for one layer; a list built by hand has no views,
 /// so its layers draw unscrolled and unclipped.
 fn layer_pixels(dl: DrawList, layer_id: u16, fb: FrameBuffer) -> (i32, i32, Clip) {
     let l = layer_id.to_u64()
     if l >= dl.views.len() { return (0i32, 0i32, fb.bounds()) }
-    let v = dl.views[l]
-    // Float-to-int stops at the type's limits, so an unclipped edge stays huge.
-    let clip = Clip { x0: v.x0.to_i32(), y0: v.y0.to_i32(), x1: v.x1.to_i32(), y1: v.y1.to_i32() }
-    (v.dx.to_i32(), v.dy.to_i32(), clip)
+    view_pixels(dl.views[l])
 }
 
 /// Rasterize every instance of every batch, each through its layer's view.
 pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
+    let all = fb.bounds()
+    raster_within(dl, mut fb, all)
+}
+
+/// Repaint only the damaged area: clear it, then draw every instance cut to
+/// it. Returns the pixels repainted (0 when nothing changed) and forgets the
+/// damage. The result equals a full redraw, at the cost of the damaged area.
+pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
+    let area = dl.damage.intersect(fb.bounds())
+    dl.damage = NO_CLIP
+    if area.is_empty() { return 0u64 }
+    fb.clear_rect(area, clear_rgba)
+    raster_within(dl, mut fb, area)
+    area.area()
+}
+
+/// Rasterize, drawing only inside `limit`.
+fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
     let b: u64 = 0u64
     while b < dl.batches.len() {
         let batch = dl.batches[b]
-        let (dx, dy, clip) = layer_pixels(dl, batch.layer_id, fb)
+        let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
+        let clip = layer_clip.intersect(limit)
         let i = batch.first.to_u64()
-        let end = i + batch.count.to_u64()
+        // A batch outside the area costs nothing.
+        let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
         while i < end {
             let c = dl.cmds[i]
             if c.kind == CMD_GRADIENT_BAR {

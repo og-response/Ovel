@@ -10,15 +10,22 @@ pub struct WorkspaceReport {
     feed_layer: u16
     first_frame_batches: u64
     first_frame_instances: u64
+    /// Pixels repainted while only the header fades.
+    fade_frame_damage_px: u64
     idle_frame_dirty: u64
     idle_frame_encoded: u64
+    idle_frame_damage_px: u64
     scroll_frame_dirty: u64
     scroll_frame_encoded: u64
+    /// Pixels repainted by the scroll: the feed's viewport, nothing else.
+    scroll_frame_damage_px: u64
     /// Pixels that changed between the frames before and after the scroll.
     scroll_pixels_changed: u64
     /// A header pixel above the feed kept its color: scrolled rows stay clipped.
     header_kept: bool
     total_stream_blocks: u64
+    /// After all the partial repaints, the frame equals a full redraw.
+    matches_full_redraw: bool
 }
 
 /// The report plus the final frame, for a PPM dump or a pixel diff.
@@ -39,9 +46,10 @@ fn block_color(theme: ovel.visual.Theme, kind: u8) -> u32 {
 /// 2) Stream Markdown; each block becomes a feed row, stacked by the flex solver
 /// 3) Render the first frame and confirm draw-call batching
 /// 4) Hover + click the button; settle the header fade-in
-/// 5) Idle frame: nothing dirty, nothing encoded, nothing redrawn
+/// 5) Idle frame: nothing dirty, nothing encoded, nothing repainted
 /// 6) Scroll the feed: 0 dirty nodes and 0 re-encoded instances, yet the
-///    pixels move and stay clipped to the feed
+///    pixels move and stay clipped to the feed; only the feed is repainted
+/// 7) Check that the partially repainted frame equals a full redraw
 pub fn run_workspace() -> Workspace {
     let theme = ovel.visual.Theme.ovel_glass()
     let spec = ovel.host.WindowSpec {
@@ -104,8 +112,11 @@ pub fn run_workspace() -> Workspace {
     h.sem.set_focused(clicked)
     let _ = h.input.pointer_up(h.tree, 12.0, 28.0)
 
+    // The header fade repaints the header only.
+    let p_fade = h.step_frame(1.0 / 60.0)
+
     // Settle all springs
-    let i: u64 = 0u64
+    let i: u64 = 1u64
     while i < 120u64 {
         let _ = h.step_frame(1.0 / 60.0)
         i = i + 1u64
@@ -117,6 +128,9 @@ pub fn run_workspace() -> Workspace {
     h.tree.scroll_layer(feed.layer_id, 0.0, 24.0)
     let p_scroll = h.step_frame(1.0 / 60.0)
 
+    let full = ovel.render.FrameBuffer.new(spec.width, spec.height, theme.bg)
+    ovel.render.rasterize(h.draw_list, mut full)
+
     let report = WorkspaceReport {
         header: header.node_id
         sidebar: sidebar.node_id
@@ -124,13 +138,17 @@ pub fn run_workspace() -> Workspace {
         feed_layer: feed.layer_id
         first_frame_batches: p1.draw_batches
         first_frame_instances: p1.encoded_cmds
+        fade_frame_damage_px: p_fade.damage_px
         idle_frame_dirty: p_idle.dirty_nodes
         idle_frame_encoded: p_idle.encoded_cmds
+        idle_frame_damage_px: p_idle.damage_px
         scroll_frame_dirty: p_scroll.dirty_nodes
         scroll_frame_encoded: p_scroll.encoded_cmds
+        scroll_frame_damage_px: p_scroll.damage_px
         scroll_pixels_changed: ovel.render.diff_pixels(before, h.fb)
         header_kept: before.pixel_at(100u32, 8u32) == h.fb.pixel_at(100u32, 8u32)
         total_stream_blocks: doc.block_count()
+        matches_full_redraw: ovel.render.diff_pixels(h.fb, full) == 0u64
     }
     Workspace { report: report, frame: move h.fb }
 }

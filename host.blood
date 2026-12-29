@@ -28,6 +28,8 @@ pub struct FramePacket {
     dirty_nodes: u64
     /// Draw instances rebuilt this frame; 0 on idle and scroll-only frames.
     encoded_cmds: u64
+    /// Pixels repainted this frame: the damaged area, 0 when nothing changed.
+    damage_px: u64
     layers_shifted: u64
     draw_batches: u64
     batches_merged: u64
@@ -67,27 +69,22 @@ pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
 }
 
 /// Step one complete frame: animations -> commit dirty tree -> encode or
-/// re-view -> rasterize headless framebuffer -> flush a11y deltas.
+/// re-view -> repaint the damaged area -> flush a11y deltas.
 pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     let active_anims = h.anims.tick(mut h.tree, dt_s)
     let (_, stats) = h.tree.commit_frame()
 
     // Dirty nodes rebuild the instance buffer. A scroll-only frame keeps it and
     // refreshes the layer views: on a GPU that is one uniform write per layer.
+    // Either way only the damaged area is repainted (a scissor rect on a GPU).
     let encoded: u64 = 0u64
-    let redraw = true
     if stats.nodes_encoded > 0u64 || h.frame_index == 0u64 {
         ovel.render.encode_tree(h.tree, mut h.draw_list)
         encoded = h.draw_list.instance_count()
     } else if stats.layers_shifted > 0u64 {
         h.draw_list.update_views(h.tree)
-    } else {
-        redraw = false
     }
-    if redraw {
-        h.fb.clear(h.spec.clear_rgba)
-        ovel.render.rasterize(h.draw_list, mut h.fb)
-    }
+    let damage_px = ovel.render.repaint(mut h.draw_list, mut h.fb, h.spec.clear_rgba)
     let draw_batches = h.draw_list.batch_count()
     let batches_merged = h.draw_list.merged_count()
 
@@ -98,6 +95,7 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
         frame_index: h.frame_index
         dirty_nodes: stats.nodes_encoded
         encoded_cmds: encoded
+        damage_px: damage_px
         layers_shifted: stats.layers_shifted
         draw_batches: draw_batches
         batches_merged: batches_merged
