@@ -82,9 +82,35 @@ pub struct WrapLine {
 
 pub fn wrap_text(text: str, max_cols: u64) -> Vec<WrapLine> {
     let out = Vec.new<WrapLine>()
+    wrap_into(text, max_cols, mut out)
+    out
+}
+
+/// First byte of a UTF-8 character (not a continuation byte).
+pub fn starts_char(b: u8) -> bool {
+    (b & 192u8) != 128u8
+}
+
+/// Characters in bytes `[lo, hi)`.
+pub fn count_chars(b: [u8], lo: u64, hi: u64) -> u64 {
+    let n: u64 = 0u64
+    let i = lo
+    while i < hi {
+        if starts_char(b[i]) { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Greedy word wrap into `out`, reusing its capacity. Lines hold at most
+/// `max_cols` characters (not bytes, so Cyrillic counts once per letter);
+/// a break at a space drops that space, and a word longer than a line is cut.
+pub fn wrap_into(text: str, max_cols: u64, mut out: Vec<WrapLine>) {
+    out.clear()
     let b: [u8] = text
-    if b.len() == 0u64 || max_cols == 0u64 { return out }
+    if b.len() == 0u64 || max_cols == 0u64 { return }
     let line_start: u64 = 0u64
+    let cols: u64 = 0u64
     let last_space: u64 = 0u64
     let has_space: bool = false
     let i: u64 = 0u64
@@ -93,25 +119,33 @@ pub fn wrap_text(text: str, max_cols: u64) -> Vec<WrapLine> {
         if ch == 10u8 {
             out.push(WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
             line_start = i + 1u64
+            cols = 0u64
             has_space = false
-        } else {
+        } else if starts_char(ch) {
             if ch == 32u8 {
                 last_space = i
                 has_space = true
             }
-            if i - line_start >= max_cols {
-                let cut = if has_space { last_space } else { i }
-                out.push(WrapLine { start: line_start.to_u32(), len: (cut - line_start).to_u32() })
-                line_start = if has_space { cut + 1u64 } else { cut }
+            if cols >= max_cols {
+                if has_space {
+                    out.push(WrapLine { start: line_start.to_u32(), len: (last_space - line_start).to_u32() })
+                    line_start = last_space + 1u64
+                    cols = count_chars(b, line_start, i)
+                } else {
+                    out.push(WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+                    line_start = i
+                    cols = 0u64
+                }
                 has_space = false
             }
+            // A space that ended the line belongs to neither line.
+            if i >= line_start { cols = cols + 1u64 }
         }
         i = i + 1u64
     }
     if line_start < b.len() {
         out.push(WrapLine { start: line_start.to_u32(), len: (b.len() - line_start).to_u32() })
     }
-    out
 }
 
 /// Snapshot for undo/redo stack.

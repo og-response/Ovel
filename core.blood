@@ -19,6 +19,9 @@ pub const FLAG_LAYER_ROOT: u8 = 8u8
 /// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
 pub const NO_NODE: u32 = 4294967295u32
 
+/// Text slot of a node with no text.
+pub const NO_TEXT: u32 = 4294967295u32
+
 /// Edge of an unclipped layer; far outside any window.
 const UNBOUNDED: f32 = 1000000000.0
 
@@ -71,7 +74,10 @@ pub struct Tree {
     fg: Vec<u32>
     radius: Vec<f32>
     opacity: Vec<f32>
-    text_len: Vec<u32>
+    /// Index into `texts`, or `NO_TEXT`.
+    text_slot: Vec<u32>
+    /// Text of the nodes that have any; a node keeps its slot when its text changes.
+    texts: Vec<str>
     dirty_queue: Vec<u32>
     layers: Vec<Layer>
     frame_gen: u64
@@ -104,7 +110,8 @@ pub fn Tree.new() -> Tree {
         fg: Vec.new<u32>()
         radius: Vec.new<f32>()
         opacity: Vec.new<f32>()
-        text_len: Vec.new<u32>()
+        text_slot: Vec.new<u32>()
+        texts: Vec.new<str>()
         dirty_queue: Vec.new<u32>()
         layers: move layers
         frame_gen: 1u64
@@ -129,7 +136,8 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         fg: Vec.with_capacity<u32>(n)
         radius: Vec.with_capacity<f32>(n)
         opacity: Vec.with_capacity<f32>(n)
-        text_len: Vec.with_capacity<u32>(n)
+        text_slot: Vec.with_capacity<u32>(n)
+        texts: Vec.new<str>()
         dirty_queue: Vec.with_capacity<u32>(64u64)
         layers: move layers
         frame_gen: 1u64
@@ -148,13 +156,18 @@ pub fn Tree.dirty_len(t: Tree) -> u64 {
 
 /// Exact compact data footprint in bytes per live node:
 /// parents(4) + kinds(1) + flags(1) + layer_ids(2) + x(4) + y(4) + w(4) + h(4)
-/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_len(4) = 44 bytes/node!
+/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_slot(4) = 44 bytes/node.
+/// The text itself is counted once, in `bytes_used`.
 pub fn node_bytes() -> u64 {
     44u64
 }
 
 pub fn Tree.bytes_used(t: Tree) -> u64 {
-    t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
+    let text: u64 = 0u64
+    for s in t.texts {
+        text = text + s.len()
+    }
+    t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64 + text
 }
 
 pub fn Tree.add_layer(mut t: Tree) -> u16 {
@@ -228,7 +241,7 @@ pub fn Tree.add_node(
     t.fg.push(fg)
     t.radius.push(0.0)
     t.opacity.push(1.0)
-    t.text_len.push(0u32)
+    t.text_slot.push(NO_TEXT)
     t.dirty_queue.push(id)
     id
 }
@@ -253,15 +266,26 @@ pub fn Tree.set_bg(mut t: Tree, id: u32, color: u32) {
     mark_dirty(mut t, id)
 }
 
-/// Set text length (proxy for content patch) only if changed.
-pub fn Tree.set_text_len(mut t: Tree, id: u32, n: u32) {
+/// Set a node's text only if it changed. The first text takes a new slot;
+/// later changes reuse it, so streaming edits allocate nothing per node.
+pub fn Tree.set_text(mut t: Tree, id: u32, s: str) {
     let idx = id.to_u64()
-    if t.text_len[idx] == n {
+    let slot = t.text_slot[idx]
+    if slot == NO_TEXT {
+        t.text_slot[idx] = t.texts.len().to_u32()
+        t.texts.push(s.clone())
+    } else if t.texts[slot.to_u64()] == s {
         t.skipped_noop = t.skipped_noop + 1u64
         return
+    } else {
+        t.texts[slot.to_u64()] = s.clone()
     }
-    t.text_len[idx] = n
     mark_dirty(mut t, id)
+}
+
+/// The node has text (it may be empty).
+pub fn Tree.has_text(t: Tree, id: u32) -> bool {
+    t.text_slot[id.to_u64()] != NO_TEXT
 }
 
 /// Set opacity only if changed.
@@ -344,7 +368,7 @@ pub fn Tree.commit_frame(mut t: Tree) -> (u64, PatchStats) {
         let id = t.dirty_queue[i].to_u64()
         t.flags[id] = t.flags[id] & (255u8 ^ FLAG_DIRTY)
         checksum = checksum.wrapping_add(t.bg[id].to_u64())
-        checksum = checksum.wrapping_add(t.text_len[id].to_u64())
+        checksum = checksum.wrapping_add(t.text_slot[id].to_u64())
         checksum = checksum.wrapping_add(t.layer_ids[id].to_u64())
         i = i + 1u64
     }

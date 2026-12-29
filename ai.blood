@@ -96,6 +96,24 @@ pub fn StreamDoc.append_delta(mut d: StreamDoc, chunk: str) {
     }
 }
 
+/// Text to show for block `i`: no trailing newline and no Markdown marker
+/// (`# `, `- `, `> `). A fence line shows nothing.
+pub fn StreamDoc.block_text(d: StreamDoc, i: u64) -> str {
+    let blk = d.blocks[i]
+    let b: [u8] = d.raw
+    let lo = blk.start.to_u64()
+    let hi = lo + blk.len.to_u64()
+    if hi > lo && b[hi - 1u64] == 10u8 { hi = hi - 1u64 }
+    if is_fence(b, lo) { return "" }
+    if blk.kind == BLOCK_HEADING {
+        while lo < hi && b[lo] == 35u8 { lo = lo + 1u64 }
+    } else if blk.kind == BLOCK_LIST || blk.kind == BLOCK_QUOTE {
+        lo = lo + 1u64
+    }
+    while lo < hi && b[lo] == 32u8 { lo = lo + 1u64 }
+    d.raw[lo..hi].clone()
+}
+
 pub fn StreamDoc.block_count(d: StreamDoc) -> u64 {
     d.blocks.len()
 }

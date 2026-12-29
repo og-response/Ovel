@@ -5,7 +5,8 @@ namespace ovel.render
 pub const CMD_RECT: u8 = 0u8
 pub const CMD_GLASS_RECT: u8 = 1u8
 pub const CMD_GRADIENT_BAR: u8 = 2u8
-pub const CMD_TEXT_RUN: u8 = 3u8
+/// One character of text; `DrawCmd.glyph` holds its code.
+pub const CMD_GLYPH: u8 = 3u8
 pub const CMD_LAYER_SHIFT: u8 = 4u8
 
 /// One rect instance, in painter order and in content coordinates
@@ -20,6 +21,8 @@ pub struct DrawCmd {
     h: i32
     color: u32
     color_end: u32
+    /// Character code for `CMD_GLYPH`; 0 for other kinds.
+    glyph: u32 = 0u32
 }
 
 /// A run of consecutive instances that share pipeline state (kind + layer):
@@ -40,6 +43,8 @@ pub struct DrawList {
     views: Vec<ovel.core.LayerView>
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
+    /// Scratch for text layout, reused across nodes and frames.
+    lines: Vec<ovel.text.WrapLine>
 }
 
 pub fn DrawList.new() -> DrawList {
@@ -48,6 +53,7 @@ pub fn DrawList.new() -> DrawList {
         batches: Vec.new<Batch>()
         views: Vec.new<ovel.core.LayerView>()
         alpha: Vec.new<f32>()
+        lines: Vec.new<ovel.text.WrapLine>()
     }
 }
 
@@ -104,7 +110,6 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
 
 fn cmd_kind(node_kind: u8) -> u8 {
     if node_kind == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
-    if node_kind == ovel.core.KIND_TEXT { return CMD_TEXT_RUN }
     CMD_RECT
 }
 
@@ -157,7 +162,57 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
                 color_end: scale_alpha(t.fg[i], a)
             })
         }
+        let ink = scale_alpha(t.fg[i], a)
+        if (ink & 255u32) != 0u32 && t.has_text(i.to_u32()) {
+            dl.encode_text(t, i, ink)
+        }
         i = i + 1u64
+    }
+}
+
+/// Lay out node `i`'s text as glyph instances in its rect, after its
+/// background so the text paints on top. A button centers its label; other
+/// nodes start at the top-left inset. Lines that do not fit are dropped.
+fn DrawList.encode_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let k = t.text_slot[i].to_u64()
+    ovel.text.wrap_into(t.texts[k], ovel.font.fit_cols(t.w[i]), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
+    let b: [u8] = t.texts[k]
+    let center = t.kinds[i] == ovel.core.KIND_BUTTON
+    let x0 = t.x[i].to_i32()
+    let w = t.w[i].to_i32()
+    let block_h = shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)
+    let top = if center { t.y[i].to_i32() + (t.h[i].to_i32() - block_h) / 2i32 } else { t.y[i].to_i32() + ovel.font.PAD }
+    let li: u64 = 0u64
+    while li < shown {
+        let ln = dl.lines[li]
+        let lo = ln.start.to_u64()
+        let hi = lo + ln.len.to_u64()
+        let width = ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32
+        let pen = if center { x0 + (w - width) / 2i32 } else { x0 + ovel.font.PAD }
+        let gy = top + li.to_i32() * ovel.font.LINE_H
+        let j = lo
+        while j < hi {
+            let ch = b[j]
+            if ovel.text.starts_char(ch) {
+                if ch != 32u8 {
+                    dl.push(DrawCmd {
+                        kind: CMD_GLYPH
+                        layer_id: t.layer_ids[i]
+                        x: pen
+                        y: gy
+                        w: ovel.font.GLYPH_W
+                        h: ovel.font.GLYPH_H
+                        color: ink
+                        color_end: ink
+                        glyph: if ch < 128u8 { ch.to_u32() } else { ovel.font.MISSING }
+                    })
+                }
+                pen = pen + ovel.font.ADVANCE
+            }
+            j = j + 1u64
+        }
+        li = li + 1u64
     }
 }
 
@@ -309,6 +364,24 @@ pub fn FrameBuffer.stroke_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i
     fb.fill_rect(x + w - 1i32, y, 1i32, h, rgba)
 }
 
+/// Draw one font glyph with its top-left corner at `(x, y)`.
+pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rgba: u32, clip: Clip) {
+    let v = fb.visible(x, y, ovel.font.GLYPH_W, ovel.font.GLYPH_H, clip)
+    if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    let bits = ovel.font.glyph_bits(code)
+    let row: i32 = 0i32
+    while row < ovel.font.GLYPH_H {
+        let col: i32 = 0i32
+        while col < ovel.font.GLYPH_W {
+            if ovel.font.lit(bits, col, row) {
+                fb.fill_rect_clipped(x + col, y + row, 1i32, 1i32, rgba, clip)
+            }
+            col = col + 1i32
+        }
+        row = row + 1i32
+    }
+}
+
 /// Pixel offset and clip for one layer; a list built by hand has no views,
 /// so its layers draw unscrolled and unclipped.
 fn layer_pixels(dl: DrawList, layer_id: u16, fb: FrameBuffer) -> (i32, i32, Clip) {
@@ -332,6 +405,8 @@ pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
             let c = dl.cmds[i]
             if c.kind == CMD_GRADIENT_BAR {
                 fb.fill_gradient_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, c.color_end, clip)
+            } else if c.kind == CMD_GLYPH {
+                fb.draw_glyph(c.x - dx, c.y - dy, c.glyph, c.color, clip)
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
             }

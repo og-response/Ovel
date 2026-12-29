@@ -172,8 +172,8 @@ test "layout: zero-alloc flex solver skips unchanged geometry" {
     let t = ovel.core.Tree.with_capacity(8u64)
     let root = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 400.0, 300.0)
     let a = ovel.widgets.glass_card(mut t, root.node_id, 0u16, theme, 0.0, 0.0)
-    let b = ovel.widgets.button(mut t, root.node_id, 0u16, theme, 8u32, 0.0, 0.0)
-    let c = ovel.widgets.text_block(mut t, root.node_id, 0u16, theme, 24u32, 0.0, 0.0)
+    let b = ovel.widgets.button(mut t, root.node_id, 0u16, theme, "Settings", 0.0, 0.0)
+    let c = ovel.widgets.text_block(mut t, root.node_id, 0u16, theme, "Fast retained glass UI", 0.0, 0.0)
 
     let ids = Vec.new<u32>()
     ids.push(a.node_id)
@@ -265,8 +265,8 @@ test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(8u64)
     let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 300.0, 200.0)
-    let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
-    let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
+    let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Save", 100.0, 40.0)
+    let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Open", 100.0, 40.0)
     t.move_to(b1.node_id, 10.0, 10.0)
     t.move_to(b2.node_id, 10.0, 120.0)
 
@@ -363,7 +363,7 @@ test "render: batches keep every instance and its own color" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(4u64)
     let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
-    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, 2u32, 4.0, 4.0)
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "OK", 4.0, 4.0)
     t.move_to(b.node_id, 8.0, 0.0)
     let dl = ovel.render.DrawList.new()
     ovel.render.encode_tree(t, mut dl)
@@ -382,7 +382,7 @@ test "render: layer scroll moves pixels and the scroll view clips them" {
     let t = ovel.core.Tree.with_capacity(4u64)
     let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 16.0, 8.0)
     t.move_to(sv.node_id, 0.0, 4.0)
-    let row = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 2u32, 16.0, 4.0)
+    let row = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Go", 16.0, 4.0)
     t.move_to(row.node_id, 0.0, 8.0)
 
     let dl = ovel.render.DrawList.new()
@@ -487,6 +487,62 @@ test "text: backspace and arrows step over whole UTF-8 characters" {
     assert ed.content() == "Пр!е😀"
 }
 
+test "font: glyph bitmaps and the box for missing characters" {
+    let a = ovel.font.glyph_bits(65u32)
+    // 'A': .###. on top, ##### across the middle
+    assert !ovel.font.lit(a, 0i32, 0i32)
+    assert ovel.font.lit(a, 1i32, 0i32)
+    assert ovel.font.lit(a, 0i32, 3i32) && ovel.font.lit(a, 4i32, 3i32)
+    assert ovel.font.glyph_bits(32u32) == 0u64
+    assert ovel.font.glyph_bits(1046u32) == ovel.font.glyph_bits(ovel.font.MISSING)
+    assert ovel.font.fit_cols(16.0) == 2u64
+    assert ovel.font.fit_lines(20.0) == 2u64
+    assert ovel.font.box_height(2u64) == 20.0
+}
+
+test "text: nodes draw their own glyphs, wrapped and cut to the node" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    // 2 columns and 2 lines fit in 16x20; the third line is dropped.
+    let tb = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "IT is ok", 16.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.instance_count() == 5u64
+    assert dl.cmds[1u64].kind == ovel.render.CMD_GLYPH
+    let fb = ovel.render.FrameBuffer.new(16u32, 20u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(3u32, 2u32) == theme.text    // 'I' top bar
+    assert fb.pixel_at(2u32, 2u32) == theme.bg
+    assert fb.pixel_at(8u32, 2u32) == theme.text    // 'T' top bar
+    assert fb.pixel_at(4u32, 11u32) == theme.text   // 'i' dot, second line
+    assert fb.pixel_at(2u32, 19u32) == theme.bg     // no third line
+
+    // Same text: no work. New text: one dirty node.
+    let (_, _) = t.commit_frame()
+    t.set_text(tb.node_id, "IT is ok")
+    let (_, same) = t.commit_frame()
+    assert same.nodes_encoded == 0u64
+    t.set_text(tb.node_id, "Ж")
+    let (_, changed) = t.commit_frame()
+    assert changed.nodes_encoded == 1u64
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[1u64].glyph == ovel.font.MISSING
+
+    // Wrapping counts letters, not bytes.
+    let lines = ovel.text.wrap_text("Привет мир", 6u64)
+    assert lines.len() == 2u64
+    assert lines[0u64].len == 12u32
+
+    // A button centers its label.
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Hi", 28.0, 12.0)
+    t.move_to(b.node_id, 0.0, 20.0)
+    ovel.render.encode_tree(t, mut dl)
+    let fb2 = ovel.render.FrameBuffer.new(28u32, 32u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb2)
+    assert fb2.pixel_at(8u32, 22u32) == theme.text  // 'H' left stem at (28 - 11) / 2
+    assert fb2.pixel_at(9u32, 22u32) == theme.accent
+}
+
 test "markdown: code fences open and close across chunk splits" {
     let doc = ovel.ai.StreamDoc.new()
     doc.append_delta("`")
@@ -505,9 +561,12 @@ test "markdown: code fences open and close across chunk splits" {
 test "showcase: end-to-end AI glass workspace via HeadlessHost" {
     let ws = ovel.showcase.run_workspace()
     let r = ws.report
-    // glass header | sidebar + button + feed box | 7 feed rows in the feed layer
-    assert r.first_frame_batches == 3u64
-    assert r.first_frame_instances == 11u64
+    // Painter order: header, its title, sidebar + button, "Run", feed box, then
+    // per feed row a background and its text. Text between two rects starts a
+    // new batch, so 5 text rows give 10 batches.
+    assert r.first_frame_batches == 15u64
+    // 6 rects + 86 glyphs (spaces cost nothing)
+    assert r.first_frame_instances == 92u64
     assert r.idle_frame_dirty == 0u64
     assert r.idle_frame_encoded == 0u64
     assert r.scroll_frame_dirty == 0u64
