@@ -200,6 +200,9 @@ pub fn Tree.layer_view(t: Tree, layer_id: u16) -> LayerView {
     }
 }
 
+/// Adds a node under `parent`: `NO_NODE` for a root, else a node that already
+/// exists. So a parent's id is always lower than its children's: one forward
+/// pass sees every parent first, and a walk up the parents always ends.
 pub fn Tree.add_node(
     mut t: Tree,
     parent: u32,
@@ -211,7 +214,7 @@ pub fn Tree.add_node(
     h: f32,
     bg: u32,
     fg: u32,
-) -> u32 requires layer_id.to_u64() < t.layers.len() {
+) -> u32 requires layer_id.to_u64() < t.layers.len() && (parent == NO_NODE || parent.to_u64() < t.kinds.len()) {
     let id = t.kinds.len().to_u32()
     t.parents.push(parent)
     t.kinds.push(kind)
@@ -270,6 +273,29 @@ pub fn Tree.set_opacity(mut t: Tree, id: u32, alpha: f32) {
     }
     t.opacity[idx] = alpha
     mark_dirty(mut t, id)
+}
+
+/// Show or hide a node, and with it its whole subtree.
+pub fn Tree.set_visible(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    if ((f & FLAG_VISIBLE) != 0u8) == on {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.flags[i] = if on { f | FLAG_VISIBLE } else { f & (255u8 ^ FLAG_VISIBLE) }
+    mark_dirty(mut t, id)
+}
+
+/// The node and all its ancestors are visible.
+pub fn Tree.shown(t: Tree, id: u32) -> bool {
+    let i = id
+    while i != NO_NODE {
+        let k = i.to_u64()
+        if (t.flags[k] & FLAG_VISIBLE) == 0u8 { return false }
+        i = t.parents[k]
+    }
+    true
 }
 
 /// Move or resize a node only if its rect changed. Returns `true` when it

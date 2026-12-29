@@ -45,7 +45,7 @@ test "A: retained core patches only dirty nodes" {
     let t = ovel.core.Tree.with_capacity(100u64)
     let i: u64 = 0u64
     while i < 100u64 {
-        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 20.0, 0x111111FF, 0xFFFFFFFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 20.0, 0x111111FF, 0xFFFFFFFF)
         i = i + 1u64
     }
     let (_, init_stats) = t.commit_frame()
@@ -68,7 +68,7 @@ test "A: layer-cached scroll encodes zero nodes" {
     let layer = t.add_layer()
     let i: u64 = 0u64
     while i < 200u64 {
-        t.add_node(0u32, ovel.core.KIND_TEXT, layer, 0.0, i.to_f32() * 20.0, 300.0, 20.0, 0x12141DFF, 0xF4F6FBFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, layer, 0.0, i.to_f32() * 20.0, 300.0, 20.0, 0x12141DFF, 0xF4F6FBFF)
         i = i + 1u64
     }
     let (_, _) = t.commit_frame()
@@ -170,7 +170,7 @@ test "compare: ovel beats rebuild across all 4 workloads" {
 test "layout: zero-alloc flex solver skips unchanged geometry" {
     let theme = ovel.visual.Theme.ovel_glass()
     let t = ovel.core.Tree.with_capacity(8u64)
-    let root = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 400.0, 300.0)
+    let root = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 400.0, 300.0)
     let a = ovel.widgets.glass_card(mut t, root.node_id, 0u16, theme, 0.0, 0.0)
     let b = ovel.widgets.button(mut t, root.node_id, 0u16, theme, 8u32, 0.0, 0.0)
     let c = ovel.widgets.text_block(mut t, root.node_id, 0u16, theme, 24u32, 0.0, 0.0)
@@ -215,7 +215,7 @@ test "render: automatic draw-call batching coalesces identical state" {
     let t = ovel.core.Tree.with_capacity(64u64)
     let i: u64 = 0u64
     while i < 50u64 {
-        let _ = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 100.0, 20.0)
+        let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 20.0)
         i = i + 1u64
     }
     let dl = ovel.render.DrawList.new()
@@ -264,7 +264,7 @@ test "render: headless RGBA rasterizer and visual diff" {
 test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(8u64)
-    let sv = ovel.widgets.scroll_view(mut t, 0u32, 0u16, theme, 300.0, 200.0)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 300.0, 200.0)
     let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
     let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
     t.move_to(b1.node_id, 10.0, 10.0)
@@ -333,7 +333,7 @@ test "overlay: modal stack and auto-pruning spring pool" {
     assert stack.len() == 1u64
 
     let t = ovel.core.Tree.with_capacity(2u64)
-    let n = t.add_node(0u32, ovel.core.KIND_GLASS, 0u16, 0.0, 0.0, 100.0, 100.0, 0x14182899, 0xFFFFFFFF)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_GLASS, 0u16, 0.0, 0.0, 100.0, 100.0, 0x14182899, 0xFFFFFFFF)
     let pool = ovel.overlay.AnimPool.new()
     pool.animate_opacity(n, 0.0, 1.0)
     assert pool.active_count() == 1u64
@@ -362,8 +362,8 @@ test "render: gradient bar, border stroke, and PPM image export" {
 test "render: batches keep every instance and its own color" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(4u64)
-    let _ = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 4.0, 4.0)
-    let b = ovel.widgets.button(mut t, 0u32, 0u16, theme, 2u32, 4.0, 4.0)
+    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, 2u32, 4.0, 4.0)
     t.move_to(b.node_id, 8.0, 0.0)
     let dl = ovel.render.DrawList.new()
     ovel.render.encode_tree(t, mut dl)
@@ -380,7 +380,7 @@ test "render: batches keep every instance and its own color" {
 test "render: layer scroll moves pixels and the scroll view clips them" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(4u64)
-    let sv = ovel.widgets.scroll_view(mut t, 0u32, 0u16, theme, 16.0, 8.0)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 16.0, 8.0)
     t.move_to(sv.node_id, 0.0, 4.0)
     let row = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 2u32, 16.0, 4.0)
     t.move_to(row.node_id, 0.0, 8.0)
@@ -410,7 +410,7 @@ test "render: layer scroll moves pixels and the scroll view clips them" {
 
 test "render: node opacity scales alpha, invisible nodes cost nothing" {
     let t = ovel.core.Tree.with_capacity(2u64)
-    let n = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
     t.set_opacity(n, 0.0)
     let dl = ovel.render.DrawList.new()
     ovel.render.encode_tree(t, mut dl)
@@ -425,9 +425,30 @@ test "render: node opacity scales alpha, invisible nodes cost nothing" {
     assert px != 0x000000FF && px != 0xFFFFFFFF
 }
 
+test "core: a faded or hidden parent fades or hides its whole subtree" {
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 16.0, 8.0, 0x000000FF, 0xFFFFFFFF)
+    let child = t.add_node(root, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 8.0, 8.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let grand = t.add_node(child, ovel.core.KIND_BOX, 0u16, 8.0, 0.0, 8.0, 8.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    t.set_opacity(root, 0.5)
+    t.set_opacity(grand, 0.5)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[1u64].color == 0xFFFFFF80
+    assert dl.cmds[2u64].color == 0xFFFFFF40
+
+    // Hiding the child hides the grandchild too, in pixels and for the pointer.
+    t.set_visible(child, false)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.instance_count() == 1u64
+    assert ovel.input.hit_test(t, 12.0, 4.0) == root
+    t.set_visible(child, true)
+    assert ovel.input.hit_test(t, 12.0, 4.0) == grand
+}
+
 test "layout: a moved child is dirty for the next frame" {
     let t = ovel.core.Tree.with_capacity(2u64)
-    let n = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
     let (_, _) = t.commit_frame()
     let ids = Vec.new<u32>()
     ids.push(n)

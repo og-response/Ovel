@@ -57,7 +57,7 @@ pub fn pure_single_update(node_count: u64, frames: u64) -> PureStats {
     let t = ovel.core.Tree.with_capacity(node_count)
     let i: u64 = 0u64
     while i < node_count {
-        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
         i = i + 1u64
     }
     let (_, _) = t.commit_frame()
@@ -116,7 +116,7 @@ pub fn pure_scroll(node_count: u64, frames: u64) -> PureStats {
     let scroll_layer = t.add_layer()
     let i: u64 = 0u64
     while i < node_count {
-        t.add_node(0u32, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
         i = i + 1u64
     }
     let (_, _) = t.commit_frame()
@@ -195,7 +195,7 @@ pub fn bench_single_update(node_count: u64, frames: u64) -> BenchRow {
     let t = ovel.core.Tree.with_capacity(node_count)
     let i: u64 = 0u64
     while i < node_count {
-        t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, i.to_f32() * 24.0, 200.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
         i = i + 1u64
     }
     let (_, _) = t.commit_frame()
@@ -266,7 +266,7 @@ pub fn bench_scroll(node_count: u64, frames: u64) -> BenchRow {
     let scroll_layer = t.add_layer()
     let i: u64 = 0u64
     while i < node_count {
-        t.add_node(0u32, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, scroll_layer, 0.0, i.to_f32() * 24.0, 400.0, 24.0, 0x12141DFF, 0xF4F6FBFF)
         i = i + 1u64
     }
     let (_, _) = t.commit_frame()
