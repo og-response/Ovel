@@ -121,7 +121,8 @@ struct EditorSnap {
     anchor: u64
 }
 
-/// Lightweight retained text editor with selection and undo/redo.
+/// Lightweight retained text editor with selection, UTF-8-safe caret motion,
+/// and undo/redo. `cursor` and `anchor` are byte offsets on character boundaries.
 pub struct TextEditor {
     text: str
     cursor: u64
@@ -150,36 +151,78 @@ fn push_undo(mut ed: TextEditor) {
     ed.redo_stack.clear()
 }
 
-pub fn TextEditor.insert(mut ed: TextEditor, s: str) {
-    push_undo(mut ed)
-    let lo = if ed.cursor < ed.anchor { ed.cursor } else { ed.anchor }
-    let hi = if ed.cursor > ed.anchor { ed.cursor } else { ed.anchor }
-    let next = ""
+/// Replace bytes `[lo, hi)` with `s` as one undo step. `lo` and `hi` sit on
+/// character boundaries; if a caller breaks that rule, keep the old text
+/// instead of losing it.
+fn replace_range(mut ed: TextEditor, lo: u64, hi: u64, s: str) {
     let b: [u8] = ed.text
-    let buf = std.bytes.Bytes.with_capacity(b.len() + s.len())
+    let buf = std.bytes.Bytes.with_capacity(b.len() - (hi - lo) + s.len())
     buf.push_bytes(b[0u64..lo])
     buf.push_str(s)
     buf.push_bytes(b[hi..b.len()])
-    let res = try { buf.to_str()? } catch { _ => next }
-    ed.text = res
+    let next = try { buf.to_str()? } catch { std.Malformed { .. } => return }
+    push_undo(mut ed)
+    ed.text = next
     ed.cursor = lo + s.len()
     ed.anchor = ed.cursor
 }
 
+/// Start of the character that ends at byte `pos` (`pos > 0`).
+fn prev_char(s: str, pos: u64) -> u64 {
+    s.floor_char_boundary(pos - 1u64)
+}
+
+/// End of the character that starts at byte `pos` (`pos < len`).
+fn next_char(s: str, pos: u64) -> u64 {
+    let p = pos + 1u64
+    while p < s.len() && !s.is_char_boundary(p) {
+        p = p + 1u64
+    }
+    p
+}
+
+pub fn TextEditor.insert(mut ed: TextEditor, s: str) {
+    let lo = std.num.min(ed.cursor, ed.anchor)
+    let hi = std.num.max(ed.cursor, ed.anchor)
+    replace_range(mut ed, lo, hi, s)
+}
+
+/// Delete the selection, or the whole character before the caret
+/// (two bytes for Cyrillic, up to four for emoji).
 pub fn TextEditor.backspace(mut ed: TextEditor) {
-    let lo = if ed.cursor < ed.anchor { ed.cursor } else { ed.anchor }
-    let hi = if ed.cursor > ed.anchor { ed.cursor } else { ed.anchor }
-    if lo == 0u64 && hi == 0u64 { return }
-    push_undo(mut ed)
-    let cut_lo = if lo == hi { lo - 1u64 } else { lo }
-    let b: [u8] = ed.text
-    let buf = std.bytes.Bytes.with_capacity(b.len())
-    buf.push_bytes(b[0u64..cut_lo])
-    buf.push_bytes(b[hi..b.len()])
-    let res = try { buf.to_str()? } catch { _ => "" }
-    ed.text = res
-    ed.cursor = cut_lo
-    ed.anchor = cut_lo
+    let lo = std.num.min(ed.cursor, ed.anchor)
+    let hi = std.num.max(ed.cursor, ed.anchor)
+    if hi == 0u64 { return }
+    let cut_lo = if lo == hi { prev_char(ed.text, lo) } else { lo }
+    replace_range(mut ed, cut_lo, hi, "")
+}
+
+/// Left arrow; `extend` (Shift) keeps the anchor. Without Shift a selection
+/// collapses to its start.
+pub fn TextEditor.move_left(mut ed: TextEditor, extend: bool) {
+    let next = if !extend && ed.cursor != ed.anchor {
+        std.num.min(ed.cursor, ed.anchor)
+    } else if ed.cursor == 0u64 {
+        0u64
+    } else {
+        prev_char(ed.text, ed.cursor)
+    }
+    ed.cursor = next
+    if !extend { ed.anchor = next }
+}
+
+/// Right arrow; `extend` (Shift) keeps the anchor. Without Shift a selection
+/// collapses to its end.
+pub fn TextEditor.move_right(mut ed: TextEditor, extend: bool) {
+    let next = if !extend && ed.cursor != ed.anchor {
+        std.num.max(ed.cursor, ed.anchor)
+    } else if ed.cursor >= ed.text.len() {
+        ed.text.len()
+    } else {
+        next_char(ed.text, ed.cursor)
+    }
+    ed.cursor = next
+    if !extend { ed.anchor = next }
 }
 
 pub fn TextEditor.select_all(mut ed: TextEditor) {

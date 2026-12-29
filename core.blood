@@ -16,6 +16,12 @@ pub const FLAG_VISIBLE: u8 = 2u8
 pub const FLAG_CLIP: u8 = 4u8
 pub const FLAG_LAYER_ROOT: u8 = 8u8
 
+/// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
+pub const NO_NODE: u32 = 4294967295u32
+
+/// Edge of an unclipped layer; far outside any window.
+const UNBOUNDED: f32 = 1000000000.0
+
 /// Cached compositor layer: scrolling updates a single offset in O(1)
 /// without touching or re-encoding child nodes.
 @derive(Copy, Eq, Show)
@@ -23,7 +29,29 @@ pub struct Layer {
     scroll_x: f32 = 0.0
     scroll_y: f32 = 0.0
     offset_gen: u64 = 0u64
-    dirty_children: u64 = 0u64
+    /// Scroll-view node whose rect clips this layer; `NO_NODE` = no clip.
+    owner: u32 = NO_NODE
+}
+
+/// Where a layer's content lands on screen: `screen = content - (dx, dy)`,
+/// kept inside `[x0, x1) x [y0, y1)`. Render and hit-testing both use it,
+/// so what you click is what you see.
+@derive(Copy, Eq, Show)
+pub struct LayerView {
+    dx: f32
+    dy: f32
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
 }
 
 /// Compact per-node record using Structure-of-Arrays (SoA) via Blood's native
@@ -135,6 +163,43 @@ pub fn Tree.add_layer(mut t: Tree) -> u16 {
     id
 }
 
+/// Adds a layer that scrolls inside `owner` and is clipped to its rect.
+/// `owner` already exists, and `add_node` only accepts existing layers, so the
+/// owner's layer id is lower than the new one: `layer_view` relies on that to
+/// walk up the chain and stop.
+pub fn Tree.add_scroll_layer(mut t: Tree, owner: u32) -> u16 requires owner.to_u64() < t.kinds.len() {
+    let id = t.layers.len().to_u16()
+    t.layers.push(Layer { owner: owner })
+    id
+}
+
+/// Screen transform and clip of `layer_id`, nested scroll views included.
+pub fn Tree.layer_view(t: Tree, layer_id: u16) -> LayerView {
+    let ly = t.layers[layer_id.to_u64()]
+    if ly.owner == NO_NODE {
+        return LayerView {
+            dx: ly.scroll_x
+            dy: ly.scroll_y
+            x0: -UNBOUNDED
+            y0: -UNBOUNDED
+            x1: UNBOUNDED
+            y1: UNBOUNDED
+        }
+    }
+    let o = ly.owner.to_u64()
+    let p = t.layer_view(t.layer_ids[o])
+    let ox = t.x[o] - p.dx
+    let oy = t.y[o] - p.dy
+    LayerView {
+        dx: p.dx + ly.scroll_x
+        dy: p.dy + ly.scroll_y
+        x0: fmax(ox, p.x0)
+        y0: fmax(oy, p.y0)
+        x1: fmin(ox + t.w[o], p.x1)
+        y1: fmin(oy + t.h[o], p.y1)
+    }
+}
+
 pub fn Tree.add_node(
     mut t: Tree,
     parent: u32,
@@ -146,7 +211,7 @@ pub fn Tree.add_node(
     h: f32,
     bg: u32,
     fg: u32,
-) -> u32 {
+) -> u32 requires layer_id.to_u64() < t.layers.len() {
     let id = t.kinds.len().to_u32()
     t.parents.push(parent)
     t.kinds.push(kind)
@@ -207,6 +272,30 @@ pub fn Tree.set_opacity(mut t: Tree, id: u32, alpha: f32) {
     mark_dirty(mut t, id)
 }
 
+/// Move or resize a node only if its rect changed. Returns `true` when it
+/// changed, so the next frame redraws it; an unchanged rect enqueues nothing.
+pub fn Tree.set_rect(mut t: Tree, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let i = id.to_u64()
+    if t.x[i] == x && t.y[i] == y && t.w[i] == w && t.h[i] == h {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return false
+    }
+    t.x[i] = x
+    t.y[i] = y
+    t.w[i] = w
+    t.h[i] = h
+    mark_dirty(mut t, id)
+    true
+}
+
+/// Move a node, keeping its size.
+pub fn Tree.move_to(mut t: Tree, id: u32, x: f32, y: f32) {
+    let i = id.to_u64()
+    let w = t.w[i]
+    let h = t.h[i]
+    let _ = t.set_rect(id, x, y, w, h)
+}
+
 /// Layer-cached scroll: O(1), touches ZERO child nodes.
 pub fn Tree.scroll_layer(mut t: Tree, layer_id: u16, dx: f32, dy: f32) {
     let idx = layer_id.to_u64()
@@ -215,7 +304,7 @@ pub fn Tree.scroll_layer(mut t: Tree, layer_id: u16, dx: f32, dy: f32) {
         scroll_x: cur.scroll_x + dx
         scroll_y: cur.scroll_y + dy
         offset_gen: t.frame_gen
-        dirty_children: cur.dirty_children
+        ..cur
     }
 }
 

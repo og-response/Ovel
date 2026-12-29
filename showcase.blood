@@ -1,45 +1,90 @@
 /// Ovel Showcase — End-to-end AI Glass Workspace driven by `HeadlessHost`.
 namespace ovel.showcase
 
-@derive(Copy, Eq, Show)
-pub struct WorkspaceIds {
+/// What the workspace run measured; tests assert on it.
+@derive(Eq, Show)
+pub struct WorkspaceReport {
     header: u32
     sidebar: u32
     action_btn: u32
     feed_layer: u16
     first_frame_batches: u64
+    first_frame_instances: u64
     idle_frame_dirty: u64
+    idle_frame_encoded: u64
     scroll_frame_dirty: u64
+    scroll_frame_encoded: u64
+    /// Pixels that changed between the frames before and after the scroll.
+    scroll_pixels_changed: u64
+    /// A header pixel above the feed kept its color: scrolled rows stay clipped.
+    header_kept: bool
     total_stream_blocks: u64
 }
 
-/// Builds and exercises a full Ovel workspace across multiple frames:
-/// 1) Construct glass UI + a11y tree + spring fade-in
-/// 2) Render initial frame and confirm draw-call batching
-/// 3) Hover + click button and stream AI Markdown tokens
-/// 4) Scroll the cached layer with 0 re-encoded nodes
-/// 5) Settle animations and verify idle frame burns 0 dirty work
-pub fn run_workspace() -> WorkspaceIds {
+/// The report plus the final frame, for a PPM dump or a pixel diff.
+pub struct Workspace {
+    report: WorkspaceReport
+    frame: ovel.render.FrameBuffer
+}
+
+fn block_color(theme: ovel.visual.Theme, kind: u8) -> u32 {
+    if kind == ovel.ai.BLOCK_HEADING { return theme.accent }
+    if kind == ovel.ai.BLOCK_CODE { return theme.surface_alt }
+    if kind == ovel.ai.BLOCK_LIST { return theme.accent_2 }
+    theme.surface
+}
+
+/// Builds and exercises a full Ovel workspace (160x100) across frames:
+/// 1) Glass header, sidebar with a button, and an AI feed scroll view
+/// 2) Stream Markdown; each block becomes a feed row, stacked by the flex solver
+/// 3) Render the first frame and confirm draw-call batching
+/// 4) Hover + click the button; settle the header fade-in
+/// 5) Idle frame: nothing dirty, nothing encoded, nothing redrawn
+/// 6) Scroll the feed: 0 dirty nodes and 0 re-encoded instances, yet the
+///    pixels move and stay clipped to the feed
+pub fn run_workspace() -> Workspace {
     let theme = ovel.visual.Theme.ovel_glass()
     let spec = ovel.host.WindowSpec {
-        width: 64u32
-        height: 48u32
+        width: 160u32
+        height: 100u32
         clear_rgba: theme.bg
         transparent_glass: true
     }
     let h = ovel.host.HeadlessHost.new(spec)
 
-    let header = ovel.widgets.glass_card(mut h.tree, 0u32, 0u16, theme, 64.0, 10.0)
-    let sidebar = ovel.widgets.panel(mut h.tree, 0u32, 0u16, theme, 18.0, 38.0)
-    h.tree.y[sidebar.node_id.to_u64()] = 10.0
+    let header = ovel.widgets.glass_card(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 160.0, 16.0)
+    let sidebar = ovel.widgets.panel(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 40.0, 84.0)
+    h.tree.move_to(sidebar.node_id, 0.0, 16.0)
+    let btn = ovel.widgets.button(mut h.tree, sidebar.node_id, 0u16, theme, 3u32, 28.0, 12.0)
+    h.tree.move_to(btn.node_id, 6.0, 24.0)
+    let feed = ovel.widgets.scroll_view(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 120.0, 84.0)
+    h.tree.move_to(feed.node_id, 40.0, 16.0)
 
-    let btn = ovel.widgets.button(mut h.tree, sidebar.node_id, 0u16, theme, 6u32, 14.0, 8.0)
-    h.tree.x[btn.node_id.to_u64()] = 2.0
-    h.tree.y[btn.node_id.to_u64()] = 14.0
+    // Stream an AI answer in small chunks, the way tokens arrive.
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("# Ovel Ready\n")
+    doc.append_delta("Zero-GC ")
+    doc.append_delta("glass UI in Blood.\n")
+    doc.append_delta("```\nlet t = Tree.new()\n`")
+    doc.append_delta("``\n- layer scroll\n- dirty queue\n")
 
-    let feed = ovel.widgets.scroll_view(mut h.tree, 0u32, theme, 46.0, 38.0)
-    h.tree.x[feed.node_id.to_u64()] = 18.0
-    h.tree.y[feed.node_id.to_u64()] = 10.0
+    // One feed row per block, stacked in a column inside the feed.
+    let row_ids = Vec.new<u32>()
+    let row_heights = Vec.new<f32>()
+    let row_widths = Vec.new<f32>()
+    let bi: u64 = 0u64
+    while bi < doc.block_count() {
+        let blk = doc.blocks[bi]
+        let row = h.tree.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, 0.0, 0.0, 0.0, 0.0, block_color(theme, blk.kind), theme.text)
+        h.tree.set_text_len(row, blk.len)
+        row_ids.push(row)
+        row_heights.push(18.0)
+        row_widths.push(0.0)
+        bi = bi + 1u64
+    }
+    let column = ovel.layout.FlexSpec { gap: 4.0, pad: ovel.layout.Insets.all(4.0) }
+    let feed_rect = ovel.layout.Rect { x: 40.0, y: 16.0, w: 120.0, h: 84.0 }
+    let _ = ovel.layout.solve_flex(mut h.tree, feed_rect, column, row_ids.view_of(), row_heights.view_of(), row_widths.view_of())
 
     let _ = h.sem.add(header.node_id, .Group, "Header")
     let _ = h.sem.add(btn.node_id, .Button, "Run")
@@ -48,17 +93,11 @@ pub fn run_workspace() -> WorkspaceIds {
     h.anims.animate_opacity(header.node_id, 0.0, 1.0)
     let p1 = h.step_frame(1.0 / 60.0)
 
-    // Hover & click button -> updates focus + a11y
-    let _ = h.input.pointer_move(h.tree, 6.0, 16.0)
-    let clicked = h.input.pointer_down(h.tree, 6.0, 16.0)
+    // Hover & click the button -> focus + a11y update
+    let _ = h.input.pointer_move(h.tree, 12.0, 28.0)
+    let clicked = h.input.pointer_down(h.tree, 12.0, 28.0)
     h.sem.set_focused(clicked)
-    let _ = h.input.pointer_up(h.tree, 6.0, 16.0)
-
-    // Stream AI response incrementally
-    let doc = ovel.ai.StreamDoc.new()
-    doc.append_delta("# Ovel Ready\n")
-    doc.append_delta("Zero-GC ")
-    doc.append_delta("glass UI in Blood.\n")
+    let _ = h.input.pointer_up(h.tree, 12.0, 28.0)
 
     // Settle all springs
     let i: u64 = 0u64
@@ -67,21 +106,26 @@ pub fn run_workspace() -> WorkspaceIds {
         i = i + 1u64
     }
 
-    // Idle frame: 0 dirty nodes, 0 active animations!
     let p_idle = h.step_frame(1.0 / 60.0)
+    let before = h.fb.clone()
 
-    // Scroll layer: shifts compositor offset with 0 dirty nodes!
     h.tree.scroll_layer(feed.layer_id, 0.0, 24.0)
     let p_scroll = h.step_frame(1.0 / 60.0)
 
-    WorkspaceIds {
+    let report = WorkspaceReport {
         header: header.node_id
         sidebar: sidebar.node_id
         action_btn: btn.node_id
         feed_layer: feed.layer_id
         first_frame_batches: p1.draw_batches
+        first_frame_instances: p1.encoded_cmds
         idle_frame_dirty: p_idle.dirty_nodes
+        idle_frame_encoded: p_idle.encoded_cmds
         scroll_frame_dirty: p_scroll.dirty_nodes
+        scroll_frame_encoded: p_scroll.encoded_cmds
+        scroll_pixels_changed: ovel.render.diff_pixels(before, h.fb)
+        header_kept: before.pixel_at(100u32, 8u32) == h.fb.pixel_at(100u32, 8u32)
         total_stream_blocks: doc.block_count()
     }
+    Workspace { report: report, frame: move h.fb }
 }

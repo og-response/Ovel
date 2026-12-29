@@ -22,10 +22,12 @@ pub struct WindowSpec {
     transparent_glass: bool
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct FramePacket {
     frame_index: u64
     dirty_nodes: u64
+    /// Draw instances rebuilt this frame; 0 on idle and scroll-only frames.
+    encoded_cmds: u64
     layers_shifted: u64
     draw_batches: u64
     batches_merged: u64
@@ -64,21 +66,30 @@ pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
     }
 }
 
-/// Step one complete frame: animations -> commit dirty tree -> encode batches
-/// -> rasterize headless framebuffer -> flush a11y deltas.
+/// Step one complete frame: animations -> commit dirty tree -> encode or
+/// re-view -> rasterize headless framebuffer -> flush a11y deltas.
 pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     let active_anims = h.anims.tick(mut h.tree, dt_s)
     let (_, stats) = h.tree.commit_frame()
 
-    let draw_batches: u64 = h.draw_list.batch_count()
-    let batches_merged: u64 = h.draw_list.merged_count()
-    if stats.nodes_encoded > 0u64 || stats.layers_shifted > 0u64 || h.frame_index == 0u64 {
+    // Dirty nodes rebuild the instance buffer. A scroll-only frame keeps it and
+    // refreshes the layer views: on a GPU that is one uniform write per layer.
+    let encoded: u64 = 0u64
+    let redraw = true
+    if stats.nodes_encoded > 0u64 || h.frame_index == 0u64 {
         ovel.render.encode_tree(h.tree, mut h.draw_list)
-        h.fb = ovel.render.FrameBuffer.new(h.spec.width, h.spec.height, h.spec.clear_rgba)
-        ovel.render.rasterize(h.draw_list, mut h.fb)
-        draw_batches = h.draw_list.batch_count()
-        batches_merged = h.draw_list.merged_count()
+        encoded = h.draw_list.instance_count()
+    } else if stats.layers_shifted > 0u64 {
+        h.draw_list.update_views(h.tree)
+    } else {
+        redraw = false
     }
+    if redraw {
+        h.fb.clear(h.spec.clear_rgba)
+        ovel.render.rasterize(h.draw_list, mut h.fb)
+    }
+    let draw_batches = h.draw_list.batch_count()
+    let batches_merged = h.draw_list.merged_count()
 
     let a11y_updates = h.sem.flush_dirty()
     h.frame_index = h.frame_index + 1u64
@@ -86,6 +97,7 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     FramePacket {
         frame_index: h.frame_index
         dirty_nodes: stats.nodes_encoded
+        encoded_cmds: encoded
         layers_shifted: stats.layers_shifted
         draw_batches: draw_batches
         batches_merged: batches_merged

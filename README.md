@@ -5,16 +5,16 @@
 It combines:
 - **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**), dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
 - **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` themes.
-- **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
-- **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing directly into the SoA tree with dirty-geometry skip.
-- **Render (`render.blood`)**: automatic state-coalescing `DrawList` batcher + deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, 1px borders), `diff_pixels` visual regression check, and `to_ppm()` image export.
-- **Widgets (`widgets.blood`)**: retained theme-styled `panel`, `glass_card`, `button`, `text_block`, and `scroll_view` builders.
-- **Input (`input.blood`)**: layer-scroll-aware reverse-painter `hit_test`, dirty-only hover/pressed/focus `InputState`, wrapping `Tab`/`Shift+Tab` focus ring, and `Keymap` chord matcher.
-- **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`, and `TextEditor` with selection, `select_all`, `insert`, `backspace`, and undo/redo history.
+- **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append, fenced code blocks that open and close even when a fence arrives split across chunks), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
+- **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing through `Tree.set_rect`: unchanged rects are skipped, moved ones are marked dirty for the next frame.
+- **Render (`render.blood`)**: instanced `DrawList`: consecutive instances with the same kind and layer share one batch, and each keeps its own rect and color. Node opacity scales alpha; hidden and fully transparent nodes are not encoded. Each layer has a view (scroll offset + clip) applied at raster time, so a scroll-only frame refreshes views and re-encodes nothing. Deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, 1px borders, clipping), `diff_pixels` visual regression check, and `to_ppm()` image export.
+- **Widgets (`widgets.blood`)**: retained theme-styled `panel`, `glass_card`, `button`, `text_block`, and `scroll_view` builders. A scroll view sits in its parent's layer; its children go in a content layer clipped to the view.
+- **Input (`input.blood`)**: reverse-painter `hit_test` through the same layer view as the renderer (scroll offset, clip, half-open edges), dirty-only hover/pressed/focus `InputState`, wrapping `Tab`/`Shift+Tab` focus ring, and `Keymap` chord matcher.
+- **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`, and `TextEditor` with selection, `select_all`, `insert`, `backspace`, `move_left`/`move_right` (Shift extends), and undo/redo history. Backspace and arrows step over whole UTF-8 characters (Cyrillic, emoji).
 - **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
 - **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`) with dirty-only announcement flushing.
-- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, batch encoding, rasterization, and a11y deltas.
-- **Showcase (`showcase.blood`)**: end-to-end AI glass workspace driven through `HeadlessHost`.
+- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, batch encoding (or a view refresh on scroll-only frames), rasterization, and a11y deltas. `FramePacket.encoded_cmds` reports the instances rebuilt each frame.
+- **Showcase (`showcase.blood`)**: end-to-end AI glass workspace driven through `HeadlessHost`: streamed Markdown blocks become feed rows stacked by the flex solver, and scrolling the feed moves pixels with 0 dirty nodes and 0 re-encoded instances.
 
 ## Quick start
 
@@ -31,7 +31,7 @@ blood run
 
 ## Ovel vs Elm-style full rebuild (`pkg/ui` model)
 
-Verified by `blood test --engine vm` (**14/14 passed**):
+Verified by `blood test --engine vm` (**20/20 passed**):
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|
@@ -40,5 +40,12 @@ Verified by `blood test --engine vm` (**14/14 passed**):
 | Layer-cached scroll (`200 nodes × 50 frames`) | **0** nodes encoded | 10,000 nodes | **∞ less encode** |
 | Streaming Markdown (`80 chunks`) | `O(delta)` incremental | `O(N²)` full re-parse | Linear vs quadratic |
 | Virtual list (`2,000 rows × 10 ticks`) | **316** rows materialized | 20,000 rows | **63× less work** |
-| Batching (`50` identical panels) | **1** draw batch (49 merged) | 50 draw calls | **50× fewer calls** |
+| Batching (`50` identical panels) | **1** instanced draw (all 50 rects kept) | 50 draw calls | **50× fewer calls** |
 | Unchanged flex layout re-run (`3` children) | **0** writes, **3** skipped | 3 writes | Dirty-skip |
+
+## Known limits
+
+- The headless rasterizer redraws the whole frame whenever anything changed; there are no damage rects yet.
+- Text nodes store only a length, so the rasterizer draws text runs as plain rects: there are no glyphs yet.
+- Opacity is per node; a parent's opacity does not fade its children.
+- `blood test --engine vm` cannot write files, so `to_ppm()` output can only be saved from a native run (`blood run` needs LLVM/Clang + Visual Studio Build Tools).

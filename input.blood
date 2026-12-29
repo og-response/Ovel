@@ -2,7 +2,7 @@
 /// state machine (dirty-only updates), Tab focus ring, and Keymap chord matcher.
 namespace ovel.input
 
-pub const NO_NODE: u32 = 4294967295u32
+pub const NO_NODE: u32 = ovel.core.NO_NODE
 
 pub const MOD_SHIFT: u8 = 1u8
 pub const MOD_CTRL: u8 = 2u8
@@ -40,23 +40,24 @@ pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
     .None
 }
 
-/// Topmost visible node under `(px, py)` in reverse painter order,
-/// automatically offsetting by each node's cached compositor layer scroll.
+/// Topmost visible node under `(px, py)` in reverse painter order. It goes
+/// through the same layer view as the renderer: scroll offset applied, and a
+/// point outside a scroll view's clip never hits its scrolled-away children.
+/// Edges are half-open, so two touching nodes never both claim a pixel.
 pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
-    let n = t.len()
-    if n == 0u64 { return NO_NODE }
-    let i = n
+    let i = t.len()
     while i > 0u64 {
         i = i - 1u64
         if (t.flags[i] & ovel.core.FLAG_VISIBLE) == 0u8 {
             continue
         }
-        let ly = t.layers[t.layer_ids[i].to_u64()]
-        let lx = px + ly.scroll_x
-        let ly_pos = py + ly.scroll_y
-        let x0 = t.x[i]
-        let y0 = t.y[i]
-        if lx >= x0 && lx <= x0 + t.w[i] && ly_pos >= y0 && ly_pos <= y0 + t.h[i] {
+        let v = t.layer_view(t.layer_ids[i])
+        if px < v.x0 || px >= v.x1 || py < v.y0 || py >= v.y1 {
+            continue
+        }
+        let x0 = t.x[i] - v.dx
+        let y0 = t.y[i] - v.dy
+        if px >= x0 && px < x0 + t.w[i] && py >= y0 && py < y0 + t.h[i] {
             return i.to_u32()
         }
     }

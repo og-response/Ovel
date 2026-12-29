@@ -8,12 +8,12 @@ pub const CMD_GRADIENT_BAR: u8 = 2u8
 pub const CMD_TEXT_RUN: u8 = 3u8
 pub const CMD_LAYER_SHIFT: u8 = 4u8
 
-/// Compact draw command (24 bytes logical payload).
+/// One rect instance, in painter order and in content coordinates
+/// (its layer's scroll is applied at raster time, like a GPU uniform).
 @derive(Copy, Eq, Show)
 pub struct DrawCmd {
     kind: u8
     layer_id: u16
-    batch_count: u16
     x: i32
     y: i32
     w: i32
@@ -22,89 +22,130 @@ pub struct DrawCmd {
     color_end: u32
 }
 
-/// GPU-ready batched command list.
+/// A run of consecutive instances that share pipeline state (kind + layer):
+/// one instanced GPU draw of `count` rects starting at `first`.
+@derive(Copy, Eq, Show)
+pub struct Batch {
+    kind: u8
+    layer_id: u16
+    first: u32
+    count: u32
+}
+
+/// GPU-ready draw list: an instance buffer, the batches over it, and one
+/// transform + clip per layer.
 pub struct DrawList {
     cmds: Vec<DrawCmd>
-    raw_items: u64
-    batches_merged: u64
+    batches: Vec<Batch>
+    views: Vec<ovel.core.LayerView>
 }
 
 pub fn DrawList.new() -> DrawList {
     DrawList {
         cmds: Vec.new<DrawCmd>()
-        raw_items: 0u64
-        batches_merged: 0u64
+        batches: Vec.new<Batch>()
+        views: Vec.new<ovel.core.LayerView>()
     }
 }
 
 pub fn DrawList.clear(mut dl: DrawList) {
     dl.cmds.clear()
-    dl.raw_items = 0u64
-    dl.batches_merged = 0u64
+    dl.batches.clear()
+    dl.views.clear()
 }
 
-/// Push a command with automatic state-batching: consecutive commands of the
-/// same kind, layer, and color are coalesced into one draw batch.
+/// Append an instance. It joins the previous batch when kind and layer match;
+/// colors are per instance, so they never split a batch.
 pub fn DrawList.push(mut dl: DrawList, cmd: DrawCmd) {
-    dl.raw_items = dl.raw_items + 1u64
-    if !dl.cmds.is_empty() {
-        let last_idx = dl.cmds.len() - 1u64
-        let last = dl.cmds[last_idx]
-        if last.kind == cmd.kind
-            && last.layer_id == cmd.layer_id
-            && last.color == cmd.color
-            && last.color_end == cmd.color_end
-        {
-            dl.cmds[last_idx] = DrawCmd {
-                kind: last.kind
-                layer_id: last.layer_id
-                batch_count: last.batch_count + 1u16
-                x: last.x
-                y: last.y
-                w: last.w
-                h: last.h
-                color: last.color
-                color_end: last.color_end
-            }
-            dl.batches_merged = dl.batches_merged + 1u64
+    let n = dl.batches.len()
+    if n > 0u64 {
+        let last = dl.batches[n - 1u64]
+        if last.kind == cmd.kind && last.layer_id == cmd.layer_id {
+            dl.batches[n - 1u64] = Batch { count: last.count + 1u32, ..last }
+            dl.cmds.push(cmd)
             return
         }
     }
+    dl.batches.push(Batch {
+        kind: cmd.kind
+        layer_id: cmd.layer_id
+        first: dl.cmds.len().to_u32()
+        count: 1u32
+    })
     dl.cmds.push(cmd)
 }
 
 pub fn DrawList.batch_count(dl: DrawList) -> u64 {
+    dl.batches.len()
+}
+
+/// Instances that rode along in an earlier batch instead of costing a draw call.
+pub fn DrawList.merged_count(dl: DrawList) -> u64 {
+    dl.cmds.len() - dl.batches.len()
+}
+
+pub fn DrawList.instance_count(dl: DrawList) -> u64 {
     dl.cmds.len()
 }
 
-pub fn DrawList.merged_count(dl: DrawList) -> u64 {
-    dl.batches_merged
+/// Refresh layer transforms and clips only: O(layers), no node is visited.
+/// A scroll-only frame calls this instead of `encode_tree`.
+pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.views.clear()
+    let l: u64 = 0u64
+    while l < t.layers.len() {
+        dl.views.push(t.layer_view(l.to_u16()))
+        l = l + 1u64
+    }
 }
 
-/// Emit draw commands from an `ovel.core.Tree` using layer-grouped batching.
+fn cmd_kind(node_kind: u8) -> u8 {
+    if node_kind == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
+    if node_kind == ovel.core.KIND_TEXT { return CMD_TEXT_RUN }
+    CMD_RECT
+}
+
+/// Multiply a color's alpha byte by `opacity` (clamped to 0..1).
+fn scale_alpha(rgba: u32, opacity: f32) -> u32 {
+    if opacity >= 1.0 { return rgba }
+    let o = if opacity > 0.0 { opacity } else { 0.0 }
+    let a = ((rgba & 255u32).to_f32() * o + 0.5).to_u32()
+    (rgba & 4294967040u32) | a
+}
+
+/// Rebuild the instance buffer from the tree. Hidden, fully transparent and
+/// empty nodes cost nothing; node opacity scales the color alpha.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.clear()
+    dl.update_views(t)
     let i: u64 = 0u64
     let n = t.len()
     while i < n {
-        let kind = match t.kinds[i] {
-            4u8 => CMD_GLASS_RECT
-            1u8 => CMD_TEXT_RUN
-            _ => CMD_RECT
+        let color = scale_alpha(t.bg[i], t.opacity[i])
+        let shown = (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8
+        if shown && (color & 255u32) != 0u32 && t.w[i] > 0.0 && t.h[i] > 0.0 {
+            dl.push(DrawCmd {
+                kind: cmd_kind(t.kinds[i])
+                layer_id: t.layer_ids[i]
+                x: t.x[i].to_i32()
+                y: t.y[i].to_i32()
+                w: t.w[i].to_i32()
+                h: t.h[i].to_i32()
+                color: color
+                color_end: scale_alpha(t.fg[i], t.opacity[i])
+            })
         }
-        dl.push(DrawCmd {
-            kind: kind
-            layer_id: t.layer_ids[i]
-            batch_count: 1u16
-            x: t.x[i].to_i32()
-            y: t.y[i].to_i32()
-            w: t.w[i].to_i32()
-            h: t.h[i].to_i32()
-            color: t.bg[i]
-            color_end: t.fg[i]
-        })
         i = i + 1u64
     }
+}
+
+/// Pixel-space clip rect, `[x0, x1) x [y0, y1)`.
+@derive(Copy, Eq, Show)
+pub struct Clip {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
 }
 
 /// Headless RGBA8 framebuffer for deterministic visual regression tests.
@@ -145,18 +186,42 @@ fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     (rr << 24u32) | (rg << 16u32) | (rb << 8u32) | 255u32
 }
 
+pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
+    let i: u64 = 0u64
+    while i < fb.pixels.len() {
+        fb.pixels[i] = rgba
+        i = i + 1u64
+    }
+}
+
+pub fn FrameBuffer.bounds(fb: FrameBuffer) -> Clip {
+    Clip { x0: 0i32, y0: 0i32, x1: fb.width.to_i32(), y1: fb.height.to_i32() }
+}
+
+/// Part of the rect `(x, y, w, h)` that lies inside both `clip` and the buffer.
+fn FrameBuffer.visible(fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, clip: Clip) -> Clip {
+    Clip {
+        x0: std.num.max(std.num.max(x, clip.x0), 0i32)
+        y0: std.num.max(std.num.max(y, clip.y0), 0i32)
+        x1: std.num.min(std.num.min(x + w, clip.x1), fb.width.to_i32())
+        y1: std.num.min(std.num.min(y + h, clip.y1), fb.height.to_i32())
+    }
+}
+
 pub fn FrameBuffer.fill_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, rgba: u32) {
+    let all = fb.bounds()
+    fb.fill_rect_clipped(x, y, w, h, rgba, all)
+}
+
+pub fn FrameBuffer.fill_rect_clipped(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, rgba: u32, clip: Clip) {
     let alpha = rgba & 255u32
     if alpha == 0u32 { return }
-    let x0 = if x < 0i32 { 0i32 } else { x }
-    let y0 = if y < 0i32 { 0i32 } else { y }
-    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
-    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
-    let py = y0
-    while py < y1 {
-        let px = x0
+    let v = fb.visible(x, y, w, h, clip)
+    let py = v.y0
+    while py < v.y1 {
+        let px = v.x0
         let row_off = py.to_u64() * fb.width.to_u64()
-        while px < x1 {
+        while px < v.x1 {
             let idx = row_off + px.to_u64()
             fb.pixels[idx] = if alpha == 255u32 {
                 rgba
@@ -179,17 +244,29 @@ pub fn FrameBuffer.fill_gradient_rect(
     start_rgba: u32,
     end_rgba: u32,
 ) {
+    let all = fb.bounds()
+    fb.fill_gradient_clipped(x, y, w, h, start_rgba, end_rgba, all)
+}
+
+pub fn FrameBuffer.fill_gradient_clipped(
+    mut fb: FrameBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    start_rgba: u32,
+    end_rgba: u32,
+    clip: Clip,
+) {
     if w <= 0i32 || h <= 0i32 { return }
-    let x0 = if x < 0i32 { 0i32 } else { x }
-    let y0 = if y < 0i32 { 0i32 } else { y }
-    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
-    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    let v = fb.visible(x, y, w, h, clip)
     let span = if w > 1i32 { (w - 1i32).to_u32() } else { 1u32 }
-    let py = y0
-    while py < y1 {
-        let px = x0
+    let py = v.y0
+    while py < v.y1 {
+        let px = v.x0
         let row_off = py.to_u64() * fb.width.to_u64()
-        while px < x1 {
+        while px < v.x1 {
+            // `t` runs along the whole rect, so a clipped gradient keeps its colors.
             let t = ((px - x).to_u32() * 255u32) / span
             let r = lerp_u8((start_rgba >> 24u32) & 255u32, (end_rgba >> 24u32) & 255u32, t)
             let g = lerp_u8((start_rgba >> 16u32) & 255u32, (end_rgba >> 16u32) & 255u32, t)
@@ -210,17 +287,35 @@ pub fn FrameBuffer.stroke_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i
     fb.fill_rect(x + w - 1i32, y, 1i32, h, rgba)
 }
 
-/// Rasterize all commands in a `DrawList` to the headless framebuffer.
+/// Pixel offset and clip for one layer; a list built by hand has no views,
+/// so its layers draw unscrolled and unclipped.
+fn layer_pixels(dl: DrawList, layer_id: u16, fb: FrameBuffer) -> (i32, i32, Clip) {
+    let l = layer_id.to_u64()
+    if l >= dl.views.len() { return (0i32, 0i32, fb.bounds()) }
+    let v = dl.views[l]
+    // Float-to-int stops at the type's limits, so an unclipped edge stays huge.
+    let clip = Clip { x0: v.x0.to_i32(), y0: v.y0.to_i32(), x1: v.x1.to_i32(), y1: v.y1.to_i32() }
+    (v.dx.to_i32(), v.dy.to_i32(), clip)
+}
+
+/// Rasterize every instance of every batch, each through its layer's view.
 pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
-    let i: u64 = 0u64
-    while i < dl.cmds.len() {
-        let c = dl.cmds[i]
-        if c.kind == CMD_GRADIENT_BAR {
-            fb.fill_gradient_rect(c.x, c.y, c.w, c.h, c.color, c.color_end)
-        } else {
-            fb.fill_rect(c.x, c.y, c.w, c.h, c.color)
+    let b: u64 = 0u64
+    while b < dl.batches.len() {
+        let batch = dl.batches[b]
+        let (dx, dy, clip) = layer_pixels(dl, batch.layer_id, fb)
+        let i = batch.first.to_u64()
+        let end = i + batch.count.to_u64()
+        while i < end {
+            let c = dl.cmds[i]
+            if c.kind == CMD_GRADIENT_BAR {
+                fb.fill_gradient_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, c.color_end, clip)
+            } else {
+                fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
+            }
+            i = i + 1u64
         }
-        i = i + 1u64
+        b = b + 1u64
     }
 }
 

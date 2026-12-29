@@ -230,7 +230,6 @@ test "render: headless RGBA rasterizer and visual diff" {
     dl.push(ovel.render.DrawCmd {
         kind: ovel.render.CMD_RECT
         layer_id: 0u16
-        batch_count: 1u16
         x: 2i32
         y: 2i32
         w: 4i32
@@ -249,7 +248,6 @@ test "render: headless RGBA rasterizer and visual diff" {
     dl2.push(ovel.render.DrawCmd {
         kind: ovel.render.CMD_GLASS_RECT
         layer_id: 0u16
-        batch_count: 1u16
         x: 2i32
         y: 2i32
         w: 4i32
@@ -266,13 +264,11 @@ test "render: headless RGBA rasterizer and visual diff" {
 test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(8u64)
-    let sv = ovel.widgets.scroll_view(mut t, 0u32, theme, 300.0, 200.0)
+    let sv = ovel.widgets.scroll_view(mut t, 0u32, 0u16, theme, 300.0, 200.0)
     let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
     let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 4u32, 100.0, 40.0)
-    t.x[b1.node_id.to_u64()] = 10.0
-    t.y[b1.node_id.to_u64()] = 10.0
-    t.x[b2.node_id.to_u64()] = 10.0
-    t.y[b2.node_id.to_u64()] = 120.0
+    t.move_to(b1.node_id, 10.0, 10.0)
+    t.move_to(b2.node_id, 10.0, 120.0)
 
     let st = ovel.input.InputState.new()
     // Hits b1 at (20, 20)
@@ -363,10 +359,139 @@ test "render: gradient bar, border stroke, and PPM image export" {
     assert ppm.starts_with("P3\n8 4\n255\n")
 }
 
+test "render: batches keep every instance and its own color" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let _ = ovel.widgets.panel(mut t, 0u32, 0u16, theme, 4.0, 4.0)
+    let b = ovel.widgets.button(mut t, 0u32, 0u16, theme, 2u32, 4.0, 4.0)
+    t.move_to(b.node_id, 8.0, 0.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // Same kind and layer: one draw call carries both rects.
+    assert dl.batch_count() == 1u64
+    assert dl.instance_count() == 2u64
+    let fb = ovel.render.FrameBuffer.new(16u32, 8u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(1u32, 1u32) == theme.surface
+    assert fb.pixel_at(9u32, 1u32) == theme.accent
+    assert fb.pixel_at(5u32, 1u32) == 0x000000FF
+}
+
+test "render: layer scroll moves pixels and the scroll view clips them" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let sv = ovel.widgets.scroll_view(mut t, 0u32, 0u16, theme, 16.0, 8.0)
+    t.move_to(sv.node_id, 0.0, 4.0)
+    let row = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, 2u32, 16.0, 4.0)
+    t.move_to(row.node_id, 0.0, 8.0)
+
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(2u32, 9u32) == theme.accent
+
+    // Scroll 6px: views change, the instance buffer does not.
+    t.scroll_layer(sv.layer_id, 0.0, 6.0)
+    let instances = dl.instance_count()
+    dl.update_views(t)
+    assert dl.instance_count() == instances
+    fb.clear(0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(2u32, 9u32) == theme.bg
+    assert fb.pixel_at(2u32, 4u32) == theme.accent
+    // The row now starts at y=2, but the viewport starts at y=4.
+    assert fb.pixel_at(2u32, 2u32) == 0x000000FF
+
+    // Hit-testing agrees with the pixels.
+    assert ovel.input.hit_test(t, 2.0, 5.0) == row.node_id
+    assert ovel.input.hit_test(t, 2.0, 3.0) == ovel.input.NO_NODE
+}
+
+test "render: node opacity scales alpha, invisible nodes cost nothing" {
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    t.set_opacity(n, 0.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.instance_count() == 0u64
+
+    t.set_opacity(n, 0.5)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[0u64].color == 0xFFFFFF80
+    let fb = ovel.render.FrameBuffer.new(4u32, 4u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    let px = fb.pixel_at(1u32, 1u32)
+    assert px != 0x000000FF && px != 0xFFFFFFFF
+}
+
+test "layout: a moved child is dirty for the next frame" {
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let (_, _) = t.commit_frame()
+    let ids = Vec.new<u32>()
+    ids.push(n)
+    let mains = Vec.new<f32>()
+    mains.push(10.0)
+    let cross = Vec.new<f32>()
+    cross.push(0.0)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }
+    let s1 = ovel.layout.solve_flex(mut t, rect, ovel.layout.FlexSpec {}, ids.view_of(), mains.view_of(), cross.view_of())
+    assert s1.nodes_laid_out == 1u64
+    let (_, moved) = t.commit_frame()
+    assert moved.nodes_encoded == 1u64
+
+    let s2 = ovel.layout.solve_flex(mut t, rect, ovel.layout.FlexSpec {}, ids.view_of(), mains.view_of(), cross.view_of())
+    assert s2.nodes_skipped == 1u64
+    let (_, same) = t.commit_frame()
+    assert same.nodes_encoded == 0u64
+}
+
+test "text: backspace and arrows step over whole UTF-8 characters" {
+    let ed = ovel.text.TextEditor.new("Привет")
+    ed.backspace()
+    assert ed.content() == "Приве"
+    ed.move_left(false)
+    assert ed.cursor == 8u64
+    ed.move_left(true)
+    ed.move_left(true)
+    assert ed.anchor == 8u64 && ed.cursor == 4u64
+    ed.insert("!")
+    assert ed.content() == "Пр!е"
+    ed.move_right(false)
+    ed.insert("😀")
+    ed.backspace()
+    assert ed.content() == "Пр!е"
+    assert ed.undo()
+    assert ed.content() == "Пр!е😀"
+}
+
+test "markdown: code fences open and close across chunk splits" {
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("`")
+    doc.append_delta("``\nlet x = 1\n``")
+    doc.append_delta("`\n# After\n- item\n-5 degrees\n")
+    assert doc.block_count() == 6u64
+    assert doc.blocks[0u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[1u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[2u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[3u64].kind == ovel.ai.BLOCK_HEADING
+    assert doc.blocks[4u64].kind == ovel.ai.BLOCK_LIST
+    assert doc.blocks[5u64].kind == ovel.ai.BLOCK_PARAGRAPH
+    assert doc.bytes_reparsed() == doc.total_bytes()
+}
+
 test "showcase: end-to-end AI glass workspace via HeadlessHost" {
     let ws = ovel.showcase.run_workspace()
-    assert ws.first_frame_batches > 0u64
-    assert ws.idle_frame_dirty == 0u64
-    assert ws.scroll_frame_dirty == 0u64
-    assert ws.total_stream_blocks == 2u64
+    let r = ws.report
+    // glass header | sidebar + button + feed box | 7 feed rows in the feed layer
+    assert r.first_frame_batches == 3u64
+    assert r.first_frame_instances == 11u64
+    assert r.idle_frame_dirty == 0u64
+    assert r.idle_frame_encoded == 0u64
+    assert r.scroll_frame_dirty == 0u64
+    assert r.scroll_frame_encoded == 0u64
+    assert r.scroll_pixels_changed > 0u64
+    assert r.header_kept
+    assert r.total_stream_blocks == 7u64
 }

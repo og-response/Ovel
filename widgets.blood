@@ -30,8 +30,10 @@ pub fn text_block(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
-pub fn scroll_view(mut t: ovel.core.Tree, parent: u32, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
-    let layer = t.add_layer()
+/// Scroll container. The node itself sits in `layer`; put its children in the
+/// returned `layer_id`, which scrolls in O(1) and is clipped to this node.
+pub fn scroll_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
     let id = t.add_node(parent, ovel.core.KIND_SCROLL, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
-    WidgetHandle { node_id: id, layer_id: layer }
+    let content = t.add_scroll_layer(id)
+    WidgetHandle { node_id: id, layer_id: content }
 }

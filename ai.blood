@@ -23,6 +23,8 @@ pub struct StreamDoc {
     raw: str
     blocks: Vec<BlockMeta>
     in_code_fence: bool
+    /// The last block ended with a newline; the next byte opens a new block.
+    line_closed: bool
     bytes_reparsed: u64
     append_count: u64
 }
@@ -32,91 +34,63 @@ pub fn StreamDoc.new() -> StreamDoc {
         raw: ""
         blocks: Vec.new<BlockMeta>()
         in_code_fence: false
+        line_closed: false
         bytes_reparsed: 0u64
         append_count: 0u64
     }
 }
 
-fn classify_line_head(b: [u8], pos: u64) -> u8 {
-    if pos >= b.len() {
-        return BLOCK_PARAGRAPH
-    }
-    let c = b[pos]
+/// The line at `start` opens or closes a ``` fence.
+fn is_fence(b: [u8], start: u64) -> bool {
+    start + 3u64 <= b.len() && b[start] == 96u8 && b[start + 1u64] == 96u8 && b[start + 2u64] == 96u8
+}
+
+/// Kind of the line at `start`, judged from the bytes that have arrived so far.
+/// A line head can arrive split across chunks ("`" then "``"), so the active
+/// line is re-judged on every byte; that reads at most three bytes.
+fn line_kind(b: [u8], start: u64, in_fence: bool) -> u8 {
+    if in_fence || is_fence(b, start) { return BLOCK_CODE }
+    let c = b[start]
     if c == 35u8 { return BLOCK_HEADING }   // '#'
-    if c == 96u8 { return BLOCK_CODE }      // '`'
-    if c == 45u8 { return BLOCK_LIST }      // '-'
     if c == 62u8 { return BLOCK_QUOTE }     // '>'
+    let bullet = c == 45u8 || c == 42u8      // '-' or '*'
+    if bullet && start + 1u64 < b.len() && b[start + 1u64] == 32u8 { return BLOCK_LIST }
     BLOCK_PARAGRAPH
 }
 
-/// Append a streaming token delta and patch ONLY the affected trailing block.
+/// Append a streaming token delta and patch ONLY the trailing block.
+/// Each new byte is walked once (O(delta), never O(total)); finished blocks
+/// are never revisited. A fence line toggles code mode when its newline arrives.
 pub fn StreamDoc.append_delta(mut d: StreamDoc, chunk: str) {
     let old_len = d.raw.len()
     d.raw.push(chunk)
-    let added = chunk.len()
-    d.bytes_reparsed = d.bytes_reparsed + added
+    d.bytes_reparsed = d.bytes_reparsed + chunk.len()
     d.append_count = d.append_count + 1u64
 
-    let bytes: [u8] = d.raw
-    // Walk only the newly appended bytes (O(delta), never O(total)).
+    let b: [u8] = d.raw
     let pos = old_len
-    let end = bytes.len()
-    while pos < end {
-        let ch = bytes[pos]
-        if d.blocks.is_empty() {
-            let kind = classify_line_head(bytes, pos)
-            if kind == BLOCK_CODE { d.in_code_fence = true }
+    while pos < b.len() {
+        if d.blocks.is_empty() || d.line_closed {
             d.blocks.push(BlockMeta {
-                kind: kind
+                kind: BLOCK_PARAGRAPH
                 start: pos.to_u32()
                 len: 0u32
-                revision: 1u32
+                revision: 0u32
             })
+            d.line_closed = false
         }
-        let last_idx = d.blocks.len() - 1u64
-        let last = d.blocks[last_idx]
-        if ch == 10u8 {
-            // Newline closes current block; next non-EOF byte starts a fresh block.
-            if pos + 1u64 < end {
-                let next_start = pos + 1u64
-                let kind = if d.in_code_fence {
-                    BLOCK_CODE
-                } else {
-                    classify_line_head(bytes, next_start)
-                }
-                d.blocks.push(BlockMeta {
-                    kind: kind
-                    start: next_start.to_u32()
-                    len: 0u32
-                    revision: 1u32
-                })
-            } else {
-                d.blocks[last_idx] = BlockMeta {
-                    kind: last.kind
-                    start: last.start
-                    len: last.len + 1u32
-                    revision: last.revision + 1u32
-                }
-            }
-        } else if last.len > 0u32 && bytes[(last.start + last.len - 1u32).to_u64()] == 10u8 {
-            let kind = if d.in_code_fence {
-                BLOCK_CODE
-            } else {
-                classify_line_head(bytes, pos)
-            }
-            d.blocks.push(BlockMeta {
-                kind: kind
-                start: pos.to_u32()
-                len: 1u32
-                revision: 1u32
-            })
-        } else {
-            d.blocks[last_idx] = BlockMeta {
-                kind: last.kind
-                start: last.start
-                len: last.len + 1u32
-                revision: last.revision + 1u32
-            }
+        let li = d.blocks.len() - 1u64
+        let last = d.blocks[li]
+        let start = last.start.to_u64()
+        d.blocks[li] = BlockMeta {
+            kind: line_kind(b, start, d.in_code_fence)
+            start: last.start
+            len: last.len + 1u32
+            revision: last.revision + 1u32
+        }
+        if b[pos] == 10u8 {
+            if is_fence(b, start) { d.in_code_fence = !d.in_code_fence }
+            d.line_closed = true
         }
         pos = pos + 1u64
     }
