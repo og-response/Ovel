@@ -12,6 +12,9 @@ It combines:
 - **Input (`input.blood`)**: layer-scroll-aware reverse-painter `hit_test`, dirty-only hover/pressed/focus `InputState`, wrapping `Tab`/`Shift+Tab` focus ring, and `Keymap` chord matcher.
 - **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`, and `TextEditor` with selection, `select_all`, `insert`, `backspace`, and undo/redo history.
 - **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
+- **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`) with dirty-only announcement flushing.
+- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, batch encoding, rasterization, and a11y deltas.
+- **Showcase (`showcase.blood`)**: end-to-end AI glass workspace driven through `HeadlessHost`.
 
 ## Quick start
 
@@ -28,7 +31,7 @@ blood run
 
 ## Ovel vs Elm-style full rebuild (`pkg/ui` model)
 
-Verified by `blood test --engine vm` (**13/13 passed**):
+Verified by `blood test --engine vm` (**14/14 passed**):
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|

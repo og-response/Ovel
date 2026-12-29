@@ -362,3 +362,11 @@ test "render: gradient bar, border stroke, and PPM image export" {
     let ppm = fb.to_ppm()
     assert ppm.starts_with("P3\n8 4\n255\n")
 }
+
+test "showcase: end-to-end AI glass workspace via HeadlessHost" {
+    let ws = ovel.showcase.run_workspace()
+    assert ws.first_frame_batches > 0u64
+    assert ws.idle_frame_dirty == 0u64
+    assert ws.scroll_frame_dirty == 0u64
+    assert ws.total_stream_blocks == 2u64
+}
