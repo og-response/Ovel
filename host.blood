@@ -51,6 +51,9 @@ pub struct HeadlessHost {
     fb: ovel.render.FrameBuffer
     frame_index: u64
     cursor: CursorShape
+    /// The rects the last frame repainted, inside the window: what a host
+    /// presents, or a page copies to its canvas. At most `MAX_DAMAGE`.
+    damage: Vec<ovel.render.Clip>
 }
 
 pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
@@ -70,6 +73,7 @@ pub fn HeadlessHost.with_capacity(spec: WindowSpec, nodes: u64) -> HeadlessHost 
         fb: ovel.render.FrameBuffer.new(spec.width, spec.height, spec.clear_rgba)
         frame_index: 0u64
         cursor: .Default
+        damage: Vec.with_capacity<ovel.render.Clip>(ovel.render.MAX_DAMAGE)
     }
 }
 
@@ -83,6 +87,11 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     // only refreshes the layer views (one uniform write per layer on a GPU).
     // Either way only the damaged area is repainted (a scissor rect on a GPU).
     let encoded = h.draw_list.sync(h.tree)
+    h.damage.clear()
+    for r in h.draw_list.damage {
+        let area = r.intersect(h.fb.bounds())
+        if !area.is_empty() { h.damage.push(area) }
+    }
     let damage_px = ovel.render.repaint(mut h.draw_list, mut h.fb, h.spec.clear_rgba)
     let draw_batches = h.draw_list.batch_count()
     let batches_merged = h.draw_list.merged_count()

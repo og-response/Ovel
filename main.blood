@@ -1633,3 +1633,21 @@ test "alloc: warm regrows and appends allocate nothing" {
     assert last_pass == 0u64 && dl.regrows > regrows
     let _ = rows
 }
+
+test "host: a frame keeps the rects it repainted" {
+    let theme = ovel.visual.Theme.obsidian()
+    let spec = ovel.host.WindowSpec { width: 120u32, height: 60u32, clear_rgba: theme.bg, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    let cb = ovel.controls.checkbox(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Wrap", 8.0, 8.0, false)
+    let first = h.step_frame(1.0 / 60.0)
+    let first_total: u64 = 0u64
+    for r in h.damage { first_total = first_total + r.area() }
+    assert first.damage_px > 0u64 && first_total == first.damage_px
+    cb.set(mut h.tree, true)
+    let p = h.step_frame(1.0 / 60.0)
+    let total: u64 = 0u64
+    for r in h.damage { total = total + r.area() }
+    assert p.damage_px > 0u64 && total == p.damage_px && p.damage_px < 120u64 * 60u64
+    let idle = h.step_frame(1.0 / 60.0)
+    assert idle.damage_px == 0u64 && h.damage.len() == 0u64
+}
