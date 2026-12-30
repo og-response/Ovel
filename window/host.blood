@@ -1,0 +1,286 @@
+/// Ovel in a window: `WindowHost` puts a `HeadlessHost` on the screen.
+///
+/// The app builds its tree in `host.tree`, reads events with `poll` and
+/// draws with `frame`, which copies only the damaged parts of the frame
+/// buffer to the window. While nothing changes `poll` sleeps, so an idle
+/// window costs no CPU. The C side, one file per system, opens the window
+/// and turns the system's messages into a queue of small events.
+///
+///     let .Some(w) = ovel_window.WindowHost.open(spec, "Files") else { return }
+///     build(mut w.host.tree)
+///     let _ = w.frame()
+///     loop {
+///         for e in w.poll(true) {
+///             match e { .CloseRequest => { w.close(); return }, _ => {} }
+///         }
+///         let _ = w.frame()
+///     }
+namespace ovel_window
+
+/// The C side: `win32.c` on Windows, `x11.c` on Linux; elsewhere `none.c`, where `open` finds no window yet.
+pub extern service Native {
+    fn open(title: [u8], w: i32, h: i32, clear: u32, flags: i32) -> i32 = "ovel_window_open"
+    fn info(mut w: i32, mut h: i32, mut scale: i32, mut dark: i32) = "ovel_window_info"
+    fn wait(mode: i32, mut out: [i32], mut text: [u8]) -> i32 = "ovel_window_wait"
+    fn present(px: [u32], w: i32, h: i32, rects: [i32]) = "ovel_window_present"
+    fn title(s: [u8]) = "ovel_window_title"
+    fn cursor(shape: i32) = "ovel_window_cursor"
+    fn min_size(w: i32, h: i32) = "ovel_window_min_size"
+    fn copy(s: [u8]) -> i32 = "ovel_window_copy"
+    fn paste() -> i32 = "ovel_window_paste"
+    fn paste_into(mut out: [u8]) = "ovel_window_paste_into"
+    fn wake() = "ovel_window_wake"
+    fn close() = "ovel_window_close"
+    fn read(mut px: [u32], w: i32, h: i32) -> i32 = "ovel_window_read"
+    fn fake(kind: i32, a: i32, b: i32, c: i32) = "ovel_window_fake"
+}
+
+// Event kinds and what `a` to `e` hold, as in the C side. Pixels, not units.
+const EV_CLOSE: i32 = 1i32
+const EV_RESIZE: i32 = 2i32
+const EV_MOVE: i32 = 3i32
+const EV_DOWN: i32 = 4i32
+const EV_UP: i32 = 5i32
+const EV_WHEEL: i32 = 6i32
+const EV_KEY: i32 = 7i32
+const EV_CHAR: i32 = 8i32
+const EV_IME: i32 = 9i32
+const EV_SCALE: i32 = 10i32
+const EV_LEAVE: i32 = 11i32
+const EV_EXPOSE: i32 = 12i32
+const EV_FOCUS: i32 = 13i32
+const EV_THEME: i32 = 14i32
+const EV_WAKE: i32 = 15i32
+const EVENT_INTS: u64 = 6u64
+
+const WAIT_EVENT: i32 = 0i32
+const WAIT_TICK: i32 = 1i32
+const WAIT_POLL: i32 = 2i32
+
+const OPEN_HIDDEN: i32 = 1i32
+const OPEN_INACTIVE: i32 = 2i32
+
+/// The longest step an animation takes in one frame, so one that starts
+/// after a long sleep does not jump to its end.
+const MAX_STEP_S: f32 = 0.034
+
+/// How a window opens.
+@derive(Copy, Eq, Show)
+pub enum Opening {
+    /// In front, with the keyboard focus.
+    Active
+    /// Without taking the focus from the window that has it.
+    Inactive
+    /// Never on the screen, for tests: the window is open and gets its pixels all the same.
+    Hidden
+}
+
+pub struct WindowHost {
+    host: ovel.host.HeadlessHost
+    /// The system's theme is dark.
+    dark: bool
+    /// The window has the keyboard focus.
+    focused: bool
+    /// The next `present` copies the whole frame, not only its damage.
+    full: bool
+    shown_cursor: ovel.host.CursorShape
+    last_ns: u64
+    raw: Vec<i32>
+    text: Vec<u8>
+    rects: Vec<i32>
+}
+
+/// Open a window whose content is `spec.width` x `spec.height` pixels on a
+/// 100% screen, and as much larger as its screen's scale. `.None` when the
+/// system has no window to give, or when one is open already. It shows at
+/// the first `frame`, so build the tree first.
+pub fn WindowHost.open(spec: ovel.host.WindowSpec, title: str) -> Option<WindowHost> needs { Native } {
+    WindowHost.open_as(spec, title, .Active)
+}
+
+/// `open`, choosing whether the window takes the focus or shows at all.
+pub fn WindowHost.open_as(spec: ovel.host.WindowSpec, title: str, how: Opening) -> Option<WindowHost> needs { Native } {
+    let flags = match how { .Active => 0i32, .Inactive => OPEN_INACTIVE, .Hidden => OPEN_HIDDEN }
+    if Native.open(std.bytes.of_str(title), spec.width.to_i32(), spec.height.to_i32(), spec.clear_rgba, flags) != 0i32 { return .None }
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let scale: i32 = 0i32
+    let dark: i32 = 0i32
+    Native.info(mut w, mut h, mut scale, mut dark)
+    let host = ovel.host.HeadlessHost.with_capacity(spec, 256u64)
+    host.set_scale(scale.to_f32() / 1000.0)
+    host.resize(w.to_u32(), h.to_u32())
+    .Some(WindowHost {
+        host
+        dark: dark != 0i32
+        focused: false
+        full: true
+        shown_cursor: .Default
+        last_ns: std.perf.now_ns()
+        raw: Vec.filled<i32>(128u64 * EVENT_INTS, 0i32)
+        text: Vec.filled<u8>(4096u64, 0u8)
+        rects: Vec.with_capacity<i32>(ovel.render.MAX_DAMAGE * 4u64)
+    })
+}
+
+/// The events since the last call. With `wait`, sleep until there is one, or
+/// only until the next display tick while the host has something to draw;
+/// without it, return at once. A resize and a new scale have reached `host`
+/// when their events come: lay the tree out for `host.size()` and draw.
+pub fn WindowHost.poll(mut w: WindowHost, wait: bool) -> Vec<ovel.host.Event> needs { Native } {
+    let out = Vec.new<ovel.host.Event>()
+    loop {
+        let mode = if !wait { WAIT_POLL } else if w.host.needs_frame() { WAIT_TICK } else { WAIT_EVENT }
+        let n = Native.wait(mode, mut w.raw, mut w.text).to_u64()
+        let at: u64 = 0u64
+        while at + EVENT_INTS <= n {
+            w.take(at, mut out)
+            at = at + EVENT_INTS
+        }
+        // Uncovered, with nothing new to draw: the frame it had is still right.
+        if w.full && !w.host.needs_frame() { w.present() }
+        if out.len() > 0u64 || mode != WAIT_EVENT { return out }
+    }
+}
+
+fn button_of(b: i32) -> ovel.host.PointerButton {
+    if b == 1i32 { .Right } else if b == 2i32 { .Middle } else { .Left }
+}
+
+/// Note the event at `raw[at]`, and add it to `out` in the app's terms.
+priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event>) {
+    let kind = w.raw[at]
+    let a = w.raw[at + 1u64]
+    let b = w.raw[at + 2u64]
+    let c = w.raw[at + 3u64]
+    let d = w.raw[at + 4u64]
+    let e = w.raw[at + 5u64]
+    let z = w.host.tree.zoom
+    let x = a.to_f32() / z
+    let y = b.to_f32() / z
+    if kind == EV_CLOSE {
+        out.push(.CloseRequest)
+    } else if kind == EV_RESIZE {
+        w.host.resize(a.to_u32(), b.to_u32())
+        w.full = true
+        let (width, height) = w.host.size()
+        out.push(.Resize { width, height })
+    } else if kind == EV_MOVE {
+        out.push(.PointerMove { x, y })
+    } else if kind == EV_DOWN {
+        out.push(.PointerDown { x, y, button: button_of(c), mods: d.to_u8() })
+    } else if kind == EV_UP {
+        out.push(.PointerUp { x, y, button: button_of(c), mods: d.to_u8() })
+    } else if kind == EV_WHEEL {
+        // 120ths of a line; a line of the kit is one of its rows.
+        let line = ovel.font.LINE_BOX / 120.0
+        out.push(.Wheel { x, y, dx: c.to_f32() * line, dy: d.to_f32() * line, mods: e.to_u8() })
+    } else if kind == EV_KEY {
+        let key = a.to_u32()
+        let mods = b.to_u8()
+        out.push(if c != 0i32 { .KeyDown { key, mods, repeat: d != 0i32 } } else { .KeyUp { key, mods } })
+    } else if kind == EV_CHAR {
+        let s = ""
+        std.text.push_scalar(mut s, a.to_u32())
+        out.push(.Text(s))
+    } else if kind == EV_IME {
+        out.push(.ImeCommit(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
+    } else if kind == EV_SCALE {
+        let scale = a.to_f32() / 1000.0
+        w.host.set_scale(scale)
+        w.full = true
+        out.push(.Scale(scale))
+    } else if kind == EV_LEAVE {
+        out.push(.PointerLeave)
+    } else if kind == EV_EXPOSE {
+        w.full = true
+    } else if kind == EV_FOCUS {
+        w.focused = a != 0i32
+        out.push(.Focus(w.focused))
+    } else if kind == EV_THEME {
+        w.dark = a != 0i32
+        out.push(.Theme { dark: w.dark })
+    } else if kind == EV_WAKE {
+        out.push(.Wake)
+    }
+}
+
+/// Step the host by the time since the last frame and present what changed.
+pub fn WindowHost.frame(mut w: WindowHost) -> ovel.host.FramePacket needs { Native } {
+    let now = std.perf.now_ns()
+    let dt = std.f32.min((now - w.last_ns).to_f32() / 1.0e9, MAX_STEP_S)
+    w.last_ns = now
+    let p = w.host.step_frame(dt)
+    w.present()
+    p
+}
+
+/// Copy the parts the last `host.step_frame` repainted to the window, and
+/// show the host's cursor. `frame` calls it; an app that steps the host
+/// itself calls it after. A second call copies nothing.
+pub fn WindowHost.present(mut w: WindowHost) needs { Native } {
+    let shape = w.host.cursor
+    w.set_cursor(shape)
+    // The frame buffer is new and no frame has been drawn into it yet.
+    if w.host.full { return }
+    w.rects.clear()
+    if w.full {
+        for v in [0i32, 0i32, w.host.spec.width.to_i32(), w.host.spec.height.to_i32()] { w.rects.push(v) }
+        w.full = false
+    } else {
+        for r in w.host.damage {
+            for v in [r.x0, r.y0, r.x1, r.y1] { w.rects.push(v) }
+        }
+    }
+    w.host.damage.clear()
+    if w.rects.len() == 0u64 { return }
+    Native.present(w.host.fb.pixels, w.host.spec.width.to_i32(), w.host.spec.height.to_i32(), w.rects)
+}
+
+pub fn WindowHost.set_title(w: WindowHost, title: str) needs { Native } {
+    let _ = w
+    Native.title(std.bytes.of_str(title))
+}
+
+/// The pointer's shape over the window from now on; the same as setting
+/// `host.cursor` before a frame.
+pub fn WindowHost.set_cursor(mut w: WindowHost, shape: ovel.host.CursorShape) needs { Native } {
+    w.host.cursor = shape
+    if w.shown_cursor == shape { return }
+    w.shown_cursor = shape
+    Native.cursor(match shape { .Default => 0i32, .Pointer => 1i32, .Text => 2i32, .ResizeEW => 3i32, .ResizeNS => 4i32 })
+}
+
+/// The smallest content the user can drag the window to, in pixels on a
+/// 100% screen as in `WindowSpec`; 0 for no limit.
+pub fn WindowHost.set_min_size(w: WindowHost, width: u32, height: u32) needs { Native } {
+    let _ = w
+    Native.min_size(width.to_i32(), height.to_i32())
+}
+
+/// The text on the clipboard, its line ends `\n`; `.None` when it holds no text.
+pub fn WindowHost.clipboard(w: WindowHost) -> Option<str> needs { Native } {
+    let _ = w
+    let n = Native.paste()
+    if n < 0i32 { return .None }
+    let buf = Vec.filled<u8>(n.to_u64(), 0u8)
+    Native.paste_into(mut buf)
+    .Some(std.text.from_utf8_lossy(buf))
+}
+
+/// Put `text` on the clipboard. False when another program holds it.
+pub fn WindowHost.set_clipboard(w: WindowHost, text: str) -> bool needs { Native } {
+    let _ = w
+    Native.copy(std.bytes.of_str(text)) != 0i32
+}
+
+/// End the `poll` that sleeps, with a `Wake` event. Any thread may call it,
+/// such as one that finished loading a file; with no window it does nothing.
+pub fn wake() needs { Native } {
+    Native.wake()
+}
+
+pub fn WindowHost.close(move w: WindowHost) needs { Native } {
+    let _ = w
+    Native.close()
+}
