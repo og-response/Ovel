@@ -26,7 +26,7 @@ blood check
 blood test
 ```
 
-`blood test` runs the allocation test natively, since heap counters need a native run; `blood test --engine vm` runs everything else.
+`blood test` runs the allocation tests natively, since heap counters need a native run; `blood test --engine vm` runs everything else and refuses those. The Blood VM cannot write files either, so to save `FrameBuffer.to_ppm()` output as an image, write it from a native run.
 
 With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and heap allocation benchmarks (`std.perf.now_ns()`, `std.perf.heap_allocs()`):
 
@@ -52,23 +52,25 @@ Median µs per frame, with heap allocations over the 200 frames in brackets. One
 
 | Frame | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---|---:|---:|---:|---:|---:|
-| cold (build + first frame) | 235 (14) | 1,606 (13) | **45** (9) | 173 (6) | 513 (9) |
+| cold (build + first frame) | 236 (15) | 1,689 (13) | **47** (8) | 157 (6) | 471 (8) |
 | idle | 0.1 (0) | 0.1 (0) | 0.1 (0) | 0.0 (0) | 0.1 (0) |
-| color | **0.3** (0) | 701 (0) | **0.3** (0) | 31 (0) | 9.1 (0) |
-| text | **5.1** (0) | 684 (0) | **0.3** (0) | 31 (0) | 12 (0) |
-| grow | **5.4** (2) | 722 (0) | **0.5** (3) | 32 (0) | 11 (3) |
-| append | **9.1** (1) | 779 (241) | **0.2** (0) | 32 (0) | 0.2 (0) |
-| scroll | **0.1** (0) | 411 (0) | **0.2**, p95 2.9 (1) | 33 (0) | 213 (1) |
+| color | **0.3** (0) | 689 (0) | **0.3** (0) | 30 (0) | 4.4 (0) |
+| text | **5.2** (0) | 709 (0) | **0.3** (0) | 30 (0) | 8.0 (0) |
+| grow | **5.5** (1) | 711 (0) | **0.5** (2) | 31 (0) | 9.3 (2) |
+| append | **9.9** (1) | 785 (241) | **0.2** (0) | 31 (0) | 0.2 (0) |
+| scroll | **0.1** (0) | 408 (0) | **0.2**, p95 3.4 (1) | 32 (0) | 217 (1) |
 
 Heap bytes allocated from creating the window state to the end of the first frame (`std.perf.heap_bytes()` counts every allocation, freed or not):
 
 | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---:|---:|---:|---:|---:|
-| **282 KB** | 21,317 KB | **76 KB** | 20,905 KB | 1,951 KB (1,875 KB of it the 800×600 framebuffer) |
+| **354 KB** | 21,317 KB | **89 KB** | 20,905 KB | 1,964 KB (1,875 KB of it the 800×600 framebuffer) |
+
+Ovel's share includes the per-node bookkeeping that lets a frame move runs in place instead of encoding again (about 6 B a node) and the group each instance draws into (4 B an instance).
 
 What it shows:
 
-- A change frame rewrites only the changed row's run (26 instances), so even with all 1,000 rows as nodes Ovel is 100× faster than `pkg/ui` with a virtual list. The text frame's 5.1 µs is mostly the flex solver re-run over 1,000 rows, which this benchmark does on every text change.
+- A change frame rewrites only the changed row's run (26 instances), so even with all 1,000 rows as nodes Ovel is 100× faster than `pkg/ui` with a virtual list. The text frame's 5.2 µs is mostly the flex solver re-run over 1,000 rows, which this benchmark does on every text change.
 - A scroll does not touch the instance buffers while it stays inside the encoded band (one screenful past each edge): only the layer offset moves. Leaving the band regrows the buffer in place.
 - Streaming and new messages stay cheap: a growing text patches its run while it fits and regrows the buffer when it does not, and an appended row is laid out at the end of the buffer. With all rows as nodes, most of the 5–9 µs is the flex solver re-run over 1,000 rows, which this benchmark does on every change.
 - Ovel makes 0 allocations on repeated warm frames, like `pkg/ui`. The few in the grow, append and windowed scroll frames come from buffers growing to fit longer texts and more rows; they then keep their size. `pkg/ui`'s all-rows append allocates once per new row.
@@ -98,4 +100,3 @@ The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/
 ## Known limits
 
 - The font covers ASCII, Cyrillic and a few symbols; other scripts (CJK, Arabic, emoji) draw as a box per character, though editing and wrapping handle them.
-- `blood test --engine vm` cannot write files, so `to_ppm()` output can only be saved from a native run (`blood run` needs LLVM/Clang + Visual Studio Build Tools).
