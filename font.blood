@@ -111,3 +111,328 @@ pub fn box_height(lines: u64) -> f32 {
     let n = std.num.max(lines, 1u64).to_i32()
     (2i32 * PAD + n * LINE_H - (LINE_H - GLYPH_H)).to_f32()
 }
+
+/// Codes below this get their glyph id and advance cached in a `Font`:
+/// Latin, Greek and Cyrillic.
+const CACHE_CODES: u32 = 1280u32
+/// Kerning between two printable ASCII characters is cached too.
+const KERN_FIRST: u32 = 32u32
+const KERN_LAST: u32 = 126u32
+const KERN_N: u64 = 95u64
+
+/// Height of a one-line box in kit units: what the kit's rows, fields and
+/// labels are sized for. A TrueType font gets the padding that keeps it.
+pub const LINE_BOX: f32 = 11.0
+
+/// A font at one size: the built-in 5x7 bitmap, or a TrueType face. Layout
+/// works in kit units and the screen in pixels; `zoom` pixels make a unit.
+/// Metrics ending in `_px` are pixels, the others units.
+pub struct Font {
+    face: Option<ovel.ttf.Face>
+    /// Pixels per em, and pixels per font unit.
+    size: f32
+    scale: f32
+    zoom: f32
+    /// Baseline below a line's top, baseline-to-baseline step, ink box height, inset.
+    ascent_px: f32
+    line_px: f32
+    ink_px: f32
+    pad_px: f32
+    line_h: f32
+    ink_h: f32
+    pad: f32
+    /// Space after a run's last character that is not ink: the bitmap's gap.
+    gap_px: f32
+    gids: Vec<u16>
+    /// Advances in pixels.
+    advs: Vec<f32>
+    /// Kerning of ASCII pairs, in 1/64 px, `KERN_N * KERN_N`; empty without kerning.
+    kerns: Vec<i16>
+}
+
+/// The built-in 5x7 bitmap font, each of its pixels drawn `zoom` pixels wide.
+pub fn Font.bitmap() -> Font {
+    Font {
+        face: .None
+        size: GLYPH_H.to_f32()
+        scale: 1.0
+        zoom: 1.0
+        ascent_px: GLYPH_H.to_f32()
+        line_px: LINE_H.to_f32()
+        ink_px: GLYPH_H.to_f32()
+        pad_px: PAD.to_f32()
+        line_h: LINE_H.to_f32()
+        ink_h: GLYPH_H.to_f32()
+        pad: PAD.to_f32()
+        gap_px: (ADVANCE - GLYPH_W).to_f32()
+        gids: Vec.new<u16>()
+        advs: Vec.new<f32>()
+        kerns: Vec.new<i16>()
+    }
+}
+
+/// A TrueType font at `size_px` pixels per em, from the bytes of a `.ttf`
+/// file; `.None` when they are not a font this reader takes. Its unit
+/// metrics are set when a tree takes it, at the tree's zoom.
+pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
+    let .Some(face) = ovel.ttf.Face.parse(move data) else { return .None }
+    let scale = size_px / face.upem.to_f32()
+    let ascent = (face.ascent.to_f32() * scale).ceil()
+    let descent = (-face.descent.to_f32() * scale).ceil()
+    let gap = (face.line_gap.to_f32() * scale).round()
+    let gids = Vec.with_capacity<u16>(CACHE_CODES.to_u64())
+    let advs = Vec.with_capacity<f32>(CACHE_CODES.to_u64())
+    let c: u32 = 0u32
+    while c < CACHE_CODES {
+        let g = face.glyph_id(c)
+        gids.push(g.to_u16())
+        advs.push(face.advance(g).to_f32() * scale)
+        c = c + 1u32
+    }
+    let kerns = Vec.new<i16>()
+    if face.kern.len() > 0u64 {
+        let a = KERN_FIRST
+        while a <= KERN_LAST {
+            let b = KERN_FIRST
+            while b <= KERN_LAST {
+                let k = face.kerning(gids[a.to_u64()].to_u32(), gids[b.to_u64()].to_u32())
+                kerns.push((k.to_f32() * scale * 64.0).round().to_i16())
+                b = b + 1u32
+            }
+            a = a + 1u32
+        }
+    }
+    let f = Font {
+        face: .Some(face)
+        size: size_px
+        scale: scale
+        zoom: 1.0
+        ascent_px: ascent
+        line_px: ascent + descent + gap
+        ink_px: ascent + descent
+        pad_px: 0.0
+        line_h: 0.0
+        ink_h: 0.0
+        pad: 0.0
+        gap_px: 0.0
+        gids: gids
+        advs: advs
+        kerns: kerns
+    }
+    f.set_zoom(1.0)
+    .Some(f)
+}
+
+/// Fit the font's unit metrics to `zoom` pixels per unit. A bitmap font
+/// scales with it; a TrueType font keeps its pixel size and takes the
+/// padding that makes a one-line box `LINE_BOX` units tall.
+pub fn Font.set_zoom(mut f: Font, zoom: f32) {
+    f.zoom = zoom
+    if f.face is .None {
+        f.ascent_px = GLYPH_H.to_f32() * zoom
+        f.line_px = LINE_H.to_f32() * zoom
+        f.ink_px = GLYPH_H.to_f32() * zoom
+        f.pad_px = PAD.to_f32() * zoom
+        f.gap_px = (ADVANCE - GLYPH_W).to_f32() * zoom
+        f.line_h = LINE_H.to_f32()
+        f.ink_h = GLYPH_H.to_f32()
+        f.pad = PAD.to_f32()
+        return
+    }
+    f.line_h = f.line_px / zoom
+    f.ink_h = f.ink_px / zoom
+    f.pad = std.f32.max((LINE_BOX - f.ink_h) * 0.5, 0.5)
+    f.pad_px = f.pad * zoom
+}
+
+pub fn Font.is_bitmap(f: Font) -> bool {
+    f.face is .None
+}
+
+/// Glyph id of `code`; 0 for the bitmap font, which draws codes directly.
+pub fn Font.glyph(f: Font, code: u32) -> u32 {
+    if code < CACHE_CODES && f.gids.len() > 0u64 { return f.gids[code.to_u64()].to_u32() }
+    if f.face is .Some(face) { face.glyph_id(code) } else { 0u32 }
+}
+
+/// `code` is one of the icons, which every font draws from the bitmap.
+pub fn is_icon(code: u32) -> bool {
+    code >= ICON_FIRST && code < ICON_FIRST + ICON_COUNT
+}
+
+/// Pen advance of `code` in pixels. An icon takes a bitmap cell, `zoom` times.
+pub fn Font.advance_px(f: Font, code: u32) -> f32 {
+    if code < CACHE_CODES && f.advs.len() > 0u64 { return f.advs[code.to_u64()] }
+    if is_icon(code) { return ADVANCE.to_f32() * f.zoom }
+    if f.face is .Some(face) { face.advance(face.glyph_id(code)).to_f32() * f.scale } else { ADVANCE.to_f32() * f.zoom }
+}
+
+/// Pen advance of `code` in units.
+pub fn Font.advance(f: Font, code: u32) -> f32 {
+    f.advance_px(code) / f.zoom
+}
+
+/// Kerning between `prev` and `code` in pixels; 0 when `prev` is 0.
+pub fn Font.kern_px(f: Font, prev: u32, code: u32) -> f32 {
+    if prev == 0u32 || is_icon(prev) || is_icon(code) { return 0.0 }
+    let .Some(face) = f.face else { return 0.0 }
+    if face.kern.len() == 0u64 { return 0.0 }
+    if prev >= KERN_FIRST && prev <= KERN_LAST && code >= KERN_FIRST && code <= KERN_LAST {
+        let k = (prev - KERN_FIRST).to_u64() * KERN_N + (code - KERN_FIRST).to_u64()
+        return f.kerns[k].to_f32() / 64.0
+    }
+    face.kerning(f.glyph(prev), f.glyph(code)).to_f32() * f.scale
+}
+
+/// Width of the ink of bytes `[lo, hi)` of UTF-8 text, in pixels.
+pub fn Font.run_px(f: Font, b: [u8], lo: u64, hi: u64) -> f32 {
+    let pen: f32 = 0.0
+    let prev: u32 = 0u32
+    let any = false
+    let i = lo
+    while i < hi {
+        if ovel.text.starts_char(b[i]) {
+            let c = ovel.text.decode_at(b, i)
+            pen = pen + f.kern_px(prev, c) + f.advance_px(c)
+            prev = c
+            any = true
+        }
+        i = i + 1u64
+    }
+    if any { pen - f.gap_px } else { 0.0 }
+}
+
+/// `run_px` in units.
+pub fn Font.run_w(f: Font, b: [u8], lo: u64, hi: u64) -> f32 {
+    f.run_px(b, lo, hi) / f.zoom
+}
+
+/// Width of a one-line box that holds `text`: its ink plus the inset, in units.
+pub fn Font.box_w(f: Font, text: [u8]) -> f32 {
+    f.run_px(text, 0u64, text.len()).ceil() / f.zoom + 2.0 * f.pad
+}
+
+/// Height of a box that holds `lines` lines (at least one) with the inset, in units.
+pub fn Font.box_h(f: Font, lines: u64) -> f32 {
+    let n = std.num.max(lines, 1u64).to_f32()
+    2.0 * f.pad + n * f.line_h - (f.line_h - f.ink_h)
+}
+
+/// Lines that fit in a box `h` units tall.
+pub fn Font.fit_lines(f: Font, h: f32) -> u64 {
+    let room = h - 2.0 * f.pad + (f.line_h - f.ink_h)
+    if room <= 0.0 { return 0u64 }
+    (room / f.line_h + 0.001).floor().to_u64()
+}
+
+/// Room for text in a box `w` units wide.
+pub fn Font.inner_w(f: Font, w: f32) -> f32 {
+    w - 2.0 * f.pad
+}
+
+/// Greedy word wrap of `b` into lines whose ink fits in `max_w` units, into
+/// `out`. A break at a space drops that space, a word longer than a line is
+/// cut, and every line holds at least one character.
+pub fn Font.wrap_into(f: Font, b: [u8], max_w: f32, mut out: Vec<ovel.text.WrapLine>) {
+    out.clear()
+    if b.len() == 0u64 { return }
+    let max_px = max_w * f.zoom + 0.001
+    let line_start: u64 = 0u64
+    // Pen at the end of the line so far, and the line's character count.
+    let pen: f32 = 0.0
+    let chars: u64 = 0u64
+    let prev: u32 = 0u32
+    let last_space: u64 = 0u64
+    let has_space = false
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 10u8 {
+            out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+            line_start = i + 1u64
+            pen = 0.0
+            chars = 0u64
+            prev = 0u32
+            has_space = false
+        } else if ovel.text.starts_char(ch) {
+            let c = ovel.text.decode_at(b, i)
+            let next = pen + f.kern_px(prev, c) + f.advance_px(c)
+            let full = chars > 0u64 && next - f.gap_px > max_px
+            if full && c == 32u32 {
+                // A space that ends a full line belongs to neither line.
+                out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+                line_start = i + 1u64
+                pen = 0.0
+                chars = 0u64
+                prev = 0u32
+                has_space = false
+            } else {
+                if full {
+                    if has_space {
+                        out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (last_space - line_start).to_u32() })
+                        line_start = last_space + 1u64
+                    } else {
+                        out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+                        line_start = i
+                    }
+                    has_space = false
+                    // Measure what moved to the new line, this character included.
+                    let moved = line_start < i
+                    pen = f.run_px(b, line_start, i) + (if moved { f.gap_px } else { 0.0 })
+                    chars = ovel.text.count_chars(b, line_start, i)
+                    prev = if moved { ovel.text.decode_at(b, ovel.text.prev_char(b, i)) } else { 0u32 }
+                    pen = pen + f.kern_px(prev, c) + f.advance_px(c)
+                } else {
+                    pen = next
+                }
+                if c == 32u32 {
+                    last_space = i
+                    has_space = true
+                }
+                chars = chars + 1u64
+                prev = c
+            }
+        }
+        i = i + 1u64
+    }
+    if line_start < b.len() {
+        out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (b.len() - line_start).to_u32() })
+    }
+}
+
+/// Pen position before the character at byte `pos` of a line that starts at
+/// byte `lo`, in units from the line's start.
+pub fn Font.x_at(f: Font, b: [u8], lo: u64, pos: u64) -> f32 {
+    let pen: f32 = 0.0
+    let prev: u32 = 0u32
+    let i = lo
+    while i < pos && i < b.len() {
+        if ovel.text.starts_char(b[i]) {
+            let c = ovel.text.decode_at(b, i)
+            pen = pen + f.kern_px(prev, c) + f.advance_px(c)
+            prev = c
+        }
+        i = i + 1u64
+    }
+    pen / f.zoom
+}
+
+/// The byte, on a character boundary in `[lo, hi]`, whose caret position is
+/// nearest to `x` units from the line's start.
+pub fn Font.pos_at(f: Font, b: [u8], lo: u64, hi: u64, x: f32) -> u64 {
+    let xp = x * f.zoom
+    let pen: f32 = 0.0
+    let prev: u32 = 0u32
+    let i = lo
+    while i < hi {
+        if ovel.text.starts_char(b[i]) {
+            let c = ovel.text.decode_at(b, i)
+            let next = pen + f.kern_px(prev, c) + f.advance_px(c)
+            if xp < (pen + next) * 0.5 { return i }
+            pen = next
+            prev = c
+        }
+        i = i + 1u64
+    }
+    hi
+}

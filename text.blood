@@ -299,7 +299,7 @@ fn replace_range(mut ed: TextEditor, lo: u64, hi: u64, s: [u8]) {
 }
 
 /// Start of the character that ends at byte `pos` (`pos > 0`).
-fn prev_char(b: [u8], pos: u64) -> u64 {
+pub fn prev_char(b: [u8], pos: u64) -> u64 {
     let p = pos - 1u64
     while p > 0u64 && !starts_char(b[p]) { p = p - 1u64 }
     p

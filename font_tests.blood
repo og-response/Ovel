@@ -1,0 +1,238 @@
+// Tests for TrueType fonts: the reader, the rasterizer, the atlas, the
+// metrics a kit sizes itself from, and text drawn from the atlas.
+namespace ovel
+
+/// A font from `fonts/`. A test without it fails here, at the read.
+fn test_font_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("fonts/${name}", mut data) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return Vec.new<u8>()
+        }
+    }
+    data.into_vec()
+}
+
+fn inter(size: f32) -> ovel.font.Font needs { std.sys.Fs } {
+    let .Some(f) = ovel.font.Font.from_ttf(test_font_bytes("Inter-Regular.ttf"), size) else { return ovel.font.Font.bitmap() }
+    f
+}
+
+fn mask_ink(m: ovel.ttf.Mask) -> u64 {
+    let n: u64 = 0u64
+    for p in m.pixels { if p > 128u8 { n = n + 1u64 } }
+    n
+}
+
+test "ttf: Inter's tables, glyphs, advances and kerning" { provide { std.sys.Host } { ttf_tables() } }
+
+fn ttf_tables() needs { std.sys.Fs } {
+    let .Some(face) = ovel.ttf.Face.parse(test_font_bytes("Inter-Regular.ttf")) else { assert false; return }
+    assert face.upem == 2048u32
+    assert face.ascent > 0i32 && face.descent < 0i32
+    let a = face.glyph_id(65u32)
+    let zh = face.glyph_id(1046u32)
+    assert a != 0u32 && zh != 0u32 && a != zh
+    // A code the font lacks (a CJK ideograph) maps to the missing glyph.
+    assert face.glyph_id(19968u32) == 0u32
+    assert face.advance(face.glyph_id(109u32)) > face.advance(face.glyph_id(105u32))
+    // Classic kerning pairs pull together; a plain pair does not move.
+    assert face.kerning(a, face.glyph_id(86u32)) < 0i32
+    assert face.kerning(face.glyph_id(84u32), face.glyph_id(111u32)) < 0i32
+    assert face.kerning(face.glyph_id(110u32), face.glyph_id(110u32)) == 0i32
+    // JetBrains Mono: one advance for every letter, and no kerning.
+    let .Some(mono) = ovel.ttf.Face.parse(test_font_bytes("JetBrainsMonoNL-Regular.ttf")) else { assert false; return }
+    assert mono.advance(mono.glyph_id(105u32)) == mono.advance(mono.glyph_id(109u32))
+    assert mono.kern.len() == 0u64
+    // Something that is not a font is refused, not read.
+    assert ovel.ttf.Face.parse(std.bytes.of_str("not a font at all")) is .None
+}
+
+test "ttf: a glyph rasterizes inside its box, and a space to nothing" { provide { std.sys.Host } { ttf_raster() } }
+
+fn ttf_raster() needs { std.sys.Fs } {
+    let .Some(face) = ovel.ttf.Face.parse(test_font_bytes("Inter-Regular.ttf")) else { assert false; return }
+    let r = ovel.ttf.Raster.new()
+    let m = ovel.ttf.Mask.new()
+    let scale = 20.0 / face.upem.to_f32()
+    // "I" is one upright stem: full rows of ink, two or three pixels wide.
+    r.glyph(face, face.glyph_id(73u32), scale, 0.0, mut m)
+    assert m.w >= 2u32 && m.w <= 5u32 && m.h >= 13u32 && m.h <= 16u32
+    assert m.pixels.len() == (m.w * m.h).to_u64()
+    let mid = (m.h / 2u32).to_u64() * m.w.to_u64()
+    let solid: u64 = 0u64
+    for x in 0..m.w.to_u64() { if m.pixels[mid + x] == 255u8 { solid = solid + 1u64 } }
+    assert solid >= 1u64
+    // "O" has a hole: its centre is clear, its sides are ink.
+    r.glyph(face, face.glyph_id(79u32), scale, 0.0, mut m)
+    let row = (m.h / 2u32).to_u64() * m.w.to_u64()
+    assert m.pixels[row + (m.w / 2u32).to_u64()] == 0u8
+    assert m.pixels[row + 1u64] > 128u8 || m.pixels[row + 2u64] > 128u8
+    // A quarter-pixel shift moves ink, and keeps about as much of it.
+    let base = mask_ink(m)
+    r.glyph(face, face.glyph_id(79u32), scale, 0.5, mut m)
+    let moved = mask_ink(m)
+    assert moved + 12u64 >= base && base + 12u64 >= moved
+    r.glyph(face, face.glyph_id(32u32), scale, 0.0, mut m)
+    assert m.w == 0u32 && m.h == 0u32
+    // A compound glyph (a letter with its accent) has both parts.
+    let e = face.glyph_id(101u32)
+    let e_acute = face.glyph_id(233u32)
+    r.glyph(face, e, scale, 0.0, mut m)
+    let plain_h = m.h
+    r.glyph(face, e_acute, scale, 0.0, mut m)
+    assert m.h > plain_h
+}
+
+test "font: the bitmap font measures as the kit always did" {
+    let f = ovel.font.Font.bitmap()
+    // n characters: 6 px each, less the last one's gap, plus 2 px a side.
+    assert f.box_w("Medium") == 39.0
+    assert f.box_w("") == 4.0
+    assert f.box_h(1u64) == ovel.font.LINE_BOX
+    assert f.box_h(2u64) == ovel.font.box_height(2u64)
+    assert f.fit_lines(20.0) == 2u64 && f.fit_lines(10.0) == 0u64
+    // Width-based wrap gives the column wrap's lines.
+    let a = Vec.new<ovel.text.WrapLine>()
+    for s in ["fast beautiful retained gpu ui", "Привет мир", "a\nbb ccc", "longwordthatdoesnotfit at all"] {
+        f.wrap_into(s, f.inner_w(76.0), mut a)
+        let b = ovel.text.wrap_text(s, ovel.font.fit_cols(76.0))
+        assert a == b
+    }
+    assert f.x_at("abc", 0u64, 2u64) == 12.0
+    assert f.pos_at("abc", 0u64, 3u64, 8.0) == 1u64
+    assert f.pos_at("abc", 0u64, 3u64, 100.0) == 3u64
+}
+
+test "font: Inter at zoom 2 fits the kit's one-line box, and wraps to width" { provide { std.sys.Host } { font_inter_metrics() } }
+
+fn font_inter_metrics() needs { std.sys.Fs } {
+    let f = inter(13.0)
+    assert !f.is_bitmap()
+    f.set_zoom(2.0)
+    assert f.box_h(1u64) == ovel.font.LINE_BOX
+    assert f.fit_lines(ovel.font.LINE_BOX) == 1u64
+    assert f.box_h(3u64) > f.box_h(2u64)
+    // Proportional: "iiii" is narrower than "MMMM"; kerning tightens "AV".
+    assert f.run_w("iiii", 0u64, 4u64) < f.run_w("MMMM", 0u64, 4u64)
+    assert f.run_w("AV", 0u64, 2u64) < f.advance(65u32) + f.advance(86u32)
+    // Every wrapped line fits, and no character is lost but the breaking spaces.
+    let text = "Every frame comes from one tree. A change patches only what it touches."
+    let lines = Vec.new<ovel.text.WrapLine>()
+    f.wrap_into(text, 90.0, mut lines)
+    assert lines.len() >= 3u64
+    let kept: u64 = 0u64
+    for ln in lines {
+        let lo = ln.start.to_u64()
+        let hi = lo + ln.len.to_u64()
+        assert f.run_w(text, lo, hi) <= 90.0
+        kept = kept + (hi - lo)
+    }
+    assert kept + lines.len() - 1u64 == text.len()
+    // Caret positions and hits agree.
+    let pos: u64 = 0u64
+    while pos <= 9u64 {
+        assert f.pos_at(text, 0u64, 9u64, f.x_at(text, 0u64, pos)) == pos
+        pos = pos + 1u64
+    }
+}
+
+test "atlas: a glyph rasterizes once per offset, and only new pixels are dirty" { provide { std.sys.Host } { atlas_slots() } }
+
+fn atlas_slots() needs { std.sys.Fs } {
+    let f = inter(13.0)
+    let a = ovel.atlas.Atlas.new()
+    let _ = a.take_dirty()
+    let g = f.glyph(65u32)
+    let s0 = a.glyph(f, 0u32, g, 0u32)
+    assert s0.w > 0u32 && s0.h > 0u32
+    let (dx, dy, dw, dh) = a.take_dirty()
+    assert dw >= s0.w && dh >= s0.h && dx <= s0.x && dy <= s0.y
+    // The same glyph again: the same slot, nothing new to upload.
+    assert a.glyph(f, 0u32, g, 0u32) == s0
+    assert a.take_dirty().2 == 0u32
+    // Another offset or another font id is another mask.
+    let s1 = a.glyph(f, 0u32, g, 2u32)
+    let s2 = a.glyph(f, 1u32, g, 0u32)
+    assert s1 != s0 && s2 != s0 && s1 != s2
+    // Many glyphs grow the atlas; slots handed out before keep their pixels.
+    let first = a.pixels[(s0.y * a.w + s0.x).to_u64()..(s0.y * a.w + s0.x + s0.w).to_u64()].to_vec()
+    let gen = a.gen
+    let code: u32 = 33u32
+    while code < 1100u32 {
+        let _ = a.glyph(f, 0u32, f.glyph(code), 1u32)
+        code = code + 1u32
+    }
+    assert a.w * a.h > 256u32 * 256u32
+    assert a.gen == gen
+    let again = a.pixels[(s0.y * a.w + s0.x).to_u64()..(s0.y * a.w + s0.x + s0.w).to_u64()].to_vec()
+    assert again == first
+}
+
+test "render: TrueType text draws atlas glyphs, and a new font lays everything out again" { provide { std.sys.Host } { render_ttf() } }
+
+fn render_ttf() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 10.0, 10.0, 100.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "Hello")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(240u32, 60u32, 0x000000FFu32)
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    let glyphs: u64 = 0u64
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_ATLAS {
+            glyphs = glyphs + 1u64
+            // Glyphs sit inside the node's rect at zoom 2: x 20..220, y 20..42.
+            assert c.x >= 20i32 && c.x + c.w <= 220i32 && c.y >= 20i32 && c.y + c.h <= 42i32
+        }
+    }
+    assert glyphs == 5u64
+    // White ink landed in the node's pixels, and nowhere left of it.
+    let lit: u64 = 0u64
+    let stray: u64 = 0u64
+    let y: u64 = 0u64
+    while y < 60u64 {
+        let x: u64 = 0u64
+        while x < 240u64 {
+            if (fb.pixels[y * 240u64 + x] >> 24u32) > 128u32 { if x >= 20u64 { lit = lit + 1u64 } else { stray = stray + 1u64 } }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    assert lit > 40u64 && stray == 0u64
+    // The text changes: only its node is patched, and the damage stays on it.
+    t.set_text(id, "Help")
+    let (_, _) = t.commit_frame()
+    dl.clear_damage()
+    let _ = dl.sync(t)
+    assert dl.damage.len() >= 1u64
+    for r in dl.damage { assert r.x0 >= 20i32 && r.x1 <= 220i32 }
+    // The mono flag switches fonts for that node.
+    t.set_mono(id, true)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let mono_w: i32 = 0i32
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS { mono_w = std.num.max(mono_w, c.x + c.w) } }
+    assert mono_w > 20i32
+    // New fonts: the atlas starts over and every node is damaged again.
+    let gen = dl.atlas.gen
+    t.set_fonts(inter(15.0), inter(12.0))
+    let (_, _) = t.commit_frame()
+    dl.clear_damage()
+    let _ = dl.sync(t)
+    assert dl.atlas.gen != gen
+    assert dl.damage.len() >= 1u64
+    // An atlas cleared under the layout (it filled up) lays text out again.
+    dl.atlas.clear()
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.atlas_gen == dl.atlas.gen
+    let found: u64 = 0u64
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS { found = found + 1u64 } }
+    assert found == 4u64
+}

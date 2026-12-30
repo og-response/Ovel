@@ -1,0 +1,200 @@
+/// Ovel Atlas — one 8-bit texture of rasterized glyphs, packed in shelves.
+/// A glyph is rasterized once per font, glyph and quarter-pixel offset; the
+/// software rasterizer blends from it and a GPU host uploads only the part
+/// that changed since its last upload.
+namespace ovel.atlas
+
+/// Where a glyph's mask sits in the atlas, and how to place it from the pen:
+/// its top-left pixel goes to `(pen_x + left, baseline - top)`.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+    left: i32
+    top: i32
+}
+
+/// Horizontal glyph positions per pixel that get their own mask.
+pub const SUBPIXELS: u32 = 4u32
+
+const START_W: u32 = 256u32
+const START_H: u32 = 256u32
+const MAX_SIDE: u32 = 2048u32
+/// Clear pixels kept around each glyph, so sampling never bleeds into a neighbour.
+const MARGIN: u32 = 1u32
+
+pub struct Atlas {
+    w: u32
+    h: u32
+    pixels: Vec<u8>
+    shelf_x: u32
+    shelf_y: u32
+    shelf_h: u32
+    slots: Map<u64, Slot>
+    raster: ovel.ttf.Raster
+    mask: ovel.ttf.Mask
+    /// Bumped when the atlas is cleared or resized: every slot handed out
+    /// before is gone, so whatever drew from it must be laid out again.
+    gen: u64
+    /// Pixels changed since `take_dirty`, `[x0, x1) x [y0, y1)`; empty when x0 >= x1.
+    dirty_x0: u32
+    dirty_y0: u32
+    dirty_x1: u32
+    dirty_y1: u32
+}
+
+/// An empty atlas. It takes no texture memory until its first glyph, so a
+/// tree in the bitmap font pays nothing for it.
+pub fn Atlas.new() -> Atlas {
+    Atlas {
+        w: START_W
+        h: START_H
+        pixels: Vec.new<u8>()
+        shelf_x: 0u32
+        shelf_y: 0u32
+        shelf_h: 0u32
+        slots: Map.with_capacity<u64, Slot>(0u64)
+        raster: ovel.ttf.Raster.new()
+        mask: ovel.ttf.Mask.new()
+        gen: 0u64
+        dirty_x0: 0u32
+        dirty_y0: 0u32
+        dirty_x1: 0u32
+        dirty_y1: 0u32
+    }
+}
+
+/// Bytes the atlas holds: its texture, plus its slot table.
+pub fn Atlas.bytes_used(a: Atlas) -> u64 {
+    a.pixels.len() + a.slots.len() * 32u64
+}
+
+/// Forget every glyph and start again at the starting size.
+pub fn Atlas.clear(mut a: Atlas) {
+    a.w = START_W
+    a.h = START_H
+    a.pixels = Vec.new<u8>()
+    a.shelf_x = 0u32
+    a.shelf_y = 0u32
+    a.shelf_h = 0u32
+    a.slots.clear()
+    a.gen = a.gen + 1u64
+    a.dirty_x0 = 0u32
+    a.dirty_y0 = 0u32
+    a.dirty_x1 = 0u32
+    a.dirty_y1 = 0u32
+}
+
+fn Atlas.mark(mut a: Atlas, x: u32, y: u32, w: u32, h: u32) {
+    if a.dirty_x0 >= a.dirty_x1 {
+        a.dirty_x0 = x
+        a.dirty_y0 = y
+        a.dirty_x1 = x + w
+        a.dirty_y1 = y + h
+        return
+    }
+    a.dirty_x0 = std.num.min(a.dirty_x0, x)
+    a.dirty_y0 = std.num.min(a.dirty_y0, y)
+    a.dirty_x1 = std.num.max(a.dirty_x1, x + w)
+    a.dirty_y1 = std.num.max(a.dirty_y1, y + h)
+}
+
+/// The changed rect since the last call, `(x, y, w, h)`, and forget it;
+/// `w == 0` when nothing changed. A host uploads exactly this.
+pub fn Atlas.take_dirty(mut a: Atlas) -> (u32, u32, u32, u32) {
+    if a.dirty_x0 >= a.dirty_x1 { return (0u32, 0u32, 0u32, 0u32) }
+    let r = (a.dirty_x0, a.dirty_y0, a.dirty_x1 - a.dirty_x0, a.dirty_y1 - a.dirty_y0)
+    a.dirty_x0 = 0u32
+    a.dirty_x1 = 0u32
+    r
+}
+
+/// Double the atlas, height first, keeping every slot at its texel position.
+/// False when it is already as large as it goes.
+fn Atlas.grow(mut a: Atlas) -> bool {
+    if a.h < a.w && a.h < MAX_SIDE {
+        a.h = a.h * 2u32
+        a.pixels.resize_u8((a.w * a.h).to_u64(), 0u8)
+    } else if a.w < MAX_SIDE {
+        // A wider texture moves every row: copy them into place.
+        let nw = a.w * 2u32
+        let next = Vec.zeroed_u8((nw * a.h).to_u64())
+        let y: u64 = 0u64
+        while y < a.h.to_u64() {
+            let x: u64 = 0u64
+            while x < a.w.to_u64() {
+                next[y * nw.to_u64() + x] = a.pixels[y * a.w.to_u64() + x]
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+        a.pixels = next
+        a.w = nw
+    } else {
+        return false
+    }
+    // Slots keep their texel positions, so nothing drawn from the atlas moves.
+    a.mark(0u32, 0u32, a.w, a.h)
+    true
+}
+
+/// Room for a `w x h` mask: its top-left corner, growing or clearing the
+/// atlas when it is full. A clear bumps `gen`.
+fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> (u32, u32) {
+    let pw = w + MARGIN
+    let ph = h + MARGIN
+    loop {
+        // A new or just-cleared atlas gets its texture here, at its first glyph.
+        if a.pixels.len() == 0u64 {
+            a.pixels = Vec.zeroed_u8((a.w * a.h).to_u64())
+            a.mark(0u32, 0u32, a.w, a.h)
+        }
+        if a.shelf_x + pw > a.w {
+            a.shelf_y = a.shelf_y + a.shelf_h
+            a.shelf_x = 0u32
+            a.shelf_h = 0u32
+        }
+        if a.shelf_y + ph <= a.h && pw <= a.w { break }
+        if !a.grow() {
+            a.clear()
+            if pw > a.w || ph > a.h { return (0u32, 0u32) }
+        }
+    }
+    let at = (a.shelf_x, a.shelf_y)
+    a.shelf_x = a.shelf_x + pw
+    a.shelf_h = std.num.max(a.shelf_h, ph)
+    at
+}
+
+/// The slot of glyph `gid` of font `font_id` (set by the caller, unique per
+/// face and size) shifted right by `sub` quarter pixels, rasterizing it the
+/// first time. A blank glyph gets a 0x0 slot.
+pub fn Atlas.glyph(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, sub: u32) -> Slot {
+    let key = (font_id.to_u64() << 40u32) | (sub.to_u64() << 32u32) | gid.to_u64()
+    if a.slots.get_cloned(key) is .Some(s) { return s }
+    let .Some(face) = f.face else { return Slot { x: 0u32, y: 0u32, w: 0u32, h: 0u32, left: 0i32, top: 0i32 } }
+    let sub_x = sub.to_f32() / SUBPIXELS.to_f32()
+    a.raster.glyph(face, gid, f.scale, sub_x, mut a.mask)
+    let w = a.mask.w
+    let h = a.mask.h
+    let (x, y) = if w == 0u32 { (0u32, 0u32) } else { a.place(w, h) }
+    let slot = Slot { x, y, w, h, left: a.mask.left, top: a.mask.top }
+    if w > 0u32 {
+        let row: u64 = 0u64
+        while row < h.to_u64() {
+            let dst = (y.to_u64() + row) * a.w.to_u64() + x.to_u64()
+            let src = row * w.to_u64()
+            let col: u64 = 0u64
+            while col < w.to_u64() {
+                a.pixels[dst + col] = a.mask.pixels[src + col]
+                col = col + 1u64
+            }
+            row = row + 1u64
+        }
+        a.mark(x, y, w, h)
+    }
+    a.slots.insert(key, slot)
+    slot
+}

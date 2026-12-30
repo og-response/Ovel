@@ -22,8 +22,8 @@ priv fn line() -> f32 {
     ovel.font.box_height(1u64)
 }
 
-priv fn wrapped_h(text: str, w: f32) -> f32 {
-    ovel.font.box_height(ovel.text.wrap_text(text, ovel.font.fit_cols(w)).len())
+priv fn wrapped_h(t: ovel.core.Tree, text: str, w: f32) -> f32 {
+    ovel.widgets.text_height(t, ovel.widgets.wrapped_lines(t, text, w))
 }
 
 // ------------------------------------------------------------------ accordion
@@ -59,7 +59,7 @@ pub fn accordion(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         t.set_focusable(head, true)
         let tl = ovel.widgets.label(mut t, head, layer, theme, titles[i], x + 3.0, y + 2.0)
         let ch = ovel.display.icon(mut t, head, layer, ovel.icons.CHEVRON_RIGHT, x + w - ovel.display.ICON_W - 3.0, y + 2.0, theme.text_muted)
-        let bh = wrapped_h(bodies[i], w - 6.0)
+        let bh = wrapped_h(t, bodies[i], w - 6.0)
         let body = t.add_node(parent, ovel.core.KIND_TEXT, layer, x + 3.0, y, w - 6.0, bh, 0u32, theme.text_muted)
         t.set_text(body, bodies[i])
         t.set_visible(body, false)
@@ -160,7 +160,7 @@ pub struct Dialog {
 
 pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title: str, body: str, cancel: str, confirm: str, scene_w: f32, scene_h: f32, w: f32) -> Dialog {
     let scrim = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, scene_w, scene_h, 0x00000099u32, theme.text)
-    let bh = wrapped_h(body, w - 12.0)
+    let bh = wrapped_h(t, body, w - 12.0)
     let h = 6.0 + line() + 2.0 + bh + 8.0 + 15.0 + 6.0
     let x = 0.5 * (scene_w - w)
     let y = 0.5 * (scene_h - h)
@@ -170,8 +170,8 @@ pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title
     let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 6.0, y + 8.0 + line(), w - 12.0, bh, 0u32, theme.text_muted)
     t.set_text(bd, body)
     let by = y + h - 21.0
-    let ow = ovel.widgets.text_width(confirm) + 12.0
-    let cw = ovel.widgets.text_width(cancel) + 12.0
+    let ow = ovel.widgets.text_width(t, confirm) + 12.0
+    let cw = ovel.widgets.text_width(t, cancel) + 12.0
     let ok = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 6.0 - ow, by, ow, 15.0, theme.accent, theme.text)
     t.set_text(ok, confirm)
     let no = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 10.0 - ow - cw, by, cw, 15.0, theme.surface_alt, theme.text)
@@ -364,7 +364,7 @@ pub struct Popover {
 }
 
 pub fn popover(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title: str, body: str, w: f32) -> Popover {
-    let bh = wrapped_h(body, w - 8.0)
+    let bh = wrapped_h(t, body, w - 8.0)
     let h = 4.0 + line() + bh + 4.0
     let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface_alt, theme.text)
     let tip = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 5.0, 2.0, theme.surface_alt, theme.text)
@@ -603,7 +603,7 @@ pub fn Table.sort_by(mut tb: Table, mut t: ovel.core.Tree, col: u64) {
         for c in 0..tb.cols { t.set_text(tb.cells[i * tb.cols + c], tb.data[tb.order[i] * tb.cols + c]) }
     }
     let h = tb.heads[col].to_u64()
-    let tw = ovel.widgets.text_width(t.text_str(tb.heads[col]))
+    let tw = ovel.widgets.text_width(t, t.text_str(tb.heads[col]))
     t.move_to(tb.arrow, t.x[h] + tw - 2.0, t.y[h])
     ovel.display.set_icon(mut t, tb.arrow, if tb.desc { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_UP })
     t.set_visible(tb.arrow, true)
@@ -837,7 +837,7 @@ pub fn scroll_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, theme.surface, theme.text)
     t.set_focusable(view, true)
     let inner = t.add_scroll_layer(view)
-    let content_h = std.num.max(wrapped_h(text, w - 7.0), h)
+    let content_h = std.num.max(wrapped_h(t, text, w - 7.0), h)
     let body = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, w - 7.0, content_h, 0u32, theme.text)
     t.set_text(body, text)
     let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, h - 2.0, theme.surface_alt, theme.text)

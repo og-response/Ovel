@@ -105,8 +105,8 @@ pub struct Callout {
 
 pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, tone: u8, title: str, body: str, x: f32, y: f32, w: f32) -> Callout {
     let text_w = w - 20.0
-    let lines = ovel.text.wrap_text(body, ovel.font.fit_cols(text_w)).len()
-    let body_h = ovel.font.box_height(lines)
+    let lines = ovel.widgets.wrapped_lines(t, body, text_w)
+    let body_h = ovel.widgets.text_height(t, lines)
     let h = 6.0 + ovel.font.box_height(1u64) + body_h + 4.0
     let color = tone_color(theme, tone)
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
@@ -142,7 +142,7 @@ pub struct KeyCap {
 pub const KEY_H: f32 = 14.0
 
 pub fn key_cap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> KeyCap {
-    let w = std.num.max(ovel.widgets.text_width(text) + 4.0, KEY_H)
+    let w = std.num.max(ovel.widgets.text_width(t, text) + 4.0, KEY_H)
     let base = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, KEY_H, theme.border, theme.text)
     let face = t.add_node(base, ovel.core.KIND_BUTTON, layer, x, y, w, KEY_H - 2.0, theme.surface_alt, theme.text)
     t.set_focusable(face, false)
@@ -253,8 +253,8 @@ pub struct EmptyState {
 }
 
 pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, code: u32, title: str, hint: str, action: str, x: f32, y: f32, w: f32) -> EmptyState {
-    let hint_lines = ovel.text.wrap_text(hint, ovel.font.fit_cols(w)).len()
-    let hint_h = ovel.font.box_height(hint_lines)
+    let hint_lines = ovel.widgets.wrapped_lines(t, hint, w)
+    let hint_h = ovel.widgets.text_height(t, hint_lines)
     let line = ovel.font.box_height(1u64)
     let h = 21.0 + 8.0 + line + hint_h + 8.0 + 15.0
     let root = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
@@ -265,7 +265,7 @@ pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let hn = t.add_node(root, ovel.core.KIND_BUTTON, layer, x, y + 29.0 + line, w, hint_h, 0u32, theme.text_muted)
     t.set_focusable(hn, false)
     t.set_text(hn, hint)
-    let bw = ovel.widgets.text_width(action) + 12.0
+    let bw = ovel.widgets.text_width(t, action) + 12.0
     let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.text)
     t.set_text(act, action)
     EmptyState { root, title: tl, hint: hn, action: act }
@@ -323,7 +323,7 @@ pub struct Chip {
 }
 
 pub fn chip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, removable: bool) -> Chip {
-    let tw = ovel.widgets.text_width(text)
+    let tw = ovel.widgets.text_width(t, text)
     let w = tw + (if removable { ICON_W } else { 0.0 })
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ICON_H, theme.surface_alt, theme.text)
     t.set_focusable(box_id, true)
@@ -377,7 +377,7 @@ pub fn breadcrumb(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
             b.seps.push(icon(mut t, parent, layer, ovel.icons.CHEVRON_RIGHT, pen - 1.0, y, theme.text_muted))
             pen = pen + ICON_W - 2.0
         }
-        let w = ovel.widgets.text_width(names[i])
+        let w = ovel.widgets.text_width(t, names[i])
         let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, pen, y, w, ICON_H, 0u32, theme.text_muted)
         t.set_text(id, names[i])
         b.items.push(id)

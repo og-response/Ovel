@@ -85,12 +85,12 @@ pub struct Segmented {
 pub fn segmented(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, selected: u64) -> Segmented {
     let n = names.len()
     let total: f32 = 2.0
-    for i in 0..n { total = total + ovel.widgets.text_width(names[i]) + 8.0 }
+    for i in 0..n { total = total + ovel.widgets.text_width(t, names[i]) + 8.0 }
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, FIELD_H + 2.0, theme.surface_alt, theme.text)
     let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_bg: theme.accent, on_ink: theme.text, off_ink: theme.text_muted }
     let pen = x + 1.0
     for i in 0..n {
-        let w = ovel.widgets.text_width(names[i]) + 8.0
+        let w = ovel.widgets.text_width(t, names[i]) + 8.0
         let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, w, FIELD_H, 0u32, theme.text_muted)
         t.set_text(id, names[i])
         g.segs.push(id)
@@ -229,7 +229,7 @@ pub fn steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         let m = t.add_node(parent, ovel.core.KIND_BUTTON, layer, mx, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text_muted)
         t.set_focusable(m, false)
         s.marks.push(m)
-        let lw = ovel.widgets.text_width(names[i])
+        let lw = ovel.widgets.text_width(t, names[i])
         let lb = ovel.widgets.label(mut t, parent, layer, theme, names[i], mx + 0.5 * (FIELD_H - lw), y + FIELD_H + 2.0)
         s.labels.push(lb.node_id)
     }
@@ -520,7 +520,7 @@ pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: 
             t.set_text(row, names[i])
         }
         let k = if i < shortcuts.len() { shortcuts[i] } else { "" }
-        let kw = ovel.widgets.text_width(k)
+        let kw = ovel.widgets.text_width(t, k)
         let kid = t.add_node(row, ovel.core.KIND_TEXT, layer, w - kw - 1.0, 1.0 + i.to_f32() * ROW_H, kw, ROW_H, 0u32, theme.text_muted)
         t.set_text(kid, k)
         m.keys.push(kid)
@@ -799,7 +799,7 @@ priv fn Palette.rank(mut p: Palette, mut t: ovel.core.Tree) {
         let row = p.popup.rows[k]
         t.set_text(row, p.commands[at])
         let h = p.hints[k]
-        let hw = ovel.widgets.text_width(p.shortcuts[at])
+        let hw = ovel.widgets.text_width(t, p.shortcuts[at])
         let r = row.to_u64()
         let _ = t.set_rect(h, t.x[r] + t.w[r] - hw, t.y[r], hw, ROW_H)
         t.set_text(h, p.shortcuts[at])
