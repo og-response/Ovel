@@ -38,23 +38,36 @@ pub fn scroll_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     WidgetHandle { node_id: id, layer_id: content }
 }
 
-/// Width of a one-line box that fits `s` with the font's padding.
-pub fn text_width(s: [u8]) -> f32 {
-    let n = ovel.text.count_chars(s, 0u64, s.len()).to_i32()
-    let ink = if n > 0i32 { n * ovel.font.ADVANCE - 1i32 } else { 0i32 }
-    (ink + 2i32 * ovel.font.PAD).to_f32()
+/// Width of a one-line box that fits `s` in the tree's UI font, with its padding.
+pub fn text_width(t: ovel.core.Tree, s: [u8]) -> f32 {
+    t.fonts[ovel.core.FONT_UI].box_w(s)
+}
+
+/// Height of a box that holds `lines` lines of the tree's UI font, with its padding.
+pub fn text_height(t: ovel.core.Tree, lines: u64) -> f32 {
+    t.fonts[ovel.core.FONT_UI].box_h(lines)
+}
+
+/// Lines `text` wraps to in a box `w` px wide, in the tree's UI font.
+pub fn wrapped_lines(t: ovel.core.Tree, text: [u8], w: f32) -> u64 {
+    let f = ovel.core.FONT_UI
+    let lines = Vec.new<ovel.text.WrapLine>()
+    t.fonts[f].wrap_into(text, t.fonts[f].inner_w(w), mut lines)
+    lines.len()
 }
 
 /// Text with no background: only its glyphs are drawn.
 pub fn label(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
-    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, text_width(text), ovel.font.box_height(1u64), 0u32, theme.text)
+    let (w, h) = (text_width(t, text), text_height(t, 1u64))
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, h, 0u32, theme.text)
     t.set_text(id, text)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
 /// A one-line chip in the accent color, sized to its text.
 pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
-    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, text_width(text) + 4.0, ovel.font.box_height(1u64), theme.accent, theme.bg)
+    let (w, h) = (text_width(t, text) + 4.0, text_height(t, 1u64))
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, theme.accent, theme.bg)
     t.set_focusable(id, false)
     t.set_text(id, text)
     WidgetHandle { node_id: id, layer_id: layer }

@@ -82,7 +82,6 @@ pub fn run_workspace() -> Workspace {
     let row_ids = Vec.new<u32>()
     let row_heights = Vec.new<f32>()
     let row_widths = Vec.new<f32>()
-    let cols = ovel.font.fit_cols(112.0)
     let bi: u64 = 0u64
     while bi < doc.block_count() {
         let text = doc.block_text(bi)
@@ -90,7 +89,8 @@ pub fn run_workspace() -> Workspace {
             let row = h.tree.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, 0.0, 0.0, 0.0, 0.0, block_color(theme, doc.blocks[bi].kind), theme.text)
             h.tree.set_text(row, text)
             row_ids.push(row)
-            row_heights.push(ovel.font.box_height(ovel.text.wrap_text(text, cols).len()))
+            let lines = ovel.widgets.wrapped_lines(h.tree, text, 112.0)
+            row_heights.push(ovel.widgets.text_height(h.tree, lines))
             row_widths.push(0.0)
         }
         bi = bi + 1u64

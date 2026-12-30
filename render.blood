@@ -14,6 +14,9 @@ pub const CMD_LAYER_SHIFT: u8 = 4u8
 /// in the buffer may overlap without nesting, so an end names its group.
 pub const CMD_GROUP_BEGIN: u8 = 5u8
 pub const CMD_GROUP_END: u8 = 6u8
+/// One glyph of a TrueType font: a `w x h` coverage mask at atlas texel
+/// `(glyph >> 16, glyph & 0xFFFF)`, tinted with `color`.
+pub const CMD_ATLAS: u8 = 7u8
 
 /// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
 /// whose shader picks the fill by instance kind, so a text row on its
@@ -40,7 +43,7 @@ pub struct DrawCmd {
     h: i32
     color: u32
     color_end: u32
-    /// Unicode code point for `CMD_GLYPH`; 0 for other kinds.
+    /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`; 0 for other kinds.
     glyph: u32 = 0u32
     /// The innermost group whose layer this instance draws into; `NO_NODE`
     /// draws straight to the frame. For a group's start and end, the group.
@@ -72,6 +75,13 @@ struct Drawn {
     ink: u32
     /// Hash of its text; 0 when it draws none.
     text: u64
+    /// A text node's rect in units, 0 for other nodes: its wrap and line
+    /// count, and at a zoom that is not whole its glyph positions, follow
+    /// this, not only the rect cut to whole pixels.
+    tx: f32
+    ty: f32
+    tw: f32
+    th: f32
     /// A group's composite alpha, 0 to 255; 0 for other nodes.
     comp: u32
     /// The group whose layer it draws into (`DrawCmd.group`).
@@ -196,7 +206,29 @@ pub struct DrawList {
     patched_nodes: u64
     /// Nodes whose runs were added at the end of the buffer.
     appended_nodes: u64
+    /// Glyph masks of the tree's TrueType fonts.
+    atlas: ovel.atlas.Atlas
+    /// `atlas.gen` and `Tree.fonts_gen` at the last layout.
+    atlas_gen: u64
+    fonts_gen: u64
+    /// The last sync laid out all text again after an atlas clear.
+    full_relayout: bool
+    /// Syncs so far, and the one that last laid out text after a clear.
+    syncs: u64
+    cleared_at: u64
+    /// Something on screen changed in this sync: a node, an alpha, a view.
+    changed_now: bool
+    /// The atlas refused glyphs and the screen changed since: it starts
+    /// over once `ATLAS_RETRY` syncs have passed since its last clear.
+    retry_due: bool
+    /// A layer view moved in the last `update_views`.
+    views_moved: bool
 }
+
+/// Syncs between two starts over of a full atlas: soon enough that text
+/// which fits again comes back, rarely enough that typing past a full
+/// atlas does not lay out all text at every key.
+const ATLAS_RETRY: u64 = 8u64
 
 /// A run `regrow` lays out anew: node `node`, `len` instances at `at` in `fresh_cmds`.
 @derive(Copy, Eq, Show)
@@ -245,6 +277,15 @@ pub fn DrawList.new() -> DrawList {
         regrows: 0u64
         patched_nodes: 0u64
         appended_nodes: 0u64
+        atlas: ovel.atlas.Atlas.new()
+        atlas_gen: 0u64
+        fonts_gen: 0u64
+        full_relayout: false
+        syncs: 0u64
+        cleared_at: 0u64
+        changed_now: false
+        retry_due: false
+        views_moved: false
     }
 }
 
@@ -303,6 +344,11 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.closes.clear()
     dl.damage.clear()
     dl.encoded = false
+    // The next tree may use other fonts under the same ids: start the atlas
+    // over, and check the fonts at the next layout.
+    dl.atlas.clear()
+    dl.atlas_gen = dl.atlas.gen
+    dl.fonts_gen = 18446744073709551615u64
 }
 
 /// Most damage rects a frame keeps; one more merges the closest pair.
@@ -428,6 +474,7 @@ pub fn DrawList.instance_count(dl: DrawList) -> u64 {
 /// view changed damages its old and new clip: everything in it moved.
 /// Damage assumes each update is painted before the next one.
 pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.views_moved = false
     dl.prev_views.clear()
     let k: u64 = 0u64
     while k < dl.views.len() {
@@ -439,16 +486,35 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
     if dl.prev_views.len() < t.layers.len() { dl.prev_views.reserve(t.layers.len()) }
     let l: u64 = 0u64
     while l < t.layers.len() {
-        let v = t.layer_view(l.to_u16())
+        let v = zoom_view(t.layer_view(l.to_u16()), t.zoom)
         if l >= dl.prev_views.len() {
             dl.add_damage(view_pixels(v).2)
+            dl.views_moved = true
         } else if dl.prev_views[l] != v {
             dl.add_damage(view_pixels(dl.prev_views[l]).2)
             dl.add_damage(view_pixels(v).2)
+            dl.views_moved = true
         }
         dl.views.push(v)
         l = l + 1u64
     }
+}
+
+/// A layer view in units, in pixels.
+fn zoom_view(v: ovel.core.LayerView, z: f32) -> ovel.core.LayerView {
+    if z == 1.0 { return v }
+    ovel.core.LayerView { dx: (v.dx * z).round(), dy: (v.dy * z).round(), x0: (v.x0 * z).round(), y0: (v.y0 * z).round(), x1: (v.x1 * z).round(), y1: (v.y1 * z).round() }
+}
+
+/// Node `i`'s rect in pixels: its edges rounded, so neighbours still meet.
+fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
+    let z = t.zoom
+    if z == 1.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), t.w[i].to_i32(), t.h[i].to_i32()) }
+    let x0 = (t.x[i] * z).round()
+    let y0 = (t.y[i] * z).round()
+    let x1 = ((t.x[i] + t.w[i]) * z).round()
+    let y1 = ((t.y[i] + t.h[i]) * z).round()
+    (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
 }
 
 /// Screen box of a node record under `views`, cut to its layer's clip.
@@ -657,7 +723,6 @@ fn empty_cmd(kind: u8, layer_id: u16) -> DrawCmd {
 }
 
 /// How node `i` looks now, under alpha `a` and the band of its layer.
-@derive(Copy)
 struct Look {
     rec: Drawn
     fill: bool
@@ -668,12 +733,9 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let a = dl.alpha[i]
     let color = scale_alpha(t.bg[i], a)
     let ink = scale_alpha(t.fg[i], a)
-    let x = t.x[i].to_i32()
-    let y = t.y[i].to_i32()
-    let w = t.w[i].to_i32()
-    let h = t.h[i].to_i32()
+    let (x, y, w, h) = px_rect(t, i)
     let l = t.layer_ids[i].to_u64()
-    let inside = l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
+    let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
     let fill = inside && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
     let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
     Look {
@@ -686,7 +748,11 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: ink
-            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) } else { 0u64 }
+            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) } else { 0u64 }
+            tx: if text { t.x[i] } else { 0.0 }
+            ty: if text { t.y[i] } else { 0.0 }
+            tw: if text { t.w[i] } else { 0.0 }
+            th: if text { t.h[i] } else { 0.0 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]) } else { 0u32 }
             group: dl.tag_of(t, i)
         }
@@ -700,7 +766,9 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
 /// later patches the subtree in place instead of laying the buffer out again.
 fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
     let l = t.layer_ids[i].to_u64()
-    l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
+    if l >= dl.bands.len() { return true }
+    let (x, y, w, h) = px_rect(t, i)
+    dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
 }
 
 fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
@@ -714,7 +782,75 @@ fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
 /// what changed on screen is damaged.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.update_views(t)
+    dl.check_atlas(t)
     dl.encode_all(t)
+    let _ = dl.relayout_if_atlas_cleared(t)
+}
+
+/// Before a layout: start the atlas over when the fonts changed, or when a
+/// retry is due and `ATLAS_RETRY` syncs have passed since its last clear.
+/// The layout after the clear puts back every mask that fits. A retry that
+/// still finds no room waits for the next change on screen, so an idle
+/// screen with too much text stays idle.
+fn DrawList.check_atlas(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.check_fonts(t)
+    dl.syncs = dl.syncs + 1u64
+    dl.changed_now = t.committed.len() > 0u64 || dl.views_moved || dl.alpha_gen != t.alpha_gen || dl.shape_gen != t.shape_gen || !dl.encoded
+    if dl.atlas.refused && dl.changed_now { dl.retry_due = true }
+    if dl.retry_due && dl.syncs >= dl.cleared_at + ATLAS_RETRY {
+        dl.retry_due = false
+        dl.atlas.clear()
+    }
+}
+
+/// Text a full atlas left blank waits for a retry some syncs on: while
+/// this holds, the host syncs again at the next display tick even with
+/// nothing else to do.
+pub fn DrawList.wants_frame(dl: DrawList) -> bool {
+    dl.retry_due
+}
+
+/// Glyph slots node `i`'s text can need, found without the atlas: on the
+/// lines its box shows, one per character that is not a space.
+fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    let fid = t.font_of(i)
+    if t.fonts[fid].is_bitmap() {
+        // Bitmap text takes nothing from the atlas: lay it out as shown.
+        dl.emit_bitmap_text(t, i, 0u32)
+        return dl.scratch.len()
+    }
+    let b = t.text(i.to_u32())
+    t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines(t.h[i]))
+    let n: u64 = 0u64
+    let li: u64 = 0u64
+    while li < shown {
+        let lo = dl.lines[li].start.to_u64()
+        let k = lo
+        while k < lo + dl.lines[li].len.to_u64() {
+            if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            k = k + 1u64
+        }
+        li = li + 1u64
+    }
+    n
+}
+
+/// The tree's fonts changed since the last layout: the old masks are useless
+/// and every text moves. Start the atlas over, damage where every node was,
+/// and lay everything out again.
+fn DrawList.check_fonts(mut dl: DrawList, t: ovel.core.Tree) {
+    if dl.fonts_gen == t.fonts_gen { return }
+    dl.fonts_gen = t.fonts_gen
+    dl.atlas.clear()
+    dl.atlas_gen = dl.atlas.gen
+    let k: u64 = 0u64
+    while k < dl.drawn.len() {
+        dl.add_damage(box_in(dl.prev_views, dl.drawn[k]))
+        k = k + 1u64
+    }
+    dl.drawn.clear()
+    dl.encoded = false
 }
 
 /// Instances in node `i`'s run.
@@ -866,9 +1002,17 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let cap: u32 = 0u32
     if room && t.has_text(i.to_u32()) && (t.fg[i] & 255u32) != 0u32 {
         dl.scratch.clear()
-        dl.emit_text(t, i, lk.rec.ink)
+        // Hidden or faded text gets empty slots for every glyph it can
+        // draw, and asks the atlas for none: it must not take the room of
+        // text on screen.
+        let n = if lk.text {
+            dl.emit_text(t, i, lk.rec.ink)
+            dl.scratch.len()
+        } else {
+            dl.glyph_slots(t, i)
+        }
         let k: u64 = 0u64
-        while k < dl.scratch.len() {
+        while k < n {
             let c = if lk.text { dl.scratch[k] } else { empty_cmd(CMD_GLYPH, lk.rec.layer_id) }
             dl.fresh_cmds.push(c)
             k = k + 1u64
@@ -878,7 +1022,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
             dl.fresh_cmds.push(empty_cmd(CMD_GLYPH, lk.rec.layer_id))
             pad = pad + 1u32
         }
-        cap = dl.scratch.len().to_u32() + dl.slack[i]
+        cap = n.to_u32() + dl.slack[i]
     }
     // Groups whose last node this is end after its run, innermost first:
     // they all hold this node, so they are on its chain of groups.
@@ -1058,9 +1202,10 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
 /// instances written.
 pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.update_views(t)
+    dl.check_atlas(t)
     if !dl.encoded {
         dl.encode_all(t)
-        return dl.cmds.len()
+        return dl.relayout_if_atlas_cleared(t)
     }
     let old_n = dl.first.len()
     dl.touched.clear()
@@ -1087,7 +1232,29 @@ pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     }
     dl.shape_gen = t.shape_gen
     dl.alpha_gen = t.alpha_gen
-    written
+    let after = dl.relayout_if_atlas_cleared(t)
+    if dl.full_relayout { after } else { written }
+}
+
+/// The atlas filled up and was cleared while text was laid out: glyphs
+/// placed before the clear point at masks that are gone. Lay out all text
+/// again, which puts the masks it needs back, and damage everything.
+/// Returns the instances in the buffer.
+fn DrawList.relayout_if_atlas_cleared(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
+    dl.full_relayout = dl.atlas.gen != dl.atlas_gen
+    if dl.full_relayout {
+        dl.drawn.clear()
+        // Frozen: this pass places glyphs until the atlas is full and leaves
+        // the rest blank, so no glyph it placed points at cleared texels.
+        dl.atlas.frozen = true
+        dl.encode_all(t)
+        dl.atlas.frozen = false
+        dl.atlas_gen = dl.atlas.gen
+        dl.cleared_at = dl.syncs
+    }
+    // Glyphs refused in a sync that changed the screen: try again later.
+    if dl.atlas.refused && dl.changed_now { dl.retry_due = true }
+    dl.cmds.len()
 }
 
 /// Every layer still shows only what the last full encode covered.
@@ -1105,23 +1272,137 @@ fn DrawList.bands_cover(dl: DrawList) -> bool {
 /// A button centers its label; other nodes start at the top-left inset.
 /// Lines that do not fit are dropped.
 fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let fid = t.font_of(i)
+    if t.fonts[fid].is_bitmap() {
+        dl.emit_bitmap_text(t, i, ink)
+    } else {
+        dl.emit_ttf_text(t, i, ink, t.fonts[fid], fid)
+    }
+}
+
+/// `emit_text` in a TrueType font: glyphs come from the atlas, placed at a
+/// quarter-pixel pen position with kerning.
+fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32, f: ovel.font.Font, fid: u64) {
     let b = t.text(i.to_u32())
     let tag = dl.tag_of(t, i)
-    ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
-    let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
+    f.wrap_into(b, f.inner_w(t.w[i]), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), f.fit_lines(t.h[i]))
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
-    let x0 = t.x[i].to_i32()
-    let w = t.w[i].to_i32()
-    let block_h = shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)
-    let top = if center { t.y[i].to_i32() + (t.h[i].to_i32() - block_h) / 2i32 } else { t.y[i].to_i32() + ovel.font.PAD }
+    let (x0, y0, w, h) = px_rect(t, i)
+    let pad = f.pad_px.round().to_i32()
+    let block_h = shown.to_f32() * f.line_px - (f.line_px - f.ink_px)
+    let top = if center { y0 + ((h.to_f32() - block_h) * 0.5).round().to_i32() } else { y0 + pad }
+    let line_px = f.line_px.to_i32()
+    let ascent = f.ascent_px.to_i32()
+    let sub_n = ovel.atlas.SUBPIXELS.to_f32()
+    // Icons are bitmap cells, centered on the line's ink box.
+    let cell = std.f32.max(t.zoom.floor(), 1.0).to_i32()
+    let icon_dy = ((f.ink_px - (ovel.font.GLYPH_H * cell).to_f32()) * 0.5).round().to_i32()
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
         let lo = ln.start.to_u64()
         let hi = lo + ln.len.to_u64()
-        let width = ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32
-        let pen = if center { x0 + (w - width) / 2i32 } else { x0 + ovel.font.PAD }
-        let gy = top + li.to_i32() * ovel.font.LINE_H
+        let start = if center { x0 + ((w.to_f32() - f.run_px(b, lo, hi)) * 0.5).round().to_i32() } else { x0 + pad }
+        let pen = start.to_f32()
+        let base = top + li.to_i32() * line_px + ascent
+        let prev: u32 = 0u32
+        let j = lo
+        while j < hi {
+            if ovel.text.starts_char(b[j]) {
+                let c = ovel.text.decode_at(b, j)
+                pen = pen + f.kern_px(prev, c)
+                if ovel.font.is_icon(c) {
+                    // An icon is a bitmap cell that cannot be cut: one that
+                    // does not fit whole in the node's rect draws nothing.
+                    let ix = pen.round().to_i32()
+                    let iy = base - ascent + icon_dy
+                    let iw = ovel.font.GLYPH_W * cell
+                    let ih = ovel.font.GLYPH_H * cell
+                    if ix >= x0 && iy >= y0 && ix + iw <= x0 + w && iy + ih <= y0 + h {
+                        dl.scratch.push(DrawCmd {
+                            kind: CMD_GLYPH
+                            layer_id: t.layer_ids[i]
+                            x: ix
+                            y: iy
+                            w: iw
+                            h: ih
+                            color: ink
+                            color_end: ink
+                            glyph: c
+                            group: tag
+                        })
+                    }
+                } else if c != 32u32 {
+                    let px = pen.floor()
+                    let sub = ((pen - px) * sub_n).to_u32()
+                    let slot = dl.atlas.glyph(f, fid.to_u32(), f.glyph(c), sub)
+                    // Cut to the node's rect, moving the texel origin with
+                    // the cut: a bearing, an accent or a line wider than the
+                    // box never draws where the node's damage does not reach.
+                    let gx = px.to_i32() + slot.left
+                    let gy = base - slot.top
+                    let cx0 = std.num.max(gx, x0)
+                    let cy0 = std.num.max(gy, y0)
+                    let cx1 = std.num.min(gx + slot.w.to_i32(), x0 + w)
+                    let cy1 = std.num.min(gy + slot.h.to_i32(), y0 + h)
+                    if slot.w > 0u32 && cx1 > cx0 && cy1 > cy0 {
+                        dl.scratch.push(DrawCmd {
+                            kind: CMD_ATLAS
+                            layer_id: t.layer_ids[i]
+                            x: cx0
+                            y: cy0
+                            w: cx1 - cx0
+                            h: cy1 - cy0
+                            color: ink
+                            color_end: ink
+                            glyph: ((slot.x + (cx0 - gx).cast_unsigned()) << 16u32) | (slot.y + (cy0 - gy).cast_unsigned())
+                            group: tag
+                        })
+                    }
+                }
+                pen = pen + f.advance_px(c)
+                prev = c
+            }
+            j = j + 1u64
+        }
+        li = li + 1u64
+    }
+}
+
+/// `emit_text` in the built-in 5x7 bitmap font: one instance per lit glyph.
+/// Half of `d`, the room around centered text: whole pixels toward zero at
+/// zoom 1, as integer division gives, else rounded down in units.
+fn half_gap(d: f32, unit: bool) -> f32 {
+    if unit { (d.to_i32() / 2i32).to_f32() } else { (d * 0.5).floor() }
+}
+
+fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let b = t.text(i.to_u32())
+    let tag = dl.tag_of(t, i)
+    ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
+    let center = t.kinds[i] == ovel.core.KIND_BUTTON
+    // Lay out in units, then place each cell at `zoom` pixels per unit. At
+    // zoom 1 the rect is cut to whole pixels first, as `px_rect` cuts the
+    // node's own box, so text sits where it always did.
+    let z = t.zoom
+    let unit = z == 1.0
+    let cell = std.f32.max(z.floor(), 1.0).to_i32()
+    let x0 = if unit { t.x[i].to_i32().to_f32() } else { t.x[i] }
+    let y0 = if unit { t.y[i].to_i32().to_f32() } else { t.y[i] }
+    let w = if unit { t.w[i].to_i32().to_f32() } else { t.w[i] }
+    let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
+    let block_h = (shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)).to_f32()
+    let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
+    let li: u64 = 0u64
+    while li < shown {
+        let ln = dl.lines[li]
+        let lo = ln.start.to_u64()
+        let hi = lo + ln.len.to_u64()
+        let width = (ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32).to_f32()
+        let pen = if center { x0 + half_gap(w - width, unit) } else { x0 + ovel.font.PAD.to_f32() }
+        let gy = ((top + (li.to_i32() * ovel.font.LINE_H).to_f32()) * z).round().to_i32()
         let j = lo
         while j < hi {
             let ch = b[j]
@@ -1130,17 +1411,17 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
                     dl.scratch.push(DrawCmd {
                         kind: CMD_GLYPH
                         layer_id: t.layer_ids[i]
-                        x: pen
+                        x: (pen * z).round().to_i32()
                         y: gy
-                        w: ovel.font.GLYPH_W
-                        h: ovel.font.GLYPH_H
+                        w: ovel.font.GLYPH_W * cell
+                        h: ovel.font.GLYPH_H * cell
                         color: ink
                         color_end: ink
                         glyph: ovel.text.decode_at(b, j)
                         group: tag
                     })
                 }
-                pen = pen + ovel.font.ADVANCE
+                pen = pen + ovel.font.ADVANCE.to_f32()
             }
             j = j + 1u64
         }
@@ -1393,6 +1674,34 @@ pub fn FrameBuffer.stroke_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i
     fb.fill_rect(x + w - 1i32, y, 1i32, h, rgba)
 }
 
+/// Draw one bitmap glyph with its top-left corner at `(x, y)`, each of its
+/// pixels a `cell x cell` square.
+pub fn FrameBuffer.draw_glyph_cell(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rgba: u32, cell: i32, clip: Clip) {
+    if cell <= 1i32 {
+        fb.draw_glyph(x, y, code, rgba, clip)
+        return
+    }
+    let alpha = rgba & 255u32
+    if alpha == 0u32 { return }
+    let v = fb.visible(x, y, ovel.font.GLYPH_W * cell, ovel.font.GLYPH_H * cell, clip)
+    if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    let bits = ovel.font.glyph_bits(code)
+    let stride = fb.width.to_u64()
+    let py = v.y0
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let px = v.x0
+        while px < v.x1 {
+            if ovel.font.lit(bits, (px - x) / cell, (py - y) / cell) {
+                let idx = off + px.to_u64()
+                fb.pixels[idx] = if alpha == 255u32 { rgba } else { blend_rgba(fb.pixels[idx], rgba, alpha) }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
 /// Draw one font glyph with its top-left corner at `(x, y)`.
 pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rgba: u32, clip: Clip) {
     // Transparent ink, as in an unused slot of a node's run, draws nothing.
@@ -1411,6 +1720,35 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
             if ovel.font.lit(bits, px - x, py - y) {
                 let idx = off + px.to_u64()
                 fb.pixels[idx] = if alpha == 255u32 { rgba } else { blend_rgba(fb.pixels[idx], rgba, alpha) }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+/// Draw atlas glyph `c` with its top-left corner at `(x, y)`: each pixel
+/// takes the ink with the mask's coverage.
+pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, atlas: ovel.atlas.Atlas, clip: Clip) {
+    let alpha = c.color & 255u32
+    if alpha == 0u32 { return }
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    let stride = fb.width.to_u64()
+    let aw = atlas.w.to_u64()
+    let ax = (c.glyph >> 16u32).to_u64()
+    let ay = (c.glyph & 65535u32).to_u64()
+    let py = v.y0
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let src = (ay + (py - y).to_u64()) * aw + ax
+        let px = v.x0
+        while px < v.x1 {
+            let cov = atlas.pixels[src + (px - x).to_u64()].to_u32()
+            if cov > 0u32 {
+                let a = (alpha * cov + 127u32) / 255u32
+                let idx = off + px.to_u64()
+                fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
             }
             px = px + 1i32
         }
@@ -1493,7 +1831,9 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
                     if c.kind == CMD_GRADIENT_BAR {
                         fb.fill_gradient_clipped(x, y, c.w, c.h, c.color, c.color_end, clip)
                     } else if c.kind == CMD_GLYPH {
-                        fb.draw_glyph(x, y, c.glyph, c.color, clip)
+                        fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
+                    } else if c.kind == CMD_ATLAS {
+                        fb.draw_mask(x, y, c, dl.atlas, clip)
                     } else {
                         fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
                     }
@@ -1519,14 +1859,16 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
             if c.kind == CMD_GRADIENT_BAR {
                 fb.fill_gradient_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, c.color_end, clip)
             } else if c.kind == CMD_GLYPH {
-                fb.draw_glyph(c.x - dx, c.y - dy, c.glyph, c.color, clip)
+                fb.draw_glyph_cell(c.x - dx, c.y - dy, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
+            } else if c.kind == CMD_ATLAS {
+                fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
             }
         } else if fb.open[k - 1u64].alpha > 0u32 {
             let f = fb.open[k - 1u64]
             let drawn = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }.intersect(clip)
-            fb.layer_draw(f.plane, c, drawn, c.x - dx, c.y - dy)
+            fb.layer_draw(f.plane, c, drawn, c.x - dx, c.y - dy, dl.atlas)
             fb.open[k - 1u64] = GroupFrame { area: f.area.union(drawn), ..f }
         }
         i = i + 1u64
@@ -1536,7 +1878,7 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
 /// Draw instance `c` at screen (`x`, `y`) into layer `plane`, inside `v`
 /// (its rect already cut to the clip). Layer pixels keep their alpha, so
 /// translucent instances blend with straight-alpha "over".
-fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, x: i32, y: i32) {
+fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, x: i32, y: i32, atlas: ovel.atlas.Atlas) {
     let w = v.intersect(fb.bounds())
     if w.is_empty() { return }
     let alpha = c.color & 255u32
@@ -1544,6 +1886,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let stride = fb.width.to_u64()
     let base = plane * stride * fb.height.to_u64()
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
+    let cell = std.num.max(c.w / ovel.font.GLYPH_W, 1i32)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
     let py = w.y0
     while py < w.y1 {
@@ -1556,7 +1899,14 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let g = lerp_u8((c.color >> 16u32) & 255u32, (c.color_end >> 16u32) & 255u32, t)
                 let b = lerp_u8((c.color >> 8u32) & 255u32, (c.color_end >> 8u32) & 255u32, t)
                 fb.layers[idx] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
-            } else if c.kind != CMD_GLYPH || ovel.font.lit(bits, px - x, py - y) {
+            } else if c.kind == CMD_ATLAS {
+                let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()
+                let a = (alpha * cov + 127u32) / 255u32
+                if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
+                }
+            } else if c.kind != CMD_GLYPH || (cell == 1i32 && ovel.font.lit(bits, px - x, py - y)) || (cell > 1i32 && ovel.font.lit(bits, (px - x) / cell, (py - y) / cell)) {
                 let d = fb.layers[idx]
                 fb.layers[idx] = if alpha == 255u32 { c.color } else { blend_over(d, c.color, alpha, d & 255u32) }
             }

@@ -20,6 +20,12 @@ pub const FLAG_FOCUSABLE: u8 = 16u8
 /// The node and its subtree draw as one layer that fades with the node's
 /// opacity, instead of each node taking the opacity on its own.
 pub const FLAG_GROUP: u8 = 32u8
+/// The node's text is in the tree's monospace font instead of its UI font.
+pub const FLAG_MONO: u8 = 64u8
+
+/// The tree's fonts: `FONT_UI` for interface text, `FONT_MONO` for code.
+pub const FONT_UI: u64 = 0u64
+pub const FONT_MONO: u64 = 1u64
 
 /// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
 pub const NO_NODE: u32 = 4294967295u32
@@ -111,6 +117,20 @@ pub struct Tree {
     frame_gen: u64
     encoded_count: u64
     skipped_noop: u64
+    /// `FONT_UI` and `FONT_MONO`; both the built-in bitmap until `set_fonts`.
+    fonts: Vec<ovel.font.Font>
+    /// Bumped by `set_fonts` and `set_zoom`: the renderer then lays out all text again.
+    fonts_gen: u64
+    /// Pixels per kit unit. Layout, hit-testing and the kit work in units; the
+    /// renderer draws node rects `zoom` times larger and text at its own pixel size.
+    zoom: f32
+}
+
+fn bitmap_fonts() -> Vec<ovel.font.Font> {
+    let f = Vec.with_capacity<ovel.font.Font>(2u64)
+    f.push(ovel.font.Font.bitmap())
+    f.push(ovel.font.Font.bitmap())
+    f
 }
 
 /// Summary of one frame's retained patch pass.
@@ -151,6 +171,9 @@ pub fn Tree.new() -> Tree {
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
+        fonts: bitmap_fonts()
+        fonts_gen: 0u64
+        zoom: 1.0
     }
 }
 
@@ -183,6 +206,9 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
+        fonts: bitmap_fonts()
+        fonts_gen: 0u64
+        zoom: 1.0
     }
 }
 
@@ -205,6 +231,43 @@ pub fn node_bytes() -> u64 {
 pub fn Tree.bytes_used(t: Tree) -> u64 {
     t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
         + t.text_bytes.len() + t.text_spans.len() * 12u64
+}
+
+/// Use `ui` for interface text and `mono` for nodes marked with
+/// `set_mono`. Set them before building: the kit sizes boxes from them.
+pub fn Tree.set_fonts(mut t: Tree, move ui: ovel.font.Font, move mono: ovel.font.Font) {
+    ui.set_zoom(t.zoom)
+    mono.set_zoom(t.zoom)
+    t.fonts[FONT_UI] = ui
+    t.fonts[FONT_MONO] = mono
+    t.fonts_gen = t.fonts_gen + 1u64
+}
+
+/// Draw `zoom` pixels per kit unit: 2 on a 100% screen with a TrueType font,
+/// more on a dense one. Layout, hit-testing and the kit stay in units, so a
+/// host lays the root out at its window size divided by `zoom`, and divides
+/// pointer positions by it before `hit_test`. A TrueType font keeps its
+/// pixel size, so its sizes in units change with the zoom, and boxes the kit
+/// sized from it keep the old ones: after a zoom change, set fonts made for
+/// the new zoom and build the tree again.
+pub fn Tree.set_zoom(mut t: Tree, zoom: f32) requires zoom > 0.0 {
+    t.zoom = zoom
+    for f in mut t.fonts { f.set_zoom(zoom) }
+    t.fonts_gen = t.fonts_gen + 1u64
+}
+
+/// Which of the tree's fonts node `i` draws its text in.
+pub fn Tree.font_of(t: Tree, i: u64) -> u64 {
+    if (t.flags[i] & FLAG_MONO) != 0u8 { FONT_MONO } else { FONT_UI }
+}
+
+/// Draw node `id`'s text in the monospace font, or back in the UI font.
+pub fn Tree.set_mono(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    if ((f & FLAG_MONO) != 0u8) == on { return }
+    t.flags[i] = if on { f | FLAG_MONO } else { f & (255u8 ^ FLAG_MONO) }
+    mark_dirty(mut t, id)
 }
 
 pub fn Tree.add_layer(mut t: Tree) -> u16 {

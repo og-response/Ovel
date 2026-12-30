@@ -473,8 +473,8 @@ test "font: glyph bitmaps and the box for missing characters" {
     assert ovel.font.glyph_bits(1040u32) == ovel.font.glyph_bits(65u32)
     assert ovel.font.fit_cols(16.0) == 2u64
     // A label is as wide as its text: all of it fits on one line.
-    assert ovel.font.fit_cols(ovel.widgets.text_width("Medium")) == 6u64
-    assert ovel.font.fit_cols(ovel.widgets.text_width("Wrap lines")) == 10u64
+    assert ovel.font.fit_cols(ovel.widgets.text_width(ovel.core.Tree.new(), "Medium")) == 6u64
+    assert ovel.font.fit_cols(ovel.widgets.text_width(ovel.core.Tree.new(), "Wrap lines")) == 10u64
     assert ovel.font.fit_lines(20.0) == 2u64
     assert ovel.font.box_height(2u64) == 20.0
 }
