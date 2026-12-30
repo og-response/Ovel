@@ -1052,6 +1052,109 @@ test "list: a virtual list binds only the rows in view and rebinds as it scrolls
     assert diff_from_fresh(t, fb) == 0u64
 }
 
+/// Every px of the list's view is inside a shown, bound row or the gap
+/// below one, and every bound row sits at its own top and height.
+fn list_covers(l: ovel.list.VirtualList, t: ovel.core.Tree) -> bool {
+    let v = l.view.node_id.to_u64()
+    let y = l.scroll_px
+    while y < l.scroll_px + t.h[v] && y < l.content_h() - l.spec.pad {
+        let hit = false
+        for k in 0..l.slots.len() {
+            let b = l.bound[k]
+            if b != ovel.list.NO_ROW {
+                let top = l.row_y(t, b) - t.y[v]
+                if y >= top - l.spec.gap && y < top + l.row_h(b) + l.spec.gap && t.shown(l.slots[k]) { hit = true }
+            }
+        }
+        if !hit && y >= l.spec.pad { return false }
+        y = y + 1.0
+    }
+    for k in 0..l.slots.len() {
+        let b = l.bound[k]
+        if b != ovel.list.NO_ROW {
+            let i = l.slots[k].to_u64()
+            if t.y[i] != l.row_y(t, b) || t.h[i] != l.row_h(b) || t.w[i] != t.w[v] - 2.0 * l.spec.pad { return false }
+        }
+    }
+    true
+}
+
+test "list: rows of their own heights stack, scroll and keep the view in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 60u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // Row 1 grows to 40 px: rows below it move down 22 px; the ring is unchanged.
+    l.set_row_h(mut t, 1u64, 40.0, texts)
+    assert t.h[l.node_of(1u64).to_u64()] == 40.0 && t.y[l.node_of(2u64).to_u64()] == 70.0
+    assert l.slots.len() == 8u64 && l.content_h() == 22026.0 && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Scroll into rows past the last one with its own height, then back
+    // into the tall rows: binary search and arithmetic agree.
+    for k in [3u64, 7u64, 12u64, 20u64] { l.set_row_h(mut t, k, 30.0 + k.to_f32(), texts) }
+    l.scroll_by(mut t, 400.0, texts)
+    assert list_covers(l, t)
+    l.scroll_by(mut t, -330.0, texts)
+    assert list_covers(l, t) && l.node_of(3u64) != ovel.core.NO_NODE
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // A row above the view grows: the scroll moves with it, so the first
+    // row in view stays at the same screen y.
+    let seen = l.node_of(5u64)
+    let screen = t.y[seen.to_u64()] - l.scroll_px
+    l.set_row_h(mut t, 1u64, 50.0, texts)
+    assert l.node_of(5u64) == seen && t.y[seen.to_u64()] - l.scroll_px == screen && list_covers(l, t)
+
+    // A row shorter than any before grows the ring, so the view stays covered.
+    for k in 30u64..60u64 { l.set_row_h(mut t, k, 4.0, texts) }
+    assert l.slots.len() == 13u64
+    l.scroll_by(mut t, l.row_y(t, 30u64) - l.scroll_px, texts)
+    assert list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Fewer rows drop the heights of the removed ones.
+    l.set_rows(mut t, row_texts(40u64))
+    assert l.heights.len() == 40u64 && l.tops.len() == 41u64 && list_covers(l, t)
+    l.set_rows(mut t, row_texts(10u64))
+    assert l.heights.len() == 10u64 && list_covers(l, t)
+}
+
+test "list: resizing the view moves rows and grows the ring" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 200u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    l.scroll_by(mut t, 500.0, texts)
+
+    // Taller and wider: 200 px of 22 px rows need 9 + 2 + 4 slots.
+    l.resize(mut t, 160.0, 200.0, texts)
+    assert l.slots.len() == 15u64 && t.w[l.view.node_id.to_u64()] == 160.0 && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+    // Shorter again: the ring keeps its slots as overscan.
+    l.resize(mut t, 80.0, 40.0, texts)
+    assert l.slots.len() == 15u64 && list_covers(l, t)
+    // At the end, a taller view pulls the scroll back inside the content.
+    l.scroll_by(mut t, 50000.0, texts)
+    l.resize(mut t, 80.0, 120.0, texts)
+    assert l.scroll_px == l.max_scroll(t) && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
 test "alloc: warm controls and list scrolls allocate nothing" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(64u64)

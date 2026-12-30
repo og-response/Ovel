@@ -1,14 +1,20 @@
-/// Ovel List — virtual list: a scroll view whose content is a fixed ring of
-/// row nodes. Row `r` lives in slot `r % pool`, and scrolling rebinds only
-/// the slots whose row came into view, so a list of any length costs as many
+/// Ovel List — virtual list: a scroll view whose content is a ring of row
+/// nodes. Row `r` lives in slot `r % pool`, and scrolling rebinds only the
+/// slots whose row came into view, so a list of any length costs as many
 /// nodes as fit in the view plus overscan. The list keeps no copy of the
 /// rows: calls that may bind a row take the row texts as a slice.
+///
+/// Rows are `row_h` px high until one gets its own height (`set_row_h`).
+/// Then the list keeps each row's height and a running sum of row tops up to
+/// the last such row, and finds the first row in view by binary search. The
+/// ring grows when the view gets taller or a row gets shorter than any
+/// before, so the rows in it always cover the view.
 namespace ovel.list
 
 /// Slot that shows no row.
 pub const NO_ROW: u64 = 18446744073709551615u64
 
-/// Row geometry: `row_h` px rows, `gap` px apart, `pad` px inside the view.
+/// Row geometry: rows `row_h` px high by default, `gap` px apart, `pad` px inside the view.
 @derive(Copy, Eq, Show)
 pub struct ListSpec {
     row_h: f32 = 18.0
@@ -30,42 +36,110 @@ pub struct VirtualList {
     row_bg: u32
     /// Rows bound since the list was built: the cost of scrolling.
     rebinds: u64
+    /// Height of each row up to the last one `set_row_h` set; rows past it
+    /// are `row_h` high. Empty while every row is `row_h` high.
+    heights: Vec<f32>
+    /// `tops[r]`: content y of row `r` below the first row's top, for
+    /// `r <= heights.len()`.
+    tops: Vec<f32>
+    /// The shortest row height, which sizes the ring.
+    min_h: f32
+}
+
+/// Slots that cover a `view_h` px view of rows at least `min_h` high, with
+/// `overscan` rows past each edge.
+priv fn pool_for(view_h: f32, min_h: f32, spec: ListSpec) -> u64 {
+    (view_h / (min_h + spec.gap)).to_u64() + 2u64 + 2u64 * spec.overscan
 }
 
 /// Build a list in `rect` showing `texts`, scrolled to the top.
 pub fn virtual_list(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, rect: ovel.layout.Rect, spec: ListSpec, texts: [str]) -> VirtualList {
     let view = ovel.widgets.scroll_view(mut t, parent, layer, theme, rect.w, rect.h)
     t.move_to(view.node_id, rect.x, rect.y)
-    let pitch = spec.row_h + spec.gap
-    let pool = (rect.h / pitch).to_u64() + 2u64 + 2u64 * spec.overscan
+    let pool = pool_for(rect.h, spec.row_h, spec)
     let l = VirtualList {
         view
         spec
         slots: Vec.with_capacity<u32>(pool)
-        bound: Vec.filled<u64>(pool, NO_ROW)
+        bound: Vec.with_capacity<u64>(pool)
         rows: 0u64
         scroll_px: 0.0
         row_bg: theme.surface
         rebinds: 0u64
+        heights: Vec.new<f32>()
+        tops: Vec.new<f32>()
+        min_h: spec.row_h
     }
-    for _ in 0..pool {
-        let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, rect.x + spec.pad, rect.y, rect.w - 2.0 * spec.pad, spec.row_h, theme.surface, theme.text)
-        t.set_visible(id, false)
-        l.slots.push(id)
-    }
+    l.add_slots(mut t, pool)
     l.bind(mut t, texts)
     l
 }
 
+/// Add hidden row nodes until the ring has `pool` slots. A bigger ring
+/// maps rows to other slots, so every slot is unbound and hidden first and
+/// the next `bind` shows the window again.
+priv fn VirtualList.add_slots(mut l: VirtualList, mut t: ovel.core.Tree, pool: u64) {
+    if pool <= l.slots.len() { return }
+    let k: u64 = 0u64
+    while k < l.slots.len() {
+        if l.bound[k] != NO_ROW {
+            l.bound[k] = NO_ROW
+            t.set_visible(l.slots[k], false)
+        }
+        k = k + 1u64
+    }
+    let v = l.view.node_id.to_u64()
+    l.slots.reserve(pool - l.slots.len())
+    while l.slots.len() < pool {
+        let id = t.add_node(l.view.node_id, ovel.core.KIND_BOX, l.view.layer_id, t.x[v] + l.spec.pad, t.y[v], t.w[v] - 2.0 * l.spec.pad, l.spec.row_h, l.row_bg, t.fg[l.view.node_id.to_u64()])
+        t.set_visible(id, false)
+        l.slots.push(id)
+        l.bound.push(NO_ROW)
+    }
+}
+
+/// Height of row `r`.
+pub fn VirtualList.row_h(l: VirtualList, r: u64) -> f32 {
+    if r < l.heights.len() { l.heights[r] } else { l.spec.row_h }
+}
+
+/// Row `r`'s top below the first row's top.
+priv fn VirtualList.top(l: VirtualList, r: u64) -> f32 {
+    let n = l.heights.len()
+    if r <= n && n > 0u64 { return l.tops[r] }
+    let base = if n > 0u64 { l.tops[n] } else { 0.0 }
+    base + (r - n).to_f32() * (l.spec.row_h + l.spec.gap)
+}
+
+/// The row whose slot, row plus the gap below it, holds `y` below the first
+/// row's top: binary search where rows have their own heights, arithmetic
+/// past them.
+priv fn VirtualList.row_below(l: VirtualList, y: f32) -> u64 {
+    if y <= 0.0 { return 0u64 }
+    let n = l.heights.len()
+    if n == 0u64 || y >= l.tops[n] {
+        let base = if n > 0u64 { l.tops[n] } else { 0.0 }
+        return n + ((y - base) / (l.spec.row_h + l.spec.gap)).to_u64()
+    }
+    // The largest r < n with tops[r] <= y; tops[0] == 0 <= y.
+    let lo: u64 = 0u64
+    let hi = n
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if l.tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
 /// Content y of row `r`.
 pub fn VirtualList.row_y(l: VirtualList, t: ovel.core.Tree, r: u64) -> f32 {
-    t.y[l.view.node_id.to_u64()] + l.spec.pad + r.to_f32() * (l.spec.row_h + l.spec.gap)
+    t.y[l.view.node_id.to_u64()] + l.spec.pad + l.top(r)
 }
 
 /// Height of all rows with padding.
 pub fn VirtualList.content_h(l: VirtualList) -> f32 {
     if l.rows == 0u64 { return 0.0 }
-    2.0 * l.spec.pad + l.rows.to_f32() * (l.spec.row_h + l.spec.gap) - l.spec.gap
+    2.0 * l.spec.pad + l.top(l.rows) - l.spec.gap
 }
 
 /// The farthest the list scrolls.
@@ -79,18 +153,15 @@ pub fn VirtualList.max_scroll(l: VirtualList, t: ovel.core.Tree) -> f32 {
 /// shows a row. The pool is sized so this always covers the view plus
 /// `overscan` rows past each edge.
 priv fn VirtualList.window(l: VirtualList, t: ovel.core.Tree) -> (u64, u64) {
-    let pitch = l.spec.row_h + l.spec.gap
-    let top = l.scroll_px - l.spec.pad
-    let seen_first = if top > 0.0 { (top / pitch).to_u64() } else { 0u64 }
+    let seen_first = l.row_below(l.scroll_px - l.spec.pad)
     let pool = l.slots.len()
     let first = if seen_first > l.spec.overscan { seen_first - l.spec.overscan } else { 0u64 }
     let first = std.num.min(first, if l.rows > pool { l.rows - pool } else { 0u64 })
     (first, std.num.min(first + pool, l.rows))
 }
 
-/// Bind every slot whose row is in the window and not yet shown; hide
-/// slots whose row no longer exists. With fewer rows than slots, the rest
-/// stay hidden.
+/// Bind every slot whose row is in the window and not yet shown; hide the
+/// other bound slots. With fewer rows than slots, the rest stay hidden.
 priv fn VirtualList.bind(mut l: VirtualList, mut t: ovel.core.Tree, texts: [str]) {
     l.rows = texts.len()
     let (first, last) = l.window(t)
@@ -106,12 +177,12 @@ priv fn VirtualList.bind(mut l: VirtualList, mut t: ovel.core.Tree, texts: [str]
             if l.bound[k] != r {
                 l.bound[k] = r
                 t.set_text(id, texts[r])
-                let _ = t.set_rect(id, x, l.row_y(t, r), w, l.spec.row_h)
+                let _ = t.set_rect(id, x, l.row_y(t, r), w, l.row_h(r))
                 t.set_bg(id, l.row_bg)
                 t.set_visible(id, true)
                 l.rebinds = l.rebinds + 1u64
             }
-        } else if l.bound[k] != NO_ROW && l.bound[k] >= l.rows {
+        } else if l.bound[k] != NO_ROW {
             l.bound[k] = NO_ROW
             t.set_visible(id, false)
         }
@@ -133,15 +204,93 @@ pub fn VirtualList.scroll_by(mut l: VirtualList, mut t: ovel.core.Tree, dy: f32,
     l.bind(mut t, texts)
 }
 
-/// The rows changed in number (a feed appended rows, or some were removed):
-/// clamp the scroll, then bind what is now in view.
-pub fn VirtualList.set_rows(mut l: VirtualList, mut t: ovel.core.Tree, texts: [str]) {
-    l.rows = texts.len()
+/// Keep the scroll inside the content after it shrank.
+priv fn VirtualList.clamp_scroll(mut l: VirtualList, mut t: ovel.core.Tree) {
     let max = l.max_scroll(t)
     if l.scroll_px > max {
         t.scroll_layer(l.view.layer_id, 0.0, max - l.scroll_px)
         l.scroll_px = max
     }
+}
+
+/// The rows changed in number (a feed appended rows, or some were removed):
+/// clamp the scroll, then bind what is now in view. Removed rows drop their
+/// heights.
+pub fn VirtualList.set_rows(mut l: VirtualList, mut t: ovel.core.Tree, texts: [str]) {
+    l.rows = texts.len()
+    if l.heights.len() > l.rows {
+        l.heights.truncate(l.rows)
+        l.tops.truncate(l.rows + 1u64)
+    }
+    l.clamp_scroll(mut t)
+    l.bind(mut t, texts)
+}
+
+/// Give row `r` its own height (at least 1 px): a wrapped message, an
+/// image, a section header. Rows below it move down or up; a row above the
+/// view moves the scroll with it, so what the view shows stays in place.
+/// Costs the rows from `r` to the last row with its own height, plus the
+/// bound rows that moved.
+pub fn VirtualList.set_row_h(mut l: VirtualList, mut t: ovel.core.Tree, r: u64, h: f32, texts: [str]) requires r < texts.len() {
+    l.rows = texts.len()
+    let h = if h < 1.0 { 1.0 } else { h }
+    let old = l.row_h(r)
+    if h == old { return }
+    // Rows up to r get their heights; tops keeps one more entry than heights.
+    if l.tops.len() == 0u64 { l.tops.push(0.0) }
+    let more = if r + 1u64 > l.heights.len() { r + 1u64 - l.heights.len() } else { 0u64 }
+    l.heights.reserve(more)
+    l.tops.reserve(more)
+    while l.heights.len() <= r {
+        l.heights.push(l.spec.row_h)
+        let n = l.tops.len()
+        l.tops.push(l.tops[n - 1u64] + l.spec.row_h + l.spec.gap)
+    }
+    let above = l.top(r + 1u64) <= l.scroll_px - l.spec.pad
+    l.heights[r] = h
+    let k = r + 1u64
+    while k < l.tops.len() {
+        l.tops[k] = l.tops[k - 1u64] + l.heights[k - 1u64] + l.spec.gap
+        k = k + 1u64
+    }
+    if above {
+        t.scroll_layer(l.view.layer_id, 0.0, h - old)
+        l.scroll_px = l.scroll_px + h - old
+    }
+    if h < l.min_h {
+        l.min_h = h
+        l.add_slots(mut t, pool_for(t.h[l.view.node_id.to_u64()], h, l.spec))
+    }
+    l.place_from(mut t, r)
+    l.clamp_scroll(mut t)
+    l.bind(mut t, texts)
+}
+
+/// Move the bound rows from `r` on to their current tops and heights.
+priv fn VirtualList.place_from(l: VirtualList, mut t: ovel.core.Tree, r: u64) {
+    let v = l.view.node_id.to_u64()
+    let x = t.x[v] + l.spec.pad
+    let w = t.w[v] - 2.0 * l.spec.pad
+    let k: u64 = 0u64
+    while k < l.slots.len() {
+        let b = l.bound[k]
+        if b != NO_ROW && b >= r {
+            let _ = t.set_rect(l.slots[k], x, l.row_y(t, b), w, l.row_h(b))
+        }
+        k = k + 1u64
+    }
+}
+
+/// The view got a new size: rows take the new width, the ring grows when
+/// the view got taller, and the scroll stays inside the content. A ring
+/// never shrinks: a shorter view keeps its slots as extra overscan.
+pub fn VirtualList.resize(mut l: VirtualList, mut t: ovel.core.Tree, w: f32, h: f32, texts: [str]) {
+    l.rows = texts.len()
+    let v = l.view.node_id.to_u64()
+    if !t.set_rect(l.view.node_id, t.x[v], t.y[v], w, h) { return }
+    l.add_slots(mut t, pool_for(h, l.min_h, l.spec))
+    l.place_from(mut t, 0u64)
+    l.clamp_scroll(mut t)
     l.bind(mut t, texts)
 }
 

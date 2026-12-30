@@ -277,6 +277,9 @@ priv fn no_list() -> ovel.list.VirtualList {
         scroll_px: 0.0
         row_bg: 0u32
         rebinds: 0u64
+        heights: Vec.new<f32>()
+        tops: Vec.new<f32>()
+        min_h: 18.0
     }
 }
 
