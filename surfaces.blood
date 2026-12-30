@@ -827,7 +827,10 @@ pub struct ScrollArea {
     rail: u32
     thumb: u32
     content_h: f32
+    /// The whole pixels the layer moved, and the exact offset asked for:
+    /// a drag sends parts of a pixel, and they add up here.
     scroll: f32
+    aim: f32
 }
 
 pub fn scroll_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, w: f32, h: f32) -> ScrollArea {
@@ -839,7 +842,7 @@ pub fn scroll_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     t.set_text(body, text)
     let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, h - 2.0, theme.surface_alt, theme.text)
     let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.text_muted, theme.text)
-    let a = ScrollArea { view, layer: inner, body, rail, thumb, content_h, scroll: 0.0 }
+    let a = ScrollArea { view, layer: inner, body, rail, thumb, content_h, scroll: 0.0, aim: 0.0 }
     a.place_thumb(mut t)
     a
 }
@@ -861,7 +864,8 @@ priv fn ScrollArea.place_thumb(a: ScrollArea, mut t: ovel.core.Tree) {
 /// Scroll by `dy` px, kept inside the text. Returns whether it moved.
 pub fn ScrollArea.scroll_by(mut a: ScrollArea, mut t: ovel.core.Tree, dy: f32) -> bool {
     let m = a.max_scroll(t)
-    let to = std.num.min(std.num.max(a.scroll + dy, 0.0), m).floor()
+    a.aim = std.num.min(std.num.max(a.aim + dy, 0.0), m)
+    let to = a.aim.floor()
     if to == a.scroll { return false }
     t.scroll_layer(a.layer, 0.0, to - a.scroll)
     a.scroll = to
@@ -872,7 +876,7 @@ pub fn ScrollArea.scroll_by(mut a: ScrollArea, mut t: ovel.core.Tree, dy: f32) -
 pub fn ScrollArea.on_key(mut a: ScrollArea, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
     if focused != a.view { return false }
     let page = t.h[a.view.to_u64()] - ROW_H
-    if key == ovel.input.KEY_DOWN { let _ = a.scroll_by(mut t, ROW_H) } else if key == ovel.input.KEY_UP { let _ = a.scroll_by(mut t, -ROW_H) } else if key == ovel.input.KEY_SPACE { let _ = a.scroll_by(mut t, page) } else if key == ovel.input.KEY_HOME { let _ = a.scroll_by(mut t, -a.scroll) } else if key == ovel.input.KEY_END { let _ = a.scroll_by(mut t, a.max_scroll(t)) } else { return false }
+    if key == ovel.input.KEY_DOWN { let _ = a.scroll_by(mut t, ROW_H) } else if key == ovel.input.KEY_UP { let _ = a.scroll_by(mut t, -ROW_H) } else if key == ovel.input.KEY_SPACE { let _ = a.scroll_by(mut t, page) } else if key == ovel.input.KEY_HOME { let _ = a.scroll_by(mut t, -a.aim) } else if key == ovel.input.KEY_END { let _ = a.scroll_by(mut t, a.max_scroll(t)) } else { return false }
     true
 }
 
@@ -895,7 +899,9 @@ pub struct VirtualGrid {
     tile_h: f32
     x: f32
     y: f32
+    /// Whole pixels moved, and the exact offset asked for (see ScrollArea).
     scroll: f32
+    aim: f32
     colors: [u32; 6]
     rebinds: u64
 }
@@ -920,12 +926,16 @@ pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
         x
         y
         scroll: 0.0
+        aim: 0.0
         colors: [theme.accent, theme.accent_2, theme.surface_alt, theme.ok, theme.warn, theme.text_muted]
         rebinds: 0u64
     }
     for r in 0..ring_rows {
         for c in 0..cols {
-            g.tiles.push(t.add_node(view, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, tile_w - 2.0, tile_h - 2.0, theme.surface, theme.text))
+            let tile = t.add_node(view, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, tile_w - 2.0, tile_h - 2.0, theme.surface, theme.text)
+            // The view takes the focus and the drags; a tile is only drawn.
+            t.set_focusable(tile, false)
+            g.tiles.push(tile)
         }
         g.bound.push(r + 1000000u64)
         g.bind(mut t, r, r)
@@ -965,7 +975,8 @@ pub fn VirtualGrid.max_scroll(g: VirtualGrid, t: ovel.core.Tree) -> f32 {
 
 /// Scroll by `dy` px and bind the rows that came into view. Returns whether it moved.
 pub fn VirtualGrid.scroll_by(mut g: VirtualGrid, mut t: ovel.core.Tree, dy: f32) -> bool {
-    let to = std.num.min(std.num.max(g.scroll + dy, 0.0), g.max_scroll(t)).floor()
+    g.aim = std.num.min(std.num.max(g.aim + dy, 0.0), g.max_scroll(t))
+    let to = g.aim.floor()
     if to == g.scroll { return false }
     t.scroll_layer(g.layer, 0.0, to - g.scroll)
     g.scroll = to
@@ -976,6 +987,6 @@ pub fn VirtualGrid.scroll_by(mut g: VirtualGrid, mut t: ovel.core.Tree, dy: f32)
 
 pub fn VirtualGrid.on_key(mut g: VirtualGrid, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
     if focused != g.view { return false }
-    if key == ovel.input.KEY_DOWN { let _ = g.scroll_by(mut t, g.tile_h) } else if key == ovel.input.KEY_UP { let _ = g.scroll_by(mut t, -g.tile_h) } else if key == ovel.input.KEY_HOME { let _ = g.scroll_by(mut t, -g.scroll) } else if key == ovel.input.KEY_END { let _ = g.scroll_by(mut t, g.max_scroll(t)) } else { return false }
+    if key == ovel.input.KEY_DOWN { let _ = g.scroll_by(mut t, g.tile_h) } else if key == ovel.input.KEY_UP { let _ = g.scroll_by(mut t, -g.tile_h) } else if key == ovel.input.KEY_HOME { let _ = g.scroll_by(mut t, -g.aim) } else if key == ovel.input.KEY_END { let _ = g.scroll_by(mut t, g.max_scroll(t)) } else { return false }
     true
 }

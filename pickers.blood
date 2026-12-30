@@ -1047,6 +1047,11 @@ pub struct DatePicker {
     icon_id: u32
     cal: Calendar
     open: bool
+    /// The date the field shows. Browsing the calendar does not change it,
+    /// and the calendar opens on it again.
+    year: u32
+    month: u32
+    day: u32
 }
 
 pub fn date_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, year: u32, month: u32, day: u32) -> DatePicker {
@@ -1056,14 +1061,25 @@ pub fn date_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let icon_id = ovel.display.icon(mut t, field, layer, ovel.icons.CALENDAR, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
     let cal = calendar(mut t, NO_NODE, layer, theme, x, y + FIELD_H + 2.0, year, month, day)
     t.set_visible(cal.panel, false)
-    let p = DatePicker { field, text_id, icon_id, cal, open: false }
+    let (cy, cm, cd) = (cal.year, cal.month, cal.day)
+    let p = DatePicker { field, text_id, icon_id, cal, open: false, year: cy, month: cm, day: cd }
     t.set_text(text_id, p.cal.iso())
     p
 }
 
 pub fn DatePicker.set_open(mut p: DatePicker, mut t: ovel.core.Tree, on: bool) {
+    if on && !p.open { p.cal.show(mut t, p.year, p.month, p.day) }
     p.open = on
     t.set_visible(p.cal.panel, on)
+}
+
+/// Put the calendar's day in the field and close.
+priv fn DatePicker.choose(mut p: DatePicker, mut t: ovel.core.Tree) {
+    p.year = p.cal.year
+    p.month = p.cal.month
+    p.day = p.cal.day
+    t.set_text(p.text_id, p.cal.iso())
+    p.set_open(mut t, false)
 }
 
 pub fn DatePicker.on_click(mut p: DatePicker, mut t: ovel.core.Tree, node: u32) -> bool {
@@ -1074,10 +1090,7 @@ pub fn DatePicker.on_click(mut p: DatePicker, mut t: ovel.core.Tree, node: u32) 
     if !p.open { return false }
     let day_cell = in_list(p.cal.cells, node) < 42u64
     if p.cal.on_click(mut t, node) {
-        if day_cell {
-            t.set_text(p.text_id, p.cal.iso())
-            p.set_open(mut t, false)
-        }
+        if day_cell { p.choose(mut t) }
         return true
     }
     p.set_open(mut t, false)
@@ -1100,8 +1113,7 @@ pub fn DatePicker.on_key(mut p: DatePicker, mut t: ovel.core.Tree, mut st: ovel.
         return true
     }
     if (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) && st.focused == p.cal.day_node() {
-        t.set_text(p.text_id, p.cal.iso())
-        p.set_open(mut t, false)
+        p.choose(mut t)
         st.focus(p.field)
         return true
     }

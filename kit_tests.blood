@@ -259,6 +259,25 @@ test "pickers: a date picker opens a calendar and writes the day it gets" {
     assert t.text_str(p.text_id) == "2026-12-11"
 }
 
+test "pickers: a date picker opens on its own date after browsing" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let p = ovel.pickers.date_picker(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 90.0, 2026u32, 12u32, 30u32)
+    let st = ovel.input.InputState.new()
+    st.focus(p.field)
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+    assert p.cal.on_click(mut t, p.cal.next) && p.cal.on_click(mut t, p.cal.next) && p.cal.month == 2u32
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ESCAPE) && !p.open
+    assert t.text_str(p.text_id) == "2026-12-30"
+    // Opened again, it shows the field's day, and Enter keeps it.
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) && p.cal.year == 2026u32 && p.cal.month == 12u32 && p.cal.day == 30u32
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) && t.text_str(p.text_id) == "2026-12-30"
+    // An outside click after browsing closes it the same way.
+    assert p.on_click(mut t, p.icon_id) && p.cal.on_click(mut t, p.cal.prev)
+    assert !p.on_click(mut t, ovel.core.NO_NODE) && !p.open
+    assert p.on_click(mut t, p.icon_id) && p.cal.month == 12u32 && p.cal.day == 30u32
+}
+
 test "surfaces: an accordion opens one section and moves the headers under it" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(64u64)
@@ -397,4 +416,23 @@ test "surfaces: a scroll area and a virtual grid scroll by their layers" {
     assert g.on_key(mut t, g.view, ovel.input.KEY_END) && g.scroll == g.max_scroll(t)
     let last = g.tiles[((g.rows() - 1u64) % g.ring_rows) * 4u64 + 3u64]
     assert t.text_str(last) == "1000"
+    // The view takes the focus; a tile is only drawn.
+    assert t.can_focus(g.view) && !t.can_focus(g.tiles[0])
+}
+
+test "surfaces: parts of a pixel add up to a scroll both ways" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let a = ovel.surfaces.scroll_area(mut t, ovel.core.NO_NODE, 0u16, theme, "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.", 0.0, 0.0, 60.0, 30.0)
+    assert !a.scroll_by(mut t, 0.5) && a.scroll == 0.0
+    assert a.scroll_by(mut t, 0.5) && a.scroll == 1.0
+    for _k in 0u64..6u64 { let _ = a.scroll_by(mut t, 0.5) }
+    assert a.scroll == 4.0
+    // Back at the same pace: half a pixel a step, not a whole one.
+    for _k in 0u64..4u64 { let _ = a.scroll_by(mut t, -0.5) }
+    assert a.scroll == 2.0
+    assert a.on_key(mut t, a.view, ovel.input.KEY_HOME) && a.scroll == 0.0
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    for _k in 0u64..4u64 { let _ = g.scroll_by(mut t, 0.25) }
+    assert g.scroll == 1.0
 }
