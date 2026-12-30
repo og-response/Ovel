@@ -317,6 +317,11 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.closes.clear()
     dl.damage.clear()
     dl.encoded = false
+    // The next tree may use other fonts under the same ids: start the atlas
+    // over, and check the fonts at the next layout.
+    dl.atlas.clear()
+    dl.atlas_gen = dl.atlas.gen
+    dl.fonts_gen = 18446744073709551615u64
 }
 
 /// Most damage rects a frame keeps; one more merges the closest pair.
@@ -744,7 +749,26 @@ fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
 /// what changed on screen is damaged.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.update_views(t)
+    dl.check_fonts(t)
     dl.encode_all(t)
+    let _ = dl.relayout_if_atlas_cleared(t)
+}
+
+/// The tree's fonts changed since the last layout: the old masks are useless
+/// and every text moves. Start the atlas over, damage where every node was,
+/// and lay everything out again.
+fn DrawList.check_fonts(mut dl: DrawList, t: ovel.core.Tree) {
+    if dl.fonts_gen == t.fonts_gen { return }
+    dl.fonts_gen = t.fonts_gen
+    dl.atlas.clear()
+    dl.atlas_gen = dl.atlas.gen
+    let k: u64 = 0u64
+    while k < dl.drawn.len() {
+        dl.add_damage(box_in(dl.prev_views, dl.drawn[k]))
+        k = k + 1u64
+    }
+    dl.drawn.clear()
+    dl.encoded = false
 }
 
 /// Instances in node `i`'s run.
@@ -1088,14 +1112,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
 /// instances written.
 pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.update_views(t)
-    if dl.fonts_gen != t.fonts_gen {
-        // New fonts: the old masks are useless and every text moves.
-        dl.fonts_gen = t.fonts_gen
-        dl.atlas.clear()
-        dl.atlas_gen = dl.atlas.gen
-        dl.drawn.clear()
-        dl.encoded = false
-    }
+    dl.check_fonts(t)
     if !dl.encoded {
         dl.encode_all(t)
         return dl.relayout_if_atlas_cleared(t)

@@ -484,3 +484,109 @@ fn font_wrap_moved() needs { std.sys.Fs } {
         }
     }
 }
+
+fn jetbrains(size: f32) -> ovel.font.Font needs { std.sys.Fs } {
+    let .Some(f) = ovel.font.Font.from_ttf(test_font_bytes("JetBrainsMonoNL-Regular.ttf"), size) else { return ovel.font.Font.bitmap() }
+    f
+}
+
+/// Glyph instances that draw a mask.
+fn atlas_glyphs(dl: ovel.render.DrawList) -> u64 {
+    let n: u64 = 0u64
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS && c.w > 0i32 { n = n + 1u64 } }
+    n
+}
+
+test "render: new fonts damage where every node was, a node hidden with them too" { provide { std.sys.Host } { fonts_damage_old() } }
+
+fn fonts_damage_old() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    // A root with no fill draws nothing: only the label marks its box.
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 100.0, 0u32, 0u32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 120.0, 60.0, 60.0, 20.0, 0x336699FFu32, 0xFFFFFFFFu32)
+    t.set_text(label, "Hidden")
+    let other = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 60.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(other, "Stays")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    dl.clear_damage()
+    t.set_fonts(inter(15.0), inter(12.0))
+    t.set_visible(label, false)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    // The label's old box, in pixels at zoom 2, has to be painted over.
+    let old = ovel.render.Clip { x0: 240i32, y0: 120i32, x1: 360i32, y1: 160i32 }
+    assert dl.damage_px(old) == 120u64 * 40u64
+}
+
+test "render: a cleared draw list draws the next tree as a new one does, fonts and all" { provide { std.sys.Host } { cleared_list_fonts() } }
+
+fn label_tree(move f: ovel.font.Font) -> ovel.core.Tree {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move f, ovel.font.Font.bitmap())
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 40.0, 0x000000FFu32, 0u32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 190.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "Same ids, other font")
+    let (_, _) = t.commit_frame()
+    t
+}
+
+fn same_cmds(a: ovel.render.DrawList, b: ovel.render.DrawList) -> bool {
+    if a.cmds.len() != b.cmds.len() { return false }
+    let k: u64 = 0u64
+    while k < a.cmds.len() {
+        if a.cmds[k] != b.cmds[k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+fn cleared_list_fonts() needs { std.sys.Fs } {
+    // Both trees set their fonts once, so both have the same fonts_gen.
+    let a = label_tree(inter(13.0))
+    let b = label_tree(jetbrains(13.0))
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(a)
+    dl.clear()
+    let _ = dl.sync(b)
+    let fresh = ovel.render.DrawList.new()
+    let _ = fresh.sync(b)
+    assert atlas_glyphs(fresh) > 10u64
+    assert same_cmds(dl, fresh)
+    // encode_tree checks the fonts too.
+    let e = ovel.render.DrawList.new()
+    ovel.render.encode_tree(a, mut e)
+    a.set_fonts(jetbrains(13.0), ovel.font.Font.bitmap())
+    let (_, _) = a.commit_frame()
+    ovel.render.encode_tree(a, mut e)
+    let e2 = ovel.render.DrawList.new()
+    ovel.render.encode_tree(a, mut e2)
+    assert same_cmds(e, e2)
+}
+
+test "atlas: once a frozen pass finds it full, it stays full until a clear" { provide { std.sys.Host } { atlas_stays_full() } }
+
+fn atlas_stays_full() needs { std.sys.Fs } {
+    let f = inter(700.0)
+    let a = ovel.atlas.Atlas.new()
+    a.frozen = true
+    let code: u32 = 65u32
+    let blank = false
+    while code < 123u32 && !blank {
+        blank = a.glyph(f, 0u32, f.glyph(code), 0u32).w == 0u32
+        code = code + 1u32
+    }
+    assert blank && a.full
+    a.frozen = false
+    // Not frozen any more, and still no clear: a new glyph gets no mask.
+    let gen = a.gen
+    assert a.glyph(f, 0u32, f.glyph(48u32), 0u32).w == 0u32
+    assert a.gen == gen
+    a.clear()
+    assert !a.full
+    assert a.glyph(f, 0u32, f.glyph(48u32), 0u32).w > 0u32
+}

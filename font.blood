@@ -225,7 +225,9 @@ pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
 
 /// Fit the font's unit metrics to `zoom` pixels per unit. A bitmap font
 /// scales with it; a TrueType font keeps its pixel size and takes the
-/// padding that makes a one-line box `LINE_BOX` units tall.
+/// padding that makes a one-line box `LINE_BOX` units tall. That needs its
+/// ink at most `LINE_BOX - 1` units at this zoom: a taller font makes taller
+/// boxes, and the kit's fixed one-line boxes then show none of its lines.
 pub fn Font.set_zoom(mut f: Font, zoom: f32) {
     f.zoom = zoom
     if f.face is .None {
