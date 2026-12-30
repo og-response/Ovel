@@ -1,0 +1,90 @@
+// Rounded corners and soft edges on the CPU rasterizer.
+namespace ovel
+
+fn px(fb: ovel.render.FrameBuffer, x: u32, y: u32) -> u32 {
+    fb.pixel_at(x, y)
+}
+
+/// The red byte of a pixel: the tests draw white on black, so it is the coverage.
+fn red(fb: ovel.render.FrameBuffer, x: u32, y: u32) -> u32 {
+    (fb.pixel_at(x, y) >> 24u32) & 255u32
+}
+
+test "render: rounded corners cut the fill, with an anti-aliased edge" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 30.0, 0x000000FFu32, 0u32)
+    let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, 10.0, 5.0, 20.0, 20.0, 0xFFFFFFFFu32, 0u32)
+    t.set_radius(card, 6.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // The corner pixel is outside, the middle and the straight edges inside.
+    assert red(fb, 10u32, 5u32) == 0u32 && red(fb, 20u32, 15u32) == 255u32
+    assert red(fb, 10u32, 15u32) == 255u32 && red(fb, 20u32, 5u32) == 255u32
+    // The four corners mirror each other, and the edge has partial pixels.
+    let partial: u64 = 0u64
+    for y in 0..6u32 {
+        for x in 0..6u32 {
+            let a = red(fb, 10u32 + x, 5u32 + y)
+            assert a == red(fb, 29u32 - x, 5u32 + y) && a == red(fb, 10u32 + x, 24u32 - y) && a == red(fb, 29u32 - x, 24u32 - y)
+            if a > 0u32 && a < 255u32 { partial = partial + 1u64 }
+        }
+    }
+    assert partial >= 4u64
+    // Nothing draws outside the node's rect.
+    assert red(fb, 9u32, 15u32) == 0u32 && red(fb, 30u32, 15u32) == 0u32
+    assert diff_from_fresh(t, fb) == 0u64
+    // A new radius repaints the node, and the frame equals a full redraw.
+    t.set_radius(card, 100.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64 && red(fb, 11u32, 7u32) == 0u32
+    // A radius past half the shorter side makes a circle: its widest row is full.
+    assert red(fb, 10u32, 15u32) > 200u32 && red(fb, 29u32, 15u32) > 200u32
+    t.set_radius(card, 0.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 5u32) == 255u32 && diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: a soft node fades in from its edges and draws nothing outside its rect" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 40.0, 0x000000FFu32, 0u32)
+    let shadow = t.add_node(root, ovel.core.KIND_BOX, 0u16, 10.0, 10.0, 20.0, 20.0, 0xFFFFFFFFu32, 0u32)
+    t.set_soft(shadow, 6.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 40u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 9u32, 20u32) == 0u32 && red(fb, 30u32, 20u32) == 0u32
+    // Along the middle row it rises from the edge and is full past the soft width.
+    let x: u32 = 10u32
+    while x < 16u32 {
+        assert red(fb, x, 20u32) < red(fb, x + 1u32, 20u32) && red(fb, x, 20u32) == red(fb, 39u32 - x, 20u32)
+        x = x + 1u32
+    }
+    assert red(fb, 10u32, 20u32) > 0u32 && red(fb, 16u32, 20u32) == 255u32 && red(fb, 20u32, 20u32) == 255u32
+    // A corner is fainter than the middle of an edge: the two ramps multiply.
+    assert red(fb, 10u32, 10u32) < red(fb, 10u32, 20u32)
+    assert diff_from_fresh(t, fb) == 0u64
+    // In a faded group it draws through the group's layer: the same rule.
+    t.set_group(root, true)
+    t.set_opacity(root, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64 && red(fb, 20u32, 20u32) > 100u32 && red(fb, 20u32, 20u32) < 160u32
+}
+
+test "render: glass stays square, and a shape follows the zoom in whole pixels" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 30.0, 20.0, 0x000000FFu32, 0u32)
+    let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, 2.0, 2.0, 10.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    t.set_radius(card, 3.0)
+    let pane = t.add_node(root, ovel.core.KIND_GLASS, 0u16, 16.0, 2.0, 10.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    t.set_radius(pane, 3.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 40u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let shapes = Vec.new<u32>()
+    for c in dl.cmds { if c.w > 0i32 && c.glyph != 0u32 { shapes.push(c.glyph) } }
+    // Only the box has a shape: 3 units at zoom 2 is a 6 px radius.
+    assert shapes.len() == 1u64 && shapes[0] == 6u32 << ovel.render.SHAPE_RADIUS_SHIFT
+    assert red(fb, 4u32, 4u32) == 0u32 && diff_from_fresh(t, fb) == 0u64
+}

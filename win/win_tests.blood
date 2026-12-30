@@ -102,6 +102,55 @@ fn gpu_matches_cpu() needs { Native } {
     host.close()
 }
 
+test "win: rounded corners and soft edges match the CPU, in a group and a scrolled layer too" { provide { Native } { gpu_shapes() } }
+
+fn gpu_shapes() needs { Native } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let theme = ovel.visual.Theme.crimson()
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 80.0, 50.0, 0x202030FFu32, 0xFFFFFFFFu32)
+    let shadow = t.add_node(root, ovel.core.KIND_BOX, 0u16, 4.0, 6.0, 34.0, 24.0, 0x00000099u32, 0xFFFFFFFFu32)
+    t.set_soft(shadow, 5.0)
+    let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, 6.0, 6.0, 30.0, 20.0, 0x3050A0FFu32, 0xFFFFFFFFu32)
+    t.set_radius(card, 4.0)
+    let pill = t.add_node(root, ovel.core.KIND_BOX, 0u16, 8.0, 30.0, 26.0, 8.0, 0xE0404080u32, 0xFFFFFFFFu32)
+    t.set_radius(pill, 100.0)
+    let group = t.add_node(root, ovel.core.KIND_BOX, 0u16, 42.0, 4.0, 34.0, 20.0, 0x30A46CFFu32, 0xFFFFFFFFu32)
+    t.set_radius(group, 5.0)
+    let dot = t.add_node(group, ovel.core.KIND_BOX, 0u16, 48.0, 8.0, 12.0, 12.0, 0xF5A524FFu32, 0xFFFFFFFFu32)
+    t.set_radius(dot, 6.0)
+    t.set_group(group, true)
+    t.set_opacity(group, 0.6)
+    let view = ovel.widgets.scroll_view(mut t, root, 0u16, theme, 30.0, 20.0)
+    t.move_to(view.node_id, 46.0, 28.0)
+    let chip = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 47.0, 30.0, 24.0, 30.0, 0x7C3AEDFFu32, 0xFFFFFFFFu32)
+    t.set_radius(chip, 3.5)
+    t.scroll_layer(view.layer_id, 0.0, 6.0)
+    let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    // Blends round differently on the GPU, by up to 2 per channel, as in
+    // the tests above. A wrong coverage step shows as more: one sixteenth
+    // off at a corner differs by 8.
+    assert gpu.len() == cpu.len() && colors(gpu) > 30u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    // New shapes draw from damage rects only, and still match.
+    t.set_radius(card, 9.0)
+    t.set_soft(shadow, 8.0)
+    t.set_radius(dot, 2.0)
+    assert host.frame(mut t)
+    let gpu2 = host.read()
+    let cpu2 = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    let (bad2, worst2) = diff(gpu2, cpu2, 2u32)
+    if bad2 != 0u64 { let _ = dbg("after a change, ${bad2} pixels differ, by up to ${worst2}") }
+    assert bad2 == 0u64 && gpu2 != gpu
+    host.close()
+}
+
 fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
     for dir in ["../fonts/", "fonts/"] {
         let data = std.bytes.Bytes.new()

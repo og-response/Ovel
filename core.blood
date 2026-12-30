@@ -520,6 +520,31 @@ pub fn Tree.text_str(t: Tree, id: u32) -> str {
     try { buf.to_str()? } catch { _ => "" }
 }
 
+/// Round a node's corners by `r` units. Its fill is cut to the rounded
+/// rect, with an anti-aliased edge; a glass node stays square.
+pub fn Tree.set_radius(mut t: Tree, id: u32, r: f32) requires r >= 0.0 {
+    t.set_shape(id, r)
+}
+
+/// Fade a node's fill over `w` units inside each edge, as a blurred box
+/// fades: a shadow is a soft node a little larger than what it is under.
+/// Square corners; it takes the place of a radius.
+pub fn Tree.set_soft(mut t: Tree, id: u32, w: f32) requires w >= 0.0 {
+    t.set_shape(id, -w)
+}
+
+/// The radius column holds both: a radius when positive, a soft edge's
+/// width when negative.
+fn Tree.set_shape(mut t: Tree, id: u32, v: f32) {
+    let idx = id.to_u64()
+    if t.radius[idx] == v {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.radius[idx] = v
+    mark_dirty(mut t, id)
+}
+
 /// Set opacity only if changed.
 pub fn Tree.set_opacity(mut t: Tree, id: u32, alpha: f32) {
     let idx = id.to_u64()
