@@ -1,0 +1,359 @@
+/// Ovel in a Windows window, drawn with Direct3D 11.
+///
+/// `WinHost` keeps a draw list and feeds it to the GPU. A frame copies only
+/// the instance spans the last sync wrote, the glyph atlas's dirty rect and
+/// the layer views, then draws once per damage rect and presents those rects.
+/// With nothing changed it draws nothing, and `wait(WAIT_EVENT)` sleeps until
+/// the next event, so an idle window costs no CPU and no GPU.
+namespace ovel_win
+
+/// The C side, in `ovel_win.c`.
+pub extern service Native {
+    fn open(title: [u8], w: i32, h: i32, flags: i32) -> i32 = "ovel_win_open"
+    fn dpi() -> i32 = "ovel_win_dpi"
+    fn size(mut w: i32, mut h: i32) = "ovel_win_size"
+    fn wait(mode: i32, mut out: [i32]) -> i32 = "ovel_win_wait"
+    fn reserve(n: u32) -> i32 = "ovel_win_reserve"
+    fn upload(at: u32, data: [u32]) = "ovel_win_upload"
+    fn views(v: [f32]) = "ovel_win_views"
+    fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) = "ovel_win_atlas"
+    fn draw(prog: [i32], rects: [i32], clear: u32, full: i32) -> i32 = "ovel_win_draw"
+    fn read(mut out: [u32]) -> i32 = "ovel_win_read"
+    fn stats(mut out: [u64]) = "ovel_win_stats"
+    fn cycles() -> u64 = "ovel_win_cycles"
+    fn close() = "ovel_win_close"
+}
+
+pub const EV_CLOSE: i32 = 1i32
+/// `a`, `b`: the new client size in pixels.
+pub const EV_RESIZE: i32 = 2i32
+/// `a`, `b`: the pointer in pixels.
+pub const EV_MOVE: i32 = 3i32
+/// `a`, `b`: the pointer; `c`: 0 left, 1 right, 2 middle button.
+pub const EV_DOWN: i32 = 4i32
+pub const EV_UP: i32 = 5i32
+/// `a`, `b`: the pointer; `c`: vertical and `d`: horizontal turn, 120 a notch.
+pub const EV_WHEEL: i32 = 6i32
+/// `a`: the Windows virtual key; `b`: 1 shift, 2 ctrl, 4 alt; `c`: 1 down, 0 up.
+pub const EV_KEY: i32 = 7i32
+/// `a`: a typed Unicode code point.
+pub const EV_CHAR: i32 = 8i32
+/// `a`: the window's new dots per inch.
+pub const EV_DPI: i32 = 9i32
+pub const EV_LEAVE: i32 = 10i32
+/// The window shows again after it was hidden; the next frame redraws it all.
+pub const EV_EXPOSE: i32 = 11i32
+
+/// Sleep until an event comes.
+pub const WAIT_EVENT: i32 = 0i32
+/// Return at the next display tick, or at an event if one comes first;
+/// twice a second while the window is hidden.
+pub const WAIT_TICK: i32 = 1i32
+/// Return at once.
+pub const WAIT_POLL: i32 = 2i32
+
+const OPEN_ACTIVATE: i32 = 1i32
+const OPEN_OFFSCREEN: i32 = 2i32
+const OPEN_WARP: i32 = 4i32
+
+const OP_DRAW: i32 = 1i32
+const OP_BEGIN: i32 = 2i32
+const OP_COMPOSITE: i32 = 3i32
+/// Group layers the GPU keeps open at once; a deeper group draws into its outer target.
+const MAX_PLANES: u64 = 8u64
+const NO_NODE: u32 = 4294967295u32
+
+@derive(Copy, Eq, Show)
+pub struct Event {
+    kind: i32
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+}
+
+pub struct WinHost {
+    dl: ovel.render.DrawList
+    /// Instances packed for the GPU, eight u32 each; scratch for one span.
+    packed: Vec<u32>
+    views: Vec<f32>
+    prog: Vec<i32>
+    rects: Vec<i32>
+    raw: Vec<i32>
+    /// What the last `wait` returned, oldest first.
+    events: Vec<Event>
+    clear: u32
+    /// Client size and dots per inch.
+    width: i32
+    height: i32
+    dpi: i32
+    /// The next frame redraws everything: the first, or one after a resize.
+    full: bool
+    /// Per group layer: its group (`NO_NODE` when free), its alpha and outer group.
+    plane_group: Vec<u32>
+    plane_alpha: Vec<i32>
+    plane_outer: Vec<u32>
+    frames: u64
+}
+
+fn WinHost.made(clear: u32) -> WinHost {
+    let raw = Vec.with_capacity<i32>(1280u64)
+    for _ in 0..1280u64 { raw.push(0i32) }
+    WinHost {
+        dl: ovel.render.DrawList.with_capacity(2048u64)
+        packed: Vec.with_capacity<u32>(4096u64)
+        views: Vec.with_capacity<f32>(64u64)
+        prog: Vec.with_capacity<i32>(64u64)
+        rects: Vec.with_capacity<i32>(32u64)
+        raw
+        events: Vec.with_capacity<Event>(256u64)
+        clear
+        width: 0i32
+        height: 0i32
+        dpi: 96i32
+        full: true
+        plane_group: Vec.with_capacity<u32>(MAX_PLANES)
+        plane_alpha: Vec.with_capacity<i32>(MAX_PLANES)
+        plane_outer: Vec.with_capacity<u32>(MAX_PLANES)
+        frames: 0u64
+    }
+}
+
+/// Open a window `w` x `h` logical pixels, scaled to its screen, cleared to
+/// `clear` (0xRRGGBBAA). It shows at its first frame. `activate` brings it
+/// to the front; without it the window opens behind the focused one.
+pub fn WinHost.open(title: str, w: i32, h: i32, clear: u32, activate: bool) -> Option<WinHost> needs { Native } {
+    let flags = if activate { OPEN_ACTIVATE } else { 0i32 }
+    if Native.open(std.bytes.of_str(title), w, h, flags) != 0i32 { return .None }
+    let host = WinHost.made(clear)
+    host.dpi = Native.dpi()
+    Native.size(mut host.width, mut host.height)
+    .Some(host)
+}
+
+/// A `w` x `h` pixel target with no window, for tests: `read` gives its pixels.
+/// `warp` draws on the CPU with Windows' software rasterizer.
+pub fn WinHost.offscreen(w: i32, h: i32, clear: u32, warp: bool) -> Option<WinHost> needs { Native } {
+    let flags = OPEN_OFFSCREEN | (if warp { OPEN_WARP } else { 0i32 })
+    if Native.open(std.bytes.of_str(""), w, h, flags) != 0i32 { return .None }
+    let host = WinHost.made(clear)
+    host.width = w
+    host.height = h
+    .Some(host)
+}
+
+/// Draw another tree from now on: the next frame encodes and draws it all.
+pub fn WinHost.reset(mut h: WinHost) {
+    h.dl = ovel.render.DrawList.with_capacity(2048u64)
+    h.full = true
+}
+
+/// Screen pixels per logical pixel: 1 at 96 dpi, 1.5 at 144.
+pub fn WinHost.scale(h: WinHost) -> f32 {
+    h.dpi.to_f32() / 96.0
+}
+
+/// Wait as `mode` says (`WAIT_EVENT`, `WAIT_TICK`, `WAIT_POLL`) and put
+/// what came in `events`. A resize or a new dpi is noted here already.
+pub fn WinHost.wait(mut h: WinHost, mode: i32) needs { Native } {
+    h.events.clear()
+    let n = Native.wait(mode, mut h.raw).to_u64()
+    let k: u64 = 0u64
+    while k + 5u64 <= n {
+        let e = Event { kind: h.raw[k], a: h.raw[k + 1u64], b: h.raw[k + 2u64], c: h.raw[k + 3u64], d: h.raw[k + 4u64] }
+        if e.kind == EV_RESIZE {
+            h.width = e.a
+            h.height = e.b
+            h.full = true
+        } else if e.kind == EV_EXPOSE {
+            h.full = true
+        } else if e.kind == EV_DPI {
+            h.dpi = e.a
+        }
+        h.events.push(e)
+        k = k + 5u64
+    }
+}
+
+/// Commit `t`'s changes, bring the GPU up to date and present, if anything
+/// changed. Returns whether it drew: not when nothing changed, nor while
+/// the window is hidden (covered, minimized or on a locked screen).
+pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Native } {
+    let (_, _) = t.commit_frame()
+    let _ = h.dl.sync(t)
+    let n = h.dl.cmds.len()
+    let made = Native.reserve(std.num.max(n, 1u64).to_u32())
+    if made == 1i32 {
+        h.upload(0u64, n)
+    } else {
+        let s: u64 = 0u64
+        while s < h.dl.uploads.len() {
+            let sp = h.dl.uploads[s]
+            h.upload(sp.lo.to_u64(), std.num.min(sp.hi.to_u64(), n))
+            s = s + 1u64
+        }
+    }
+    h.dl.clear_uploads()
+    let (ax, ay, aw, ah) = h.dl.atlas.take_dirty()
+    if aw > 0u32 && ah > 0u32 {
+        Native.atlas(h.dl.atlas.pixels, h.dl.atlas.w, h.dl.atlas.h, ax, ay, aw, ah)
+    }
+    if !h.full && h.dl.damage.len() == 0u64 { return false }
+    h.views.clear()
+    for v in h.dl.views {
+        for f in [v.dx, v.dy, 0.0, 0.0, v.x0, v.y0, v.x1, v.y1] { h.views.push(f) }
+    }
+    Native.views(h.views)
+    h.program()
+    h.rects.clear()
+    for c in h.dl.damage {
+        for x in [c.x0, c.y0, c.x1, c.y1] { h.rects.push(x) }
+    }
+    let r = Native.draw(h.prog, h.rects, h.clear, if h.full { 1i32 } else { 0i32 })
+    h.dl.clear_damage()
+    h.full = false
+    h.frames = h.frames + 1u64
+    r == 0i32
+}
+
+/// Pack instances `[lo, hi)` and copy them to the GPU.
+fn WinHost.upload(mut h: WinHost, lo: u64, hi: u64) needs { Native } {
+    if lo >= hi { return }
+    h.packed.clear()
+    let k = lo
+    while k < hi {
+        let c = h.dl.cmds[k]
+        h.packed.push(c.x.cast_unsigned())
+        h.packed.push(c.y.cast_unsigned())
+        h.packed.push(c.w.cast_unsigned())
+        h.packed.push(c.h.cast_unsigned())
+        h.packed.push(c.color)
+        if c.kind == ovel.render.CMD_GLYPH {
+            // The shader reads a bitmap glyph's 35 bits, not its code.
+            let bits = ovel.font.glyph_bits(c.glyph)
+            h.packed.push((bits >> 32u32).to_u32())
+            h.packed.push((bits & 4294967295u64).to_u32())
+        } else {
+            h.packed.push(c.color_end)
+            h.packed.push(c.glyph)
+        }
+        h.packed.push(c.kind.to_u32() | (c.layer_id.to_u32() << 8u32))
+        k = k + 1u64
+    }
+    Native.upload(lo.to_u32(), h.packed)
+}
+
+/// The draws of a frame. With no group it is one draw of every instance;
+/// with groups, each run of instances that share a target is a draw, a
+/// group's start clears a layer and its end lays the layer over its outer
+/// target, as the CPU rasterizer does.
+fn WinHost.program(mut h: WinHost) {
+    h.prog.clear()
+    let n = h.dl.cmds.len()
+    if h.dl.grp.len() == 0u64 {
+        for x in [OP_DRAW, 0i32, n.to_i32(), -1i32] { h.prog.push(x) }
+        return
+    }
+    h.plane_group.clear()
+    h.plane_alpha.clear()
+    h.plane_outer.clear()
+    let target: i32 = -1i32
+    let start: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        let c = h.dl.cmds[k]
+        if c.kind == ovel.render.CMD_GROUP_BEGIN {
+            h.draw_run(start, k, target)
+            start = k + 1u64
+            let p = h.free_plane()
+            if p >= 0i32 {
+                let pi = p.to_u64()
+                h.plane_group[pi] = c.group
+                h.plane_alpha[pi] = (c.color & 255u32).to_i32()
+                h.plane_outer[pi] = c.color_end
+                for x in [OP_BEGIN, p] { h.prog.push(x) }
+            }
+        } else if c.kind == ovel.render.CMD_GROUP_END {
+            h.draw_run(start, k, target)
+            start = k + 1u64
+            let p = h.plane_of(c.group)
+            if p >= 0i32 {
+                let pi = p.to_u64()
+                if h.plane_alpha[pi] > 0i32 {
+                    for x in [OP_COMPOSITE, p, h.plane_of(h.plane_outer[pi]), h.plane_alpha[pi]] { h.prog.push(x) }
+                }
+                h.plane_group[pi] = NO_NODE
+            }
+            target = -2i32
+        } else {
+            let to = h.plane_of(c.group)
+            if to != target {
+                h.draw_run(start, k, target)
+                start = k
+                target = to
+            }
+        }
+        k = k + 1u64
+    }
+    h.draw_run(start, n, target)
+}
+
+fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, target: i32) {
+    if lo >= hi { return }
+    let to = if target == -2i32 { -1i32 } else { target }
+    for x in [OP_DRAW, lo.to_i32(), (hi - lo).to_i32(), to] { h.prog.push(x) }
+}
+
+/// The layer group `g` draws into, or -1: the frame.
+fn WinHost.plane_of(h: WinHost, g: u32) -> i32 {
+    if g == NO_NODE { return -1i32 }
+    let p: u64 = 0u64
+    while p < h.plane_group.len() {
+        if h.plane_group[p] == g { return p.to_i32() }
+        p = p + 1u64
+    }
+    -1i32
+}
+
+fn WinHost.free_plane(mut h: WinHost) -> i32 {
+    let p: u64 = 0u64
+    while p < h.plane_group.len() {
+        if h.plane_group[p] == NO_NODE { return p.to_i32() }
+        p = p + 1u64
+    }
+    if h.plane_group.len() == MAX_PLANES { return -1i32 }
+    h.plane_group.push(NO_NODE)
+    h.plane_alpha.push(0i32)
+    h.plane_outer.push(NO_NODE)
+    (h.plane_group.len() - 1u64).to_i32()
+}
+
+/// The offscreen target's pixels, 0xRRGGBBAA row by row; empty for a window.
+pub fn WinHost.read(h: WinHost) -> Vec<u32> needs { Native } {
+    let out = Vec.with_capacity<u32>((h.width * h.height).to_u64())
+    for _ in 0..(h.width * h.height).to_u64() { out.push(0u32) }
+    if Native.read(mut out) != 0i32 { return Vec.new<u32>() }
+    out
+}
+
+/// What the process holds and has used, for a report.
+@derive(Copy, Show)
+pub struct Stats {
+    private_bytes: u64
+    working_set: u64
+    gpu_local: u64
+    gpu_shared: u64
+    thread_cycles: u64
+    process_cycles: u64
+}
+
+pub fn WinHost.stats(h: WinHost) -> Stats needs { Native } {
+    let v = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    Native.stats(mut v)
+    Stats { private_bytes: v[0], working_set: v[1], gpu_local: v[2], gpu_shared: v[3], thread_cycles: v[4], process_cycles: v[5] }
+}
+
+pub fn WinHost.close(move h: WinHost) needs { Native } {
+    let _ = h
+    Native.close()
+}

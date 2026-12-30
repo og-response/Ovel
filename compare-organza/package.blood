@@ -2,7 +2,9 @@ Package {
     name: "ovel_vs_organza"
     version: "0.1.0"
     entry: "ovel_vs_organza.main"
+    caps: [.Clock, .Env, .Fs, .Stdio]
     deps: [
         Dep { name: "ovel" }
+        Dep { name: "ovel_win", allow_ffi: true }
     ]
 }

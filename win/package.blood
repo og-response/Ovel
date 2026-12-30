@@ -1,0 +1,16 @@
+Package {
+    name: "ovel_win"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ovel" }
+    ]
+    test_caps: [.Fs, .Stdio]
+    ffi: .Some { value: Ffi {
+        symbols: ["ovel_win_*"]
+        windows: Link {
+            c_sources: ["ovel_win.c"]
+            c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DCOBJMACROS", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00"]
+            libs: ["d3d11", "dxgi", "dxguid", "user32", "dwmapi"]
+        }
+    } }
+}

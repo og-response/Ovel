@@ -1,6 +1,6 @@
 # Ovel
 
-**Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.26`).
+**Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.26`). The library has no C code; its Windows host, `win/`, is one C file on Direct3D 11.
 
 It combines:
 - **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
@@ -19,6 +19,7 @@ It combines:
 - **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
 - **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`, `Checkbox`, `Switch`, `Radio`, `Slider`, `ProgressBar`, `Tab`) with a state value per node (checked, selected index, or thousandths) and dirty-only announcement flushing.
 - **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, `DrawList.sync`, a repaint of the damaged area only, and a11y deltas. `HeadlessHost.with_capacity` sizes the tree and draw list up front. `FramePacket.encoded_cmds` reports the instances written each frame and `damage_px` the pixels repainted; `HeadlessHost.damage` keeps the rects themselves, for a host that presents only what changed.
+- **Windows host (`win/`)**: `WinHost` puts a tree in a window and draws it with Direct3D 11. The C side, `ovel_win.c`, holds the window, the device, a flip-model swap chain and the GPU buffers, and turns window messages into a queue of five-int events; the Blood side, `host.blood`, decides what to send. A frame copies to the GPU only the instance spans `DrawList.sync` wrote (`DrawList.uploads`, up to 8 spans, nearest ones merged), the atlas's dirty rect and the layer views, then draws once per damage rect, scissored, and presents those rects only. Instances keep their 32 bytes on the GPU: one vertex buffer, one draw of 4 vertices per instance, and one shader (`quad.hlsl`) that picks rect, gradient, bitmap glyph or atlas glyph by kind and clips by the layer's view. A group draws into its own layer and composites with its alpha. With nothing changed a frame draws nothing, and `wait(WAIT_EVENT)` sleeps in the message wait; `WAIT_TICK` wakes at the next vertical blank, or twice a second while the window is hidden (covered, minimized, or on a locked screen), and then nothing is drawn until it shows again. Its tests draw scenes on Windows' software rasterizer (WARP) and compare every pixel with the CPU rasterizer: fills, blends, glass, bitmap and TrueType text, a faded group, a scrolled layer, and a second frame drawn from its damage rects. `shaders.sh` compiles the shader into `shaders.h`, which is committed, so a build needs only clang and the Windows SDK.
 - **Showcase (`showcase.blood`)**: `run_settings` builds a 240×160 settings panel from every control and drives it with pointer and key input through `HeadlessHost`: a checkbox click writes 5 instances (the mark and the focus ring) and repaints a 16×16 box, and a list scroll writes none. `run_workspace` is an end-to-end AI glass workspace driven through `HeadlessHost`: streamed Markdown blocks become feed rows that show their text (markers stripped), sized to their wrapped lines and stacked by the flex solver, scrolling the feed moves pixels with 0 dirty nodes and 0 re-encoded instances and repaints only the feed viewport, the header fade repaints only the header, and the final frame equals a full redraw.
 - **Icons (`icons.blood`)**: 42 pixel icons drawn by the font at U+E000 and up (`ovel.icons.CHECK`, `ovel.icons.STAR`, …) with their names in `NAMES`. Put one in any text with `text(code)` or its `\u{...}` escape.
 - **Display (`display.blood`)**: pieces that show something and take little input: `icon`, `big_glyph`, `avatar` (with an online dot), `callout` (info, ok, warning, danger), `key_cap`, `meter`, `skeleton` (with a shimmer), `empty_state`, `spinner`, `chip` (removable) and `breadcrumb`. Each keeps its node ids in a small struct, and a change writes only the nodes that look different.
@@ -41,7 +42,13 @@ With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and
 blood run ovel_benchmark.main --release
 ```
 
-To see the kit, `gallery/` draws a page of its components twice, in the bitmap font and in Inter at zoom 2, and writes both as PPM images to the folder you name:
+To open the showcase in a window, drawn by the Direct3D 11 host:
+
+```powershell
+blood run ovel_vs_organza.main --release -- --window
+```
+
+To see the kit as images, `gallery/` draws a page of its components twice, in the bitmap font and in Inter at zoom 2, and writes both as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -49,7 +56,7 @@ blood run ovel_gallery.main --release -- C:\path\to\folder
 
 `fonts/` holds Inter and JetBrains Mono, each under the SIL Open Font License (its text is next to the font). The tests and the gallery read them; the library does not.
 
-The workspace also holds `benchmark/`, the program above, `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), `compare-organza/`, which depends on Ovel alone, and `gallery/`, so `blood check` checks them all. The library itself has no program, so another workspace can take it as a git dependency without granting it any access.
+The workspace also holds `win/`, the Windows host, `benchmark/`, the program above, `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), `compare-organza/`, which depends on Ovel and the Windows host, and `gallery/`, so `blood check` checks them all. The library itself has no program, so another workspace can take it as a git dependency without granting it any access.
 
 ## Ovel vs Organza (`compare-organza/`)
 
@@ -113,9 +120,24 @@ What it does not show:
 - These numbers are with Ovel's 5×7 bitmap font. Ovel also draws TrueType fonts now, with kerning and a glyph atlas but no shaping; Organza shapes text. On the gallery page (808 instances), the first frame in Inter takes 0.5 ms against 0.07 ms in the bitmap font, most of it rasterizing glyphs into the atlas, and a changed label then takes 4 µs. The atlas holds 68 KB, and the font file stays in memory (402 KB for Inter).
 - Ovel's tree has about half the nodes for the same screen (485 against 932 on the table page), because a text lives in its node.
 - Organza's process holds a GPU device even with no window; Ovel makes none. Organza's heap is the most it held at once, read with a counting allocator added to `organza-perf` for this measure only. Ovel's is every byte allocated to build the scene and draw it once, freed or not, with its 4 MiB CPU framebuffer, so it is an upper bound.
-- Ovel has no GPU host in this repository yet. The instance table counts what each frame writes for a GPU; the finished-pixels table sets Ovel's CPU rasterizer against Organza's GPU.
+- The tables above run without a window. The instance table counts what each frame writes for a GPU; the finished-pixels table sets Ovel's CPU rasterizer against Organza's GPU. The window measures are below.
 - Organza's three workspace scenes are not built in Ovel.
 - From round to round, a median moved by up to 38% for Ovel and 33% for Organza.
+
+### In a window
+
+With `--auto`, `--only SCENE`, `--frames N` and `--no-activate`, the same program opens a 1280×820 window, times the screen's scale, and runs the scenes in it on the Direct3D 11 host with `organza-perf`'s flags and report lines, so one tool outside both processes can measure the two. Text is Inter at 14 px when `fonts/` is next to the program, as in Organza.
+
+Both showcases at rest, the first page drawn, measured from outside the process over 6 s:
+
+| Measure | Ovel | Organza |
+|---|---:|---:|
+| CPU | 0 ms | 0 ms |
+| working set | **25.4 MB** | 36.4 MB |
+| private bytes | **13.1 MB** | 16.6 MB |
+| threads | **5** | 7 |
+
+- The scene frame rates and CPU per frame in a window need the window on screen: while it is hidden, Windows holds back its presents, and Ovel draws nothing at all. They are not in this README yet.
 
 ## Ovel and BamboUI
 
@@ -128,7 +150,7 @@ What its source at `ed4e365` shows:
 | GPU instance, a glyph | **36 B** | 128 B |
 | GPU instance, a rect | **36 B** | 448 B: 28 four-float fields for shadows, gradients, clips and transforms |
 | Text | 5×7 bitmap font, or TrueType with kerning and an atlas; no shaping | FreeType, HarfBuzz, ICU: shaping, bidi, any script |
-| Graphics | CPU rasterizer and GPU-ready buffers; no GPU host yet | Dawn on Vulkan, D3D12 or Metal |
+| Graphics | Direct3D 11 on Windows, one C file; a CPU rasterizer for tests and headless runs | Dawn on Vulkan, D3D12 or Metal |
 | A change costs | the changed slots of the changed nodes | a paint, a relayout inside a fixed box, or a full layout |
 | Repaint | up to 8 damage rects | damage rects over a kept frame; the whole frame past 60% of it |
 
@@ -194,6 +216,9 @@ The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/
 | Showcase feed scroll | **10,080** px repainted, **0** instances re-encoded | 16,000 px, all instances | Scroll = view + scissor |
 
 ## Known limits
+
+- The GPU host runs on Windows only. Elsewhere Ovel has its CPU rasterizer and the headless host.
+- Glass draws as a translucent rect, on the GPU as on the CPU: no backdrop blur yet.
 
 - The bitmap font covers ASCII, Cyrillic and a few symbols; other scripts (CJK, Arabic, emoji) draw as a box per character, though editing and wrapping handle them.
 - TrueType: `glyf` outlines only (no CFF), kerning from `GPOS` pairs only, and no shaping: no ligatures, no bidi, no marks placed by `GPOS`. A character the font lacks draws its missing glyph. The whole font file stays in memory. A broken font file gives no font or wrong glyphs, never a read past its end.
