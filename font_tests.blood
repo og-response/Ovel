@@ -386,3 +386,101 @@ fn ttf_broken() needs { std.sys.Fs } {
         if ovel.font.Font.from_ttf(move bad, 13.0) is .Some(f) { use_font(f) }
     }
 }
+
+test "ttf: a glyph whose contours end out of order draws nothing, and reads nothing past its points" { provide { std.sys.Host } { ttf_bad_ends() } }
+
+fn ttf_bad_ends() needs { std.sys.Fs } {
+    let good = test_font_bytes("Inter-Regular.ttf")
+    let .Some(face) = ovel.ttf.Face.parse(good.clone()) else { assert false; return }
+    // "B" has more than one contour: its first end moves past its last.
+    let gid = face.glyph_id(66u32)
+    let (lo, hi) = face.glyph_range(gid)
+    assert hi > lo + 14u64
+    let contours = good[lo].to_u64() * 256u64 + good[lo + 1u64].to_u64()
+    assert contours >= 2u64 && contours < 100u64
+    let last_at = lo + 10u64 + (contours - 1u64) * 2u64
+    let last = good[last_at].to_u64() * 256u64 + good[last_at + 1u64].to_u64()
+    let bad = good.clone()
+    let past = last + 5u64
+    bad[lo + 10u64] = (past / 256u64).to_u8()
+    bad[lo + 11u64] = (past % 256u64).to_u8()
+    let .Some(broken) = ovel.ttf.Face.parse(bad.clone()) else { assert false; return }
+    let o = ovel.ttf.Outline.new()
+    broken.outline(gid, mut o)
+    assert o.pts.len() == 0u64 && o.ends.len() == 0u64
+    let .Some(f) = ovel.font.Font.from_ttf(move bad, 13.0) else { assert false; return }
+    use_font(f)
+    // The glyph next to it still draws.
+    let o2 = ovel.ttf.Outline.new()
+    broken.outline(face.glyph_id(67u32), mut o2)
+    assert o2.pts.len() > 0u64
+}
+
+test "ttf: a compound glyph that lists itself many times stops at a budget" { provide { std.sys.Host } { ttf_self_compound() } }
+
+fn ttf_self_compound() needs { std.sys.Fs } {
+    let good = test_font_bytes("Inter-Regular.ttf")
+    let .Some(face) = ovel.ttf.Face.parse(good.clone()) else { assert false; return }
+    // The largest glyph, rewritten as a compound of itself, part after part.
+    let big: u32 = 0u32
+    let big_len: u64 = 0u64
+    let g: u32 = 0u32
+    while g < face.glyphs {
+        let (lo, hi) = face.glyph_range(g)
+        if hi - lo > big_len {
+            big = g
+            big_len = hi - lo
+        }
+        g = g + 1u32
+    }
+    let parts = (big_len - 10u64) / 6u64
+    assert parts >= 20u64
+    let (lo, _) = face.glyph_range(big)
+    let bad = good.clone()
+    bad[lo] = 255u8
+    bad[lo + 1u64] = 255u8
+    let k: u64 = 0u64
+    while k < parts {
+        let at = lo + 10u64 + k * 6u64
+        // ARGS_XY, and MORE on every part but the last.
+        bad[at] = 0u8
+        bad[at + 1u64] = if k + 1u64 < parts { 34u8 } else { 2u8 }
+        bad[at + 2u64] = (big / 256u32).to_u8()
+        bad[at + 3u64] = (big % 256u32).to_u8()
+        bad[at + 4u64] = 0u8
+        bad[at + 5u64] = 0u8
+        k = k + 1u64
+    }
+    let .Some(broken) = ovel.ttf.Face.parse(move bad) else { assert false; return }
+    let o = ovel.ttf.Outline.new()
+    broken.outline(big, mut o)
+    assert o.pts.len() == 0u64
+    let r = ovel.ttf.Raster.new()
+    let m = ovel.ttf.Mask.new()
+    r.glyph(broken, big, 0.02, 0.0, mut m)
+    assert mask_ink(m) == 0u64
+}
+
+test "font: a word moved to a new line takes a line of its own when the next letter overflows" { provide { std.sys.Host } { font_wrap_moved() } }
+
+fn font_wrap_moved() needs { std.sys.Fs } {
+    let f = inter(13.0)
+    let texts = ["i WWWWWWWW", "l mmmmmmW tail", "a b WiWiWiWiWiW", "i iiiiiiiiiiiiiiiiW and more words here"]
+    for text in texts {
+        let w: f32 = 10.0
+        while w < 160.0 {
+            let lines = Vec.new<ovel.text.WrapLine>()
+            f.wrap_into(text, w, mut lines)
+            for ln in lines {
+                let lo = ln.start.to_u64()
+                let hi = lo + ln.len.to_u64()
+                // A line of one letter may be wider: there is nowhere to break it.
+                if ovel.text.count_chars(text, lo, hi) > 1u64 && f.run_w(text, lo, hi) > w + 0.001 {
+                    let _ = dbg("too wide: '${text}' at ${w}: [${lo}, ${hi})")
+                    assert false
+                }
+            }
+            w = w + 0.5
+        }
+    }
+}

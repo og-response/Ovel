@@ -269,17 +269,26 @@ const HAS_2X2: u32 = 128u32
 
 /// Deepest nesting of compound glyphs this reader follows.
 const MAX_DEPTH: u32 = 8u32
+/// The most glyph records one outline reads, parts of parts included, and
+/// the most points it holds. Real glyphs stay far below both; a broken or
+/// hostile font, say a compound that lists itself a hundred times, stops
+/// there instead of running for hours.
+const MAX_PARTS: u32 = 1024u32
+const MAX_POINTS: u64 = 65536u64
 
 /// Append glyph `gid`'s outline to `out`, in font units.
 pub fn Face.outline(f: Face, gid: u32, mut out: Outline) {
-    f.outline_at(gid, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0u32, mut out)
+    let parts = MAX_PARTS
+    f.outline_at(gid, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0u32, mut parts, mut out)
 }
 
 /// `outline` with the transform `x' = a*x + c*y + dx`, `y' = b*x + d*y + dy`,
 /// as a compound glyph places its parts.
-fn Face.outline_at(f: Face, gid: u32, a: f32, b: f32, c: f32, dd: f32, dx: f32, dy: f32, depth: u32, mut out: Outline) {
+fn Face.outline_at(f: Face, gid: u32, a: f32, b: f32, c: f32, dd: f32, dx: f32, dy: f32, depth: u32, mut parts: u32, mut out: Outline) {
+    if parts == 0u32 || depth > MAX_DEPTH { return }
+    parts = parts - 1u32
     let (lo, hi) = f.glyph_range(gid)
-    if hi < lo + 10u64 || depth > MAX_DEPTH { return }
+    if hi < lo + 10u64 { return }
     let d = f.data.view_of()
     let contours = i16_at(d, lo)
     if contours >= 0i32 {
@@ -326,8 +335,8 @@ fn Face.outline_at(f: Face, gid: u32, a: f32, b: f32, c: f32, dd: f32, dx: f32, 
         let nd = b * pc + dd * pd
         let ndx = a * ox + c * oy + dx
         let ndy = b * ox + dd * oy + dy
-        f.outline_at(part, na, nb, nc, nd, ndx, ndy, depth + 1u32, mut out)
-        if (flags & MORE) == 0u32 { break }
+        f.outline_at(part, na, nb, nc, nd, ndx, ndy, depth + 1u32, mut parts, mut out)
+        if (flags & MORE) == 0u32 || parts == 0u32 { break }
     }
 }
 
@@ -342,6 +351,14 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
     let ends_at = lo + 10u64
     if ends_at + contours * 2u64 + 2u64 > hi { return }
     let n = u16_at(d, ends_at + (contours - 1u64) * 2u64).to_u64() + 1u64
+    if out.pts.len() + n > MAX_POINTS { return }
+    // Each contour ends past the one before it; the last ends at point n - 1.
+    // A glyph that breaks this would send the rasterizer past its points.
+    let ci: u64 = 1u64
+    while ci < contours {
+        if u16_at(d, ends_at + ci * 2u64) <= u16_at(d, ends_at + (ci - 1u64) * 2u64) { return }
+        ci = ci + 1u64
+    }
     let ins = u16_at(d, ends_at + contours * 2u64).to_u64()
     let flags_at = ends_at + contours * 2u64 + 2u64 + ins
     // First pass: find where the x and y arrays start, from the flags.
@@ -410,7 +427,7 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
         out.pts.push(Pt { x: a * fx + c * fy + dx, y: b * fx + dd * fy + dy, on: (fl & ON_CURVE) != 0u32 })
         i = i + 1u64
     }
-    let ci: u64 = 0u64
+    ci = 0u64
     while ci < contours {
         out.ends.push((base + u16_at(d, ends_at + ci * 2u64).to_u64() + 1u64).to_u32())
         ci = ci + 1u64

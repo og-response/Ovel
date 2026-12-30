@@ -382,6 +382,14 @@ pub fn Font.wrap_into(f: Font, b: [u8], max_w: f32, mut out: Vec<ovel.text.WrapL
                     chars = ovel.text.count_chars(b, line_start, i)
                     prev = if moved { ovel.text.decode_at(b, ovel.text.prev_char(b, i)) } else { 0u32 }
                     pen = pen + f.kern_px(prev, c) + f.advance_px(c)
+                    if moved && pen - f.gap_px > max_px {
+                        // The moved word fits, but not with this character:
+                        // the word takes a line of its own.
+                        out.push(ovel.text.WrapLine { start: line_start.to_u32(), len: (i - line_start).to_u32() })
+                        line_start = i
+                        pen = f.advance_px(c)
+                        chars = 0u64
+                    }
                 } else {
                     pen = next
                 }
