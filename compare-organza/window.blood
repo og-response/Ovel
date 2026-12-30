@@ -116,7 +116,7 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         let _ = build(mut t, SCROLL_PAGE)
         let _ = host.frame(mut t)
         loop {
-            host.wait(ovel_win.WAIT_EVENT)
+            host.wait(if host.wants_frame() { ovel_win.WAIT_TICK } else { ovel_win.WAIT_EVENT })
             if closed(host) { break }
             // Windows sized the window for the new scale: draw at it, text too.
             if rescaled(host) { let _ = use_fonts(mut t, host.scale(), ui, mono) }

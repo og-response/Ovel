@@ -190,6 +190,12 @@ pub fn WinHost.wait(mut h: WinHost, mode: i32) needs { Native } {
     }
 }
 
+/// The next wait should end at the display tick, not at the next event:
+/// text a full atlas left blank comes back a few frames on.
+pub fn WinHost.wants_frame(h: WinHost) -> bool {
+    h.dl.wants_frame()
+}
+
 /// Commit `t`'s changes, bring the GPU up to date and present, if anything
 /// changed. Returns whether it drew: not when nothing changed, nor while
 /// the window is hidden (minimized, or on a locked screen). When the GPU
