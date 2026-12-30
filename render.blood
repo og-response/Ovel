@@ -723,7 +723,6 @@ fn empty_cmd(kind: u8, layer_id: u16) -> DrawCmd {
 }
 
 /// How node `i` looks now, under alpha `a` and the band of its layer.
-@derive(Copy)
 struct Look {
     rec: Drawn
     fill: bool
