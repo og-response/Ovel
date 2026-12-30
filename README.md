@@ -35,6 +35,8 @@ With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and
 blood run
 ```
 
+The site lives in `site/`: `node site/build.mjs` writes it to `site/dist` (it needs Node and, for the WebAssembly, `wasm-ld` from LLVM), and `node site/check.mjs` opens every page in Chrome at three widths in both tones. `site/README.md` says how it is put together.
+
 The workspace also holds `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), so `blood check` checks both packages.
 
 ## Ovel vs real `pkg/ui` (`compare/`)
@@ -84,7 +86,7 @@ What it does not show:
 
 ## Ovel vs a model of full rebuild
 
-The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test` (**51/51 passed**):
+The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test` (**52/52 passed**):
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|
