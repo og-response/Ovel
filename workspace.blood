@@ -1,1 +1,1 @@
-Workspace { members: [".", "compare", "compare-organza", "site/app", "site/builder"] }
+Workspace { members: [".", "benchmark", "compare", "compare-organza", "site/app", "site/builder"] }

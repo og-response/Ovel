@@ -1,0 +1,39 @@
+/// Ovel's own benchmarks against a full rebuild, and the settings panel
+/// showcase: `blood run ovel_benchmark.main --release`. It is a package of
+/// its own so the Ovel library has no program that needs the console.
+namespace ovel_benchmark
+
+fn fmt_row(name: str, r: ovel.bench.BenchRow) -> str {
+    let mem_ratio = if r.ovel_bytes > 0u64 { r.rebuild_bytes / r.ovel_bytes } else { 0u64 }
+    let work_label = if r.ovel_work == 0u64 {
+        "0 vs ${r.rebuild_work} (infinite)"
+    } else {
+        "${r.ovel_work} vs ${r.rebuild_work} (${r.rebuild_work / r.ovel_work}x less)"
+    }
+    let time_label = if r.ovel_ns > 0u64 {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns (${r.rebuild_ns / r.ovel_ns}x faster)"
+    } else {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns"
+    }
+    "[$name]\n  time:   $time_label\n  work:   $work_label\n  memory: ${r.ovel_bytes}B vs ${r.rebuild_bytes}B (${mem_ratio}x less)\n  allocs: ${r.ovel_allocs} vs ${r.rebuild_allocs}\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== ${ovel.version()} ===\n")?
+    std.sys.Stdio.write_out("Ovel SoA node: ${ovel.core.node_bytes()} B/node | Rebuild fat node: ${ovel.bench.rebuild_node_bytes()} B/node\n\n")?
+
+    let r1 = ovel.bench.bench_single_update(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("1. Single-node update (1000 nodes x 500 frames)", r1))?
+
+    let r2 = ovel.bench.bench_scroll(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("2. Layer-cached scroll (1000 nodes x 500 frames)", r2))?
+
+    let r3 = ovel.bench.bench_stream_md(200u64)
+    std.sys.Stdio.write_out(fmt_row("3. Streaming AI Markdown (200 chunks)", r3))?
+
+    let r4 = ovel.bench.bench_virtual_list(10000u64, 50u64)
+    std.sys.Stdio.write_out(fmt_row("4. Virtual list (10k rows x 50 ticks)", r4))?
+
+    let s = ovel.showcase.run_settings()
+    std.sys.Stdio.write_out("5. Settings panel: ${s.controls} controls in ${s.nodes} nodes | checkbox click: ${s.toggle_written} instances written, ${s.toggle_damage_px} px repainted | list scroll: ${s.list_scroll_written} written | full encodes: ${s.full_encodes}, regrows: ${s.regrows}\n")?
+}

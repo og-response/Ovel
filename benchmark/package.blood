@@ -1,0 +1,8 @@
+Package {
+    name: "ovel_benchmark"
+    version: "0.1.0"
+    entry: "ovel_benchmark.main"
+    deps: [
+        Dep { name: "ovel" }
+    ]
+}
