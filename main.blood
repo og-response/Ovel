@@ -229,6 +229,40 @@ test "render: headless RGBA rasterizer and visual diff" {
     assert ovel.render.diff_pixels(fb1, fb2) == 16u64
 }
 
+test "render: round corners are smooth, the same in a group, and repaint when the radius changes" {
+    let back: u32 = 0x000000FF
+    let ink: u32 = 0xFFFFFFFF
+    let spec = ovel.host.WindowSpec { width: 24u32, height: 24u32, clear_rgba: back, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.with_capacity(spec, 4u64)
+    let card = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 2.0, 2.0, 20.0, 20.0, ink, ink)
+    let _ = h.step_frame(0.0)
+    assert h.fb.pixel_at(2u32, 2u32) == ink
+
+    h.tree.set_radius(card, 6.0)
+    let _ = h.step_frame(0.0)
+    assert h.fb.pixel_at(2u32, 2u32) == back && h.fb.pixel_at(8u32, 2u32) == ink && h.fb.pixel_at(12u32, 12u32) == ink
+    let soft: u64 = 0u64
+    for y in 0..24u32 {
+        for x in 0..24u32 {
+            let p = h.fb.pixel_at(x, y)
+            if p != back && p != ink { soft = soft + 1u64 }
+            assert p == h.fb.pixel_at(23u32 - x, y) && p == h.fb.pixel_at(x, 23u32 - y) && p == h.fb.pixel_at(y, x)
+        }
+    }
+    assert soft >= 12u64
+    let whole = ovel.render.FrameBuffer.new(24u32, 24u32, back)
+    ovel.render.rasterize(h.draw_list, mut whole)
+    assert ovel.render.diff_pixels(h.fb, whole) == 0u64
+
+    h.tree.set_group(card, true)
+    let _ = h.step_frame(0.0)
+    assert ovel.render.diff_pixels(h.fb, whole) == 0u64
+
+    h.tree.set_radius(card, 99.0)
+    let _ = h.step_frame(0.0)
+    assert h.fb.pixel_at(4u32, 4u32) == back && h.fb.pixel_at(12u32, 2u32) != back
+}
+
 test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(8u64)

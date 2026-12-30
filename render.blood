@@ -48,6 +48,8 @@ pub struct DrawCmd {
     /// The innermost group whose layer this instance draws into; `NO_NODE`
     /// draws straight to the frame. For a group's start and end, the group.
     group: u32 = 4294967295u32
+    /// Corner radius of a rect in pixels, at most half its shorter side.
+    radius: i32 = 0i32
 }
 
 /// A run of consecutive instances that share pipeline state (pipeline +
@@ -79,6 +81,7 @@ struct Drawn {
     comp: u32
     /// The group whose layer it draws into (`DrawCmd.group`).
     group: u32
+    radius: i32
 }
 
 /// A content-space rect of one layer. Floats, so the huge edges of an
@@ -732,6 +735,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) } else { 0u64 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]) } else { 0u32 }
             group: dl.tag_of(t, i)
+            radius: std.num.min((t.radius[i] * t.zoom).round().to_i32(), std.num.min(w, h) / 2i32)
         }
         fill
         text
@@ -749,7 +753,7 @@ fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
 }
 
 fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
-    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, group }
+    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, group, radius: r.radius }
 }
 
 /// Rebuild the instance buffer from the tree. Hidden, fully transparent and
@@ -1540,6 +1544,41 @@ pub fn FrameBuffer.fill_rect_clipped(mut fb: FrameBuffer, x: i32, y: i32, w: i32
     }
 }
 
+/// Coverage, 0 to 255, of pixel (`px`, `py`) of a `w` by `h` box whose
+/// corners are quarter circles of radius `r`.
+fn corner_cov(px: i32, py: i32, w: i32, h: i32, r: i32) -> u32 {
+    let dx = std.num.max(r - px, px + 1i32 - w + r).to_f32() - 0.5
+    let dy = std.num.max(r - py, py + 1i32 - h + r).to_f32() - 0.5
+    if dx <= 0.0 || dy <= 0.0 { return 255u32 }
+    (clamp01(r.to_f32() + 0.5 - std.f32.sqrt(dx * dx + dy * dy)) * 255.0 + 0.5).to_u32()
+}
+
+/// Fill a rect with corners of radius `r`: only the corners go pixel by pixel.
+pub fn FrameBuffer.fill_round_clipped(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, r: i32, rgba: u32, clip: Clip) {
+    if r <= 0i32 {
+        fb.fill_rect_clipped(x, y, w, h, rgba, clip)
+        return
+    }
+    fb.fill_rect_clipped(x, y + r, w, h - r - r, rgba, clip)
+    fb.fill_rect_clipped(x + r, y, w - r - r, r, rgba, clip)
+    fb.fill_rect_clipped(x + r, y + h - r, w - r - r, r, rgba, clip)
+    let alpha = rgba & 255u32
+    for (cx, cy) in [(x, y), (x + w - r, y), (x, y + h - r), (x + w - r, y + h - r)] {
+        let v = fb.visible(cx, cy, r, r, clip)
+        let py = v.y0
+        while py < v.y1 {
+            let px = v.x0
+            while px < v.x1 {
+                let a = (alpha * corner_cov(px - x, py - y, w, h, r) + 127u32) / 255u32
+                let idx = py.to_u64() * fb.width.to_u64() + px.to_u64()
+                if a > 0u32 { fb.pixels[idx] = blend_rgba(fb.pixels[idx], rgba, a) }
+                px = px + 1i32
+            }
+            py = py + 1i32
+        }
+    }
+}
+
 /// Draw a horizontal linear gradient rect (left `start_rgba` -> right `end_rgba`).
 pub fn FrameBuffer.fill_gradient_rect(
     mut fb: FrameBuffer,
@@ -1754,7 +1793,7 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
                     } else if c.kind == CMD_ATLAS {
                         fb.draw_mask(x, y, c, dl.atlas, clip)
                     } else {
-                        fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
+                        fb.fill_round_clipped(x, y, c.w, c.h, c.radius, c.color, clip)
                     }
                 }
                 i = i + 1u64
@@ -1782,7 +1821,7 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
             } else if c.kind == CMD_ATLAS {
                 fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
             } else {
-                fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
+                fb.fill_round_clipped(c.x - dx, c.y - dy, c.w, c.h, c.radius, c.color, clip)
             }
         } else if fb.open[k - 1u64].alpha > 0u32 {
             let f = fb.open[k - 1u64]
@@ -1826,8 +1865,11 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
                 }
             } else if c.kind != CMD_GLYPH || (cell == 1i32 && ovel.font.lit(bits, px - x, py - y)) || (cell > 1i32 && ovel.font.lit(bits, (px - x) / cell, (py - y) / cell)) {
-                let d = fb.layers[idx]
-                fb.layers[idx] = if alpha == 255u32 { c.color } else { blend_over(d, c.color, alpha, d & 255u32) }
+                let a = if c.radius > 0i32 { (alpha * corner_cov(px - x, py - y, c.w, c.h, c.radius) + 127u32) / 255u32 } else { alpha }
+                if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = if a == 255u32 { c.color } else { blend_over(d, c.color, a, d & 255u32) }
+                }
             }
             px = px + 1i32
         }

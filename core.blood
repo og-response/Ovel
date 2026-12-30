@@ -366,6 +366,18 @@ pub fn Tree.set_bg(mut t: Tree, id: u32, color: u32) {
     mark_dirty(mut t, id)
 }
 
+/// Round the corners of the node's background by `r` units. A radius over
+/// half the shorter side draws as half of it, so a square becomes a circle.
+pub fn Tree.set_radius(mut t: Tree, id: u32, r: f32) {
+    let idx = id.to_u64()
+    if t.radius[idx] == r {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.radius[idx] = r
+    mark_dirty(mut t, id)
+}
+
 /// Set the text color only if changed.
 pub fn Tree.set_fg(mut t: Tree, id: u32, color: u32) {
     let idx = id.to_u64()
