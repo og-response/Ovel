@@ -1,0 +1,106 @@
+/// Ovel Host — Thin pure-Blood platform host contract + Headless frame runner.
+///
+/// Unlike toolkits that leak C/Objective-C/Win32 headers through the core,
+/// Ovel's entire engine emits a tiny `FramePacket` per tick so any native shell
+/// (D3D12, Metal, Vulkan) only presents draw batches and forwards events.
+namespace ovel.host
+
+@derive(Copy, Eq, Show)
+pub enum CursorShape {
+    Default,
+    Pointer,
+    Text,
+    ResizeEW,
+    ResizeNS,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowSpec {
+    width: u32
+    height: u32
+    clear_rgba: u32
+    transparent_glass: bool
+}
+
+@derive(Eq, Show)
+pub struct FramePacket {
+    frame_index: u64
+    dirty_nodes: u64
+    /// Draw instances written this frame; 0 on idle frames and on scrolls inside the encoded band.
+    encoded_cmds: u64
+    /// Pixels repainted this frame: the damaged area, 0 when nothing changed.
+    damage_px: u64
+    layers_shifted: u64
+    draw_batches: u64
+    batches_merged: u64
+    active_anims: u64
+    a11y_updates: u64
+    cursor: CursorShape
+    needs_next_frame: bool
+}
+
+/// Complete headless Ovel runtime combining every subsystem cleanly.
+pub struct HeadlessHost {
+    spec: WindowSpec
+    tree: ovel.core.Tree
+    input: ovel.input.InputState
+    anims: ovel.overlay.AnimPool
+    overlays: ovel.overlay.OverlayStack
+    sem: ovel.a11y.SemTree
+    draw_list: ovel.render.DrawList
+    fb: ovel.render.FrameBuffer
+    frame_index: u64
+    cursor: CursorShape
+}
+
+pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
+    HeadlessHost.with_capacity(spec, 64u64)
+}
+
+/// A host with room for `nodes` nodes in its tree and draw list.
+pub fn HeadlessHost.with_capacity(spec: WindowSpec, nodes: u64) -> HeadlessHost {
+    HeadlessHost {
+        spec: spec
+        tree: ovel.core.Tree.with_capacity(nodes)
+        input: ovel.input.InputState.new()
+        anims: ovel.overlay.AnimPool.new()
+        overlays: ovel.overlay.OverlayStack.new()
+        sem: ovel.a11y.SemTree.new()
+        draw_list: ovel.render.DrawList.with_capacity(nodes)
+        fb: ovel.render.FrameBuffer.new(spec.width, spec.height, spec.clear_rgba)
+        frame_index: 0u64
+        cursor: .Default
+    }
+}
+
+/// Step one complete frame: animations -> commit dirty tree -> encode or
+/// re-view -> repaint the damaged area -> flush a11y deltas.
+pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
+    let active_anims = h.anims.tick(mut h.tree, dt_s)
+    let (_, stats) = h.tree.commit_frame()
+
+    // Changed nodes are rewritten in place; a scroll inside the encoded band
+    // only refreshes the layer views (one uniform write per layer on a GPU).
+    // Either way only the damaged area is repainted (a scissor rect on a GPU).
+    let encoded = h.draw_list.sync(h.tree)
+    let damage_px = ovel.render.repaint(mut h.draw_list, mut h.fb, h.spec.clear_rgba)
+    let draw_batches = h.draw_list.batch_count()
+    let batches_merged = h.draw_list.merged_count()
+
+    let a11y_updates = h.sem.flush_dirty()
+    h.frame_index = h.frame_index + 1u64
+
+    FramePacket {
+        frame_index: h.frame_index
+        dirty_nodes: stats.nodes_encoded
+        encoded_cmds: encoded
+        damage_px: damage_px
+        layers_shifted: stats.layers_shifted
+        draw_batches: draw_batches
+        batches_merged: batches_merged
+        active_anims: active_anims
+        a11y_updates: a11y_updates
+        cursor: h.cursor
+        needs_next_frame: active_anims > 0u64
+    }
+}

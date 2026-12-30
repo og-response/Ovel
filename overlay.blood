@@ -1,0 +1,124 @@
+/// Ovel Overlay & Animation Pool — Modal/popover/tooltip stack with Escape/outside
+/// dismissal, plus an auto-pruning Spring animation pool that drives zero CPU when idle.
+namespace ovel.overlay
+
+@derive(Copy, Eq, Show)
+pub enum OverlayKind {
+    Modal,
+    Popover,
+    Tooltip,
+    Toast,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayEntry {
+    id: u32
+    kind: OverlayKind
+    node_id: u32
+    dismiss_on_outside: bool
+    dismiss_on_escape: bool
+}
+
+pub struct OverlayStack {
+    entries: Vec<OverlayEntry>
+    next_id: u32
+}
+
+pub fn OverlayStack.new() -> OverlayStack {
+    OverlayStack {
+        entries: Vec.new<OverlayEntry>()
+        next_id: 1u32
+    }
+}
+
+pub fn OverlayStack.push(
+    mut s: OverlayStack,
+    kind: OverlayKind,
+    node_id: u32,
+    dismiss_on_outside: bool,
+    dismiss_on_escape: bool,
+) -> u32 {
+    let id = s.next_id
+    s.next_id = s.next_id + 1u32
+    s.entries.push(OverlayEntry {
+        id: id
+        kind: kind
+        node_id: node_id
+        dismiss_on_outside: dismiss_on_outside
+        dismiss_on_escape: dismiss_on_escape
+    })
+    id
+}
+
+pub fn OverlayStack.len(s: OverlayStack) -> u64 {
+    s.entries.len()
+}
+
+pub fn OverlayStack.has_modal(s: OverlayStack) -> bool {
+    let i: u64 = 0u64
+    while i < s.entries.len() {
+        if s.entries[i].kind is .Modal { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Dismisses the topmost Escape-dismissable overlay. Returns its ID if closed.
+pub fn OverlayStack.on_escape(mut s: OverlayStack) -> Option<u32> {
+    if s.entries.is_empty() { return .None }
+    let top_idx = s.entries.len() - 1u64
+    let top = s.entries[top_idx]
+    if !top.dismiss_on_escape { return .None }
+    let _ = try { s.entries.pop()? } catch { _ => return .None }
+    .Some(top.id)
+}
+
+/// Active spring bound to a specific node opacity channel.
+@derive(Copy, Eq, Show)
+pub struct OpacityTrack {
+    node_id: u32
+    spring: ovel.visual.Spring
+}
+
+/// Auto-pruning animation pool: writes animated values directly into `ovel.core.Tree`
+/// and drops settled springs immediately so idle apps burn 0 animation CPU.
+pub struct AnimPool {
+    opacity_tracks: Vec<OpacityTrack>
+}
+
+pub fn AnimPool.new() -> AnimPool {
+    AnimPool {
+        opacity_tracks: Vec.new<OpacityTrack>()
+    }
+}
+
+pub fn AnimPool.animate_opacity(mut p: AnimPool, node_id: u32, from: f32, to: f32) {
+    let sp = ovel.visual.Spring.snappy(from)
+    sp.set_target(to)
+    p.opacity_tracks.push(OpacityTrack { node_id: node_id, spring: sp })
+}
+
+pub fn AnimPool.active_count(p: AnimPool) -> u64 {
+    p.opacity_tracks.len()
+}
+
+/// Advances all active springs by `dt_s`, patches `t`, and removes settled tracks.
+/// Returns the number of tracks still active after this tick.
+pub fn AnimPool.tick(mut p: AnimPool, mut t: ovel.core.Tree, dt_s: f32) -> u64 {
+    let remaining = Vec.new<OpacityTrack>()
+    let i: u64 = 0u64
+    while i < p.opacity_tracks.len() {
+        let tr = p.opacity_tracks[i]
+        let v = tr.spring.step(dt_s)
+        let clamped = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+        if tr.spring.is_settled(0.005) {
+            t.set_opacity(tr.node_id, tr.spring.target)
+        } else {
+            t.set_opacity(tr.node_id, clamped)
+            remaining.push(tr)
+        }
+        i = i + 1u64
+    }
+    p.opacity_tracks = move remaining
+    p.opacity_tracks.len()
+}

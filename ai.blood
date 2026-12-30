@@ -1,0 +1,203 @@
+/// Ovel AI & DevTools — Variant C: Streaming in-place Markdown patcher,
+/// O(1) virtual list windowing, and zero-alloc fuzzy command palette scorer.
+namespace ovel.ai
+
+pub const BLOCK_PARAGRAPH: u8 = 0u8
+pub const BLOCK_HEADING: u8 = 1u8
+pub const BLOCK_CODE: u8 = 2u8
+pub const BLOCK_LIST: u8 = 3u8
+pub const BLOCK_QUOTE: u8 = 4u8
+
+@derive(Copy, Eq, Show)
+pub struct BlockMeta {
+    kind: u8
+    start: u32
+    len: u32
+    revision: u32
+}
+
+/// Incremental streaming Markdown document.
+/// Finalized blocks are never re-parsed when new tokens arrive;
+/// only the trailing active block is touched.
+pub struct StreamDoc {
+    raw: str
+    blocks: Vec<BlockMeta>
+    in_code_fence: bool
+    /// The last block ended with a newline; the next byte opens a new block.
+    line_closed: bool
+    bytes_reparsed: u64
+    append_count: u64
+}
+
+pub fn StreamDoc.new() -> StreamDoc {
+    StreamDoc {
+        raw: ""
+        blocks: Vec.new<BlockMeta>()
+        in_code_fence: false
+        line_closed: false
+        bytes_reparsed: 0u64
+        append_count: 0u64
+    }
+}
+
+/// The line at `start` opens or closes a ``` fence.
+fn is_fence(b: [u8], start: u64) -> bool {
+    start + 3u64 <= b.len() && b[start] == 96u8 && b[start + 1u64] == 96u8 && b[start + 2u64] == 96u8
+}
+
+/// Kind of the line at `start`, judged from the bytes that have arrived so far.
+/// A line head can arrive split across chunks ("`" then "``"), so the active
+/// line is re-judged on every byte; that reads at most three bytes.
+fn line_kind(b: [u8], start: u64, in_fence: bool) -> u8 {
+    if in_fence || is_fence(b, start) { return BLOCK_CODE }
+    let c = b[start]
+    if c == 35u8 { return BLOCK_HEADING }   // '#'
+    if c == 62u8 { return BLOCK_QUOTE }     // '>'
+    let bullet = c == 45u8 || c == 42u8      // '-' or '*'
+    if bullet && start + 1u64 < b.len() && b[start + 1u64] == 32u8 { return BLOCK_LIST }
+    BLOCK_PARAGRAPH
+}
+
+/// Append a streaming token delta and patch ONLY the trailing block.
+/// Each new byte is walked once (O(delta), never O(total)); finished blocks
+/// are never revisited. A fence line toggles code mode when its newline arrives.
+pub fn StreamDoc.append_delta(mut d: StreamDoc, chunk: str) {
+    let old_len = d.raw.len()
+    d.raw.push(chunk)
+    d.bytes_reparsed = d.bytes_reparsed + chunk.len()
+    d.append_count = d.append_count + 1u64
+
+    let b: [u8] = d.raw
+    let pos = old_len
+    while pos < b.len() {
+        if d.blocks.is_empty() || d.line_closed {
+            d.blocks.push(BlockMeta {
+                kind: BLOCK_PARAGRAPH
+                start: pos.to_u32()
+                len: 0u32
+                revision: 0u32
+            })
+            d.line_closed = false
+        }
+        let li = d.blocks.len() - 1u64
+        let last = d.blocks[li]
+        let start = last.start.to_u64()
+        d.blocks[li] = BlockMeta {
+            kind: line_kind(b, start, d.in_code_fence)
+            start: last.start
+            len: last.len + 1u32
+            revision: last.revision + 1u32
+        }
+        if b[pos] == 10u8 {
+            if is_fence(b, start) { d.in_code_fence = !d.in_code_fence }
+            d.line_closed = true
+        }
+        pos = pos + 1u64
+    }
+}
+
+/// Text to show for block `i`: no trailing newline and no Markdown marker
+/// (`# `, `- `, `> `). A fence line shows nothing.
+pub fn StreamDoc.block_text(d: StreamDoc, i: u64) -> str {
+    let blk = d.blocks[i]
+    let b: [u8] = d.raw
+    let lo = blk.start.to_u64()
+    let hi = lo + blk.len.to_u64()
+    if hi > lo && b[hi - 1u64] == 10u8 { hi = hi - 1u64 }
+    if is_fence(b, lo) { return "" }
+    if blk.kind == BLOCK_HEADING {
+        while lo < hi && b[lo] == 35u8 { lo = lo + 1u64 }
+    } else if blk.kind == BLOCK_LIST || blk.kind == BLOCK_QUOTE {
+        lo = lo + 1u64
+    }
+    while lo < hi && b[lo] == 32u8 { lo = lo + 1u64 }
+    d.raw[lo..hi].clone()
+}
+
+pub fn StreamDoc.block_count(d: StreamDoc) -> u64 {
+    d.blocks.len()
+}
+
+pub fn StreamDoc.total_bytes(d: StreamDoc) -> u64 {
+    d.raw.len()
+}
+
+pub fn StreamDoc.bytes_reparsed(d: StreamDoc) -> u64 {
+    d.bytes_reparsed
+}
+
+/// Virtual list visible window result (O(1) computation regardless of row count).
+@derive(Copy, Eq, Show)
+pub struct VirtualWindow {
+    first: u64
+    last: u64
+    total_height: u64
+    offset_px: u64
+}
+
+pub fn virtual_window(
+    total_rows: u64,
+    row_height_px: u64,
+    scroll_y_px: u64,
+    viewport_h_px: u64,
+    overscan: u64,
+) -> VirtualWindow {
+    if total_rows == 0u64 || row_height_px == 0u64 {
+        return VirtualWindow { first: 0u64, last: 0u64, total_height: 0u64, offset_px: 0u64 }
+    }
+    let raw_first = scroll_y_px / row_height_px
+    let first = if raw_first > overscan { raw_first - overscan } else { 0u64 }
+    let visible = (viewport_h_px + row_height_px - 1u64) / row_height_px
+    let raw_last = raw_first + visible + overscan
+    let last = if raw_last > total_rows { total_rows } else { raw_last }
+    VirtualWindow {
+        first: first
+        last: last
+        total_height: total_rows * row_height_px
+        offset_px: first * row_height_px
+    }
+}
+
+pub fn VirtualWindow.materialized(w: VirtualWindow) -> u64 {
+    if w.last > w.first { w.last - w.first } else { 0u64 }
+}
+
+/// Zero-allocation case-insensitive ASCII fuzzy scorer for Command Palette.
+/// Returns 0 if `query` is not a subsequence of `candidate`.
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn fuzzy_score(query: str, candidate: str) -> u64 {
+    let q: [u8] = query
+    let c: [u8] = candidate
+    if q.len() == 0u64 { return 1u64 }
+    let qi: u64 = 0u64
+    let ci: u64 = 0u64
+    let score: u64 = 0u64
+    let prev_match: bool = false
+
+    while qi < q.len() && ci < c.len() {
+        let qc = ascii_lower(q[qi])
+        let cc = ascii_lower(c[ci])
+        if qc == cc {
+            let bonus: u64 = 10u64
+            if ci == 0u64 { bonus = bonus + 20u64 }
+            if prev_match { bonus = bonus + 15u64 }
+            if ci > 0u64 {
+                let prev = c[ci - 1u64]
+                if prev == 32u8 || prev == 95u8 || prev == 47u8 || prev == 45u8 {
+                    bonus = bonus + 12u64
+                }
+            }
+            score = score + bonus
+            qi = qi + 1u64
+            prev_match = true
+        } else {
+            prev_match = false
+        }
+        ci = ci + 1u64
+    }
+
+    if qi == q.len() { score } else { 0u64 }
+}

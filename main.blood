@@ -1,0 +1,1632 @@
+/// Ovel — Fast, minimal-memory, visual-first GPU UI framework in Blood.
+/// Combines:
+///   A) Retained SoA core + dirty queue + layer-cached scroll (ovel.core)
+///   B) Glass/backdrop blur, gradient text, multi-window atlas, springs (ovel.visual)
+///   C) Incremental streaming Markdown, virtual list, fuzzy palette (ovel.ai)
+namespace ovel
+
+pub fn version() -> str {
+    "Ovel 0.1.0 (Blood)"
+}
+
+fn fmt_row(name: str, r: ovel.bench.BenchRow) -> str {
+    let mem_ratio = if r.ovel_bytes > 0u64 { r.rebuild_bytes / r.ovel_bytes } else { 0u64 }
+    let work_label = if r.ovel_work == 0u64 {
+        "0 vs ${r.rebuild_work} (infinite)"
+    } else {
+        "${r.ovel_work} vs ${r.rebuild_work} (${r.rebuild_work / r.ovel_work}x less)"
+    }
+    let time_label = if r.ovel_ns > 0u64 {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns (${r.rebuild_ns / r.ovel_ns}x faster)"
+    } else {
+        "${r.ovel_ns}ns vs ${r.rebuild_ns}ns"
+    }
+    "[$name]\n  time:   $time_label\n  work:   $work_label\n  memory: ${r.ovel_bytes}B vs ${r.rebuild_bytes}B (${mem_ratio}x less)\n  allocs: ${r.ovel_allocs} vs ${r.rebuild_allocs}\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("=== ${version()} ===\n")?
+    std.sys.Stdio.write_out("Ovel SoA node: ${ovel.core.node_bytes()} B/node | Rebuild fat node: ${ovel.bench.rebuild_node_bytes()} B/node\n\n")?
+
+    let r1 = ovel.bench.bench_single_update(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("1. Single-node update (1000 nodes x 500 frames)", r1))?
+
+    let r2 = ovel.bench.bench_scroll(1000u64, 500u64)
+    std.sys.Stdio.write_out(fmt_row("2. Layer-cached scroll (1000 nodes x 500 frames)", r2))?
+
+    let r3 = ovel.bench.bench_stream_md(200u64)
+    std.sys.Stdio.write_out(fmt_row("3. Streaming AI Markdown (200 chunks)", r3))?
+
+    let r4 = ovel.bench.bench_virtual_list(10000u64, 50u64)
+    std.sys.Stdio.write_out(fmt_row("4. Virtual list (10k rows x 50 ticks)", r4))?
+
+    let s = ovel.showcase.run_settings()
+    std.sys.Stdio.write_out("5. Settings panel: ${s.controls} controls in ${s.nodes} nodes | checkbox click: ${s.toggle_written} instances written, ${s.toggle_damage_px} px repainted | list scroll: ${s.list_scroll_written} written | full encodes: ${s.full_encodes}, regrows: ${s.regrows}\n")?
+}
+
+test "A: retained core patches only dirty nodes" {
+    let t = ovel.core.Tree.with_capacity(100u64)
+    let i: u64 = 0u64
+    while i < 100u64 {
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 20.0, 0x111111FF, 0xFFFFFFFF)
+        i = i + 1u64
+    }
+    let (_, init_stats) = t.commit_frame()
+    assert init_stats.nodes_encoded == 100u64
+
+    // No-op write enqueues zero work
+    t.set_bg(5u32, 0x111111FF)
+    let (_, noop_stats) = t.commit_frame()
+    assert noop_stats.nodes_encoded == 0u64
+    assert noop_stats.skipped_noop == 1u64
+
+    // Single mutation encodes exactly 1 node out of 100
+    t.set_bg(5u32, 0x7C5CFFFF)
+    let (_, one_stats) = t.commit_frame()
+    assert one_stats.nodes_encoded == 1u64
+}
+
+test "A: layer-cached scroll encodes zero nodes" {
+    let t = ovel.core.Tree.with_capacity(200u64)
+    let layer = t.add_layer()
+    let i: u64 = 0u64
+    while i < 200u64 {
+        t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, layer, 0.0, i.to_f32() * 20.0, 300.0, 20.0, 0x12141DFF, 0xF4F6FBFF)
+        i = i + 1u64
+    }
+    let (_, _) = t.commit_frame()
+
+    t.scroll_layer(layer, 0.0, 120.0)
+    let (_, s) = t.commit_frame()
+    assert s.nodes_encoded == 0u64
+    assert s.layers_shifted == 1u64
+}
+
+test "A: compact SoA memory beats fat rebuild node" {
+    assert ovel.core.node_bytes() < ovel.bench.rebuild_node_bytes()
+    assert ovel.core.node_bytes() == 44u64
+}
+
+test "B: glass theme, gradient text, spring settles, shared atlas" {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let glass = ovel.visual.GlassSpec.from_theme(theme, 16.0)
+    assert glass.blur_px == 32u16
+
+    let grad = ovel.visual.TextGradient.ovel(0.5)
+    assert grad.start_rgba == 0xA78BFAFF
+
+    let sp = ovel.visual.Spring.snappy(0.0)
+    sp.set_target(100.0)
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let _ = sp.step(1.0 / 60.0)
+        i = i + 1u64
+    }
+    assert sp.is_settled(0.5)
+
+    let tr = ovel.visual.SharedTransition {
+        element_key: 7u64
+        from_window: 0u16
+        to_window: 1u16
+        progress: 0.5
+        from_x: 0.0
+        from_y: 0.0
+        to_x: 200.0
+        to_y: 100.0
+    }
+    let (cx, cy) = tr.current_pos()
+    assert cx == 100.0 && cy == 50.0
+
+    let pool = ovel.visual.AtlasPool.new()
+    let _ = pool.open_window()
+    let _ = pool.open_window()
+    let s1 = pool.acquire(42u64)
+    let s2 = pool.acquire(42u64)
+    assert s1 == s2
+    assert pool.unique_entries() == 1u64
+    assert pool.hit_count() == 1u64
+}
+
+test "C: streaming markdown, virtual list, fuzzy palette" {
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("# Title\n")
+    doc.append_delta("hello ")
+    doc.append_delta("world\n")
+    assert doc.block_count() == 2u64
+    assert doc.bytes_reparsed() == doc.total_bytes()
+
+    let win = ovel.ai.virtual_window(100000u64, 28u64, 28000u64, 672u64, 4u64)
+    assert win.materialized() == 32u64
+    assert win.total_height == 2800000u64
+
+    let good = ovel.ai.fuzzy_score("ovel", "Ovel Glass Theme")
+    let better = ovel.ai.fuzzy_score("og", "Ovel Glass")
+    let miss = ovel.ai.fuzzy_score("zzz", "Ovel Glass")
+    assert good > 0u64
+    assert better > 0u64
+    assert miss == 0u64
+}
+
+test "compare: ovel beats rebuild across all 4 workloads" {
+    let r1 = ovel.bench.pure_single_update(200u64, 50u64)
+    assert r1.ovel_work == 50u64
+    assert r1.rebuild_work == 10000u64
+    assert r1.rebuild_work / r1.ovel_work == 200u64
+    assert r1.ovel_bytes < r1.rebuild_bytes
+    assert r1.ovel_frames_alloc == 0u64
+
+    let r2 = ovel.bench.pure_scroll(200u64, 50u64)
+    assert r2.ovel_work == 0u64
+    assert r2.rebuild_work == 10000u64
+    assert r2.ovel_frames_alloc == 0u64
+
+    let r3 = ovel.bench.pure_stream_md(80u64)
+    assert r3.ovel_work < r3.rebuild_work
+    assert r3.ovel_bytes < r3.rebuild_bytes
+
+    let r4 = ovel.bench.pure_virtual_list(2000u64, 10u64)
+    assert r4.ovel_work == 316u64
+    assert r4.rebuild_work == 20000u64
+    assert r4.ovel_bytes < r4.rebuild_bytes
+}
+
+test "layout: zero-alloc flex solver skips unchanged geometry" {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let root = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 400.0, 300.0)
+    let a = ovel.widgets.glass_card(mut t, root.node_id, 0u16, theme, 0.0, 0.0)
+    let b = ovel.widgets.button(mut t, root.node_id, 0u16, theme, "Settings", 0.0, 0.0)
+    let c = ovel.widgets.text_block(mut t, root.node_id, 0u16, theme, "Fast retained glass UI", 0.0, 0.0)
+
+    let ids = Vec.new<u32>()
+    ids.push(a.node_id)
+    ids.push(b.node_id)
+    ids.push(c.node_id)
+    let main_sz = Vec.new<f32>()
+    main_sz.push(80.0)
+    main_sz.push(40.0)
+    main_sz.push(24.0)
+    let cross_sz = Vec.new<f32>()
+    cross_sz.push(0.0)
+    cross_sz.push(0.0)
+    cross_sz.push(0.0)
+
+    let spec = ovel.layout.FlexSpec {
+        axis: .Column
+        align: .Stretch
+        gap: 12.0
+        pad: ovel.layout.Insets.all(16.0)
+    }
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }
+
+    let s1 = ovel.layout.solve_flex(mut t, rect, spec, ids.view_of(), main_sz.view_of(), cross_sz.view_of())
+    assert s1.nodes_laid_out == 3u64
+    assert s1.nodes_skipped == 0u64
+    assert t.y[a.node_id.to_u64()] == 16.0
+    assert t.y[b.node_id.to_u64()] == 108.0
+    assert t.y[c.node_id.to_u64()] == 160.0
+    assert t.w[a.node_id.to_u64()] == 368.0
+
+    // Re-running layout with identical inputs skips all 3 writes!
+    let s2 = ovel.layout.solve_flex(mut t, rect, spec, ids.view_of(), main_sz.view_of(), cross_sz.view_of())
+    assert s2.nodes_laid_out == 0u64
+    assert s2.nodes_skipped == 3u64
+}
+
+test "render: automatic draw-call batching coalesces identical state" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 20.0)
+        i = i + 1u64
+    }
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // 50 identical panels collapse into a single draw batch!
+    assert dl.batch_count() == 1u64
+    assert dl.merged_count() == 49u64
+}
+
+test "render: headless RGBA rasterizer and visual diff" {
+    let dl = ovel.render.DrawList.new()
+    dl.push(ovel.render.DrawCmd {
+        kind: ovel.render.CMD_RECT
+        layer_id: 0u16
+        x: 2i32
+        y: 2i32
+        w: 4i32
+        h: 4i32
+        color: 0x7C5CFFFF
+        color_end: 0x7C5CFFFF
+    })
+    let fb1 = ovel.render.FrameBuffer.new(16u32, 16u32, 0x090A0FFF)
+    ovel.render.rasterize(dl, mut fb1)
+    assert fb1.pixel_at(0u32, 0u32) == 0x090A0FFF
+    assert fb1.pixel_at(3u32, 3u32) == 0x7C5CFFFF
+
+    // Glass alpha blend over background produces a different composite pixel
+    let fb2 = ovel.render.FrameBuffer.new(16u32, 16u32, 0x090A0FFF)
+    let dl2 = ovel.render.DrawList.new()
+    dl2.push(ovel.render.DrawCmd {
+        kind: ovel.render.CMD_GLASS_RECT
+        layer_id: 0u16
+        x: 2i32
+        y: 2i32
+        w: 4i32
+        h: 4i32
+        color: 0x7C5CFF80
+        color_end: 0x7C5CFF80
+    })
+    ovel.render.rasterize(dl2, mut fb2)
+    assert fb2.pixel_at(3u32, 3u32) != 0x090A0FFF
+    assert fb2.pixel_at(3u32, 3u32) != 0x7C5CFFFF
+    assert ovel.render.diff_pixels(fb1, fb2) == 16u64
+}
+
+test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 300.0, 200.0)
+    let b1 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Save", 100.0, 40.0)
+    let b2 = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Open", 100.0, 40.0)
+    t.move_to(b1.node_id, 10.0, 10.0)
+    t.move_to(b2.node_id, 10.0, 120.0)
+
+    let st = ovel.input.InputState.new()
+    // Hits b1 at (20, 20)
+    assert st.pointer_move(t, 20.0, 20.0) is .Some(_)
+    // Moving inside b1 does NOT trigger a redundant transition
+    assert st.pointer_move(t, 25.0, 25.0) is .None
+    assert st.pointer_down(t, 20.0, 20.0) == b1.node_id
+    assert st.pointer_up(t, 20.0, 20.0) is .Some(_)
+
+    // Scroll layer down by 100px: screen point (20, 30) now maps to y=130 -> hits b2!
+    t.scroll_layer(sv.layer_id, 0.0, 100.0)
+    assert ovel.input.hit_test(t, 20.0, 30.0) == b2.node_id
+
+    // Tab focus ring wraps cleanly
+    assert st.tab_focus(t, false) == b2.node_id
+    assert st.tab_focus(t, false) == b1.node_id
+    assert st.tab_focus(t, true) == b2.node_id
+
+    // Keymap chord resolution
+    let km = ovel.input.Keymap.new()
+    km.bind(ovel.input.MOD_CTRL, 107u32, 77u32) // Ctrl+K -> action 77
+    assert km.resolve(ovel.input.MOD_CTRL, 107u32) is .Some(_)
+    assert km.resolve(0u8, 107u32) is .None
+}
+
+test "text: shaping cache, word wrap, editor undo/redo" {
+    let cache = ovel.text.ShapeCache.new()
+    let m1 = cache.measure("hello\nworld!", 8u32)
+    let m2 = cache.measure("hello\nworld!", 8u32)
+    assert m1.lines == 2u32
+    assert m1.width_px == 48u32
+    assert m2 == m1
+    assert cache.misses == 1u64
+    assert cache.hits == 1u64
+
+    let lines = ovel.text.wrap_text("fast beautiful retained gpu ui", 12u64)
+    assert lines.len() >= 3u64
+
+    let ed = ovel.text.TextEditor.new("Ovel")
+    ed.insert(" UI")
+    assert ed.content() == "Ovel UI"
+    ed.backspace()
+    assert ed.content() == "Ovel U"
+    assert ed.undo()
+    assert ed.content() == "Ovel UI"
+    assert ed.undo()
+    assert ed.content() == "Ovel"
+    assert ed.redo()
+    assert ed.content() == "Ovel UI"
+    ed.select_all()
+    ed.insert("Blood")
+    assert ed.content() == "Blood"
+}
+
+test "overlay: modal stack and auto-pruning spring pool" {
+    let stack = ovel.overlay.OverlayStack.new()
+    let _ = stack.push(.Modal, 1u32, false, true)
+    let t_id = stack.push(.Tooltip, 2u32, true, true)
+    assert stack.len() == 2u64
+    assert stack.has_modal()
+    assert stack.on_escape() == .Some(t_id)
+    assert stack.len() == 1u64
+
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_GLASS, 0u16, 0.0, 0.0, 100.0, 100.0, 0x14182899, 0xFFFFFFFF)
+    let pool = ovel.overlay.AnimPool.new()
+    pool.animate_opacity(n, 0.0, 1.0)
+    assert pool.active_count() == 1u64
+
+    let i: u64 = 0u64
+    while i < 120u64 {
+        let _ = pool.tick(mut t, 1.0 / 60.0)
+        i = i + 1u64
+    }
+    // Auto-pruned once settled -> 0 idle CPU!
+    assert pool.active_count() == 0u64
+    assert t.opacity[n.to_u64()] == 1.0
+}
+
+test "render: gradient bar, border stroke, and PPM image export" {
+    let fb = ovel.render.FrameBuffer.new(8u32, 4u32, 0x000000FF)
+    fb.fill_gradient_rect(0i32, 0i32, 8i32, 4i32, 0x000000FF, 0xFFFFFFFF)
+    assert fb.pixel_at(0u32, 0u32) == 0x000000FF
+    assert fb.pixel_at(7u32, 0u32) == 0xFFFFFFFF
+    fb.stroke_rect(0i32, 0i32, 8i32, 4i32, 0xA78BFAFF)
+    assert fb.pixel_at(0u32, 0u32) == 0xA78BFAFF
+    let ppm = fb.to_ppm()
+    assert ppm.starts_with("P3\n8 4\n255\n")
+}
+
+test "render: batches keep every instance and its own color" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "OK", 4.0, 4.0)
+    t.move_to(b.node_id, 8.0, 0.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // Same kind and layer: one draw call carries both rects.
+    assert dl.batch_count() == 1u64
+    assert dl.instance_count() == 2u64
+    let fb = ovel.render.FrameBuffer.new(16u32, 8u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(1u32, 1u32) == theme.surface
+    assert fb.pixel_at(9u32, 1u32) == theme.accent
+    assert fb.pixel_at(5u32, 1u32) == 0x000000FF
+}
+
+test "render: layer scroll moves pixels and the scroll view clips them" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 16.0, 8.0)
+    t.move_to(sv.node_id, 0.0, 4.0)
+    let row = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Go", 16.0, 4.0)
+    t.move_to(row.node_id, 0.0, 8.0)
+
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(2u32, 9u32) == theme.accent
+
+    // Scroll 6px: views change, the instance buffer does not.
+    t.scroll_layer(sv.layer_id, 0.0, 6.0)
+    let instances = dl.instance_count()
+    dl.update_views(t)
+    assert dl.instance_count() == instances
+    fb.clear(0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(2u32, 9u32) == theme.bg
+    assert fb.pixel_at(2u32, 4u32) == theme.accent
+    // The row now starts at y=2, but the viewport starts at y=4.
+    assert fb.pixel_at(2u32, 2u32) == 0x000000FF
+
+    // Hit-testing agrees with the pixels.
+    assert ovel.input.hit_test(t, 2.0, 5.0) == row.node_id
+    assert ovel.input.hit_test(t, 2.0, 3.0) == ovel.input.NO_NODE
+}
+
+test "render: node opacity scales alpha, a transparent node draws nothing but keeps its slot" {
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    t.set_opacity(n, 0.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // One zero-sized slot, so fading it in later patches in place.
+    assert dl.instance_count() == 1u64 && dl.cmds[0u64].w == 0i32
+
+    t.set_opacity(n, 0.5)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[0u64].color == 0xFFFFFF80
+    let fb = ovel.render.FrameBuffer.new(4u32, 4u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    let px = fb.pixel_at(1u32, 1u32)
+    assert px != 0x000000FF && px != 0xFFFFFFFF
+}
+
+test "core: a faded or hidden parent fades or hides its whole subtree" {
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 16.0, 8.0, 0x000000FF, 0xFFFFFFFF)
+    let child = t.add_node(root, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 8.0, 8.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let grand = t.add_node(child, ovel.core.KIND_BOX, 0u16, 8.0, 0.0, 8.0, 8.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    t.set_opacity(root, 0.5)
+    t.set_opacity(grand, 0.5)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[1u64].color == 0xFFFFFF80
+    assert dl.cmds[2u64].color == 0xFFFFFF40
+
+    // Hiding the child hides the grandchild too, in pixels and for the pointer.
+    // The child keeps an empty slot; the grandchild, under a hidden parent, gets none.
+    t.set_visible(child, false)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.instance_count() == 2u64 && dl.cmds[1u64].w == 0i32
+    assert ovel.input.hit_test(t, 12.0, 4.0) == root
+    t.set_visible(child, true)
+    assert ovel.input.hit_test(t, 12.0, 4.0) == grand
+}
+
+test "layout: a moved child is dirty for the next frame" {
+    let t = ovel.core.Tree.with_capacity(2u64)
+    let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
+    let (_, _) = t.commit_frame()
+    let ids = Vec.new<u32>()
+    ids.push(n)
+    let mains = Vec.new<f32>()
+    mains.push(10.0)
+    let cross = Vec.new<f32>()
+    cross.push(0.0)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }
+    let s1 = ovel.layout.solve_flex(mut t, rect, ovel.layout.FlexSpec {}, ids.view_of(), mains.view_of(), cross.view_of())
+    assert s1.nodes_laid_out == 1u64
+    let (_, moved) = t.commit_frame()
+    assert moved.nodes_encoded == 1u64
+
+    let s2 = ovel.layout.solve_flex(mut t, rect, ovel.layout.FlexSpec {}, ids.view_of(), mains.view_of(), cross.view_of())
+    assert s2.nodes_skipped == 1u64
+    let (_, same) = t.commit_frame()
+    assert same.nodes_encoded == 0u64
+}
+
+test "text: backspace and arrows step over whole UTF-8 characters" {
+    let ed = ovel.text.TextEditor.new("Привет")
+    ed.backspace()
+    assert ed.content() == "Приве"
+    ed.move_left(false)
+    assert ed.cursor == 8u64
+    ed.move_left(true)
+    ed.move_left(true)
+    assert ed.anchor == 8u64 && ed.cursor == 4u64
+    ed.insert("!")
+    assert ed.content() == "Пр!е"
+    ed.move_right(false)
+    ed.insert("😀")
+    ed.backspace()
+    assert ed.content() == "Пр!е"
+    assert ed.undo()
+    assert ed.content() == "Пр!е😀"
+}
+
+test "font: glyph bitmaps and the box for missing characters" {
+    let a = ovel.font.glyph_bits(65u32)
+    // 'A': .###. on top, ##### across the middle
+    assert !ovel.font.lit(a, 0i32, 0i32)
+    assert ovel.font.lit(a, 1i32, 0i32)
+    assert ovel.font.lit(a, 0i32, 3i32) && ovel.font.lit(a, 4i32, 3i32)
+    assert ovel.font.glyph_bits(32u32) == 0u64
+    // Cyrillic and a few symbols have their own glyphs; other scripts get the box.
+    assert ovel.font.glyph_bits(1046u32) != ovel.font.glyph_bits(ovel.font.MISSING)
+    assert ovel.font.glyph_bits(1025u32) != ovel.font.glyph_bits(1045u32)
+    assert ovel.font.glyph_bits(8212u32) != ovel.font.glyph_bits(ovel.font.MISSING)
+    assert ovel.font.glyph_bits(20013u32) == ovel.font.glyph_bits(ovel.font.MISSING)
+    // Letters that share a Latin shape reuse it: Cyrillic А is Latin A.
+    assert ovel.font.glyph_bits(1040u32) == ovel.font.glyph_bits(65u32)
+    assert ovel.font.fit_cols(16.0) == 2u64
+    assert ovel.font.fit_lines(20.0) == 2u64
+    assert ovel.font.box_height(2u64) == 20.0
+}
+
+test "text: nodes draw their own glyphs, wrapped and cut to the node" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    // 2 columns and 2 lines fit in 16x20; the third line is dropped.
+    let tb = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "IT is ok", 16.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.instance_count() == 5u64
+    assert dl.cmds[1u64].kind == ovel.render.CMD_GLYPH
+    let fb = ovel.render.FrameBuffer.new(16u32, 20u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(3u32, 2u32) == theme.text    // 'I' top bar
+    assert fb.pixel_at(2u32, 2u32) == theme.bg
+    assert fb.pixel_at(8u32, 2u32) == theme.text    // 'T' top bar
+    assert fb.pixel_at(4u32, 11u32) == theme.text   // 'i' dot, second line
+    assert fb.pixel_at(2u32, 19u32) == theme.bg     // no third line
+
+    // Same text: no work. New text: one dirty node.
+    let (_, _) = t.commit_frame()
+    t.set_text(tb.node_id, "IT is ok")
+    let (_, same) = t.commit_frame()
+    assert same.nodes_encoded == 0u64
+    t.set_text(tb.node_id, "Ж")
+    let (_, changed) = t.commit_frame()
+    assert changed.nodes_encoded == 1u64
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.cmds[1u64].glyph == 1046u32
+    // Ж: its middle row has the center pixel lit, unlike the box.
+    let zh = ovel.font.glyph_bits(1046u32)
+    assert ovel.font.lit(zh, 2i32, 3i32) && !ovel.font.lit(zh, 0i32, 3i32)
+    assert ovel.text.decode_at("aЖ😀", 1u64) == 1046u32 && ovel.text.decode_at("aЖ😀", 3u64) == 128512u32
+    // A cut sequence decodes to U+FFFD.
+    let cut: [u8] = "Ж"
+    assert ovel.text.decode_at(cut[0u64..1u64], 0u64) == 65533u32
+
+    // Wrapping counts letters, not bytes.
+    let lines = ovel.text.wrap_text("Привет мир", 6u64)
+    assert lines.len() == 2u64
+    assert lines[0u64].len == 12u32
+
+    // A button centers its label.
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Hi", 28.0, 12.0)
+    t.move_to(b.node_id, 0.0, 20.0)
+    ovel.render.encode_tree(t, mut dl)
+    let fb2 = ovel.render.FrameBuffer.new(28u32, 32u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb2)
+    assert fb2.pixel_at(8u32, 22u32) == theme.text  // 'H' left stem at (28 - 11) / 2
+    assert fb2.pixel_at(9u32, 22u32) == theme.accent
+}
+
+test "markdown: code fences open and close across chunk splits" {
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("`")
+    doc.append_delta("``\nlet x = 1\n``")
+    doc.append_delta("`\n# After\n- item\n-5 degrees\n")
+    assert doc.block_count() == 6u64
+    assert doc.blocks[0u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[1u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[2u64].kind == ovel.ai.BLOCK_CODE
+    assert doc.blocks[3u64].kind == ovel.ai.BLOCK_HEADING
+    assert doc.blocks[4u64].kind == ovel.ai.BLOCK_LIST
+    assert doc.blocks[5u64].kind == ovel.ai.BLOCK_PARAGRAPH
+    assert doc.bytes_reparsed() == doc.total_bytes()
+}
+
+test "showcase: end-to-end AI glass workspace via HeadlessHost" {
+    let ws = ovel.showcase.run_workspace()
+    let r = ws.report
+    // Three draws: the glass header (its own pipeline), then everything else
+    // in the window layer, then the feed rows with their text in the feed layer.
+    assert r.first_frame_batches == 3u64
+    // 6 rects + 86 glyphs (spaces cost nothing)
+    assert r.first_frame_instances == 92u64
+    // The fade repaints the 160x16 header, not the 160x100 window.
+    assert r.fade_frame_damage_px == 2560u64
+    assert r.idle_frame_dirty == 0u64
+    assert r.idle_frame_encoded == 0u64
+    assert r.idle_frame_damage_px == 0u64
+    assert r.scroll_frame_dirty == 0u64
+    assert r.scroll_frame_encoded == 0u64
+    // The scroll repaints the 120x84 feed viewport only.
+    assert r.scroll_frame_damage_px == 10080u64
+    assert r.scroll_pixels_changed > 0u64
+    assert r.header_kept
+    assert r.total_stream_blocks == 7u64
+    assert r.matches_full_redraw
+}
+
+test "render: damage covers only what changed, and a repaint equals a full redraw" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 8.0, 8.0)
+    let b = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    t.move_to(b.node_id, 10.0, 2.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.encode_tree(t, mut dl)
+    // First frame: everything.
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 256u64
+
+    // A new color damages that node only.
+    t.set_bg(b.node_id, 0xFF0000FF)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.damage.len() == 1u64 && dl.damage[0u64] == ovel.render.Clip { x0: 10i32, y0: 2i32, x1: 14i32, y1: 6i32 }
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 16u64
+    assert fb.pixel_at(11u32, 3u32) == 0xFF0000FF
+
+    // A move damages where it was and where it is: two 4x4 rects, not the
+    // 12x12 box around both.
+    t.move_to(b.node_id, 2.0, 10.0)
+    ovel.render.encode_tree(t, mut dl)
+    assert dl.damage.len() == 2u64
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 32u64
+    assert fb.pixel_at(11u32, 3u32) == 0x000000FF
+
+    // Nothing changed: nothing to repaint.
+    ovel.render.encode_tree(t, mut dl)
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 0u64
+
+    let full = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut full)
+    assert ovel.render.diff_pixels(fb, full) == 0u64
+}
+
+/// One frame the way `HeadlessHost` runs it: commit, sync, repaint the damage.
+fn sync_frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
+    let (_, _) = t.commit_frame()
+    let written = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    written
+}
+
+/// Pixels where `fb` differs from a fresh full encode and raster of `t`.
+fn diff_from_fresh(t: ovel.core.Tree, fb: ovel.render.FrameBuffer) -> u64 {
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    let full = ovel.render.FrameBuffer.new(fb.width, fb.height, 0x000000FF)
+    ovel.render.rasterize(dl, mut full)
+    ovel.render.diff_pixels(fb, full)
+}
+
+fn feed_rows(mut t: ovel.core.Tree, view: ovel.widgets.WidgetHandle, theme: ovel.visual.Theme, n: u64) -> Vec<u32> {
+    let rows = Vec.with_capacity<u32>(n)
+    for r in 0..n {
+        let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 0.0, (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "row $r")
+        rows.push(id)
+    }
+    rows
+}
+
+test "render: sync patches changed nodes in place and encodes only the band" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let first = sync_frame(mut t, mut dl, mut fb)
+    // The 40 px view encodes one view height past each edge: rows at y < 80.
+    assert dl.full_encodes == 1u64 && dl.glyph_cap[rows[6].to_u64()] == 4u32
+    assert !dl.fill_slot[rows[7].to_u64()] && dl.glyph_cap[rows[7].to_u64()] == 0u32
+    assert first == dl.instance_count() && first < 60u64
+    let batches = dl.batch_count()
+
+    // A color change rewrites that row's run only.
+    t.set_bg(rows[3], 0xFF0000FF)
+    assert sync_frame(mut t, mut dl, mut fb) == 5u64
+    assert dl.full_encodes == 1u64 && dl.patched_nodes == 1u64 && dl.batch_count() == batches
+    assert fb.pixel_at(50u32, 37u32) == 0xFF0000FF
+    assert diff_from_fresh(t, fb) == 0u64
+
+
+    // A scroll inside the band writes nothing. One past it regrows: kept
+    // runs move in place, and rows that entered the band get fresh runs.
+    t.scroll_layer(view.layer_id, 0.0, 20.0)
+    assert sync_frame(mut t, mut dl, mut fb) == 0u64 && dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    t.scroll_layer(view.layer_id, 0.0, 60.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && dl.glyph_cap[rows[13].to_u64()] == 5u32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: a growing text gets spare glyph slots, then patches in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let n = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "a", 120.0, 12.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 12u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // Outgrowing its one slot regrows it with room to spare: 2 + 2 / 2 + 8.
+    t.set_text(n.node_id, "ab")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && dl.glyph_cap[0u64] == 11u32
+    let s = "ab"
+    for c in ["c", "d", "e", "f", "g", "h", "i", "j", "k"] {
+        s.push(c)
+        t.set_text(n.node_id, s)
+        assert sync_frame(mut t, mut dl, mut fb) == 12u64
+        assert diff_from_fresh(t, fb) == 0u64
+    }
+    assert dl.regrows == 1u64
+    // Shrinking leaves zero-sized slots that draw nothing.
+    t.set_text(n.node_id, "z")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 1u64 && dl.cmds[2u64].w == 0i32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: fading or hiding a parent patches its subtree in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let card = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 60.0, 30.0)
+    let a = ovel.widgets.button(mut t, card.node_id, 0u16, theme, "OK", 28.0, 12.0)
+    let b = ovel.widgets.text_block(mut t, card.node_id, 0u16, theme, "Hi", 28.0, 12.0)
+    t.move_to(b.node_id, 30.0, 0.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 30u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_opacity(card.node_id, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // The card, its button and its text, each once: the card is both
+    // committed and re-faded, and its second patch finds nothing to write.
+    assert dl.full_encodes == 1u64 && dl.patched_nodes == 3u64
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card.node_id, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && fb.pixel_at(10u32, 5u32) == 0x000000FF
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card.node_id, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && diff_from_fresh(t, fb) == 0u64
+    let _ = a
+}
+
+test "core: text lives in one arena, rewritten in place while it fits" {
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let a = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 10.0, 10.0, 0u32, 0u32)
+    let b = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 10.0, 10.0, 0u32, 0u32)
+    t.set_text(a, "hello")
+    t.set_text(b, "world")
+    assert t.text_str(a) == "hello" && t.text_str(b) == "world" && t.text_bytes.len() == 10u64
+    t.set_text(a, "help")
+    assert t.text_str(a) == "help" && t.text_bytes.len() == 10u64
+    // Outgrowing its room moves the text to the end, with half again as much room.
+    t.set_text(a, "hello there")
+    assert t.text_str(a) == "hello there" && t.text_waste == 5u64 && t.text_bytes.len() == 10u64 + 11u64 + 13u64
+    assert t.text_str(b) == "world"
+    // Waste past the live bytes compacts the arena; every text survives.
+    let s = "x"
+    for _ in 0..12u64 {
+        s.push(s.clone())
+        t.set_text(a, s)
+    }
+    assert t.text_str(a) == s && t.text_str(b) == "world"
+    assert t.text_waste * 2u64 < t.text_bytes.len()
+}
+
+/// Deterministic pseudo-random numbers for the frame fuzz below.
+fn lcg(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    seed >> 33u64
+}
+
+test "render: incremental frames always equal a fresh full encode" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let head = ovel.widgets.glass_card(mut t, ovel.core.NO_NODE, 0u16, theme, 120.0, 14.0)
+    t.set_text(head.node_id, "Head")
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 50.0)
+    t.move_to(view.node_id, 10.0, 20.0)
+    let rows = Vec.with_capacity<u32>(64u64)
+    for r in 0..40u64 {
+        let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 10.0, 20.0 + (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "row $r")
+        rows.push(id)
+    }
+    let words = ["", "a", "go on", "streaming tokens", "Привет", "x y z w v u t"]
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 80u32, 0x000000FF)
+    let seed: u64 = 7u64
+    for frame in 0..120u64 {
+        let ops = 1u64 + lcg(mut seed) % 3u64
+        for _ in 0..ops {
+            let r = rows[lcg(mut seed) % rows.len()]
+            let op = lcg(mut seed) % 9u64
+            if op == 0u64 {
+                t.set_bg(r, (lcg(mut seed).to_u32() << 8u32) | 255u32)
+            } else if op == 1u64 {
+                t.set_text(r, words[lcg(mut seed) % words.len()])
+            } else if op == 2u64 {
+                t.set_opacity(view.node_id, if lcg(mut seed) % 2u64 == 0u64 { 0.5 } else { 1.0 })
+            } else if op == 3u64 {
+                t.set_visible(r, lcg(mut seed) % 3u64 != 0u64)
+            } else if op == 4u64 {
+                t.move_to(r, 10.0 + (lcg(mut seed) % 20u64).to_f32(), 20.0 + (lcg(mut seed) % 400u64).to_f32())
+            } else if op == 5u64 {
+                let dy = (lcg(mut seed) % 41u64).to_f32() - 20.0
+                t.scroll_layer(view.layer_id, 0.0, dy)
+            } else if op == 6u64 {
+                // Groups: the view around every row, or one row, made or undone.
+                let g = if lcg(mut seed) % 2u64 == 0u64 { view.node_id } else { r }
+                t.set_group(g, lcg(mut seed) % 2u64 == 0u64)
+            } else if op == 7u64 {
+                t.set_opacity(r, if lcg(mut seed) % 2u64 == 0u64 { 0.5 } else { 1.0 })
+            } else {
+                t.set_text(head.node_id, words[lcg(mut seed) % words.len()])
+            }
+        }
+        // New nodes go under the view or under a random row, so groups get
+        // children with higher ids than nodes outside them.
+        if frame % 4u64 == 3u64 {
+            let host = if frame % 8u64 == 7u64 { view.node_id } else { rows[lcg(mut seed) % rows.len()] }
+            let id = t.add_node(host, ovel.core.KIND_BOX, view.layer_id, 10.0 + (lcg(mut seed) % 30u64).to_f32(), 20.0 + (lcg(mut seed) % 300u64).to_f32(), 40.0, 11.0, (lcg(mut seed).to_u32() << 8u32) | 255u32, theme.text)
+            t.set_text(id, "new")
+            rows.push(id)
+        }
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert diff_from_fresh(t, fb) == 0u64
+    }
+    // Only the first frame encoded everything; most frames patched in place.
+    assert dl.full_encodes == 1u64 && dl.regrows < 60u64
+}
+
+/// Heap counters need a native run; `blood test` picks one for this test.
+test "alloc: warm patch frames, band scrolls and in-place text edits allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_bg(rows[2], 0x00FF00FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let before = std.perf.heap_allocs()
+    for k in 0..20u64 {
+        t.set_bg(rows[2], if k % 2u64 == 0u64 { 0x0000FFFF } else { 0x00FF00FF })
+        t.set_text(rows[3], if k % 2u64 == 0u64 { "row x" } else { "row 3" })
+        t.scroll_layer(view.layer_id, 0.0, if k % 2u64 == 0u64 { 2.0 } else { -2.0 })
+        let _ = sync_frame(mut t, mut dl, mut fb)
+    }
+    assert std.perf.heap_allocs() == before && dl.full_encodes == 1u64
+}
+
+test "controls: checkbox, switch and radio follow clicks and keys, patching in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let cb = ovel.controls.checkbox(mut t, ovel.core.NO_NODE, 0u16, theme, "Wrap", 10.0, 10.0, false)
+    let sw = ovel.controls.switch(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, false)
+    let rg = ovel.controls.radio_group(mut t, ovel.core.NO_NODE, 0u16, theme, ["One", "Two", "Three"], 10.0, 50.0, 0u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 110u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert !t.shown(cb.mark)
+
+    // A click on the label toggles; so does Space on the focused box.
+    let st = ovel.input.InputState.new()
+    assert cb.on_click(mut t, ovel.input.hit_test(t, 30.0, 14.0))
+    assert cb.checked && t.shown(cb.mark)
+    st.focus(cb.box_id)
+    assert cb.on_key(mut t, st.focused, ovel.input.KEY_SPACE)
+    assert !cb.checked
+    assert !cb.on_key(mut t, st.focused, ovel.input.KEY_ENTER)
+    assert !cb.on_click(mut t, sw.track)
+
+    // The switch moves its knob to the right end and lights its track.
+    assert sw.on_click(mut t, ovel.input.hit_test(t, 14.0, 36.0))
+    assert sw.on && t.bg[sw.track.to_u64()] == theme.accent && t.x[sw.knob.to_u64()] == 24.0
+
+    // A click on a label selects its option; Down on the last wraps to the
+    // first and moves the focus with it.
+    assert rg.on_click(mut t, rg.labels[2u64])
+    assert rg.selected == 2u64 && t.shown(rg.marks[2u64]) && !t.shown(rg.marks[0u64])
+    st.focus(rg.dots[2u64])
+    assert rg.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    assert rg.selected == 0u64 && st.focused == rg.dots[0u64]
+
+    // Every change patched the runs in place: still one full encode.
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    assert fb.pixel_at(28u32, 36u32) == theme.text
+}
+
+test "controls: slider, progress bar and tabs follow the pointer and keys" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let sl = ovel.controls.slider(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 10.0, 110.0, 0.0)
+    let pb = ovel.controls.progress_bar(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, 100.0, 0.25)
+    let tb = ovel.controls.tabs(mut t, ovel.core.NO_NODE, 0u16, theme, ["Chat", "Files", "Logs"], 10.0, 40.0, 0u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(140u32, 70u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // A press on the rail centers the thumb on the pointer: (65 - 10 - 5) / 100.
+    assert t.x[sl.thumb.to_u64()] == 10.0
+    assert sl.on_press(mut t, ovel.input.hit_test(t, 65.0, 14.0), 65.0)
+    assert sl.value == 0.5 && t.x[sl.thumb.to_u64()] == 60.0 && t.w[sl.fill.to_u64()] == 55.0
+    sl.drag_to(mut t, 500.0)
+    assert sl.value == 1.0 && t.x[sl.thumb.to_u64()] == 110.0
+    let st = ovel.input.InputState.new()
+    st.focus(sl.area)
+    assert sl.on_key(mut t, st.focused, ovel.input.KEY_LEFT) && sl.permille() == 950u32
+    assert sl.on_key(mut t, st.focused, ovel.input.KEY_HOME) && sl.permille() == 0u32
+    assert !sl.on_key(mut t, st.focused, ovel.input.KEY_ENTER)
+
+    assert t.w[pb.fill.to_u64()] == 25.0
+    pb.set(mut t, 2.0)
+    assert pb.value == 1.0 && t.w[pb.fill.to_u64()] == 100.0
+
+    // Tabs are 6 px of padding around each label; the bar sits under the selected one.
+    assert t.x[tb.bar.to_u64()] == 10.0 && t.w[tb.bar.to_u64()] == 39.0
+    assert tb.on_click(mut t, tb.tabs[1u64])
+    assert t.x[tb.bar.to_u64()] == 49.0 && t.w[tb.bar.to_u64()] == 45.0
+    assert t.fg[tb.tabs[0u64].to_u64()] == theme.text_muted && t.fg[tb.tabs[1u64].to_u64()] == theme.text
+    st.focus(tb.tabs[1u64])
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tb.selected == 2u64
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tb.selected == 0u64
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_END) && tb.selected == 2u64 && st.focused == tb.tabs[2u64]
+
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: a text input edits through keys, with a placeholder and a caret" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 10.0, 10.0, 100.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 30u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
+    assert !ti.on_text(mut t, ovel.core.NO_NODE, "x")
+
+    // Tab reaches the input, the only focusable node; the caret shows.
+    let st = ovel.input.InputState.new()
+    assert st.tab_focus(t, false) == ti.box_id
+    ti.show_focus(mut t, st.focused)
+    assert t.shown(ti.caret)
+
+    assert ti.on_text(mut t, st.focused, "hi")
+    assert ti.content() == "hi" && t.text_str(ti.text_id) == "hi" && t.fg[ti.text_id.to_u64()] == theme.text
+    // The caret sits in the gap after the second glyph: 10 + 2 + 2 * 6 - 1.
+    assert t.x[ti.caret.to_u64()] == 23.0
+    assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 29.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8) && ti.content() == "hi"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.x[ti.caret.to_u64()] == 11.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && t.x[ti.caret.to_u64()] == 23.0
+    assert ti.undo(mut t) && ti.content() == "hiж"
+    ti.set_content(mut t, "")
+    assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert !t.shown(ti.caret)
+
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: tooltip and focus ring follow their node on screen" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 60.0)
+    let btn = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Run", 40.0, 14.0)
+    t.move_to(btn.node_id, 10.0, 20.0)
+    let tip = ovel.controls.tooltip(mut t, theme)
+    let fr = ovel.controls.focus_ring(mut t, theme)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 80u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    tip.show(mut t, btn.node_id, "Run all")
+    assert t.shown(tip.node) && t.y[tip.node.to_u64()] == 38.0 && t.w[tip.node.to_u64()] == 45.0
+    fr.follow(mut t, btn.node_id)
+    assert t.shown(fr.top) && t.x[fr.top.to_u64()] == 8.0 && t.y[fr.top.to_u64()] == 18.0 && t.w[fr.top.to_u64()] == 44.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    assert fb.pixel_at(8u32, 25u32) == theme.accent
+
+    // The ring follows the scroll, and hides once the node leaves the view.
+    t.scroll_layer(sv.layer_id, 0.0, 10.0)
+    fr.follow(mut t, btn.node_id)
+    assert t.y[fr.top.to_u64()] == 8.0
+    t.scroll_layer(sv.layer_id, 0.0, 100.0)
+    fr.follow(mut t, btn.node_id)
+    assert !t.shown(fr.top) && !t.shown(fr.right)
+    tip.hide(mut t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+fn row_texts(n: u64) -> Vec<str> {
+    let v = Vec.with_capacity<str>(n)
+    for r in 0..n { v.push("row $r") }
+    v
+}
+
+test "list: a virtual list binds only the rows in view and rebinds as it scrolls" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    // 60 px of 22 px rows: 2 whole rows, 2 partial, 2 overscan past each
+    // edge. Every slot shows a row from the start.
+    assert t.len() == 9u64 && l.slots.len() == 8u64
+    assert l.rebinds == 8u64 && t.text_str(l.node_of(0u64)) == "row 0"
+    assert l.node_of(8u64) == ovel.core.NO_NODE
+    assert t.y[l.node_of(3u64).to_u64()] == 70.0
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 60u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // 30 px keeps 2 rows of overscan above the view: nothing to rebind.
+    l.scroll_by(mut t, 30.0, texts)
+    assert l.rebinds == 8u64 && t.text_str(l.node_of(5u64)) == "row 5"
+    l.scroll_by(mut t, 44.0, texts)
+    assert l.rebinds == 9u64 && t.text_str(l.node_of(8u64)) == "row 8" && l.node_of(0u64) == ovel.core.NO_NODE
+
+    // A jump past the end clamps to the last screenful and binds only its rows.
+    l.scroll_by(mut t, 50000.0, texts)
+    assert l.scroll_px == l.max_scroll(t) && l.scroll_px == 21944.0
+    assert t.text_str(l.node_of(999u64)) == "row 999" && l.node_of(992u64) != ovel.core.NO_NODE
+    assert l.node_of(991u64) == ovel.core.NO_NODE
+    let hit = ovel.input.hit_test(t, 50.0, 30.0)
+    assert hit == l.node_of(998u64) && l.row_at(hit) == 998u64
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Fewer rows: the scroll clamps again and slots past the end hide.
+    let few = row_texts(10u64)
+    l.set_rows(mut t, few)
+    assert l.scroll_px == 164.0 && t.text_str(l.node_of(9u64)) == "row 9"
+    // The last 8 of the 10 rows fill the 8 slots.
+    for k in 0..l.slots.len() {
+        assert t.shown(l.slots[k]) && l.bound[k] >= 2u64 && l.bound[k] < 10u64
+    }
+    // Two rows: the other six slots hide.
+    l.set_rows(mut t, row_texts(2u64))
+    let shown: u64 = 0u64
+    for k in 0..l.slots.len() {
+        if t.shown(l.slots[k]) { shown = shown + 1u64 }
+    }
+    assert shown == 2u64 && l.scroll_px == 0.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+/// Every px of the list's view is inside a shown, bound row or the gap
+/// below one, and every bound row sits at its own top and height.
+fn list_covers(l: ovel.list.VirtualList, t: ovel.core.Tree) -> bool {
+    let v = l.view.node_id.to_u64()
+    let y = l.scroll_px
+    while y < l.scroll_px + t.h[v] && y < l.content_h() - l.spec.pad {
+        let hit = false
+        for k in 0..l.slots.len() {
+            let b = l.bound[k]
+            if b != ovel.list.NO_ROW {
+                let top = l.row_y(t, b) - t.y[v]
+                if y >= top - l.spec.gap && y < top + l.row_h(b) + l.spec.gap && t.shown(l.slots[k]) { hit = true }
+            }
+        }
+        if !hit && y >= l.spec.pad { return false }
+        y = y + 1.0
+    }
+    for k in 0..l.slots.len() {
+        let b = l.bound[k]
+        if b != ovel.list.NO_ROW {
+            let i = l.slots[k].to_u64()
+            if t.y[i] != l.row_y(t, b) || t.h[i] != l.row_h(b) || t.w[i] != t.w[v] - 2.0 * l.spec.pad { return false }
+        }
+    }
+    true
+}
+
+test "list: rows of their own heights stack, scroll and keep the view in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 60u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // Row 1 grows to 40 px: rows below it move down 22 px; the ring is unchanged.
+    l.set_row_h(mut t, 1u64, 40.0, texts)
+    assert t.h[l.node_of(1u64).to_u64()] == 40.0 && t.y[l.node_of(2u64).to_u64()] == 70.0
+    assert l.slots.len() == 8u64 && l.content_h() == 22026.0 && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Scroll into rows past the last one with its own height, then back
+    // into the tall rows: binary search and arithmetic agree.
+    for k in [3u64, 7u64, 12u64, 20u64] { l.set_row_h(mut t, k, 30.0 + k.to_f32(), texts) }
+    l.scroll_by(mut t, 400.0, texts)
+    assert list_covers(l, t)
+    l.scroll_by(mut t, -330.0, texts)
+    assert list_covers(l, t) && l.node_of(3u64) != ovel.core.NO_NODE
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // A row above the view grows: the scroll moves with it, so the first
+    // row in view stays at the same screen y.
+    let seen = l.node_of(5u64)
+    let screen = t.y[seen.to_u64()] - l.scroll_px
+    l.set_row_h(mut t, 1u64, 50.0, texts)
+    assert l.node_of(5u64) == seen && t.y[seen.to_u64()] - l.scroll_px == screen && list_covers(l, t)
+
+    // A row shorter than any before grows the ring, so the view stays covered.
+    for k in 30u64..60u64 { l.set_row_h(mut t, k, 4.0, texts) }
+    assert l.slots.len() == 13u64
+    l.scroll_by(mut t, l.row_y(t, 30u64) - l.scroll_px, texts)
+    assert list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Fewer rows drop the heights of the removed ones.
+    l.set_rows(mut t, row_texts(40u64))
+    assert l.heights.len() == 40u64 && l.tops.len() == 41u64 && list_covers(l, t)
+    l.set_rows(mut t, row_texts(10u64))
+    assert l.heights.len() == 10u64 && list_covers(l, t)
+}
+
+test "list: resizing the view moves rows and grows the ring" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 200u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    l.scroll_by(mut t, 500.0, texts)
+
+    // Taller and wider: 200 px of 22 px rows need 9 + 2 + 4 slots.
+    l.resize(mut t, 160.0, 200.0, texts)
+    assert l.slots.len() == 15u64 && t.w[l.view.node_id.to_u64()] == 160.0 && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+    // Shorter again: the ring keeps its slots as overscan.
+    l.resize(mut t, 80.0, 40.0, texts)
+    assert l.slots.len() == 15u64 && list_covers(l, t)
+    // At the end, a taller view pulls the scroll back inside the content.
+    l.scroll_by(mut t, 50000.0, texts)
+    l.resize(mut t, 80.0, 120.0, texts)
+    assert l.scroll_px == l.max_scroll(t) && list_covers(l, t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: a text input scrolls sideways, selects, and places the caret by click" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 10.0, 10.0, 100.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 30u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ti.show_focus(mut t, st.focused)
+    let shift = ovel.input.MOD_SHIFT
+    let ctrl = ovel.input.MOD_CTRL
+
+    // 20 characters are wider than the box: the layer scrolls 23 px, so
+    // the caret (content x 131) shows 2 px inside the right edge.
+    assert ti.on_text(mut t, st.focused, "abcdefghijklmnopqrst")
+    let sx = t.layers[ti.layer.to_u64()].scroll_x
+    assert sx == 23.0 && t.x[ti.caret.to_u64()] - sx == 108.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // Home scrolls back; Shift+End selects everything and scrolls again.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.layers[ti.layer.to_u64()].scroll_x == 0.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, shift)
+    let s = ti.sel_first.to_u64()
+    assert t.shown(ti.sel_first) && t.x[s] == 11.0 && t.w[s] == 120.0 && !t.shown(ti.sel_mid)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // Shift+Left shrinks it by one character; Left collapses it.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, shift) && t.w[s] == 114.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, 0u8) && !t.shown(ti.sel_first)
+
+    // Ctrl+A and typing replace everything; a pasted line break becomes a space.
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && ti.on_text(mut t, st.focused, "hello\nworld")
+    assert ti.content() == "hello world" && t.layers[ti.layer.to_u64()].scroll_x == 0.0
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_UP, 0u8)
+    // A click between "hello" and " world" puts the caret there; Shift+click selects to the end.
+    assert ti.on_pointer(mut t, st.focused, 42.0, 15.0, false) && ti.ed.cursor == 5u64 && ti.ed.anchor == 5u64
+    assert ti.on_pointer(mut t, st.focused, 200.0, 15.0, true) && ti.ed.cursor == 11u64 && ti.ed.anchor == 5u64
+    assert t.shown(ti.sel_first) && t.x[s] == 41.0 && t.w[s] == 36.0
+    assert !ti.on_pointer(mut t, ovel.core.NO_NODE, 42.0, 15.0, false)
+    // Delete removes the selection, then the character after the caret.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8) && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8)
+    assert ti.content() == "ello"
+    // Ctrl+Z twice, Ctrl+Shift+Z once.
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl) && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, 90u32, ctrl) && ti.content() == "hello world"
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl | shift) && ti.content() == "hello"
+    assert !ti.on_key(mut t, st.focused, 113u32, ctrl)
+    // Losing focus hides the caret and the selection.
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && t.shown(ti.sel_first)
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert !t.shown(ti.caret) && !t.shown(ti.sel_first)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: a text area wraps, moves by line, selects across lines and scrolls down" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    // 60 px holds 9 columns; 3 rows make a 31 px box.
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, theme, "Notes", 0.0, 0.0, 60.0, 3u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(80u32, 40u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ta.show_focus(mut t, st.focused)
+    let shift = ovel.input.MOD_SHIFT
+    assert t.h[ta.box_id.to_u64()] == 31.0
+
+    // Four lines: "one two", "three", "four five", "six seven". The caret on
+    // the fourth (content y 29) scrolls the layer 8 px down.
+    assert ta.on_text(mut t, st.focused, "one two three four five six seven")
+    assert ta.lines.len() == 4u64 && t.y[ta.caret.to_u64()] == 29.0
+    assert t.layers[ta.layer.to_u64()].scroll_y == 8.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Up keeps aiming for column 9 across the shorter "three".
+    let up = ovel.input.KEY_UP
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 13u64
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 7u64
+    assert t.layers[ta.layer.to_u64()].scroll_y == 0.0
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 0u64
+    // Shift+Down twice from the start selects across three lines.
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift)
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift) && ta.ed.cursor == 14u64
+    assert t.shown(ta.sel_first) && t.shown(ta.sel_mid) && t.shown(ta.sel_last)
+    assert t.w[ta.sel_last.to_u64()] == 0.0 && t.y[ta.sel_mid.to_u64()] == 11.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // End goes to the end of the caret's line, "four five"; Enter breaks
+    // the line there, and " six seven" wraps after " six".
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
+    assert ta.content() == "one two three four five\n six seven" && ta.lines.len() == 5u64
+    // A text that ends in a line break puts the caret on an empty line after it.
+    ta.set_content(mut t, "ab\n")
+    assert ta.line_count() == 2u64 && t.y[ta.caret.to_u64()] == 11.0 && t.x[ta.caret.to_u64()] == 1.0
+    // A click on the first line, past its end, lands at its end.
+    assert ta.on_pointer(mut t, st.focused, 50.0, 3.0, false) && ta.ed.cursor == 2u64
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "text: the editor keeps a bounded history in one log" {
+    let ed = ovel.text.TextEditor.new("")
+    for _ in 0..300u64 { ed.insert("ab") }
+    // The oldest quarter goes each time the history passes 128 steps.
+    assert ed.len() == 600u64 && ed.ops.len() <= 128u64 && ed.ops.len() > 64u64
+    assert ed.log.len() == ed.ops.len() * 2u64
+    let undone: u64 = 0u64
+    while ed.undo() { undone = undone + 1u64 }
+    assert undone == ed.ops.len() && ed.len() == 600u64 - 2u64 * undone
+    // A new step after undoing drops the steps that were undone.
+    assert ed.redo() && ed.redo()
+    ed.insert("Ж")
+    assert !ed.redo() && ed.ops.len() == 3u64 && ed.log.len() == 6u64
+    // Undo takes the two-byte letter back out.
+    let n = ed.len()
+    assert ed.undo() && ed.len() == n - 2u64
+}
+
+test "alloc: warm typing, undo and redo allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 0.0, 0.0, 100.0)
+    let dl = ovel.render.DrawList.with_capacity(16u64)
+    let fb = ovel.render.FrameBuffer.new(100u32, 20u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ti.show_focus(mut t, st.focused)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let last_pass: u64 = 1u64
+    for _ in 0..3u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..160u64 {
+            let _ = ti.on_text(mut t, st.focused, if k % 2u64 == 0u64 { "ж" } else { "x" })
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        for _ in 0..40u64 {
+            let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT)
+            let _ = ti.undo(mut t)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        for _ in 0..40u64 {
+            let _ = ti.redo(mut t)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        let _ = ti.on_key(mut t, st.focused, 97u32, ovel.input.MOD_CTRL)
+        let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64
+}
+
+test "render: a group fades as one layer, so its children do not show through each other" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    // A card with no fill of its own, and two opaque children that overlap at x 10..20.
+    let card = t.add_node(none, box_k, 0u16, 0.0, 0.0, 40.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 0.0, 0.0, 20.0, 10.0, 0xFF0000FFu32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 10.0, 0.0, 20.0, 10.0, 0x0000FFFFu32, 0u32)
+    t.set_opacity(card, 0.5)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // Each child fades on its own: red shows through blue.
+    assert fb.pixel_at(15u32, 5u32) == 0x3F0080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+
+    // As a group, the card draws its children at full alpha into a layer
+    // and fades the layer: the overlap is plain half blue.
+    t.set_group(card, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && diff_from_fresh(t, fb) == 0u64
+    // The runs: the card's start, red, then blue and the card's end.
+    assert dl.cmds.len() == 4u64 && dl.cmds[0u64].kind == ovel.render.CMD_GROUP_BEGIN && dl.cmds[0u64].color == 128u32
+    assert dl.cmds[3u64].kind == ovel.render.CMD_GROUP_END && dl.batch_count() == 3u64
+    assert dl.cmds[1u64].group == card && dl.cmds[2u64].group == card
+
+    // Fading the group rewrites its start only, and repaints its children's area.
+    t.set_opacity(card, 0.25)
+    assert sync_frame(mut t, mut dl, mut fb) == 1u64 && dl.cmds[0u64].color == 64u32
+    assert fb.pixel_at(15u32, 5u32) == 0x000040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // Hidden, the group draws nothing; shown again, it draws as before.
+    t.set_visible(card, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000000FFu32 && diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // No longer a group: back to each child on its own.
+    t.set_group(card, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.cmds.len() == 2u64 && diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "render: groups nest, and a child added later still draws inside its group" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    let card = t.add_node(none, box_k, 0u16, 0.0, 0.0, 64.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 0.0, 0.0, 10.0, 10.0, 0xFF0000FFu32, 0u32)
+    // Not in the card: green at x 20..40.
+    let _ = t.add_node(none, box_k, 0u16, 20.0, 0.0, 20.0, 10.0, 0x00FF00FFu32, 0u32)
+    t.set_group(card, true)
+    t.set_opacity(card, 0.5)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(64u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(5u32, 5u32) == 0x800000FFu32 && fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32
+
+    // A blue child added now gets a higher id than green, yet draws in the
+    // card's layer: the card's end moves after it, so the card composites
+    // over green.
+    let _ = t.add_node(card, box_k, 0u16, 30.0, 0.0, 15.0, 10.0, 0x0000FFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(35u32, 5u32) == 0x007F80FFu32 && fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && diff_from_fresh(t, fb) == 0u64
+
+    // A half-transparent group inside the card: white at full alpha in the
+    // inner layer, half in the card's layer, a quarter on the frame.
+    let inner = t.add_node(card, box_k, 0u16, 50.0, 0.0, 14.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(inner, box_k, 0u16, 50.0, 0.0, 10.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    t.set_group(inner, true)
+    t.set_opacity(inner, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0x404040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // Fading the outer card repaints the inner group too.
+    t.set_opacity(card, 1.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0x808080FFu32 && fb.pixel_at(35u32, 5u32) == 0x0000FFFFu32
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "render: a group whose span holds another group composites each onto its own target" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    let a = t.add_node(none, box_k, 0u16, 0.0, 0.0, 64.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(a, box_k, 0u16, 0.0, 0.0, 10.0, 10.0, 0xFF0000FFu32, 0u32)
+    // B is not in A, and its id falls inside A's span once A gets a later child.
+    let b = t.add_node(none, box_k, 0u16, 20.0, 0.0, 20.0, 10.0, 0x00FF00FFu32, 0u32)
+    t.set_group(a, true)
+    t.set_opacity(a, 0.5)
+    t.set_group(b, true)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(64u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let _ = t.add_node(a, box_k, 0u16, 50.0, 0.0, 10.0, 10.0, 0x0000FFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // B composites onto the frame at its own alpha, not into A's layer.
+    assert fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32 && fb.pixel_at(55u32, 5u32) == 0x000080FFu32
+    assert diff_from_fresh(t, fb) == 0u64
+    // B gets a child after A's last one: the spans overlap without nesting,
+    // and A closes while B is still open.
+    let _ = t.add_node(b, box_k, 0u16, 30.0, 0.0, 30.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0xFFFFFFFFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "alloc: warm group fades allocate nothing" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let card = t.add_node(none, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60.0, 12.0, 0x202020FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(card, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 60.0, 12.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "Fade me")
+    t.set_group(card, true)
+    let dl = ovel.render.DrawList.with_capacity(8u64)
+    let fb = ovel.render.FrameBuffer.new(60u32, 12u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let last_pass: u64 = 1u64
+    for _ in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..40u64 {
+            t.set_opacity(card, (k % 10u64).to_f32() / 10.0)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64 && diff_from_fresh(t, fb) == 0u64
+}
+
+test "alloc: warm controls and list scrolls allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let cb = ovel.controls.checkbox(mut t, ovel.core.NO_NODE, 0u16, theme, "Wrap", 10.0, 10.0, false)
+    let sw = ovel.controls.switch(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, false)
+    let sl = ovel.controls.slider(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 50.0, 100.0, 0.5)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 120.0, y: 0.0, w: 100.0, h: 80.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let fr = ovel.controls.focus_ring(mut t, theme)
+    let dl = ovel.render.DrawList.with_capacity(64u64)
+    let fb = ovel.render.FrameBuffer.new(220u32, 80u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    // Warm up: one pass over every state and the scroll range.
+    let last_pass: u64 = 1u64
+    for _ in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..100u64 {
+            let _ = cb.on_click(mut t, cb.box_id)
+            let _ = sw.on_click(mut t, sw.knob)
+            sl.set(mut t, (k % 10u64).to_f32() / 10.0)
+            let _ = st.tab_focus(t, false)
+            fr.follow(mut t, st.focused)
+            l.scroll_by(mut t, if k < 50u64 { 7.0 } else { -7.0 }, texts)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64
+}
+
+test "showcase: a settings panel drives every control, patching only what changed" {
+    let r = ovel.showcase.run_settings()
+    assert r.nodes == 50u64 && r.controls == 13u64
+    // The click shows the check mark and moves the focus ring: 5 nodes,
+    // one instance each, inside a 16x16 box.
+    assert r.toggle_dirty == 5u64 && r.toggle_written == 5u64 && r.toggle_damage_px == 256u64
+    assert r.selected_tab == 1u64 && r.slider_permille == 750u32 && r.typed == "Ovel"
+    // The list scroll stays inside the encoded band: the layer moves, no
+    // instance is written, and only the list's viewport repaints.
+    assert r.list_scroll_written == 0u64 && r.list_scroll_damage_px == 104u64 * 126u64
+    assert r.list_rebinds == 11u64
+    // One full encode to start; the tooltip's first text moved runs in place.
+    assert r.full_encodes == 1u64 && r.regrows == 1u64
+    assert r.a11y_updates == 14u64 && r.matches_full_redraw
+}
+
+test "render: text rows on their backgrounds share one draw per layer" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 120.0)
+    let _ = feed_rows(mut t, view, theme, 10u64)
+    let card = ovel.widgets.glass_card(mut t, ovel.core.NO_NODE, 0u16, theme, 40.0, 20.0)
+    t.move_to(card.node_id, 0.0, 130.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // The view in layer 0; ten rows of a fill and 4 glyphs ("row N", the
+    // space draws nothing) in layer 1; the glass card in layer 0 on its own
+    // pipeline.
+    assert dl.batch_count() == 3u64
+    assert dl.batches[1u64].pipeline == ovel.render.PIPE_QUAD && dl.batches[1u64].count == 10u64 + 10u64 * 4u64
+    assert dl.batches[2u64].pipeline == ovel.render.PIPE_GLASS
+    let fb = ovel.render.FrameBuffer.new(100u32, 160u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(50u32, 5u32) == theme.surface
+}
+
+test "render: far-apart changes repaint only their own rects" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let cells = Vec.with_capacity<u32>(16u64)
+    for k in 0..16u64 {
+        let c = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+        t.move_to(c.node_id, ((k % 4u64) * 20u64).to_f32(), ((k / 4u64) * 20u64).to_f32())
+        cells.push(c.node_id)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(80u32, 80u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // Opposite corners: two 4x4 rects, 32 px instead of the 64x64 box.
+    t.set_bg(cells[0u64], 0xFF0000FF)
+    t.set_bg(cells[15u64], 0xFF0000FF)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() == 2u64 && dl.damage_px(fb.bounds()) == 32u64
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 32u64
+
+    // Two cells that share an edge make one rect.
+    let _ = t.set_rect(cells[1u64], 4.0, 0.0, 4.0, 4.0)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    t.set_bg(cells[0u64], 0x00FF00FF)
+    t.set_bg(cells[1u64], 0x00FF00FF)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() == 1u64 && dl.damage[0u64] == ovel.render.Clip { x0: 0i32, y0: 0i32, x1: 8i32, y1: 4i32 }
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+
+    // Twelve separate changes keep at most eight rects, and still repaint
+    // what a full redraw shows.
+    for k in 2..14u64 { t.set_bg(cells[k], 0x0000FFFF) }
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() <= ovel.render.MAX_DAMAGE
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: regrow moves runs in place and appends added nodes" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let rows = Vec.with_capacity<u32>(40u64)
+    for r in 0..12u64 {
+        let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "r$r")
+        rows.push(id)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 200u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // A middle row outgrows its run: the rows after it shift right in place.
+    t.set_text(rows[5u64], "a much longer row")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    // An early row, two at once with a change in between, and the tail.
+    t.set_text(rows[0u64], "first row grows")
+    t.set_bg(rows[3u64], theme.accent)
+    t.set_text(rows[11u64], "last row grows too")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 2u64 && diff_from_fresh(t, fb) == 0u64
+    // Showing a child under a parent that was hidden lays it out fresh.
+    let box_id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 150.0, 50.0, 20.0, theme.surface, theme.text)
+    let kid = t.add_node(box_id, ovel.core.KIND_BOX, 0u16, 4.0, 154.0, 20.0, 11.0, theme.accent, theme.text)
+    t.set_text(kid, "kid")
+    t.set_visible(box_id, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_visible(box_id, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Added nodes go at the end: no regrow, nothing before them is written.
+    let regrows = dl.regrows
+    let before = dl.instance_count()
+    let extra = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 60.0, 0.0, 30.0, 11.0, theme.accent, theme.text)
+    t.set_text(extra, "new")
+    let written = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == regrows && dl.full_encodes == 1u64 && dl.appended_nodes == 3u64
+    assert written == 4u64 && dl.instance_count() == before + 4u64
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "alloc: warm regrows and appends allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.with_capacity(256u64)
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let last_pass: u64 = 1u64
+    let regrows = dl.regrows
+    for _ in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        // Scroll far past the band and back, so runs drop and come back.
+        for k in 0..40u64 {
+            t.scroll_layer(view.layer_id, 0.0, if k < 20u64 { 50.0 } else { -50.0 })
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64 && dl.regrows > regrows
+    let _ = rows
+}

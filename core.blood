@@ -1,0 +1,564 @@
+/// Ovel Core — Variant A: Retained SoA node arena, dirty-region patch queue,
+/// and layer-cached scrolling with zero-GC, zero-pointer-chasing layout.
+namespace ovel.core
+
+/// Compact node kinds (1 byte).
+pub const KIND_BOX: u8 = 0u8
+pub const KIND_TEXT: u8 = 1u8
+pub const KIND_BUTTON: u8 = 2u8
+pub const KIND_SCROLL: u8 = 3u8
+pub const KIND_GLASS: u8 = 4u8
+pub const KIND_CANVAS: u8 = 5u8
+
+/// Node state bitflags (1 byte).
+pub const FLAG_DIRTY: u8 = 1u8
+pub const FLAG_VISIBLE: u8 = 2u8
+pub const FLAG_CLIP: u8 = 4u8
+pub const FLAG_LAYER_ROOT: u8 = 8u8
+/// Tab and Shift+Tab stop here. Buttons get it when added; other controls set it.
+pub const FLAG_FOCUSABLE: u8 = 16u8
+/// The node and its subtree draw as one layer that fades with the node's
+/// opacity, instead of each node taking the opacity on its own.
+pub const FLAG_GROUP: u8 = 32u8
+
+/// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
+pub const NO_NODE: u32 = 4294967295u32
+
+/// Text slot of a node with no text.
+pub const NO_TEXT: u32 = 4294967295u32
+
+/// Edge of an unclipped layer; far outside any window.
+const UNBOUNDED: f32 = 1000000000.0
+
+/// Cached compositor layer: scrolling updates a single offset in O(1)
+/// without touching or re-encoding child nodes.
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    scroll_x: f32 = 0.0
+    scroll_y: f32 = 0.0
+    offset_gen: u64 = 0u64
+    /// Scroll-view node whose rect clips this layer; `NO_NODE` = no clip.
+    owner: u32 = NO_NODE
+}
+
+/// Where a layer's content lands on screen: `screen = content - (dx, dy)`,
+/// kept inside `[x0, x1) x [y0, y1)`. Render and hit-testing both use it,
+/// so what you click is what you see.
+@derive(Copy, Eq, Show)
+pub struct LayerView {
+    dx: f32
+    dy: f32
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+fn fmin(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+fn fmax(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Where a node's text sits in `Tree.text_bytes`: `len` bytes at `at`, with
+/// room for `cap`, so a text that shrinks or grows within `cap` stays in place.
+@derive(Copy, Eq, Show)
+pub struct TextSpan {
+    at: u32
+    len: u32
+    cap: u32
+}
+
+/// Abandoned arena bytes that trigger a compaction, once they also exceed the live ones.
+const TEXT_COMPACT_MIN: u64 = 4096u64
+
+/// Compact per-node record using Structure-of-Arrays (SoA) via Blood's native
+/// `@derive(std.SoA)` or explicit parallel columns. We use explicit parallel
+/// `Vec` columns here so exact byte accounting and cache behavior are transparent
+/// across both VM and native backends.
+pub struct Tree {
+    parents: Vec<u32>
+    kinds: Vec<u8>
+    flags: Vec<u8>
+    layer_ids: Vec<u16>
+    x: Vec<f32>
+    y: Vec<f32>
+    w: Vec<f32>
+    h: Vec<f32>
+    bg: Vec<u32>
+    fg: Vec<u32>
+    radius: Vec<f32>
+    opacity: Vec<f32>
+    /// Index into `text_spans`, or `NO_TEXT`.
+    text_slot: Vec<u32>
+    /// One arena for all text, so a text node costs no allocation of its own.
+    text_bytes: Vec<u8>
+    text_spans: Vec<TextSpan>
+    /// Arena bytes left behind by texts that outgrew their room.
+    text_waste: u64
+    /// Scratch arena that compaction copies the live texts through.
+    text_spare: Vec<u8>
+    dirty_queue: Vec<u32>
+    /// The nodes the last `commit_frame` drained: what the renderer must patch.
+    committed: Vec<u32>
+    /// Bumped when nodes or layers are added: the renderer then encodes everything.
+    shape_gen: u64
+    /// Bumped when an opacity or visibility changes, which reaches the whole subtree.
+    alpha_gen: u64
+    layers: Vec<Layer>
+    frame_gen: u64
+    encoded_count: u64
+    skipped_noop: u64
+}
+
+/// Summary of one frame's retained patch pass.
+@derive(Copy, Eq, Show)
+pub struct PatchStats {
+    nodes_encoded: u64
+    nodes_total: u64
+    layers_shifted: u64
+    skipped_noop: u64
+}
+
+pub fn Tree.new() -> Tree {
+    let layers = Vec.new<Layer>()
+    layers.push(Layer {})
+    Tree {
+        parents: Vec.new<u32>()
+        kinds: Vec.new<u8>()
+        flags: Vec.new<u8>()
+        layer_ids: Vec.new<u16>()
+        x: Vec.new<f32>()
+        y: Vec.new<f32>()
+        w: Vec.new<f32>()
+        h: Vec.new<f32>()
+        bg: Vec.new<u32>()
+        fg: Vec.new<u32>()
+        radius: Vec.new<f32>()
+        opacity: Vec.new<f32>()
+        text_slot: Vec.new<u32>()
+        text_bytes: Vec.new<u8>()
+        text_spans: Vec.new<TextSpan>()
+        text_waste: 0u64
+        text_spare: Vec.new<u8>()
+        dirty_queue: Vec.new<u32>()
+        committed: Vec.new<u32>()
+        shape_gen: 0u64
+        alpha_gen: 0u64
+        layers: move layers
+        frame_gen: 1u64
+        encoded_count: 0u64
+        skipped_noop: 0u64
+    }
+}
+
+pub fn Tree.with_capacity(n: u64) -> Tree {
+    let layers = Vec.with_capacity<Layer>(4u64)
+    layers.push(Layer {})
+    Tree {
+        parents: Vec.with_capacity<u32>(n)
+        kinds: Vec.with_capacity<u8>(n)
+        flags: Vec.with_capacity<u8>(n)
+        layer_ids: Vec.with_capacity<u16>(n)
+        x: Vec.with_capacity<f32>(n)
+        y: Vec.with_capacity<f32>(n)
+        w: Vec.with_capacity<f32>(n)
+        h: Vec.with_capacity<f32>(n)
+        bg: Vec.with_capacity<u32>(n)
+        fg: Vec.with_capacity<u32>(n)
+        radius: Vec.with_capacity<f32>(n)
+        opacity: Vec.with_capacity<f32>(n)
+        text_slot: Vec.with_capacity<u32>(n)
+        text_bytes: Vec.with_capacity<u8>(n * 16u64)
+        text_spans: Vec.with_capacity<TextSpan>(n)
+        text_waste: 0u64
+        text_spare: Vec.new<u8>()
+        dirty_queue: Vec.with_capacity<u32>(64u64)
+        committed: Vec.with_capacity<u32>(64u64)
+        shape_gen: 0u64
+        alpha_gen: 0u64
+        layers: move layers
+        frame_gen: 1u64
+        encoded_count: 0u64
+        skipped_noop: 0u64
+    }
+}
+
+pub fn Tree.len(t: Tree) -> u64 {
+    t.kinds.len()
+}
+
+pub fn Tree.dirty_len(t: Tree) -> u64 {
+    t.dirty_queue.len()
+}
+
+/// Exact compact data footprint in bytes per live node:
+/// parents(4) + kinds(1) + flags(1) + layer_ids(2) + x(4) + y(4) + w(4) + h(4)
+/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_slot(4) = 44 bytes/node.
+/// Text is counted in `bytes_used`: its arena bytes plus 12 per text node.
+pub fn node_bytes() -> u64 {
+    44u64
+}
+
+pub fn Tree.bytes_used(t: Tree) -> u64 {
+    t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
+        + t.text_bytes.len() + t.text_spans.len() * 12u64
+}
+
+pub fn Tree.add_layer(mut t: Tree) -> u16 {
+    let id = t.layers.len().to_u16()
+    t.layers.push(Layer {})
+    t.shape_gen = t.shape_gen + 1u64
+    id
+}
+
+/// Adds a layer that scrolls inside `owner` and is clipped to its rect.
+/// `owner` already exists, and `add_node` only accepts existing layers, so the
+/// owner's layer id is lower than the new one: `layer_view` relies on that to
+/// walk up the chain and stop.
+pub fn Tree.add_scroll_layer(mut t: Tree, owner: u32) -> u16 requires owner.to_u64() < t.kinds.len() {
+    let id = t.layers.len().to_u16()
+    t.layers.push(Layer { owner: owner })
+    t.shape_gen = t.shape_gen + 1u64
+    id
+}
+
+/// Screen transform and clip of `layer_id`, nested scroll views included.
+pub fn Tree.layer_view(t: Tree, layer_id: u16) -> LayerView {
+    let ly = t.layers[layer_id.to_u64()]
+    if ly.owner == NO_NODE {
+        return LayerView {
+            dx: ly.scroll_x
+            dy: ly.scroll_y
+            x0: -UNBOUNDED
+            y0: -UNBOUNDED
+            x1: UNBOUNDED
+            y1: UNBOUNDED
+        }
+    }
+    let o = ly.owner.to_u64()
+    let p = t.layer_view(t.layer_ids[o])
+    let ox = t.x[o] - p.dx
+    let oy = t.y[o] - p.dy
+    LayerView {
+        dx: p.dx + ly.scroll_x
+        dy: p.dy + ly.scroll_y
+        x0: fmax(ox, p.x0)
+        y0: fmax(oy, p.y0)
+        x1: fmin(ox + t.w[o], p.x1)
+        y1: fmin(oy + t.h[o], p.y1)
+    }
+}
+
+/// Adds a node under `parent`: `NO_NODE` for a root, else a node that already
+/// exists. So a parent's id is always lower than its children's: one forward
+/// pass sees every parent first, and a walk up the parents always ends.
+pub fn Tree.add_node(
+    mut t: Tree,
+    parent: u32,
+    kind: u8,
+    layer_id: u16,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    bg: u32,
+    fg: u32,
+) -> u32 requires layer_id.to_u64() < t.layers.len() && (parent == NO_NODE || parent.to_u64() < t.kinds.len()) {
+    let id = t.kinds.len().to_u32()
+    t.parents.push(parent)
+    t.kinds.push(kind)
+    t.flags.push(FLAG_VISIBLE | FLAG_DIRTY | (if kind == KIND_BUTTON { FLAG_FOCUSABLE } else { 0u8 }))
+    t.layer_ids.push(layer_id)
+    t.x.push(x)
+    t.y.push(y)
+    t.w.push(w)
+    t.h.push(h)
+    t.bg.push(bg)
+    t.fg.push(fg)
+    t.radius.push(0.0)
+    t.opacity.push(1.0)
+    t.text_slot.push(NO_TEXT)
+    t.dirty_queue.push(id)
+    t.shape_gen = t.shape_gen + 1u64
+    id
+}
+
+fn mark_dirty(mut t: Tree, id: u32) {
+    let idx = id.to_u64()
+    let f = t.flags[idx]
+    if (f & FLAG_DIRTY) == 0u8 {
+        t.flags[idx] = f | FLAG_DIRTY
+        t.dirty_queue.push(id)
+    }
+}
+
+/// Set background color only if changed; no-op writes enqueue zero work.
+pub fn Tree.set_bg(mut t: Tree, id: u32, color: u32) {
+    let idx = id.to_u64()
+    if t.bg[idx] == color {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.bg[idx] = color
+    mark_dirty(mut t, id)
+}
+
+/// Set the text color only if changed.
+pub fn Tree.set_fg(mut t: Tree, id: u32, color: u32) {
+    let idx = id.to_u64()
+    if t.fg[idx] == color {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.fg[idx] = color
+    mark_dirty(mut t, id)
+}
+
+/// Set a node's text only if it changed. Text lives in one arena: a new text
+/// that fits the node's room is written in place; one that outgrows it moves
+/// to the arena's end with half again as much room, so a streaming text
+/// moves only now and then. No text node allocates on its own.
+pub fn Tree.set_text(mut t: Tree, id: u32, s: str) {
+    t.set_text_bytes(id, s)
+}
+
+/// `set_text` from UTF-8 bytes, such as a text editor's buffer.
+pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
+    let n = src.len()
+    let idx = id.to_u64()
+    let slot = t.text_slot[idx]
+    if slot == NO_TEXT {
+        t.text_slot[idx] = t.text_spans.len().to_u32()
+        t.text_spans.push(TextSpan { at: t.text_bytes.len().to_u32(), len: n.to_u32(), cap: n.to_u32() })
+        for b in src { t.text_bytes.push(b) }
+        mark_dirty(mut t, id)
+        return
+    }
+    let k = slot.to_u64()
+    let sp = t.text_spans[k]
+    if t.text_bytes[sp.at.to_u64()..(sp.at + sp.len).to_u64()] == src {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    if n <= sp.cap.to_u64() {
+        let at = sp.at.to_u64()
+        let j: u64 = 0u64
+        while j < n {
+            t.text_bytes[at + j] = src[j]
+            j = j + 1u64
+        }
+        t.text_spans[k] = TextSpan { len: n.to_u32(), ..sp }
+    } else {
+        let cap = n + n / 2u64 + 8u64
+        t.text_waste = t.text_waste + sp.cap.to_u64()
+        t.text_spans[k] = TextSpan { at: t.text_bytes.len().to_u32(), len: n.to_u32(), cap: cap.to_u32() }
+        for b in src { t.text_bytes.push(b) }
+        let j = n
+        while j < cap {
+            t.text_bytes.push(0u8)
+            j = j + 1u64
+        }
+        if t.text_waste >= TEXT_COMPACT_MIN && t.text_waste * 2u64 >= t.text_bytes.len() {
+            t.compact_text()
+        }
+    }
+    mark_dirty(mut t, id)
+}
+
+/// Copy every live span, room included, into the spare arena, then copy it
+/// back. Both keep their capacity, so a warm compaction allocates nothing.
+/// No `std.mem.swap` of the two: a swapped buffer may be shared, so the
+/// compiler then guards every buffer write in the package with a
+/// copy-on-write check, which made the rasterizer three times slower.
+fn Tree.compact_text(mut t: Tree) {
+    t.text_spare.clear()
+    let k: u64 = 0u64
+    while k < t.text_spans.len() {
+        let sp = t.text_spans[k]
+        let at = t.text_spare.len().to_u32()
+        let j = sp.at.to_u64()
+        let end = (sp.at + sp.cap).to_u64()
+        while j < end {
+            t.text_spare.push(t.text_bytes[j])
+            j = j + 1u64
+        }
+        t.text_spans[k] = TextSpan { at, ..sp }
+        k = k + 1u64
+    }
+    t.text_bytes.clear()
+    let j: u64 = 0u64
+    while j < t.text_spare.len() {
+        t.text_bytes.push(t.text_spare[j])
+        j = j + 1u64
+    }
+    t.text_spare.clear()
+    t.text_waste = 0u64
+}
+
+/// The node has text (it may be empty).
+pub fn Tree.has_text(t: Tree, id: u32) -> bool {
+    t.text_slot[id.to_u64()] != NO_TEXT
+}
+
+/// A node's text bytes, a view into the arena; empty when it has none.
+pub fn Tree.text(t: Tree, id: u32) -> [u8] {
+    let slot = t.text_slot[id.to_u64()]
+    if slot == NO_TEXT { return t.text_bytes[0u64..0u64] }
+    let sp = t.text_spans[slot.to_u64()]
+    t.text_bytes[sp.at.to_u64()..(sp.at + sp.len).to_u64()]
+}
+
+/// A copy of a node's text, for tests and tools; rendering reads `text`.
+pub fn Tree.text_str(t: Tree, id: u32) -> str {
+    let b = t.text(id)
+    let buf = std.bytes.Bytes.with_capacity(b.len())
+    for c in b { buf.push_byte(c) }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+/// Set opacity only if changed.
+pub fn Tree.set_opacity(mut t: Tree, id: u32, alpha: f32) {
+    let idx = id.to_u64()
+    if t.opacity[idx] == alpha {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.opacity[idx] = alpha
+    t.alpha_gen = t.alpha_gen + 1u64
+    mark_dirty(mut t, id)
+}
+
+/// Show or hide a node, and with it its whole subtree.
+pub fn Tree.set_visible(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    if ((f & FLAG_VISIBLE) != 0u8) == on {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.flags[i] = if on { f | FLAG_VISIBLE } else { f & (255u8 ^ FLAG_VISIBLE) }
+    t.alpha_gen = t.alpha_gen + 1u64
+    mark_dirty(mut t, id)
+}
+
+/// Let Tab stop at this node, or not. Focus does not change how a node looks,
+/// so this marks nothing dirty.
+pub fn Tree.set_focusable(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    t.flags[i] = if on { f | FLAG_FOCUSABLE } else { f & (255u8 ^ FLAG_FOCUSABLE) }
+}
+
+/// Draw the node and its subtree as one layer faded by the node's opacity,
+/// so overlapping children of a half-transparent card do not show through
+/// each other. Children's opacity is then relative to the group.
+pub fn Tree.set_group(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    if ((f & FLAG_GROUP) != 0u8) == on {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.flags[i] = if on { f | FLAG_GROUP } else { f & (255u8 ^ FLAG_GROUP) }
+    t.alpha_gen = t.alpha_gen + 1u64
+    mark_dirty(mut t, id)
+}
+
+pub fn Tree.is_group(t: Tree, id: u32) -> bool {
+    (t.flags[id.to_u64()] & FLAG_GROUP) != 0u8
+}
+
+/// The node is focusable and shown, so Tab can stop at it.
+pub fn Tree.can_focus(t: Tree, id: u32) -> bool {
+    (t.flags[id.to_u64()] & FLAG_FOCUSABLE) != 0u8 && t.shown(id)
+}
+
+/// The node and all its ancestors are visible.
+pub fn Tree.shown(t: Tree, id: u32) -> bool {
+    let i = id
+    while i != NO_NODE {
+        let k = i.to_u64()
+        if (t.flags[k] & FLAG_VISIBLE) == 0u8 { return false }
+        i = t.parents[k]
+    }
+    true
+}
+
+/// Move or resize a node only if its rect changed. Returns `true` when it
+/// changed, so the next frame redraws it; an unchanged rect enqueues nothing.
+pub fn Tree.set_rect(mut t: Tree, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let i = id.to_u64()
+    if t.x[i] == x && t.y[i] == y && t.w[i] == w && t.h[i] == h {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return false
+    }
+    t.x[i] = x
+    t.y[i] = y
+    t.w[i] = w
+    t.h[i] = h
+    mark_dirty(mut t, id)
+    true
+}
+
+/// Move a node, keeping its size.
+pub fn Tree.move_to(mut t: Tree, id: u32, x: f32, y: f32) {
+    let i = id.to_u64()
+    let w = t.w[i]
+    let h = t.h[i]
+    let _ = t.set_rect(id, x, y, w, h)
+}
+
+/// Layer-cached scroll: O(1), touches ZERO child nodes.
+pub fn Tree.scroll_layer(mut t: Tree, layer_id: u16, dx: f32, dy: f32) {
+    let idx = layer_id.to_u64()
+    let cur = t.layers[idx]
+    t.layers[idx] = Layer {
+        scroll_x: cur.scroll_x + dx
+        scroll_y: cur.scroll_y + dy
+        offset_gen: t.frame_gen
+        ..cur
+    }
+}
+
+/// Drain only dirty nodes and return a checksum + patch statistics.
+/// Clean nodes are NEVER visited.
+pub fn Tree.commit_frame(mut t: Tree) -> (u64, PatchStats) {
+    let dirty_n = t.dirty_queue.len()
+    let checksum: u64 = 0u64
+    t.committed.clear()
+    let i: u64 = 0u64
+    while i < dirty_n {
+        t.committed.push(t.dirty_queue[i])
+        let id = t.dirty_queue[i].to_u64()
+        t.flags[id] = t.flags[id] & (255u8 ^ FLAG_DIRTY)
+        checksum = checksum.wrapping_add(t.bg[id].to_u64())
+        checksum = checksum.wrapping_add(t.text_slot[id].to_u64())
+        checksum = checksum.wrapping_add(t.layer_ids[id].to_u64())
+        i = i + 1u64
+    }
+    t.dirty_queue.clear()
+    t.encoded_count = t.encoded_count + dirty_n
+
+    let layers_shifted: u64 = 0u64
+    let li: u64 = 0u64
+    while li < t.layers.len() {
+        let ly = t.layers[li]
+        if ly.offset_gen == t.frame_gen {
+            layers_shifted = layers_shifted + 1u64
+            checksum = checksum.wrapping_add(ly.scroll_y.to_i64().to_u64())
+        }
+        li = li + 1u64
+    }
+
+    let stats = PatchStats {
+        nodes_encoded: dirty_n
+        nodes_total: t.kinds.len()
+        layers_shifted: layers_shifted
+        skipped_noop: t.skipped_noop
+    }
+    t.frame_gen = t.frame_gen + 1u64
+    (checksum, stats)
+}

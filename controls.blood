@@ -1,0 +1,797 @@
+/// Ovel Controls — stateful controls built from plain tree nodes: checkbox,
+/// switch, radio group, slider, progress bar, tabs, text input, tooltip and
+/// focus ring. Each keeps its node ids and state in a small struct and reads
+/// its geometry back from the tree, so layout can move it freely. A change
+/// writes only the nodes that look different: a toggle patches two nodes in
+/// place and allocates nothing.
+///
+/// Input: pass the node `InputState.pointer_up` returned to `on_click`, and
+/// keys to `on_key` with the focused node; both return `true` when the
+/// control used the event.
+namespace ovel.controls
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const BOX: f32 = 12.0
+const MARK_INSET: f32 = 3.0
+const GAP: f32 = 6.0
+const TRACK_W: f32 = 26.0
+const TRACK_H: f32 = 14.0
+const KNOB: f32 = 10.0
+const RAIL_H: f32 = 4.0
+const THUMB: f32 = 10.0
+const RADIO_PITCH: f32 = 16.0
+const TAB_PAD: f32 = 6.0
+const TAB_BAR: f32 = 2.0
+
+priv fn clamp01(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+/// A node's rect on screen: its layer's scroll applied.
+@derive(Copy, Eq, Show)
+struct ScreenRect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// Some part of it is inside its layer's clip.
+    seen: bool
+}
+
+priv fn screen_rect(t: ovel.core.Tree, id: u32) -> ScreenRect {
+    let i = id.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let x = t.x[i] - v.dx
+    let y = t.y[i] - v.dy
+    let w = t.w[i]
+    let h = t.h[i]
+    ScreenRect { x, y, w, h, seen: x < v.x1 && x + w > v.x0 && y < v.y1 && y + h > v.y0 }
+}
+
+// ------------------------------------------------------------------ checkbox
+
+/// A box with a check mark and a label. Space toggles it while the box has focus.
+@derive(Copy, Eq, Show)
+pub struct Checkbox {
+    box_id: u32
+    mark: u32
+    label: u32
+    checked: bool
+}
+
+pub fn checkbox(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, checked: bool) -> Checkbox {
+    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, BOX, BOX, theme.surface_alt, theme.text)
+    t.set_focusable(box_id, true)
+    let mark = t.add_node(box_id, ovel.core.KIND_BOX, layer, x + MARK_INSET, y + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
+    t.set_visible(mark, checked)
+    let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x + BOX + GAP, y)
+    Checkbox { box_id, mark, label: lb.node_id, checked }
+}
+
+pub fn Checkbox.set(mut c: Checkbox, mut t: ovel.core.Tree, on: bool) {
+    c.checked = on
+    t.set_visible(c.mark, on)
+}
+
+pub fn Checkbox.on_click(mut c: Checkbox, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != c.box_id && node != c.mark && node != c.label { return false }
+    c.set(mut t, !c.checked)
+    true
+}
+
+pub fn Checkbox.on_key(mut c: Checkbox, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.box_id || key != ovel.input.KEY_SPACE { return false }
+    c.set(mut t, !c.checked)
+    true
+}
+
+// ------------------------------------------------------------------ switch
+
+/// An on/off track with a knob. Space or Enter flips it while it has focus.
+@derive(Copy, Eq, Show)
+pub struct Switch {
+    track: u32
+    knob: u32
+    on: bool
+    on_bg: u32
+    off_bg: u32
+}
+
+priv fn knob_x(track_x: f32, on: bool) -> f32 {
+    if on { track_x + TRACK_W - KNOB - 2.0 } else { track_x + 2.0 }
+}
+
+pub fn switch(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, on: bool) -> Switch {
+    let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, TRACK_W, TRACK_H, if on { theme.accent } else { theme.surface_alt }, theme.text)
+    t.set_focusable(track, true)
+    let knob = t.add_node(track, ovel.core.KIND_BOX, layer, knob_x(x, on), y + 2.0, KNOB, KNOB, theme.text, theme.text)
+    Switch { track, knob, on, on_bg: theme.accent, off_bg: theme.surface_alt }
+}
+
+pub fn Switch.set(mut s: Switch, mut t: ovel.core.Tree, on: bool) {
+    s.on = on
+    let i = s.track.to_u64()
+    t.set_bg(s.track, if on { s.on_bg } else { s.off_bg })
+    t.move_to(s.knob, knob_x(t.x[i], on), t.y[i] + 2.0)
+}
+
+pub fn Switch.on_click(mut s: Switch, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != s.track && node != s.knob { return false }
+    s.set(mut t, !s.on)
+    true
+}
+
+pub fn Switch.on_key(mut s: Switch, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != s.track || (key != ovel.input.KEY_SPACE && key != ovel.input.KEY_ENTER) { return false }
+    s.set(mut t, !s.on)
+    true
+}
+
+// ------------------------------------------------------------------ radio group
+
+/// One choice out of several, stacked vertically. The arrow keys move the
+/// choice and the focus together, as in a native radio group.
+pub struct RadioGroup {
+    dots: Vec<u32>
+    marks: Vec<u32>
+    labels: Vec<u32>
+    selected: u64
+}
+
+pub fn radio_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, selected: u64) -> RadioGroup {
+    let n = options.len()
+    let g = RadioGroup {
+        dots: Vec.with_capacity<u32>(n)
+        marks: Vec.with_capacity<u32>(n)
+        labels: Vec.with_capacity<u32>(n)
+        selected
+    }
+    for i in 0..n {
+        let oy = y + i.to_f32() * RADIO_PITCH
+        let dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, oy, BOX, BOX, theme.surface_alt, theme.text)
+        t.set_focusable(dot, true)
+        let mark = t.add_node(dot, ovel.core.KIND_BOX, layer, x + MARK_INSET, oy + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
+        t.set_visible(mark, i == selected)
+        let lb = ovel.widgets.label(mut t, dot, layer, theme, options[i], x + BOX + GAP, oy)
+        g.dots.push(dot)
+        g.marks.push(mark)
+        g.labels.push(lb.node_id)
+    }
+    g
+}
+
+/// Choose option `i`; an index past the end changes nothing.
+pub fn RadioGroup.select(mut g: RadioGroup, mut t: ovel.core.Tree, i: u64) {
+    if i >= g.dots.len() { return }
+    if g.selected < g.marks.len() { t.set_visible(g.marks[g.selected], false) }
+    t.set_visible(g.marks[i], true)
+    g.selected = i
+}
+
+/// The option that owns `node`, or the option count when none does.
+priv fn RadioGroup.option_of(g: RadioGroup, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < g.dots.len() {
+        if node == g.dots[i] || node == g.marks[i] || node == g.labels[i] { return i }
+        i = i + 1u64
+    }
+    g.dots.len()
+}
+
+pub fn RadioGroup.on_click(mut g: RadioGroup, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = g.option_of(node)
+    if i == g.dots.len() { return false }
+    g.select(mut t, i)
+    true
+}
+
+pub fn RadioGroup.on_key(mut g: RadioGroup, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = g.option_of(st.focused)
+    let n = g.dots.len()
+    if i == n { return false }
+    let next = if key == ovel.input.KEY_UP || key == ovel.input.KEY_LEFT {
+        (i + n - 1u64) % n
+    } else if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_RIGHT {
+        (i + 1u64) % n
+    } else if key == ovel.input.KEY_SPACE {
+        i
+    } else {
+        return false
+    }
+    g.select(mut t, next)
+    st.focus(g.dots[next])
+    true
+}
+
+// ------------------------------------------------------------------ slider
+
+/// A value from 0 to 1 on a rail. Press or drag sets it from the pointer;
+/// Left/Down and Right/Up step it, Home and End jump to the ends.
+@derive(Copy, Eq, Show)
+pub struct Slider {
+    /// Transparent hit area over the whole control; it takes the focus.
+    area: u32
+    rail: u32
+    fill: u32
+    thumb: u32
+    value: f32
+    step: f32 = 0.05
+}
+
+pub fn slider(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, value: f32) -> Slider {
+    let area = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, THUMB, 0u32, theme.text)
+    t.set_focusable(area, true)
+    let ry = y + 0.5 * (THUMB - RAIL_H)
+    let rail = t.add_node(area, ovel.core.KIND_BOX, layer, x, ry, w, RAIL_H, theme.surface_alt, theme.text)
+    let fill = t.add_node(area, ovel.core.KIND_BOX, layer, x, ry, 0.0, RAIL_H, theme.accent, theme.text)
+    let thumb = t.add_node(area, ovel.core.KIND_BOX, layer, x, y, THUMB, THUMB, theme.text, theme.text)
+    let s = Slider { area, rail, fill, thumb, value: 0.0 }
+    s.set(mut t, value)
+    s
+}
+
+pub fn Slider.owns(s: Slider, node: u32) -> bool {
+    node == s.area || node == s.rail || node == s.fill || node == s.thumb
+}
+
+/// Set the value, clamped to 0..1, and move the fill and thumb to match.
+pub fn Slider.set(mut s: Slider, mut t: ovel.core.Tree, value: f32) {
+    s.value = clamp01(value)
+    let a = s.area.to_u64()
+    let x = t.x[a]
+    let y = t.y[a]
+    let w = t.w[a]
+    let ry = y + 0.5 * (THUMB - RAIL_H)
+    let tx = x + s.value * (w - THUMB)
+    let _ = t.set_rect(s.rail, x, ry, w, RAIL_H)
+    let _ = t.set_rect(s.fill, x, ry, tx - x + 0.5 * THUMB, RAIL_H)
+    t.move_to(s.thumb, tx, y)
+}
+
+/// Set the value from a pointer at window x `px`: the thumb centers on it.
+pub fn Slider.drag_to(mut s: Slider, mut t: ovel.core.Tree, px: f32) {
+    let r = screen_rect(t, s.area)
+    let room = r.w - THUMB
+    s.set(mut t, if room > 0.0 { (px - r.x - 0.5 * THUMB) / room } else { 0.0 })
+}
+
+/// A press on the slider jumps the value to the pointer.
+pub fn Slider.on_press(mut s: Slider, mut t: ovel.core.Tree, node: u32, px: f32) -> bool {
+    if !s.owns(node) { return false }
+    s.drag_to(mut t, px)
+    true
+}
+
+pub fn Slider.on_key(mut s: Slider, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != s.area { return false }
+    let v = if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_DOWN {
+        s.value - s.step
+    } else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_UP {
+        s.value + s.step
+    } else if key == ovel.input.KEY_HOME {
+        0.0
+    } else if key == ovel.input.KEY_END {
+        1.0
+    } else {
+        return false
+    }
+    s.set(mut t, v)
+    true
+}
+
+/// The value in thousandths, for `SemTree.set_value`.
+pub fn Slider.permille(s: Slider) -> u32 {
+    (s.value * 1000.0 + 0.5).to_u32()
+}
+
+// ------------------------------------------------------------------ progress bar
+
+/// A rail that fills from the left as work completes.
+@derive(Copy, Eq, Show)
+pub struct ProgressBar {
+    rail: u32
+    fill: u32
+    value: f32
+}
+
+pub fn progress_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, value: f32) -> ProgressBar {
+    let rail = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, RAIL_H, theme.surface_alt, theme.text)
+    let fill = t.add_node(rail, ovel.core.KIND_BOX, layer, x, y, 0.0, RAIL_H, theme.accent_2, theme.text)
+    let p = ProgressBar { rail, fill, value: 0.0 }
+    p.set(mut t, value)
+    p
+}
+
+pub fn ProgressBar.set(mut p: ProgressBar, mut t: ovel.core.Tree, value: f32) {
+    p.value = clamp01(value)
+    let r = p.rail.to_u64()
+    let _ = t.set_rect(p.fill, t.x[r], t.y[r], p.value * t.w[r], t.h[r])
+}
+
+// ------------------------------------------------------------------ tabs
+
+/// A row of tab labels with a bar under the selected one. Left and Right
+/// move the selection and the focus together.
+pub struct Tabs {
+    tabs: Vec<u32>
+    bar: u32
+    selected: u64
+    on_ink: u32
+    off_ink: u32
+}
+
+pub fn tabs(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, selected: u64) -> Tabs {
+    let h = ovel.font.box_height(1u64) + 2.0 * TAB_BAR
+    let g = Tabs {
+        tabs: Vec.with_capacity<u32>(names.len())
+        bar: NO_NODE
+        selected
+        on_ink: theme.text
+        off_ink: theme.text_muted
+    }
+    let pen = x
+    for i in 0..names.len() {
+        let w = ovel.widgets.text_width(names[i]) + 2.0 * TAB_PAD
+        let ink = if i == selected { theme.text } else { theme.text_muted }
+        let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, pen, y, w, h, 0u32, ink)
+        t.set_text(id, names[i])
+        g.tabs.push(id)
+        pen = pen + w
+    }
+    g.bar = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + h - TAB_BAR, 0.0, TAB_BAR, theme.accent, theme.text)
+    g.place_bar(mut t)
+    g
+}
+
+priv fn Tabs.place_bar(g: Tabs, mut t: ovel.core.Tree) {
+    if g.selected >= g.tabs.len() { return }
+    let i = g.tabs[g.selected].to_u64()
+    let _ = t.set_rect(g.bar, t.x[i], t.y[i] + t.h[i] - TAB_BAR, t.w[i], TAB_BAR)
+}
+
+/// Select tab `i`; an index past the end changes nothing.
+pub fn Tabs.select(mut g: Tabs, mut t: ovel.core.Tree, i: u64) {
+    if i >= g.tabs.len() { return }
+    if g.selected < g.tabs.len() { t.set_fg(g.tabs[g.selected], g.off_ink) }
+    t.set_fg(g.tabs[i], g.on_ink)
+    g.selected = i
+    g.place_bar(mut t)
+}
+
+priv fn Tabs.index_of(g: Tabs, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < g.tabs.len() {
+        if g.tabs[i] == node { return i }
+        i = i + 1u64
+    }
+    g.tabs.len()
+}
+
+pub fn Tabs.on_click(mut g: Tabs, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = g.index_of(node)
+    if i == g.tabs.len() { return false }
+    g.select(mut t, i)
+    true
+}
+
+pub fn Tabs.on_key(mut g: Tabs, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = g.index_of(st.focused)
+    let n = g.tabs.len()
+    if i == n { return false }
+    let next = if key == ovel.input.KEY_LEFT {
+        (i + n - 1u64) % n
+    } else if key == ovel.input.KEY_RIGHT {
+        (i + 1u64) % n
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        n - 1u64
+    } else {
+        return false
+    }
+    g.select(mut t, next)
+    st.focus(g.tabs[next])
+    true
+}
+
+// ------------------------------------------------------------------ text input
+
+/// A text field over `ovel.text.TextEditor`: a box that clips a scroll
+/// layer holding the selection, the text (or a muted placeholder while
+/// empty) and a caret. `text_input` is one line that scrolls sideways to
+/// keep the caret in view; `text_area` wraps at the box width, takes Enter
+/// as a line break and scrolls down. Hosts deliver typed text as UTF-8
+/// through `on_text`, named keys with their modifiers through `on_key`, and
+/// a press inside the box through `on_pointer`.
+pub struct TextInput {
+    box_id: u32
+    /// Scroll layer inside the box.
+    layer: u16
+    /// Selection: the first line's part, the whole lines between, the last line's part.
+    sel_first: u32
+    sel_mid: u32
+    sel_last: u32
+    text_id: u32
+    caret: u32
+    ed: ovel.text.TextEditor
+    placeholder: str
+    ink: u32
+    muted: u32
+    /// Lines the box shows: 1 for `text_input`.
+    rows: u64
+    /// The text's lines, wrapped as the renderer wraps them.
+    lines: Vec<ovel.text.WrapLine>
+    /// Column that Up and Down aim for, kept across shorter lines.
+    goal: u64
+    focused: bool
+}
+
+/// A one-line field `w` px wide.
+pub fn text_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, y: f32, w: f32) -> TextInput {
+    make_input(mut t, parent, layer, theme, placeholder, x, y, w, 1u64)
+}
+
+/// A field `w` px wide that shows `rows` lines (at least 2).
+pub fn text_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, y: f32, w: f32, rows: u64) -> TextInput {
+    make_input(mut t, parent, layer, theme, placeholder, x, y, w, std.num.max(rows, 2u64))
+}
+
+priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, y: f32, w: f32, rows: u64) -> TextInput {
+    let h = ovel.font.box_height(rows) + 2.0
+    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
+    t.set_focusable(box_id, true)
+    let inner = t.add_scroll_layer(box_id)
+    let lh = ovel.font.LINE_H.to_f32()
+    let sel = (theme.accent & 0xFFFFFF00u32) | 0x60u32
+    let sel_first = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
+    let sel_mid = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
+    let sel_last = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
+    let text_id = t.add_node(box_id, ovel.core.KIND_TEXT, inner, x, y + 1.0, w, h - 1.0, 0u32, theme.text_muted)
+    let caret = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y + 2.0, 1.0, (ovel.font.GLYPH_H + 2i32).to_f32(), theme.accent, theme.text)
+    for id in [sel_first, sel_mid, sel_last, caret] { t.set_visible(id, false) }
+    let ed = ovel.text.TextEditor.new("")
+    ed.single_line = rows == 1u64
+    let ti = TextInput {
+        box_id
+        layer: inner
+        sel_first
+        sel_mid
+        sel_last
+        text_id
+        caret
+        ed
+        placeholder: placeholder.clone()
+        ink: theme.text
+        muted: theme.text_muted
+        rows
+        lines: Vec.with_capacity<ovel.text.WrapLine>(rows)
+        goal: 0u64
+        focused: false
+    }
+    ti.refresh(mut t)
+    ti
+}
+
+/// The current text (allocates; `ed.text` holds the bytes).
+pub fn TextInput.content(ti: TextInput) -> str {
+    ti.ed.content()
+}
+
+/// Lines a caret can be on: a text that ends in a line break has an empty
+/// line after it.
+pub fn TextInput.line_count(ti: TextInput) -> u64 {
+    let n = ti.lines.len()
+    let b = ti.ed.text
+    if b.len() > 0u64 && b[b.len() - 1u64] == 10u8 { n + 1u64 } else { std.num.max(n, 1u64) }
+}
+
+/// The line that holds byte `pos`: the last line starting at or before it.
+priv fn TextInput.line_of(ti: TextInput, pos: u64) -> u64 {
+    let n = ti.lines.len()
+    if n == 0u64 { return 0u64 }
+    let b = ti.ed.text
+    if pos == b.len() && b[pos - 1u64] == 10u8 { return n }
+    let lo: u64 = 0u64
+    let hi = n
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if ti.lines[mid].start.to_u64() <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Characters from the start of line `li` to byte `pos`.
+priv fn TextInput.col_of(ti: TextInput, pos: u64, li: u64) -> u64 {
+    if li >= ti.lines.len() { return 0u64 }
+    let ln = ti.lines[li]
+    let lo = ln.start.to_u64()
+    ovel.text.count_chars(ti.ed.text, lo, std.num.min(pos, lo + ln.len.to_u64()))
+}
+
+/// Byte offset of column `col` on line `li`, stopping at the line's end.
+priv fn TextInput.pos_at(ti: TextInput, li: u64, col: u64) -> u64 {
+    let n = ti.lines.len()
+    if n == 0u64 { return 0u64 }
+    if li >= n && ti.line_count() > n { return ti.ed.text.len() }
+    let ln = ti.lines[std.num.min(li, n - 1u64)]
+    let j = ln.start.to_u64()
+    let end = j + ln.len.to_u64()
+    let c: u64 = 0u64
+    while j < end && c < col {
+        j = ovel.text.next_char(ti.ed.text, j)
+        c = c + 1u64
+    }
+    j
+}
+
+/// Left edge of column `col` and top of line `li` in content space.
+priv fn TextInput.cell(ti: TextInput, t: ovel.core.Tree, li: u64, col: u64) -> (f32, f32) {
+    let i = ti.text_id.to_u64()
+    let x = t.x[i] + (ovel.font.PAD + col.to_i32() * ovel.font.ADVANCE - 1i32).to_f32()
+    let y = t.y[i] + (ovel.font.PAD - 1i32 + li.to_i32() * ovel.font.LINE_H).to_f32()
+    (x, y)
+}
+
+/// Show the text (or the placeholder), wrap it, then place the caret and
+/// the selection and scroll the caret into view.
+priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
+    let empty = ti.ed.text.len() == 0u64
+    if empty { t.set_text(ti.text_id, ti.placeholder) } else { t.set_text_bytes(ti.text_id, ti.ed.text) }
+    t.set_fg(ti.text_id, if empty { ti.muted } else { ti.ink })
+    let b = ti.box_id.to_u64()
+    let i = ti.text_id.to_u64()
+    // One line grows sideways to fit its text; several wrap at the box.
+    let tw = if ti.rows == 1u64 {
+        let shown = if empty { ovel.widgets.text_width(ti.placeholder) } else { ovel.widgets.text_width(ti.ed.text) }
+        std.num.max(t.w[b], shown + ovel.font.ADVANCE.to_f32())
+    } else {
+        t.w[b]
+    }
+    ovel.text.wrap_into(ti.ed.text, ovel.font.fit_cols(tw), mut ti.lines)
+    let th = std.num.max(t.h[b] - 1.0, (2i32 * ovel.font.PAD + ti.line_count().to_i32() * ovel.font.LINE_H).to_f32())
+    let _ = t.set_rect(ti.text_id, t.x[b], t.y[b] + 1.0, tw, th)
+
+    let li = ti.line_of(ti.ed.cursor)
+    let (cx, cy) = ti.cell(t, li, ti.col_of(ti.ed.cursor, li))
+    t.move_to(ti.caret, cx, cy)
+    t.set_visible(ti.caret, ti.focused)
+    ti.place_selection(mut t)
+
+    // Scroll so the caret shows, and no farther than the text reaches.
+    let ly = t.layers[ti.layer.to_u64()]
+    let ch = t.h[ti.caret.to_u64()]
+    let nx = ly.scroll_x
+    if cx - 1.0 < t.x[b] + nx { nx = cx - 1.0 - t.x[b] }
+    if cx + 2.0 > t.x[b] + t.w[b] + nx { nx = cx + 2.0 - t.x[b] - t.w[b] }
+    nx = std.num.max(0.0, std.num.min(nx, t.x[i] + tw - t.x[b] - t.w[b]))
+    let ny = ly.scroll_y
+    if cy - 2.0 < t.y[b] + ny { ny = cy - 2.0 - t.y[b] }
+    if cy + ch + 1.0 > t.y[b] + t.h[b] + ny { ny = cy + ch + 1.0 - t.y[b] - t.h[b] }
+    ny = std.num.max(0.0, std.num.min(ny, t.y[i] + th - t.y[b] - t.h[b]))
+    if nx != ly.scroll_x || ny != ly.scroll_y { t.scroll_layer(ti.layer, nx - ly.scroll_x, ny - ly.scroll_y) }
+}
+
+/// Highlight the selection while the box has focus: on one line, one
+/// rect; across lines, the rest of the first line, the whole lines between
+/// and the start of the last line.
+priv fn TextInput.place_selection(ti: TextInput, mut t: ovel.core.Tree) {
+    let lo = std.num.min(ti.ed.cursor, ti.ed.anchor)
+    let hi = std.num.max(ti.ed.cursor, ti.ed.anchor)
+    let on = ti.focused && lo != hi
+    t.set_visible(ti.sel_first, on)
+    t.set_visible(ti.sel_mid, false)
+    t.set_visible(ti.sel_last, false)
+    if !on { return }
+    let lh = ovel.font.LINE_H.to_f32()
+    let l0 = ti.line_of(lo)
+    let l1 = ti.line_of(hi)
+    let (x0, y0) = ti.cell(t, l0, ti.col_of(lo, l0))
+    let (x1, y1) = ti.cell(t, l1, ti.col_of(hi, l1))
+    if l0 == l1 {
+        let _ = t.set_rect(ti.sel_first, x0, y0, x1 - x0, lh)
+        return
+    }
+    let (left, _) = ti.cell(t, 0u64, 0u64)
+    let i = ti.text_id.to_u64()
+    let right = t.x[i] + t.w[i] - ovel.font.PAD.to_f32()
+    let _ = t.set_rect(ti.sel_first, x0, y0, right - x0, lh)
+    if l1 > l0 + 1u64 {
+        let _ = t.set_rect(ti.sel_mid, left, y0 + lh, right - left, y1 - y0 - lh)
+        t.set_visible(ti.sel_mid, true)
+    }
+    let _ = t.set_rect(ti.sel_last, left, y1, x1 - left, lh)
+    t.set_visible(ti.sel_last, true)
+}
+
+/// Show the caret and the selection while the box has focus.
+pub fn TextInput.show_focus(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32) {
+    let on = focused == ti.box_id
+    if on == ti.focused { return }
+    ti.focused = on
+    ti.refresh(mut t)
+}
+
+/// Replace the whole text, as one undo step, and put the caret at its end.
+pub fn TextInput.set_content(mut ti: TextInput, mut t: ovel.core.Tree, s: str) {
+    ti.ed.select_all()
+    ti.ed.insert(s)
+    ti.after_edit(mut t)
+}
+
+/// Refresh after the text or the caret moved sideways: Up and Down aim
+/// for the new column.
+priv fn TextInput.after_edit(mut ti: TextInput, mut t: ovel.core.Tree) {
+    ti.refresh(mut t)
+    let li = ti.line_of(ti.ed.cursor)
+    ti.goal = ti.col_of(ti.ed.cursor, li)
+}
+
+pub fn TextInput.on_text(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != ti.box_id { return false }
+    ti.ed.insert(s)
+    ti.after_edit(mut t)
+    true
+}
+
+/// A named key, or a Ctrl (or Cmd) shortcut, with `mods` from
+/// `ovel.input.MOD_*`. Shift extends the selection with the arrows, Home and
+/// End; Ctrl+A selects all, Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes.
+/// Enter breaks the line in a text area; in a one-line field, as Up and
+/// Down, it is left to the host (returns false).
+pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    if focused != ti.box_id { return false }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    if (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 {
+        let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+        if k == 97u32 {
+            ti.ed.select_all()
+        } else if k == 122u32 && !shift {
+            let _ = ti.ed.undo()
+        } else if k == 121u32 || k == 122u32 {
+            let _ = ti.ed.redo()
+        } else {
+            return false
+        }
+        ti.after_edit(mut t)
+        return true
+    }
+    let li = ti.line_of(ti.ed.cursor)
+    if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN {
+        if ti.rows == 1u64 { return false }
+        let up = key == ovel.input.KEY_UP
+        let to = if up { if li == 0u64 { 0u64 } else { li - 1u64 } } else { std.num.min(li + 1u64, ti.line_count() - 1u64) }
+        // Past the first or last line the caret jumps to the text's start
+        // or end, and that column becomes the new aim.
+        let jump = to == li
+        let pos = if jump && up { 0u64 } else if jump { ti.ed.text.len() } else { ti.pos_at(to, ti.goal) }
+        ti.ed.place(pos, shift)
+        if jump { ti.after_edit(mut t) } else { ti.refresh(mut t) }
+        return true
+    }
+    if key == ovel.input.KEY_BACKSPACE {
+        ti.ed.backspace()
+    } else if key == ovel.input.KEY_DELETE {
+        ti.ed.delete_forward()
+    } else if key == ovel.input.KEY_LEFT {
+        ti.ed.move_left(shift)
+    } else if key == ovel.input.KEY_RIGHT {
+        ti.ed.move_right(shift)
+    } else if key == ovel.input.KEY_HOME {
+        ti.ed.place(ti.pos_at(li, 0u64), shift)
+    } else if key == ovel.input.KEY_END {
+        ti.ed.place(ti.pos_at(li, 18446744073709551615u64), shift)
+    } else if key == ovel.input.KEY_ENTER && ti.rows > 1u64 {
+        ti.ed.insert("\n")
+    } else {
+        return false
+    }
+    ti.after_edit(mut t)
+    true
+}
+
+/// A press at screen point (`px`, `py`) inside the focused box puts the
+/// caret at the nearest character gap; `extend` (Shift) selects up to it.
+pub fn TextInput.on_pointer(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, extend: bool) -> bool {
+    if focused != ti.box_id { return false }
+    let v = t.layer_view(ti.layer)
+    let i = ti.text_id.to_u64()
+    let gx = px + v.dx - t.x[i] - ovel.font.PAD.to_f32() + (ovel.font.ADVANCE / 2i32).to_f32()
+    let gy = py + v.dy - t.y[i] - (ovel.font.PAD - 1i32).to_f32()
+    let col = if gx > 0.0 { (gx / ovel.font.ADVANCE.to_f32()).to_u64() } else { 0u64 }
+    let li = if gy > 0.0 { (gy / ovel.font.LINE_H.to_f32()).to_u64() } else { 0u64 }
+    ti.ed.place(ti.pos_at(std.num.min(li, ti.line_count() - 1u64), col), extend)
+    ti.after_edit(mut t)
+    true
+}
+
+pub fn TextInput.undo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    let done = ti.ed.undo()
+    if done { ti.after_edit(mut t) }
+    done
+}
+
+pub fn TextInput.redo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    let done = ti.ed.redo()
+    if done { ti.after_edit(mut t) }
+    done
+}
+
+// ------------------------------------------------------------------ tooltip
+
+/// A one-line hint shown under a node. Create it after the nodes it may
+/// cover: nodes draw in id order, so a later node draws on top.
+@derive(Copy, Eq, Show)
+pub struct Tooltip {
+    node: u32
+}
+
+pub fn tooltip(mut t: ovel.core.Tree, theme: ovel.visual.Theme) -> Tooltip {
+    let id = t.add_node(NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 1.0, ovel.font.box_height(1u64), theme.surface_alt, theme.text)
+    t.set_visible(id, false)
+    Tooltip { node: id }
+}
+
+/// Show `text` 4 px under `anchor`, where the anchor appears on screen.
+pub fn Tooltip.show(tip: Tooltip, mut t: ovel.core.Tree, anchor: u32, text: str) {
+    let r = screen_rect(t, anchor)
+    t.set_text(tip.node, text)
+    let _ = t.set_rect(tip.node, r.x, r.y + r.h + 4.0, ovel.widgets.text_width(text), ovel.font.box_height(1u64))
+    t.set_visible(tip.node, true)
+}
+
+pub fn Tooltip.hide(tip: Tooltip, mut t: ovel.core.Tree) {
+    t.set_visible(tip.node, false)
+}
+
+// ------------------------------------------------------------------ focus ring
+
+/// A 1 px accent frame 2 px outside the focused node, where it appears on
+/// screen. Call `follow` after focus or scroll changes; an unchanged focus
+/// writes nothing. Create it last, so it draws over the controls. Each side
+/// hides on its own, so it keeps its place in the draw list while hidden.
+@derive(Copy, Eq, Show)
+pub struct FocusRing {
+    top: u32
+    bottom: u32
+    left: u32
+    right: u32
+}
+
+pub fn focus_ring(mut t: ovel.core.Tree, theme: ovel.visual.Theme) -> FocusRing {
+    let fr = FocusRing {
+        top: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0, 1.0, theme.accent, theme.text)
+        bottom: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0, 1.0, theme.accent, theme.text)
+        left: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 0.0, theme.accent, theme.text)
+        right: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 0.0, theme.accent, theme.text)
+    }
+    fr.show(mut t, false)
+    fr
+}
+
+priv fn FocusRing.show(fr: FocusRing, mut t: ovel.core.Tree, on: bool) {
+    t.set_visible(fr.top, on)
+    t.set_visible(fr.bottom, on)
+    t.set_visible(fr.left, on)
+    t.set_visible(fr.right, on)
+}
+
+pub fn FocusRing.follow(fr: FocusRing, mut t: ovel.core.Tree, focused: u32) {
+    if focused == NO_NODE || focused.to_u64() >= t.len() || !t.shown(focused) {
+        fr.show(mut t, false)
+        return
+    }
+    let r = screen_rect(t, focused)
+    if !r.seen {
+        fr.show(mut t, false)
+        return
+    }
+    let x = r.x - 2.0
+    let y = r.y - 2.0
+    let w = r.w + 4.0
+    let h = r.h + 4.0
+    let _ = t.set_rect(fr.top, x, y, w, 1.0)
+    let _ = t.set_rect(fr.bottom, x, y + h - 1.0, w, 1.0)
+    let _ = t.set_rect(fr.left, x, y, 1.0, h)
+    let _ = t.set_rect(fr.right, x + w - 1.0, y, 1.0, h)
+    fr.show(mut t, true)
+}

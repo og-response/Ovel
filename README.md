@@ -1,0 +1,102 @@
+# Ovel
+
+**Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.26`).
+
+It combines:
+- **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
+- **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` themes.
+- **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append, `block_text` for display, fenced code blocks that open and close even when a fence arrives split across chunks), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
+- **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing through `Tree.set_rect`: unchanged rects are skipped, moved ones are marked dirty for the next frame.
+- **Font (`font.blood`)**: built-in 5×7 bitmap font for printable ASCII, Cyrillic (А–я, Ё, ё) and « » — – … ° • ← → № (one packed `u64` per glyph, no allocation; Cyrillic letters that share a Latin shape reuse it), a hollow box for any other character, and the text metrics layout uses: `fit_cols`, `fit_lines`, `box_height`. Glyph instances carry the Unicode code point (`ovel.text.decode_at`).
+- **Render (`render.blood`)**: instanced `DrawList`: consecutive instances with the same pipeline and layer share one batch, and each keeps its own kind, rect and color. Rects, gradients and glyphs share the quad pipeline (its shader picks the fill by instance kind), so a feed of text rows is one draw per layer; glass reads the backdrop and has its own pipeline. Opacity and visibility pass down the tree in one forward pass (a hidden or faded parent hides or fades its subtree) and scale the color alpha; hidden and fully transparent nodes draw nothing. `Tree.set_group` makes a node a group: its subtree draws at full alpha into an offscreen layer that composites with the node's opacity, so overlapping children of a half-transparent card do not show through each other, and children's opacity is relative to the group. A group's run starts with a `CMD_GROUP_BEGIN` instance (alpha and enclosing group), the run of its last node ends with a `CMD_GROUP_END`, and every instance names the group it draws into (`DrawCmd.group`); these go in their own `PIPE_GROUP` batches, where a GPU host switches render targets. A group composites where its last node draws, so a node outside it whose id falls between draws under it. Groups nest, and their spans in the buffer may overlap without nesting. The software rasterizer keeps one frame-sized layer per group open at once, made on first use; fading a group rewrites one instance and repaints its subtree's area. Nothing of this runs before the first group. Each layer has a view (scroll offset + clip) applied at raster time. Each node owns a fixed run of instances (a background slot, then glyph slots; unused ones are zero-sized), and `DrawList.sync` does the least work that is correct: nothing when idle, the layer views only for a scroll that stays inside the encoded band, an in-place rewrite of the runs of changed nodes (and of nodes whose inherited alpha changed), with added nodes appended at the end of the buffer (they come last in painter order). When a node outgrows its run (a growing text, a first background) or a scroll leaves the band, `regrow` moves the runs of unchanged nodes in place with memory copies and lays out only the changed nodes, the ones that entered or left the band, and the added ones; a growing text then gets spare glyph slots. Nothing re-encodes the whole tree after the first frame. Runs skip nodes outside their layer's band: what the view shows plus one view size past each edge. Spare glyph slots and the empty slot a hidden node keeps cost 36 B each and draw nothing. Text nodes emit one `CMD_GLYPH` instance per visible character, word-wrapped to the node's width and cut at its height; a button centers its label. Damage tracking: each node is compared with how it looked at the last encode, and a layer whose view moved damages its clip. Damage is up to `MAX_DAMAGE` (8) rects that never overlap: a new rect absorbs the ones it overlaps or borders, and a ninth merges with the rect it wastes least on. `repaint` clears and redraws only those rects (one scissor rect each on a GPU), and the result equals a full redraw. Deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, glyphs, 1px borders, clipping), `diff_pixels` visual regression check, and `to_ppm()` image export.
+- **Widgets (`widgets.blood`)**: retained theme-styled `panel`, `glass_card`, `button` (with its label), `text_block` (with its text), `label` (glyphs only), `badge` (sized to its text), `divider`, and `scroll_view` builders, plus `text_width` for sizing. A scroll view sits in its parent's layer; its children go in a content layer clipped to the view.
+- **Controls (`controls.blood`)**: stateful `checkbox`, `switch`, `radio_group`, `slider`, `progress_bar`, `tabs`, `text_input` and `text_area` (over `TextEditor`), `tooltip`, and `focus_ring`. A text field clips a scroll layer of its own that holds the selection, the text (or a muted placeholder) and the caret: `text_input` is one line that scrolls sideways to keep the caret in view, `text_area` wraps at the box width, takes Enter as a line break, moves by line with Up/Down (keeping the column) and scrolls down. Both select with Shift and the arrows, Home and End, or Shift+click; `on_pointer` places the caret at the nearest character gap; Ctrl+A, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z work, and Delete removes forward. Each is a small struct of node ids and state; it reads its geometry back from the tree, so layout can move it. `on_click`, `on_press` and `on_key` take the node or key from `InputState` and return `true` when they used it. A change writes only the nodes that look different: a checkbox click patches one node in place.
+- **List (`list.blood`)**: `VirtualList`, a scroll view over a ring of row nodes sized to the view plus overscan. Row `r` lives in slot `r % pool`; a scroll moves the layer and rebinds only the rows that came into view. It keeps no copy of the rows: calls that may bind a row take the texts as a slice. `node_of` and `row_at` map rows to nodes and back; `set_rows` follows a feed that grows or shrinks. `set_row_h` gives a row its own height: the list then keeps heights and a running sum of row tops up to the last such row (8 B a row), finds the first row in view by binary search, and moves the scroll with a row above the view so the view stays still. `resize` follows a new view size. The ring grows when the view gets taller or a row gets shorter than any before; it never shrinks.
+- **Input (`input.blood`)**: reverse-painter `hit_test` through the same layer view as the renderer (scroll offset, clip, half-open edges, hidden ancestors), dirty-only hover/pressed/focus `InputState` (a press focuses the nearest focusable node at or above the hit, so a press on a label focuses its control), wrapping `Tab`/`Shift+Tab` focus over nodes with `FLAG_FOCUSABLE` (buttons get it when added) that allocates nothing, `KEY_*` codes (a printable key is its code point; named keys sit above Unicode), and `Keymap` chord matcher.
+- **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`/`wrap_into` (counts characters, not bytes; `wrap_into` reuses its buffer), and `TextEditor` with selection, `select_all`, `insert`, `backspace`, `delete_forward`, `place`, `move_left`/`move_right` (Shift extends), and undo/redo. The text is a byte buffer edited in place; the history is a log of edits whose bytes share one arena, capped at 128 steps and 16 KiB (the oldest quarter goes past either), so a warm edit, undo or redo allocates nothing. Backspace and arrows step over whole UTF-8 characters (Cyrillic, emoji).
+- **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
+- **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`, `Checkbox`, `Switch`, `Radio`, `Slider`, `ProgressBar`, `Tab`) with a state value per node (checked, selected index, or thousandths) and dirty-only announcement flushing.
+- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, `DrawList.sync`, a repaint of the damaged area only, and a11y deltas. `HeadlessHost.with_capacity` sizes the tree and draw list up front. `FramePacket.encoded_cmds` reports the instances written each frame and `damage_px` the pixels repainted.
+- **Showcase (`showcase.blood`)**: `run_settings` builds a 240×160 settings panel from every control and drives it with pointer and key input through `HeadlessHost`: a checkbox click writes 5 instances (the mark and the focus ring) and repaints a 16×16 box, and a list scroll writes none. `run_workspace` is an end-to-end AI glass workspace driven through `HeadlessHost`: streamed Markdown blocks become feed rows that show their text (markers stripped), sized to their wrapped lines and stacked by the flex solver, scrolling the feed moves pixels with 0 dirty nodes and 0 re-encoded instances and repaints only the feed viewport, the header fade repaints only the header, and the final frame equals a full redraw.
+
+## Quick start
+
+```powershell
+blood check
+blood test
+```
+
+`blood test` runs the allocation tests natively, since heap counters need a native run; `blood test --engine vm` runs everything else and refuses those. The Blood VM cannot write files either, so to save `FrameBuffer.to_ppm()` output as an image, write it from a native run.
+
+With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and heap allocation benchmarks (`std.perf.now_ns()`, `std.perf.heap_allocs()`):
+
+```powershell
+blood run
+```
+
+The workspace also holds `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), so `blood check` checks both packages.
+
+## Ovel vs real `pkg/ui` (`compare/`)
+
+`compare/main.blood` builds one scene in both frameworks: an 800×600 window with a header, a sidebar with a button, and a feed of 1,000 text rows. Each frame kind runs 200 times after a warm-up. Both sides stop at GPU-ready instance buffers: `pkg/ui` at its headless window's frame buffers (`Scene.step_with` with `OutlineText`), Ovel at its draw list.
+
+```powershell
+blood run ovel_compare.main --release
+```
+
+On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC headers only from a known system root, so when Visual Studio is not in a standard place, set `VCToolsInstallDir` to its `VC\Tools\MSVC\<version>\` folder first.
+
+Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel.
+
+Median µs per frame, with heap allocations over the 200 frames in brackets. One release build on one Windows PC; two more runs stayed within about 10%, except cold, which is a single sample and moves by up to 50%.
+
+| Frame | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
+|---|---:|---:|---:|---:|---:|
+| cold (build + first frame) | 236 (15) | 1,689 (13) | **47** (8) | 157 (6) | 471 (8) |
+| idle | 0.1 (0) | 0.1 (0) | 0.1 (0) | 0.0 (0) | 0.1 (0) |
+| color | **0.3** (0) | 689 (0) | **0.3** (0) | 30 (0) | 4.4 (0) |
+| text | **5.2** (0) | 709 (0) | **0.3** (0) | 30 (0) | 8.0 (0) |
+| grow | **5.5** (1) | 711 (0) | **0.5** (2) | 31 (0) | 9.3 (2) |
+| append | **9.9** (1) | 785 (241) | **0.2** (0) | 31 (0) | 0.2 (0) |
+| scroll | **0.1** (0) | 408 (0) | **0.2**, p95 3.4 (1) | 32 (0) | 217 (1) |
+
+Heap bytes allocated from creating the window state to the end of the first frame (`std.perf.heap_bytes()` counts every allocation, freed or not):
+
+| Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
+|---:|---:|---:|---:|---:|
+| **354 KB** | 21,317 KB | **89 KB** | 20,905 KB | 1,964 KB (1,875 KB of it the 800×600 framebuffer) |
+
+Ovel's share includes the per-node bookkeeping that lets a frame move runs in place instead of encoding again (about 6 B a node) and the group each instance draws into (4 B an instance).
+
+What it shows:
+
+- A change frame rewrites only the changed row's run (26 instances), so even with all 1,000 rows as nodes Ovel is 100× faster than `pkg/ui` with a virtual list. The text frame's 5.2 µs is mostly the flex solver re-run over 1,000 rows, which this benchmark does on every text change.
+- A scroll does not touch the instance buffers while it stays inside the encoded band (one screenful past each edge): only the layer offset moves. Leaving the band regrows the buffer in place.
+- Streaming and new messages stay cheap: a growing text patches its run while it fits and regrows the buffer when it does not, and an appended row is laid out at the end of the buffer. With all rows as nodes, most of the 5–9 µs is the flex solver re-run over 1,000 rows, which this benchmark does on every change.
+- Ovel makes 0 allocations on repeated warm frames, like `pkg/ui`. The few in the grow, append and windowed scroll frames come from buffers growing to fit longer texts and more rows; they then keep their size. `pkg/ui`'s all-rows append allocates once per new row.
+
+What it does not show:
+
+- `pkg/ui` does more per frame: the accessibility tree, hit regions, focus and control ownership, and motion. Ovel keeps these in separate modules that this frame does not run.
+- Text work differs. `OutlineText` returns fixed metrics, and `pkg/ui` emits one run per string for the GPU host to shape later. Ovel emits one instance per glyph of a 5×7 bitmap font. Proportional text would cost Ovel more.
+- Nothing reaches a GPU or the screen. The CPU raster column adds Ovel's software rasterizer, which `pkg/ui` leaves to the GPU; it shows what painting pixels on the CPU costs.
+
+## Ovel vs a model of full rebuild
+
+The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test` (**51/51 passed**):
+
+| Metric / Scenario | Ovel | Rebuild model | Improvement |
+|---|---|---|---|
+| Memory per node | **44 B** | 112 B | **2.5× less** |
+| Single-node update (`200 nodes × 50 frames`) | **50** nodes, **0** frame allocs | 10,000 nodes, 50 allocs | **200× less work** |
+| Layer-cached scroll (`200 nodes × 50 frames`) | **0** nodes encoded | 10,000 nodes | **∞ less encode** |
+| Streaming Markdown (`80 chunks`) | `O(delta)` incremental | `O(N²)` full re-parse | Linear vs quadratic |
+| Virtual list (`2,000 rows × 10 ticks`) | **316** rows materialized | 20,000 rows | **63× less work** |
+| Batching (`50` identical panels) | **1** instanced draw (all 50 rects kept) | 50 draw calls | **50× fewer calls** |
+| Unchanged flex layout re-run (`3` children) | **0** writes, **3** skipped | 3 writes | Dirty-skip |
+| Showcase header fade (`160×100` window) | **2,560** px repainted | 16,000 px | **6.25× fewer pixels** |
+| Showcase feed scroll | **10,080** px repainted, **0** instances re-encoded | 16,000 px, all instances | Scroll = view + scissor |
+
+## Known limits
+
+- The font covers ASCII, Cyrillic and a few symbols; other scripts (CJK, Arabic, emoji) draw as a box per character, though editing and wrapping handle them.

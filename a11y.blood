@@ -1,0 +1,123 @@
+/// Ovel Accessibility (A11y) — Flat semantic node tree mirroring `ovel.core.Tree`
+/// with dirty-only announcement queue for VoiceOver / UIA / AT-SPI hosts.
+namespace ovel.a11y
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Window,
+    Group,
+    Button,
+    Text,
+    TextInput,
+    ScrollArea,
+    Modal,
+    List,
+    Checkbox,
+    Switch,
+    Radio,
+    Slider,
+    ProgressBar,
+    Tab,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SemNode {
+    node_id: u32
+    role: Role
+    label_hash: u64
+    /// State a screen reader reads out: checked (0/1), selected index, or a
+    /// slider or progress value in thousandths.
+    value: u32
+    focused: bool
+    disabled: bool
+    hidden: bool
+    dirty: bool
+}
+
+pub struct SemTree {
+    nodes: Vec<SemNode>
+    announced: u64
+}
+
+pub fn SemTree.new() -> SemTree {
+    SemTree {
+        nodes: Vec.new<SemNode>()
+        announced: 0u64
+    }
+}
+
+pub fn SemTree.add(mut s: SemTree, node_id: u32, role: Role, label: str) -> u64 {
+    let idx = s.nodes.len()
+    s.nodes.push(SemNode {
+        node_id: node_id
+        role: role
+        label_hash: ovel.text.hash_str(label)
+        value: 0u32
+        focused: false
+        disabled: false
+        hidden: false
+        dirty: true
+    })
+    idx
+}
+
+pub fn SemTree.set_focused(mut s: SemTree, node_id: u32) {
+    let i: u64 = 0u64
+    while i < s.nodes.len() {
+        let cur = s.nodes[i]
+        let want = cur.node_id == node_id
+        if cur.focused != want {
+            s.nodes[i] = SemNode {
+                node_id: cur.node_id
+                role: cur.role
+                label_hash: cur.label_hash
+                value: cur.value
+                focused: want
+                disabled: cur.disabled
+                hidden: cur.hidden
+                dirty: true
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Set the state value of `node_id`; only a change queues an announcement.
+pub fn SemTree.set_value(mut s: SemTree, node_id: u32, value: u32) {
+    let i: u64 = 0u64
+    while i < s.nodes.len() {
+        let cur = s.nodes[i]
+        if cur.node_id == node_id && cur.value != value {
+            s.nodes[i] = SemNode { value, dirty: true, ..cur }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn SemTree.flush_dirty(mut s: SemTree) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.nodes.len() {
+        let cur = s.nodes[i]
+        if cur.dirty {
+            s.nodes[i] = SemNode {
+                node_id: cur.node_id
+                role: cur.role
+                label_hash: cur.label_hash
+                value: cur.value
+                focused: cur.focused
+                disabled: cur.disabled
+                hidden: cur.hidden
+                dirty: false
+            }
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    s.announced = s.announced + count
+    count
+}
+
+pub fn SemTree.len(s: SemTree) -> u64 {
+    s.nodes.len()
+}

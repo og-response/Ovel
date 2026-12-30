@@ -1,0 +1,67 @@
+/// Ovel Widgets — Compact retained UI widget builders styled with `ovel.visual.Theme`.
+namespace ovel.widgets
+
+/// Built-in semantic widget handles returned after creating retained nodes once.
+@derive(Copy, Eq, Show)
+pub struct WidgetHandle {
+    node_id: u32
+    layer_id: u16
+}
+
+pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn glass_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, 0.0, 0.0, w, h, theme.glass_tint, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, theme.accent, theme.text)
+    t.set_text(id, label)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+pub fn text_block(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
+    t.set_text(id, text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+/// Scroll container. The node itself sits in `layer`; put its children in the
+/// returned `layer_id`, which scrolls in O(1) and is clipped to this node.
+pub fn scroll_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_SCROLL, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
+    let content = t.add_scroll_layer(id)
+    WidgetHandle { node_id: id, layer_id: content }
+}
+
+/// Width of a one-line box that fits `s` with the font's padding.
+pub fn text_width(s: [u8]) -> f32 {
+    let n = ovel.text.count_chars(s, 0u64, s.len()).to_i32()
+    let ink = if n > 0i32 { n * ovel.font.ADVANCE - 1i32 } else { 0i32 }
+    (ink + 2i32 * ovel.font.PAD).to_f32()
+}
+
+/// Text with no background: only its glyphs are drawn.
+pub fn label(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, text_width(text), ovel.font.box_height(1u64), 0u32, theme.text)
+    t.set_text(id, text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+/// A one-line chip in the accent color, sized to its text.
+pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, text_width(text) + 4.0, ovel.font.box_height(1u64), theme.accent, theme.bg)
+    t.set_focusable(id, false)
+    t.set_text(id, text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}
+
+/// A 1 px horizontal rule in the border color.
+pub fn divider(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> WidgetHandle {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, 1.0, theme.border, theme.text)
+    WidgetHandle { node_id: id, layer_id: layer }
+}

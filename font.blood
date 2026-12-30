@@ -1,0 +1,96 @@
+/// Ovel Font — built-in 5x7 bitmap font: printable ASCII, Cyrillic (А..я,
+/// Ё, ё) and a few symbols (« » — – … ° • ← → №), plus a hollow box for any
+/// other character. Text metrics for layout live here too.
+namespace ovel.font
+
+pub const GLYPH_W: i32 = 5i32
+pub const GLYPH_H: i32 = 7i32
+/// Pen step per character: glyph plus 1px spacing.
+pub const ADVANCE: i32 = 6i32
+/// Baseline-to-baseline step: glyph plus 2px leading.
+pub const LINE_H: i32 = 9i32
+/// Inset between a node's edge and its text.
+pub const PAD: i32 = 2i32
+
+/// Code drawn for characters the font lacks.
+pub const MISSING: u32 = 127u32
+
+/// One glyph per entry, codes 32..126, then the box. Each is 35 bits: 7 rows of
+/// 5 pixels, top row first, the leftmost pixel in the highest bit of its row.
+const GLYPHS: [u64; 96] = [
+    0x000000000u64, 0x108421004u64, 0x294000000u64, 0x295F57D4Au64, 0x11F4717C4u64, 0x632222263u64,
+    0x32544564Du64, 0x108000000u64, 0x088842082u64, 0x208210888u64, 0x009575480u64, 0x0084F9080u64,
+    0x000003088u64, 0x0000F8000u64, 0x00000018Cu64, 0x002222200u64, 0x3A33AE62Eu64, 0x11842108Eu64,
+    0x3A211111Fu64, 0x7C441062Eu64, 0x08CA97C42u64, 0x7E1E0862Eu64, 0x1910F462Eu64, 0x7C2222108u64,
+    0x3A317462Eu64, 0x3A317844Cu64, 0x018C03180u64, 0x018C03088u64, 0x088882082u64, 0x001F07C00u64,
+    0x208208888u64, 0x3A2111004u64, 0x3A216D6AEu64, 0x3A31FC631u64, 0x7A31F463Eu64, 0x3A308422Eu64,
+    0x72518C65Cu64, 0x7E10F421Fu64, 0x7E10F4210u64, 0x3A30BC62Fu64, 0x4631FC631u64, 0x38842108Eu64,
+    0x1C4210A4Cu64, 0x4654C5251u64, 0x42108421Fu64, 0x4775AC631u64, 0x4639ACE31u64, 0x3A318C62Eu64,
+    0x7A31F4210u64, 0x3A318D64Du64, 0x7A31F5251u64, 0x3E107043Eu64, 0x7C8421084u64, 0x46318C62Eu64,
+    0x46318C544u64, 0x4631AD6AAu64, 0x462A22A31u64, 0x463151084u64, 0x7C222221Fu64, 0x39084210Eu64,
+    0x020820820u64, 0x38421084Eu64, 0x115100000u64, 0x00000001Fu64, 0x208000000u64, 0x000E0BE2Fu64,
+    0x4216CC63Eu64, 0x000E8422Eu64, 0x042D9C62Fu64, 0x000E8FE0Eu64, 0x1928E2108u64, 0x01F18BC2Eu64,
+    0x4216CC631u64, 0x100C2108Eu64, 0x080610A4Cu64, 0x4212A6292u64, 0x30842108Eu64, 0x001AAD631u64,
+    0x0016CC631u64, 0x000E8C62Eu64, 0x001E8FA10u64, 0x000D9BC21u64, 0x0016CC210u64, 0x000E8383Eu64,
+    0x211C42126u64, 0x00118C66Du64, 0x00118C544u64, 0x00118D6AAu64, 0x001151151u64, 0x00118BC2Eu64,
+    0x001F1111Fu64, 0x088441082u64, 0x108421084u64, 0x208411088u64, 0x0008A8800u64, 0x7E318C63Fu64,
+]
+
+/// Cyrillic U+0410..U+044F (А..я), in the same 5x7 layout. Letters that
+/// share a Latin shape (А В Е К М Н О Р С Т Х, а е о р с у х) reuse it.
+const CYRILLIC: [u64; 64] = [
+    0x3A31FC631u64, 0x7E10F463Eu64, 0x7A31F463Eu64, 0x7E1084210u64, 0x194A52BF1u64, 0x7E10F421Fu64,
+    0x56AE23AB5u64, 0x3A213062Eu64, 0x4633AE631u64, 0x3A33AE631u64, 0x4654C5251u64, 0x1D294A531u64,
+    0x4775AC631u64, 0x4631FC631u64, 0x3A318C62Eu64, 0x7E318C631u64, 0x7A31F4210u64, 0x3A308422Eu64,
+    0x7C8421084u64, 0x46317862Eu64, 0x11D5AD5C4u64, 0x462A22A31u64, 0x4A5294BE1u64, 0x463178421u64,
+    0x56B5AD6BFu64, 0x56B5AD7E1u64, 0x61087252Eu64, 0x4631CD6B9u64, 0x4210F463Eu64, 0x3A213862Eu64,
+    0x4AB5ED6B2u64, 0x3E3179531u64, 0x000E0BE2Fu64, 0x1D16CC62Eu64, 0x001E8FA3Eu64, 0x001F84210u64,
+    0x000652BF1u64, 0x000E8FE0Eu64, 0x0015711D5u64, 0x001E0B83Eu64, 0x00119D731u64, 0x01D19D731u64,
+    0x0012A6292u64, 0x00074A531u64, 0x0011DD631u64, 0x00118FE31u64, 0x000E8C62Eu64, 0x001F8C631u64,
+    0x001E8FA10u64, 0x000E8422Eu64, 0x001F21084u64, 0x00118BC2Eu64, 0x108EAD5C4u64, 0x001151151u64,
+    0x001294BE1u64, 0x00118BC21u64, 0x0015AD6BFu64, 0x0015AD7E1u64, 0x00184392Eu64, 0x00118E6B9u64,
+    0x001087A3Eu64, 0x000E89E2Eu64, 0x0012AF6B2u64, 0x000F8BD31u64
+]
+
+/// Other characters the font draws: Ё ё « » — – … ° • ← → №.
+const EXTRA_CODES: [u32; 12] = [1025u32, 1105u32, 171u32, 187u32, 8212u32, 8211u32, 8230u32, 176u32, 8226u32, 8592u32, 8594u32, 8470u32]
+const EXTRA_BITS: [u64; 12] = [
+    0x2BF0F421Fu64, 0x280E8FE0Eu64, 0x00AAA28A0u64, 0x028A2AA80u64, 0x0000F8000u64, 0x000070000u64,
+    0x000000015u64, 0x324C00000u64, 0x000E73800u64, 0x0088FA080u64, 0x0082F8880u64, 0x4B5694863u64,
+]
+
+/// Bitmap of the Unicode character `code`; one the font lacks gets the box.
+pub fn glyph_bits(code: u32) -> u64 {
+    if code >= 32u32 && code <= 126u32 { return GLYPHS[(code - 32u32).to_u64()] }
+    if code >= 1040u32 && code <= 1103u32 { return CYRILLIC[(code - 1040u32).to_u64()] }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if EXTRA_CODES[i] == code { return EXTRA_BITS[i] }
+        i = i + 1u64
+    }
+    GLYPHS[95u64]
+}
+
+/// Pixel `(col, row)` of a glyph bitmap is lit; `col < 5`, `row < 7`.
+pub fn lit(bits: u64, col: i32, row: i32) -> bool {
+    let shift = ((6i32 - row) * 5i32 + (4i32 - col)).to_u64()
+    ((bits >> shift) & 1u64) == 1u64
+}
+
+/// Characters per line that fit in a box `w` px wide, at least 1.
+pub fn fit_cols(w: f32) -> u64 {
+    let room = w.to_i32() - 2i32 * PAD
+    std.num.max(room / ADVANCE, 1i32).to_u64()
+}
+
+/// Lines that fit in a box `h` px tall.
+pub fn fit_lines(h: f32) -> u64 {
+    let room = h.to_i32() - 2i32 * PAD + (LINE_H - GLYPH_H)
+    std.num.max(room / LINE_H, 0i32).to_u64()
+}
+
+/// Height of a box that holds `lines` lines (at least one) with padding.
+pub fn box_height(lines: u64) -> f32 {
+    let n = std.num.max(lines, 1u64).to_i32()
+    (2i32 * PAD + n * LINE_H - (LINE_H - GLYPH_H)).to_f32()
+}

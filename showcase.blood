@@ -1,0 +1,285 @@
+/// Ovel Showcase — End-to-end AI Glass Workspace driven by `HeadlessHost`.
+namespace ovel.showcase
+
+/// What the workspace run measured; tests assert on it.
+@derive(Eq, Show)
+pub struct WorkspaceReport {
+    header: u32
+    sidebar: u32
+    action_btn: u32
+    feed_layer: u16
+    first_frame_batches: u64
+    first_frame_instances: u64
+    /// Pixels repainted while only the header fades.
+    fade_frame_damage_px: u64
+    idle_frame_dirty: u64
+    idle_frame_encoded: u64
+    idle_frame_damage_px: u64
+    scroll_frame_dirty: u64
+    scroll_frame_encoded: u64
+    /// Pixels repainted by the scroll: the feed's viewport, nothing else.
+    scroll_frame_damage_px: u64
+    /// Pixels that changed between the frames before and after the scroll.
+    scroll_pixels_changed: u64
+    /// A header pixel above the feed kept its color: scrolled rows stay clipped.
+    header_kept: bool
+    total_stream_blocks: u64
+    /// After all the partial repaints, the frame equals a full redraw.
+    matches_full_redraw: bool
+}
+
+/// The report plus the final frame, for a PPM dump or a pixel diff.
+pub struct Workspace {
+    report: WorkspaceReport
+    frame: ovel.render.FrameBuffer
+}
+
+fn block_color(theme: ovel.visual.Theme, kind: u8) -> u32 {
+    if kind == ovel.ai.BLOCK_HEADING { return theme.accent }
+    if kind == ovel.ai.BLOCK_CODE { return theme.surface_alt }
+    if kind == ovel.ai.BLOCK_LIST { return theme.accent_2 }
+    theme.surface
+}
+
+/// Builds and exercises a full Ovel workspace (160x100) across frames:
+/// 1) Glass header, sidebar with a button, and an AI feed scroll view
+/// 2) Stream Markdown; each block becomes a feed row, stacked by the flex solver
+/// 3) Render the first frame and confirm draw-call batching
+/// 4) Hover + click the button; settle the header fade-in
+/// 5) Idle frame: nothing dirty, nothing encoded, nothing repainted
+/// 6) Scroll the feed: 0 dirty nodes and 0 re-encoded instances, yet the
+///    pixels move and stay clipped to the feed; only the feed is repainted
+/// 7) Check that the partially repainted frame equals a full redraw
+pub fn run_workspace() -> Workspace {
+    let theme = ovel.visual.Theme.ovel_glass()
+    let spec = ovel.host.WindowSpec {
+        width: 160u32
+        height: 100u32
+        clear_rgba: theme.bg
+        transparent_glass: true
+    }
+    let h = ovel.host.HeadlessHost.new(spec)
+
+    let header = ovel.widgets.glass_card(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 160.0, 16.0)
+    h.tree.set_text(header.node_id, "Ovel workspace")
+    let sidebar = ovel.widgets.panel(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 40.0, 84.0)
+    h.tree.move_to(sidebar.node_id, 0.0, 16.0)
+    let btn = ovel.widgets.button(mut h.tree, sidebar.node_id, 0u16, theme, "Run", 28.0, 12.0)
+    h.tree.move_to(btn.node_id, 6.0, 24.0)
+    let feed = ovel.widgets.scroll_view(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 120.0, 84.0)
+    h.tree.move_to(feed.node_id, 40.0, 16.0)
+
+    // Stream an AI answer in small chunks, the way tokens arrive.
+    let doc = ovel.ai.StreamDoc.new()
+    doc.append_delta("# Ovel Ready\n")
+    doc.append_delta("Zero-GC ")
+    doc.append_delta("glass UI in Blood.\n")
+    doc.append_delta("```\nlet t = Tree.new()\n`")
+    doc.append_delta("``\n- layer scroll\n- dirty queue\n")
+
+    // One feed row per block that shows text (fence lines show none), stacked
+    // in a column inside the feed; each row is as tall as its wrapped text.
+    let row_ids = Vec.new<u32>()
+    let row_heights = Vec.new<f32>()
+    let row_widths = Vec.new<f32>()
+    let cols = ovel.font.fit_cols(112.0)
+    let bi: u64 = 0u64
+    while bi < doc.block_count() {
+        let text = doc.block_text(bi)
+        if text.len() > 0u64 {
+            let row = h.tree.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, 0.0, 0.0, 0.0, 0.0, block_color(theme, doc.blocks[bi].kind), theme.text)
+            h.tree.set_text(row, text)
+            row_ids.push(row)
+            row_heights.push(ovel.font.box_height(ovel.text.wrap_text(text, cols).len()))
+            row_widths.push(0.0)
+        }
+        bi = bi + 1u64
+    }
+    let column = ovel.layout.FlexSpec { gap: 4.0, pad: ovel.layout.Insets.all(4.0) }
+    let feed_rect = ovel.layout.Rect { x: 40.0, y: 16.0, w: 120.0, h: 84.0 }
+    let _ = ovel.layout.solve_flex(mut h.tree, feed_rect, column, row_ids.view_of(), row_heights.view_of(), row_widths.view_of())
+
+    let _ = h.sem.add(header.node_id, .Group, "Header")
+    let _ = h.sem.add(btn.node_id, .Button, "Run")
+    let _ = h.sem.add(feed.node_id, .ScrollArea, "AI Feed")
+
+    h.anims.animate_opacity(header.node_id, 0.0, 1.0)
+    let p1 = h.step_frame(1.0 / 60.0)
+
+    // Hover & click the button -> focus + a11y update
+    let _ = h.input.pointer_move(h.tree, 12.0, 28.0)
+    let clicked = h.input.pointer_down(h.tree, 12.0, 28.0)
+    h.sem.set_focused(clicked)
+    let _ = h.input.pointer_up(h.tree, 12.0, 28.0)
+
+    // The header fade repaints the header only.
+    let p_fade = h.step_frame(1.0 / 60.0)
+
+    // Settle all springs
+    let i: u64 = 1u64
+    while i < 120u64 {
+        let _ = h.step_frame(1.0 / 60.0)
+        i = i + 1u64
+    }
+
+    let p_idle = h.step_frame(1.0 / 60.0)
+    let before = h.fb.clone()
+
+    h.tree.scroll_layer(feed.layer_id, 0.0, 24.0)
+    let p_scroll = h.step_frame(1.0 / 60.0)
+
+    let full = ovel.render.FrameBuffer.new(spec.width, spec.height, theme.bg)
+    ovel.render.rasterize(h.draw_list, mut full)
+
+    let report = WorkspaceReport {
+        header: header.node_id
+        sidebar: sidebar.node_id
+        action_btn: btn.node_id
+        feed_layer: feed.layer_id
+        first_frame_batches: p1.draw_batches
+        first_frame_instances: p1.encoded_cmds
+        fade_frame_damage_px: p_fade.damage_px
+        idle_frame_dirty: p_idle.dirty_nodes
+        idle_frame_encoded: p_idle.encoded_cmds
+        idle_frame_damage_px: p_idle.damage_px
+        scroll_frame_dirty: p_scroll.dirty_nodes
+        scroll_frame_encoded: p_scroll.encoded_cmds
+        scroll_frame_damage_px: p_scroll.damage_px
+        scroll_pixels_changed: ovel.render.diff_pixels(before, h.fb)
+        header_kept: before.pixel_at(100u32, 8u32) == h.fb.pixel_at(100u32, 8u32)
+        total_stream_blocks: doc.block_count()
+        matches_full_redraw: ovel.render.diff_pixels(h.fb, full) == 0u64
+    }
+    Workspace { report: report, frame: move h.fb }
+}
+
+/// What the settings panel run measured; tests assert on it.
+@derive(Eq, Show)
+pub struct SettingsReport {
+    nodes: u64
+    controls: u64
+    first_frame_instances: u64
+    /// A click on the checkbox label: the mark shows and the focus ring
+    /// moves to the box.
+    toggle_dirty: u64
+    toggle_written: u64
+    toggle_damage_px: u64
+    /// Shift+Tab to the last tab, then Left: the middle tab is selected.
+    selected_tab: u64
+    tab_written: u64
+    slider_permille: u32
+    typed: str
+    type_written: u64
+    /// A 40 px list scroll: the layer moves and two new rows are bound.
+    list_scroll_written: u64
+    list_scroll_damage_px: u64
+    list_rebinds: u64
+    a11y_updates: u64
+    full_encodes: u64
+    regrows: u64
+    matches_full_redraw: bool
+}
+
+/// Builds a 240x160 settings panel from every control, drives it through
+/// `HeadlessHost` with pointer and key input, and reports what each frame
+/// cost. Each control change patches its own nodes in place.
+pub fn run_settings() -> SettingsReport {
+    let theme = ovel.visual.Theme.obsidian()
+    let spec = ovel.host.WindowSpec {
+        width: 240u32
+        height: 160u32
+        clear_rgba: theme.bg
+        transparent_glass: false
+    }
+    let h = ovel.host.HeadlessHost.with_capacity(spec, 64u64)
+    let none = ovel.core.NO_NODE
+
+    let names = ["General", "Display", "About"]
+    let tabs = ovel.controls.tabs(mut h.tree, none, 0u16, theme, names, 8.0, 4.0, 0u64)
+    let beta = ovel.widgets.badge(mut h.tree, none, 0u16, theme, "beta", 172.0, 6.0)
+    let _ = ovel.widgets.divider(mut h.tree, none, 0u16, theme, 8.0, 22.0, 224.0)
+    let wrap = ovel.controls.checkbox(mut h.tree, none, 0u16, theme, "Wrap lines", 8.0, 28.0, false)
+    let dark = ovel.controls.switch(mut h.tree, none, 0u16, theme, 8.0, 46.0, true)
+    let _ = ovel.widgets.label(mut h.tree, none, 0u16, theme, "Dark mode", 40.0, 47.0)
+    let size = ovel.controls.radio_group(mut h.tree, none, 0u16, theme, ["Small", "Medium", "Large"], 8.0, 66.0, 1u64)
+    let zoom = ovel.controls.slider(mut h.tree, none, 0u16, theme, 8.0, 118.0, 110.0, 0.5)
+    let load = ovel.controls.progress_bar(mut h.tree, none, 0u16, theme, 8.0, 132.0, 110.0, 0.3)
+    let name = ovel.controls.text_input(mut h.tree, none, 0u16, theme, "Name", 8.0, 140.0, 110.0)
+    let items = Vec.with_capacity<str>(200u64)
+    for r in 0..200u64 { items.push("Item $r") }
+    let list_rect = ovel.layout.Rect { x: 128.0, y: 28.0, w: 104.0, h: 126.0 }
+    let list = ovel.list.virtual_list(mut h.tree, none, 0u16, theme, list_rect, ovel.list.ListSpec {}, items)
+    let tip = ovel.controls.tooltip(mut h.tree, theme)
+    let ring = ovel.controls.focus_ring(mut h.tree, theme)
+
+    for i in 0..tabs.tabs.len() { let _ = h.sem.add(tabs.tabs[i], .Tab, names[i]) }
+    let _ = h.sem.add(wrap.box_id, .Checkbox, "Wrap lines")
+    let _ = h.sem.add(dark.track, .Switch, "Dark mode")
+    let _ = h.sem.add(size.dots[0u64], .Radio, "Size")
+    let _ = h.sem.add(zoom.area, .Slider, "Zoom")
+    let _ = h.sem.add(load.rail, .ProgressBar, "Indexing")
+    let _ = h.sem.add(name.box_id, .TextInput, "Name")
+    let _ = h.sem.add(list.view.node_id, .List, "Items")
+    let p_first = h.step_frame(1.0 / 60.0)
+
+    // Click the checkbox label: the press focuses the box, the release toggles.
+    let _ = h.input.pointer_down(h.tree, 30.0, 32.0)
+    if h.input.pointer_up(h.tree, 30.0, 32.0) is .Some(n) { let _ = wrap.on_click(mut h.tree, n) }
+    h.sem.set_value(wrap.box_id, if wrap.checked { 1u32 } else { 0u32 })
+    ring.follow(mut h.tree, h.input.focused)
+    let p_toggle = h.step_frame(1.0 / 60.0)
+
+    // Shift+Tab reaches the last tab; Left selects the middle one.
+    let _ = h.input.tab_focus(h.tree, true)
+    let _ = tabs.on_key(mut h.tree, mut h.input, ovel.input.KEY_LEFT)
+    h.sem.set_value(tabs.tabs[0u64], tabs.selected.to_u32())
+    ring.follow(mut h.tree, h.input.focused)
+    let p_tab = h.step_frame(1.0 / 60.0)
+
+    // Press the slider rail at three quarters.
+    let hit = h.input.pointer_down(h.tree, 88.0, 122.0)
+    let _ = zoom.on_press(mut h.tree, hit, 88.0)
+    let _ = h.input.pointer_up(h.tree, 88.0, 122.0)
+    h.sem.set_value(zoom.area, zoom.permille())
+    ring.follow(mut h.tree, h.input.focused)
+    load.set(mut h.tree, 0.6)
+    h.sem.set_value(load.rail, 600u32)
+    let _ = h.step_frame(1.0 / 60.0)
+
+    // Click into the name field and type.
+    let _ = h.input.pointer_down(h.tree, 20.0, 146.0)
+    let _ = h.input.pointer_up(h.tree, 20.0, 146.0)
+    name.show_focus(mut h.tree, h.input.focused)
+    let _ = name.on_text(mut h.tree, h.input.focused, "Ovel")
+    ring.follow(mut h.tree, h.input.focused)
+    let p_type = h.step_frame(1.0 / 60.0)
+
+    tip.show(mut h.tree, beta.node_id, "Preview")
+    let _ = h.step_frame(1.0 / 60.0)
+
+    list.scroll_by(mut h.tree, 40.0, items)
+    let p_list = h.step_frame(1.0 / 60.0)
+
+    let full = ovel.render.FrameBuffer.new(spec.width, spec.height, theme.bg)
+    ovel.render.rasterize(h.draw_list, mut full)
+    SettingsReport {
+        nodes: h.tree.len()
+        controls: 13u64
+        first_frame_instances: p_first.encoded_cmds
+        toggle_dirty: p_toggle.dirty_nodes
+        toggle_written: p_toggle.encoded_cmds
+        toggle_damage_px: p_toggle.damage_px
+        selected_tab: tabs.selected
+        tab_written: p_tab.encoded_cmds
+        slider_permille: zoom.permille()
+        typed: name.content()
+        type_written: p_type.encoded_cmds
+        list_scroll_written: p_list.encoded_cmds
+        list_scroll_damage_px: p_list.damage_px
+        list_rebinds: list.rebinds
+        a11y_updates: h.sem.announced
+        full_encodes: h.draw_list.full_encodes
+        regrows: h.draw_list.regrows
+        matches_full_redraw: ovel.render.diff_pixels(h.fb, full) == 0u64
+    }
+}
