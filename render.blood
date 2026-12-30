@@ -50,6 +50,17 @@ pub struct DrawCmd {
     group: u32 = 4294967295u32
 }
 
+/// Instances `[lo, hi)` of the buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    lo: u32
+    hi: u32
+}
+
+/// Most upload spans a draw list keeps; one more merges the pair with the
+/// smallest gap between them.
+pub const MAX_UPLOADS: u64 = 8u64
+
 /// A run of consecutive instances that share pipeline state (pipeline +
 /// layer): one instanced GPU draw of `count` instances starting at `first`.
 @derive(Copy, Eq, Show)
@@ -206,6 +217,10 @@ pub struct DrawList {
     patched_nodes: u64
     /// Nodes whose runs were added at the end of the buffer.
     appended_nodes: u64
+    /// Instances written since the last `clear_uploads`: what a GPU host
+    /// copies to its instance buffer. At most `MAX_UPLOADS` spans; they may
+    /// reach past the buffer's end after it shrank.
+    uploads: Vec<Span>
     /// Glyph masks of the tree's TrueType fonts.
     atlas: ovel.atlas.Atlas
     /// `atlas.gen` and `Tree.fonts_gen` at the last layout.
@@ -277,6 +292,7 @@ pub fn DrawList.new() -> DrawList {
         regrows: 0u64
         patched_nodes: 0u64
         appended_nodes: 0u64
+        uploads: Vec.with_capacity<Span>(MAX_UPLOADS + 1u64)
         atlas: ovel.atlas.Atlas.new()
         atlas_gen: 0u64
         fonts_gen: 0u64
@@ -426,8 +442,59 @@ fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
 /// Append an instance. It joins the previous batch when pipeline and layer
 /// match; kind and colors are per instance, so they never split a batch.
 pub fn DrawList.push(mut dl: DrawList, cmd: DrawCmd) {
-    dl.batch_in(cmd, dl.cmds.len())
+    let at = dl.cmds.len()
+    dl.batch_in(cmd, at)
     dl.cmds.push(cmd)
+    dl.mark_upload(at, at + 1u64)
+}
+
+/// A GPU host copied the upload spans to its instance buffer.
+pub fn DrawList.clear_uploads(mut dl: DrawList) {
+    dl.uploads.clear()
+}
+
+/// Instances `[lo, hi)` changed. A span that meets the last one joins it,
+/// which keeps a run of pushes or of moved runs one span; spans may overlap,
+/// which only uploads some instances twice.
+fn DrawList.mark_upload(mut dl: DrawList, lo: u64, hi: u64) {
+    if lo >= hi { return }
+    let s = Span { lo: lo.to_u32(), hi: hi.to_u32() }
+    let n = dl.uploads.len()
+    if n > 0u64 {
+        let last = dl.uploads[n - 1u64]
+        if s.lo <= last.hi && s.hi >= last.lo {
+            dl.uploads[n - 1u64] = Span { lo: std.num.min(s.lo, last.lo), hi: std.num.max(s.hi, last.hi) }
+            return
+        }
+    }
+    dl.uploads.push(s)
+    if dl.uploads.len() <= MAX_UPLOADS { return }
+    // One too many: merge the two spans with the least between them.
+    let best_a: u64 = 0u64
+    let best_b: u64 = 1u64
+    let best_gap: u64 = 18446744073709551615u64
+    let a: u64 = 0u64
+    while a < dl.uploads.len() {
+        let b = a + 1u64
+        while b < dl.uploads.len() {
+            let x = dl.uploads[a]
+            let y = dl.uploads[b]
+            let gap = if x.hi < y.lo { (y.lo - x.hi).to_u64() } else if y.hi < x.lo { (x.lo - y.hi).to_u64() } else { 0u64 }
+            if gap < best_gap {
+                best_gap = gap
+                best_a = a
+                best_b = b
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    let x = dl.uploads[best_a]
+    let y = dl.uploads[best_b]
+    dl.uploads[best_a] = Span { lo: std.num.min(x.lo, y.lo), hi: std.num.max(x.hi, y.hi) }
+    let last = dl.uploads.len() - 1u64
+    dl.uploads[best_b] = dl.uploads[last]
+    dl.uploads.truncate(last)
 }
 
 /// Count instance `at` into the batches: it joins the last batch when
@@ -910,6 +977,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     dl.note_drawn(i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
+    dl.mark_upload(k0, k + j)
     k - k0 + j
 }
 
@@ -1064,6 +1132,7 @@ fn DrawList.push_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) {
 fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.cmds.clear()
     dl.batches.clear()
+    dl.uploads.clear()
     dl.inherit_alpha(t)
     dl.compute_bands()
     dl.first.clear()
@@ -1156,6 +1225,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
         i = i - 1u64
         if !dl.fresh[i] && dl.next_first[i] > dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
+            dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
     }
@@ -1163,6 +1233,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     while i < n {
         if !dl.fresh[i] && dl.next_first[i] < dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
+            dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
         i = i + 1u64
@@ -1177,6 +1248,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
             dl.cmds[to + j] = dl.fresh_cmds[fr.at.to_u64() + j]
             j = j + 1u64
         }
+        dl.mark_upload(to, to + fr.len.to_u64())
         written = written + fr.len.to_u64()
         r = r + 1u64
     }

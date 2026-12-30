@@ -221,8 +221,11 @@ struct App {
     marked: u64
 }
 
+/// A label at least one line of the tree's UI font tall: Organza's 14 px
+/// text needs 19 units where the bitmap font needs 11.
 fn add_text(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, s: str, bg: u32, fg: u32) -> u32 {
-    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, h, bg, fg)
+    let line = t.fonts[ovel.core.FONT_UI].box_h(1u64)
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, std.f32.max(h, line), bg, fg)
     t.set_text(id, s)
     id
 }
@@ -729,7 +732,11 @@ fn us(ns: u64) -> str {
     "${tenths / 10u64}.${tenths % 10u64}"
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if has_flag("--auto") || has_flag("--no-activate") || has_flag("--window") {
+        provide { ovel_win.Native } { run_window()? }
+        return
+    }
     std.sys.Stdio.write_out("Ovel on Organza's showcase scenarios, 1280x820, 60 Hz pacing, ${WARMUP} warm-up + ${FRAMES} frames\n\n")?
     std.sys.Stdio.write_out("scenario         mode      p50 us   p95 us   p99 us   max us  instances/frame  nodes  first frame us  heap KB\n")?
     for raster in [false, true] {

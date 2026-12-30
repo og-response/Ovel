@@ -1,0 +1,177 @@
+/// The same scenes in a window, drawn by the Direct3D 11 host, so that a
+/// tool outside the process can measure Ovel and Organza the same way. It
+/// takes `organza-perf`'s flags:
+///
+/// - `--auto [--only SCENE] [--frames N]`: each scene for 30 warm-up and N
+///   measured display ticks, then a report line per scene and exit. The
+///   window opens behind the focused one and never takes the focus.
+/// - `--no-activate`: the showcase's first page, at rest, until closed.
+///
+/// Text is Inter at Organza's 14 px when `fonts/` is next to the program or
+/// in the working folder, else Ovel's 5x7 bitmap font.
+namespace ovel_vs_organza
+
+const WINDOW_WARMUP: u64 = 30u64
+
+/// The value after flag `name`, if it is given.
+fn flag_value(name: str) -> Option<str> needs { std.sys.Env } {
+    let i: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(i) else { return .None }
+        if a == name { return std.sys.Env.arg(i + 1u64) }
+        i = i + 1u64
+    }
+}
+
+fn has_flag(name: str) -> bool needs { std.sys.Env } {
+    let i: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(i) else { return false }
+        if a == name { return true }
+        i = i + 1u64
+    }
+}
+
+/// The folder the program runs from, with a trailing slash, if its path is UTF-8.
+fn exe_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(b) = std.sys.Env.arg0_bytes() else { return .None }
+    let v = b.into_vec()
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == 92u8 || v[i] == 47u8 { cut = i + 1u64 }
+        i = i + 1u64
+    }
+    let out = Vec.with_capacity<u8>(cut)
+    for k in 0..cut { out.push(v[k]) }
+    try { .Some(std.bytes.to_str(out)?) } catch { std.Malformed => .None }
+}
+
+fn font_bytes(name: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
+    for dir in ["${exe_dir() ?? ""}fonts/", "fonts/"] {
+        let data = std.bytes.Bytes.new()
+        let ok = try { std.sys.Fs.read_into("${dir}${name}", mut data)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { return .Some(data.into_vec()) }
+    }
+    .None
+}
+
+/// Give `t` Organza's 14 px text at `scale` screen pixels per pixel, if the fonts are there.
+fn use_fonts(mut t: ovel.core.Tree, scale: f32, ui: Option<Vec<u8>>, mono: Option<Vec<u8>>) -> bool {
+    t.set_zoom(scale)
+    let .Some(u) = ui else { return false }
+    let .Some(m) = mono else { return false }
+    let .Some(uf) = ovel.font.Font.from_ttf(u.clone(), 14.0 * scale) else { return false }
+    let .Some(mf) = ovel.font.Font.from_ttf(m.clone(), 13.0 * scale) else { return false }
+    t.set_fonts(move uf, move mf)
+    true
+}
+
+/// Main-thread cycles per nanosecond: spin 10 ms and count both.
+fn cycle_rate(host: ovel_win.WinHost) -> f64 needs { ovel_win.Native } {
+    let c0 = ovel_win.Native.cycles()
+    let t0 = std.perf.now_ns()
+    while std.perf.now_ns() - t0 < 10_000_000u64 {}
+    let c1 = ovel_win.Native.cycles()
+    let t1 = std.perf.now_ns()
+    (c1 - c0).to_f64() / (t1 - t0).to_f64()
+}
+
+/// The `q`th percentile of sorted `v`; 100 gives the largest.
+fn quantile(v: [u64], q: u64) -> f64 {
+    v[std.num.min(v.len() * q / 100u64, v.len() - 1u64)].to_f64()
+}
+
+fn ms2(ns: f64) -> str {
+    let h = (ns / 10000.0 + 0.5).to_u64()
+    let frac = h % 100u64
+    "${h / 100u64}.${if frac < 10u64 { "0" } else { "" }}${frac}"
+}
+
+/// Whether the window was closed.
+fn closed(host: ovel_win.WinHost) -> bool {
+    for e in host.events { if e.kind == ovel_win.EV_CLOSE { return true } }
+    false
+}
+
+/// Whether the window moved to a screen of another scale.
+fn rescaled(host: ovel_win.WinHost) -> bool {
+    for e in host.events { if e.kind == ovel_win.EV_DPI { return true } }
+    false
+}
+
+pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let theme = ovel.visual.Theme.obsidian()
+    let auto = has_flag("--auto")
+    let activate = !auto && !has_flag("--no-activate")
+    let .Some(host) = ovel_win.WinHost.open("Ovel showcase", W.to_i32(), H.to_i32(), theme.bg, activate) else {
+        std.sys.Stdio.write_out("no Direct3D 11 window\n")?
+        return
+    }
+    let ui = font_bytes("Inter-Regular.ttf")
+    let mono = font_bytes("JetBrainsMonoNL-Regular.ttf")
+    if !auto {
+        let t = ovel.core.Tree.with_capacity(2048u64)
+        let _ = use_fonts(mut t, host.scale(), ui, mono)
+        let _ = build(mut t, SCROLL_PAGE)
+        let _ = host.frame(mut t)
+        loop {
+            host.wait(if host.wants_frame() { ovel_win.WAIT_TICK } else { ovel_win.WAIT_EVENT })
+            if closed(host) { break }
+            // Windows sized the window for the new scale. The fonts' sizes in
+            // units change with it, so build the page again at the new zoom.
+            if rescaled(host) {
+                t = ovel.core.Tree.with_capacity(2048u64)
+                let _ = use_fonts(mut t, host.scale(), ui, mono)
+                let _ = build(mut t, SCROLL_PAGE)
+                host.reset()
+            }
+            let _ = host.frame(mut t)
+        }
+        host.close()
+        return
+    }
+    let frames = std.num.max((flag_value("--frames") ?? "240").parse_u64() ?? 240u64, 1u64)
+    let only = flag_value("--only") ?? ""
+    let rate = cycle_rate(host)
+    std.sys.Stdio.write_out("\nscenario          program  fps  cpu p50  cpu p95  cpu p99  cpu max  memory  private  nodes  instances  text\n")?
+    for sc in 0..6u64 {
+        let name = NAMES[sc]
+        if only != "" && only.lower() != name.lower() { continue }
+        let t = ovel.core.Tree.with_capacity(2048u64)
+        let ttf = use_fonts(mut t, host.scale(), ui, mono)
+        let a = build(mut t, sc.to_u8())
+        host.reset()
+        let _ = host.frame(mut t)
+        let cpu = Vec.with_capacity<u64>(frames)
+        let drawn: u64 = 0u64
+        let began: u64 = 0u64
+        let stop = for f in 0..WINDOW_WARMUP + frames {
+            host.wait(ovel_win.WAIT_TICK)
+            if closed(host) { break true }
+            if rescaled(host) {
+                t = ovel.core.Tree.with_capacity(2048u64)
+                let _ = use_fonts(mut t, host.scale(), ui, mono)
+                a = build(mut t, sc.to_u8())
+                host.reset()
+            }
+            if f == WINDOW_WARMUP { began = std.perf.now_ns() }
+            let c0 = ovel_win.Native.cycles()
+            a.frame(mut t, f)
+            let drew = host.frame(mut t)
+            let c1 = ovel_win.Native.cycles()
+            if f >= WINDOW_WARMUP {
+                cpu.push(c1 - c0)
+                if drew { drawn = drawn + 1u64 }
+            }
+        } else { false }
+        if stop { break }
+        let secs = (std.perf.now_ns() - began).to_f64() / 1.0e9
+        cpu.sort()
+        let st = host.stats()
+        let fps = (drawn.to_f64() / secs + 0.5).to_u64()
+        std.sys.Stdio.write_out("${name}  ovel  ${fps}  ${ms2(quantile(cpu, 50u64) / rate)}ms  ${ms2(quantile(cpu, 95u64) / rate)}ms  ${ms2(quantile(cpu, 99u64) / rate)}ms  ${ms2(quantile(cpu, 100u64) / rate)}ms  ${st.working_set / 1048576u64}MB  ${st.private_bytes / 1048576u64}MB  ${t.len()}  ${host.dl.cmds.len()}  ${if ttf { "Inter" } else { "bitmap" }}\n")?
+    }
+    std.sys.Stdio.write_out("\ncpu: main-thread CPU per frame, from its cycle count. fps: frames presented a second; 0 while the window is hidden, since Ovel then draws nothing. memory: working set at the end; private: private bytes.\n")?
+    host.close()
+}

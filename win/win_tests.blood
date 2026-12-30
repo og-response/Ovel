@@ -1,0 +1,194 @@
+// The GPU host against the CPU rasterizer: the same tree, drawn by both,
+// must give the same pixels. Windows' software rasterizer (WARP) stands in
+// for the GPU, so the tests run on any Windows PC; elsewhere there is no
+// host to test, and they pass with nothing done.
+namespace ovel_win
+
+const NO: u32 = 4294967295u32
+
+/// A tree with a fill, a translucent rect and a glass pane over it, bitmap
+/// text, a faded group and a scrolled, clipped layer. Gives the label, the
+/// group and the scroll layer.
+fn test_scene(mut t: ovel.core.Tree) -> (u32, u32, u16) {
+    let theme = ovel.visual.Theme.crimson()
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 160.0, 100.0, 0x101018FFu32, 0xFFFFFFFFu32)
+    let _ = t.add_node(root, ovel.core.KIND_BOX, 0u16, 10.0, 10.0, 60.0, 40.0, 0x3050A0FFu32, 0xFFFFFFFFu32)
+    let _ = t.add_node(root, ovel.core.KIND_BOX, 0u16, 40.0, 30.0, 60.0, 40.0, 0xE0404080u32, 0xFFFFFFFFu32)
+    let _ = t.add_node(root, ovel.core.KIND_GLASS, 0u16, 20.0, 45.0, 50.0, 12.0, 0xFFFFFF40u32, 0xFFFFFFFFu32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 10.0, 60.0, 70.0, 11.0, 0u32, 0xF0F0F0FFu32)
+    t.set_text(label, "Ovel 123 Ж")
+    let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, 90.0, 10.0, 60.0, 40.0, 0x30A46CFFu32, 0xFFFFFFFFu32)
+    let inner = t.add_node(card, ovel.core.KIND_BOX, 0u16, 100.0, 20.0, 40.0, 30.0, 0xF5A524FFu32, 0xFFFFFFFFu32)
+    let _ = inner
+    t.set_group(card, true)
+    t.set_opacity(card, 0.5)
+    let view = ovel.widgets.scroll_view(mut t, root, 0u16, theme, 60.0, 30.0)
+    t.move_to(view.node_id, 90.0, 60.0)
+    let tall = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 90.0, 60.0, 50.0, 80.0, 0x7C3AEDFFu32, 0xFFFFFFFFu32)
+    let line = t.add_node(view.node_id, ovel.core.KIND_TEXT, view.layer_id, 92.0, 75.0, 50.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(line, "scroll")
+    let _ = tall
+    t.scroll_layer(view.layer_id, 0.0, 10.0)
+    (label, card, view.layer_id)
+}
+
+/// Pixels whose channels differ by more than `tol`, and the largest difference.
+fn diff(a: [u32], b: [u32], tol: u32) -> (u64, u32) {
+    let bad: u64 = 0u64
+    let worst: u32 = 0u32
+    let i: u64 = 0u64
+    while i < a.len() {
+        let s: u32 = 24u32
+        let off: u32 = 0u32
+        for sh in [24u32, 16u32, 8u32] {
+            let x = (a[i] >> sh) & 255u32
+            let y = (b[i] >> sh) & 255u32
+            let d = if x > y { x - y } else { y - x }
+            off = std.num.max(off, d)
+        }
+        let _ = s
+        worst = std.num.max(worst, off)
+        if off > tol { bad = bad + 1u64 }
+        i = i + 1u64
+    }
+    (bad, worst)
+}
+
+/// Distinct colors in a frame, up to 64: a blank or one-color frame has 1.
+fn colors(a: [u32]) -> u64 {
+    let seen = Vec.with_capacity<u32>(64u64)
+    for p in a {
+        if seen.len() < 64u64 && !seen.contains(p) { seen.push(p) }
+    }
+    seen.len()
+}
+
+fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, bg)
+    let _ = ovel.render.repaint(mut dl, mut fb, bg)
+    fb.pixels.clone()
+}
+
+test "win: the GPU draws the pixels the CPU rasterizer draws" { provide { Native } { gpu_matches_cpu() } }
+
+fn gpu_matches_cpu() needs { Native } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    let (label, card, layer) = test_scene(mut t)
+    let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    // Eleven colors: the fills, the blends over them, the text and the faded group.
+    assert gpu.len() == cpu.len() && colors(gpu) > 8u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    // A change draws only its damage, and the frame still equals a full redraw.
+    t.set_text(label, "Ovel 456 Ж")
+    t.set_opacity(card, 0.8)
+    t.scroll_layer(layer, 0.0, 5.0)
+    assert host.frame(mut t)
+    let gpu2 = host.read()
+    let cpu2 = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    assert gpu2.len() == cpu2.len() && gpu2 != gpu
+    let (bad2, worst2) = diff(gpu2, cpu2, 2u32)
+    if bad2 != 0u64 { let _ = dbg("after a change, ${bad2} pixels differ, by up to ${worst2}") }
+    assert bad2 == 0u64
+    // Nothing changed: nothing is drawn.
+    assert !host.frame(mut t)
+    host.close()
+}
+
+fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    for dir in ["../fonts/", "fonts/"] {
+        let data = std.bytes.Bytes.new()
+        let ok = try { std.sys.Fs.read_into("${dir}${name}", mut data)?; true } catch { std.sys.IoError { .. } => false }
+        if ok { return data.into_vec() }
+    }
+    assert false
+    Vec.new<u8>()
+}
+
+test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
+
+fn gpu_ttf() needs { Native, std.sys.Fs } {
+    if !std.os.windows() { return }
+    let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, move mono)
+    let _ = test_scene(mut t)
+    let code = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 10.0, 78.0, 70.0, 11.0, 0u32, 0x30A46CFFu32)
+    t.set_text(code, "let x = 42;")
+    t.set_mono(code, true)
+    let .Some(host) = WinHost.offscreen(320i32, 200i32, 0x000000FFu32, true) else { assert false; return }
+    // A process has one host: a second open is refused and leaves the first alone.
+    assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None
+    assert host.frame(mut t)
+    // A lost device: everything is made and sent again, the atlas with it.
+    assert host.recover()
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 320u32, 200u32, 0x000000FFu32)
+    // Antialiased glyphs: many shades of each ink.
+    assert gpu.len() == cpu.len() && colors(gpu) == 64u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    host.close()
+}
+
+test "win: twenty groups open at once, a fractional scroll and layer 300 match the CPU" { provide { Native } { gpu_edges() } }
+
+/// What the GPU does at its limits: more groups open than it has layers
+/// (each card's span reaches past the others once a child is appended to
+/// every card), a scroll by a fraction of a pixel, and a layer numbered past
+/// 300. The cards' children do not overlap, so a group drawn child by child
+/// at its alpha looks the same as one drawn through a layer.
+fn gpu_edges() needs { Native } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 120.0, 0x101018FFu32, 0xFFFFFFFFu32)
+    let cards = Vec.with_capacity<u32>(20u64)
+    for i in 0..20u64 {
+        let x = (i % 10u64).to_f32() * 20.0
+        let y = (i / 10u64).to_f32() * 30.0
+        let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, x, y, 18.0, 28.0, 0u32, 0xFFFFFFFFu32)
+        let _ = t.add_node(card, ovel.core.KIND_BOX, 0u16, x + 1.0, y + 1.0, 16.0, 12.0, 0x3050A0FFu32 + (i.to_u32() << 16u32), 0xFFFFFFFFu32)
+        t.set_group(card, true)
+        t.set_opacity(card, 0.25 + i.to_f32() * 0.035)
+        cards.push(card)
+    }
+    for _ in 0..300u64 { let _ = t.add_layer() }
+    let view = ovel.widgets.scroll_view(mut t, root, 0u16, theme, 100.0, 40.0)
+    t.move_to(view.node_id, 0.0, 70.0)
+    assert view.layer_id > 300u16
+    let _ = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 0.0, 70.0, 100.0, 90.0, 0x7C3AEDFFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(view.node_id, ovel.core.KIND_TEXT, view.layer_id, 4.0, 84.0, 90.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "layer 300+")
+    t.scroll_layer(view.layer_id, 0.0, 7.6)
+    let .Some(host) = WinHost.offscreen(200i32, 120i32, 0x000000FFu32, true) else { assert false; return }
+    assert host.frame(mut t)
+    let (bad0, _) = diff(host.read(), cpu_pixels(t, 200u32, 120u32, 0x000000FFu32), 2u32)
+    assert bad0 == 0u64
+    for i in 0..20u64 {
+        let x = (i % 10u64).to_f32() * 20.0
+        let y = (i / 10u64).to_f32() * 30.0
+        let _ = t.add_node(cards[i], ovel.core.KIND_BOX, 0u16, x + 1.0, y + 15.0, 16.0, 12.0, 0xF5A524FFu32 - (i.to_u32() << 8u32), 0xFFFFFFFFu32)
+    }
+    // 19.9 px in all: the CPU cuts it to 19, and the GPU must too.
+    t.scroll_layer(view.layer_id, 0.0, 12.3)
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 200u32, 120u32, 0x000000FFu32)
+    assert gpu.len() == cpu.len() && colors(gpu) > 40u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    host.close()
+}
