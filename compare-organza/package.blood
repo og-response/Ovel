@@ -1,0 +1,8 @@
+Package {
+    name: "ovel_vs_organza"
+    version: "0.1.0"
+    entry: "ovel_vs_organza.main"
+    deps: [
+        Dep { name: "ovel" }
+    ]
+}

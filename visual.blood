@@ -39,6 +39,10 @@ pub struct Theme {
     accent_2: u32
     glass_blur: u16
     glass_tint: u32
+    /// Status colors: done or healthy, needs a look, failed or destructive.
+    ok: u32 = 0x30A46CFF
+    warn: u32 = 0xF5A524FF
+    danger: u32 = 0xE5484DFF
 }
 
 pub fn Theme.obsidian() -> Theme {
@@ -70,6 +74,26 @@ pub fn Theme.pearl() -> Theme {
         accent_2: 0x0EA5E9FF
         glass_blur: 18u16
         glass_tint: 0xFFFFFFCC
+    }
+}
+
+/// Red on near-black, with warm greys.
+pub fn Theme.crimson() -> Theme {
+    Theme {
+        name_id: 4u8
+        bg: 0x0B0B0CFF
+        surface: 0x141416FF
+        surface_alt: 0x1F1F23FF
+        border: 0xFFFFFF1F
+        text: 0xEEEEEEFF
+        text_muted: 0x8E8E96FF
+        accent: 0xE5243BFF
+        accent_2: 0xFF8C96FF
+        glass_blur: 20u16
+        glass_tint: 0x141416C0
+        ok: 0x3DD68CFF
+        warn: 0xF5B83DFF
+        danger: 0xFF4D5EFF
     }
 }
 

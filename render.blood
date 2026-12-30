@@ -153,6 +153,8 @@ pub struct DrawList {
     glyph_cap: Vec<u32>
     /// Per node: spare glyph slots the next layout adds, for a text that keeps growing.
     slack: Vec<u32>
+    /// Per node: it was given slack its run does not have yet.
+    due: Vec<bool>
     /// Per node: it had room for a run at its last layout (shown parents, inside its band).
     roomy: Vec<bool>
     /// Scratch for `regrow`: per node, it gets a fresh run; the new run starts;
@@ -218,6 +220,7 @@ pub fn DrawList.new() -> DrawList {
         fill_slot: Vec.new<bool>()
         glyph_cap: Vec.new<u32>()
         slack: Vec.new<u32>()
+        due: Vec.new<bool>()
         roomy: Vec.new<bool>()
         fresh: Vec.new<bool>()
         next_first: Vec.new<u32>()
@@ -257,6 +260,7 @@ pub fn DrawList.with_capacity(nodes: u64) -> DrawList {
     dl.fill_slot.reserve(nodes)
     dl.glyph_cap.reserve(nodes)
     dl.slack.reserve(nodes)
+    dl.due.reserve(nodes)
     dl.roomy.reserve(nodes)
     dl.fresh.reserve(nodes)
     dl.next_first.reserve(nodes)
@@ -287,6 +291,7 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.fill_slot.clear()
     dl.glyph_cap.clear()
     dl.slack.clear()
+    dl.due.clear()
     dl.roomy.clear()
     dl.grp.clear()
     dl.comp.clear()
@@ -690,10 +695,10 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     }
 }
 
-/// Node `i` gets a run: its parents are shown and it touches its layer's band.
+/// Node `i` gets a run: it touches its layer's band. A node under a hidden
+/// or transparent parent gets one too, written empty, so showing the parent
+/// later patches the subtree in place instead of laying the buffer out again.
 fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
-    let p = t.parents[i]
-    if p != ovel.core.NO_NODE && dl.alpha[p.to_u64()] <= 0.0 { return false }
     let l = t.layer_ids[i].to_u64()
     l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
 }
@@ -722,9 +727,10 @@ fn DrawList.run_len(dl: DrawList, i: u64) -> u64 {
 /// a full encode.
 const OUTGROWN: u64 = 18446744073709551615u64
 
-/// Rewrite node `i`'s run in place. False when the node no longer fits it,
-/// because it gained a background or outgrew its glyph slots: the caller then
-/// encodes everything, and a run that outgrew its slots gets spare ones.
+/// Rewrite node `i`'s run in place and return the instances written.
+/// `OUTGROWN` when the node no longer fits it, because it gained a
+/// background or outgrew its glyph slots: the caller then lays the runs out
+/// again, and a run that outgrew its slots gets spare ones.
 fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
     // Its run already shows this look: a node both changed and re-faded in
@@ -739,7 +745,8 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         return OUTGROWN
     }
-    let k = dl.first[i].to_u64()
+    let k0 = dl.first[i].to_u64()
+    let k = k0
     if i < dl.opens.len() && dl.opens[i] {
         dl.cmds[k] = begin_cmd(i, lk.rec.layer_id, lk.rec.comp, dl.outer_of(i))
         k = k + 1u64
@@ -753,13 +760,21 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         dl.cmds[k + j] = dl.scratch[j]
         j = j + 1u64
     }
-    while j < cap {
+    // Glyphs sit at the front of the slots: clear those the old text used
+    // past the new one. The slots after them are empty already.
+    while j < cap && dl.cmds[k + j].w != 0i32 {
         dl.cmds[k + j] = empty_cmd(CMD_GLYPH, lk.rec.layer_id)
         j = j + 1u64
     }
+    // A text that changed once tends to change again: its run gets spare
+    // slots at the next layout, so a longer text then fits in place.
+    if glyphs > 0u64 && dl.slack[i] == 0u32 {
+        dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
+        dl.due[i] = true
+    }
     dl.note_drawn(i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
-    dl.run_len(i)
+    k - k0 + j
 }
 
 /// Recompute inherited alpha in place and list the nodes whose value
@@ -818,7 +833,10 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
     }
     let spare = if dl.slack.len() < n { n - dl.slack.len() } else { 0u64 }
     dl.slack.reserve(spare)
-    while dl.slack.len() < n { dl.slack.push(0u32) }
+    while dl.slack.len() < n {
+        dl.slack.push(0u32)
+        dl.due.push(false)
+    }
     let scratch = if dl.fresh.len() < n { n - dl.fresh.len() } else { 0u64 }
     dl.fresh.reserve(scratch)
     dl.next_first.reserve(scratch)
@@ -830,10 +848,9 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
 
 /// Lay node `i` out anew under the current bands and alpha: decide its run
 /// (a background slot, then glyph slots) and append its instances to
-/// `fresh_cmds`. A node under shown parents and inside its band keeps its
-/// run even while it is hidden, transparent or zero-sized (written empty),
-/// so showing, fading in or growing it later patches in place. Returns the
-/// run's length.
+/// `fresh_cmds`. A node inside its band keeps its run even while it or a
+/// parent is hidden, transparent or zero-sized (written empty), so showing,
+/// fading in or growing it later patches in place. Returns the run's length.
 fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
     let room = dl.has_room(t, i)
@@ -879,6 +896,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     dl.fill_slot[i] = fill
     dl.glyph_cap[i] = cap
+    dl.due[i] = false
     dl.roomy[i] = room
     dl.note_drawn(i, lk.rec)
     dl.fresh_cmds.len() - start
@@ -946,8 +964,9 @@ fn DrawList.append_nodes(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64
 /// change this frame and kept its room keeps its run, moved in place; a
 /// changed node, one that entered or left its band, and an added node get a
 /// fresh run. Moving runs is a memory copy, so this costs the changed nodes
-/// plus one pass over the buffer, not a re-layout of every text.
-fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
+/// plus one pass over the buffer, not a re-layout of every text. Returns
+/// the instances written: the fresh runs and the runs that moved.
+fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     let n = t.len()
     dl.compute_bands()
     dl.size_nodes(n)
@@ -968,7 +987,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
     let total: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let keep = i < old_n && !dl.fresh[i] && dl.has_room(t, i) == dl.roomy[i] && !dl.group_differs(t, i)
+        let keep = i < old_n && !dl.fresh[i] && !dl.due[i] && dl.has_room(t, i) == dl.roomy[i] && !dl.group_differs(t, i)
         dl.next_first[i] = total.to_u32()
         if keep {
             total = total + dl.run_len(i)
@@ -987,17 +1006,20 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
     let grow = if dl.cmds.len() < total { total - dl.cmds.len() } else { 0u64 }
     dl.cmds.reserve(grow)
     while dl.cmds.len() < total { dl.cmds.push(empty_cmd(CMD_RECT, 0u16)) }
+    let written: u64 = 0u64
     i = n
     while i > 0u64 {
         i = i - 1u64
         if !dl.fresh[i] && dl.next_first[i] > dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
+            written = written + dl.run_len(i)
         }
     }
     i = 0u64
     while i < n {
         if !dl.fresh[i] && dl.next_first[i] < dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
+            written = written + dl.run_len(i)
         }
         i = i + 1u64
     }
@@ -1011,6 +1033,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
             dl.cmds[to + j] = dl.fresh_cmds[fr.at.to_u64() + j]
             j = j + 1u64
         }
+        written = written + fr.len.to_u64()
         r = r + 1u64
     }
     dl.cmds.truncate(total)
@@ -1023,6 +1046,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
     dl.fresh_cmds.clear()
     dl.rebatch()
     dl.regrows = dl.regrows + 1u64
+    written
 }
 
 /// Bring the instance buffer up to date after `Tree.commit_frame`, doing the
@@ -1056,8 +1080,8 @@ pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
         k = k + 1u64
     }
     if regrow {
-        dl.regrow(t, old_n)
-        written = dl.cmds.len()
+        // Runs that kept their place and content are not written again.
+        written = dl.regrow(t, old_n)
     } else if t.len() > old_n {
         written = written + dl.append_nodes(t, old_n)
     }

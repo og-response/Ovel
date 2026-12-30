@@ -442,10 +442,10 @@ test "core: a faded or hidden parent fades or hides its whole subtree" {
     assert dl.cmds[2u64].color == 0xFFFFFF40
 
     // Hiding the child hides the grandchild too, in pixels and for the pointer.
-    // The child keeps an empty slot; the grandchild, under a hidden parent, gets none.
+    // Both keep an empty slot, so showing the child again patches in place.
     t.set_visible(child, false)
     ovel.render.encode_tree(t, mut dl)
-    assert dl.instance_count() == 2u64 && dl.cmds[1u64].w == 0i32
+    assert dl.instance_count() == 3u64 && dl.cmds[1u64].w == 0i32 && dl.cmds[2u64].w == 0i32
     assert ovel.input.hit_test(t, 12.0, 4.0) == root
     t.set_visible(child, true)
     assert ovel.input.hit_test(t, 12.0, 4.0) == grand
@@ -507,6 +507,9 @@ test "font: glyph bitmaps and the box for missing characters" {
     // Letters that share a Latin shape reuse it: Cyrillic А is Latin A.
     assert ovel.font.glyph_bits(1040u32) == ovel.font.glyph_bits(65u32)
     assert ovel.font.fit_cols(16.0) == 2u64
+    // A label is as wide as its text: all of it fits on one line.
+    assert ovel.font.fit_cols(ovel.widgets.text_width("Medium")) == 6u64
+    assert ovel.font.fit_cols(ovel.widgets.text_width("Wrap lines")) == 10u64
     assert ovel.font.fit_lines(20.0) == 2u64
     assert ovel.font.box_height(2u64) == 20.0
 }
@@ -710,14 +713,39 @@ test "render: a growing text gets spare glyph slots, then patches in place" {
     for c in ["c", "d", "e", "f", "g", "h", "i", "j", "k"] {
         s.push(c)
         t.set_text(n.node_id, s)
-        assert sync_frame(mut t, mut dl, mut fb) == 12u64
+        // The background slot and the glyphs: the slots past them are empty.
+        assert sync_frame(mut t, mut dl, mut fb) == 1u64 + s.len()
         assert diff_from_fresh(t, fb) == 0u64
     }
     assert dl.regrows == 1u64
-    // Shrinking leaves zero-sized slots that draw nothing.
+    // Shrinking clears the slots the longer text used, and only those.
     t.set_text(n.node_id, "z")
-    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert sync_frame(mut t, mut dl, mut fb) == 1u64 + 11u64
     assert dl.regrows == 1u64 && dl.cmds[2u64].w == 0i32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: a text set once gets spare slots at the next layout" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let a = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "abcd", 120.0, 12.0)
+    let b = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "abcdefgh", 120.0, 12.0)
+    t.move_to(b.node_id, 0.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 40u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // A same-length change fits in place and books spare slots for later.
+    t.set_text(a.node_id, "wxyz")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 0u64
+    // The other text outgrows its run: that layout also gives the first its spares.
+    t.set_text(b.node_id, "abcdefghi")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 1u64 && dl.glyph_cap[a.node_id.to_u64()] == 4u32 + 4u32 / 2u32 + 8u32
+    // So a longer text in the first now patches in place.
+    t.set_text(a.node_id, "abcdefghij")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 1u64
     assert diff_from_fresh(t, fb) == 0u64
 }
 
@@ -1629,4 +1657,22 @@ test "alloc: warm regrows and appends allocate nothing" {
     }
     assert last_pass == 0u64 && dl.regrows > regrows
     let _ = rows
+}
+
+test "host: a frame keeps the rects it repainted" {
+    let theme = ovel.visual.Theme.obsidian()
+    let spec = ovel.host.WindowSpec { width: 120u32, height: 60u32, clear_rgba: theme.bg, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    let cb = ovel.controls.checkbox(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Wrap", 8.0, 8.0, false)
+    let first = h.step_frame(1.0 / 60.0)
+    let first_total: u64 = 0u64
+    for r in h.damage { first_total = first_total + r.area() }
+    assert first.damage_px > 0u64 && first_total == first.damage_px
+    cb.set(mut h.tree, true)
+    let p = h.step_frame(1.0 / 60.0)
+    let total: u64 = 0u64
+    for r in h.damage { total = total + r.area() }
+    assert p.damage_px > 0u64 && total == p.damage_px && p.damage_px < 120u64 * 60u64
+    let idle = h.step_frame(1.0 / 60.0)
+    assert idle.damage_px == 0u64 && h.damage.len() == 0u64
 }

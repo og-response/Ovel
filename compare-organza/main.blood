@@ -1,0 +1,747 @@
+/// Ovel on the scenes of Organza's benchmark (`organza-perf --headless --auto`).
+///
+/// The window is Organza's showcase at its size, 1280x820: a toolbar, a
+/// sidebar of 245 pages in 8 groups, a header, a status bar, and one page:
+/// 24 sections of components, a table of 5,000 rows in 8 columns, or 5,000
+/// messages of different heights. Each scenario runs the showcase's timers
+/// on a 60 Hz clock: the unread count every 2 s, the status bar every 0.5 s,
+/// the table's refresh every 33 ms, the spinner's fade every frame, and a
+/// scroll of 32 px a frame that turns at each end. The geometry is Organza's
+/// (its 14 px text, 20 px lines), so the same rows are on screen; only the
+/// glyphs are Ovel's 5x7 ones.
+///
+/// As in Organza's run, frames are paced at 60 Hz of real time, 30 warm up
+/// and 240 are measured. A frame's time is the wall time of its work, from
+/// the timers to the instance buffers. With raster on, each frame also paints
+/// its damage on the CPU, the work Organza gives the GPU.
+namespace ovel_vs_organza
+
+const W: f32 = 1280.0
+const H: f32 = 820.0
+const BAR_H: f32 = 40.0
+const STATUS_H: f32 = 28.0
+const SIDE_W: f32 = 256.0
+const FOOT_H: f32 = 33.0
+const HEAD_H: f32 = 78.0
+const ROWS: u64 = 5000u64
+const MESSAGES: u64 = 5000u64
+const ROW_H: f32 = 32.0
+const SPEED: f32 = 32.0
+const WARMUP: u64 = 30u64
+const FRAMES: u64 = 240u64
+/// Organza's 14 px text: about 7.5 px a character and 20 px a line.
+const CHAR_W: f32 = 7.5
+const LINE: f32 = 20.0
+/// The sidebar row the showcase opens with.
+const SELECTED: u64 = 9u64
+const NO_ROW: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+const SPINNER: u8 = 0u8
+const SCROLL_SIDEBAR: u8 = 1u8
+const SCROLL_PAGE: u8 = 2u8
+const SCROLL_TABLE: u8 = 3u8
+const REFRESH_TABLE: u8 = 4u8
+const SCROLL_LIST: u8 = 5u8
+const NAMES: [str; 6] = ["Spinner", "ScrollSidebar", "ScrollPage", "ScrollTable", "RefreshTable", "ScrollList"]
+
+const PAGE_COMPONENTS: u8 = 0u8
+const PAGE_TABLE: u8 = 1u8
+const PAGE_LIST: u8 = 2u8
+
+const PARTS: [str; 48] = ["Accordion", "Alert", "Avatar", "Badge", "Breadcrumb", "Button", "Calendar", "Card", "Checkbox", "Chip", "Combobox", "Command", "Date picker", "Dialog", "Divider", "Drawer", "Dropdown", "Empty state", "Form", "Grid", "Hover card", "Icon", "Input", "Key cap", "Label", "List", "Menu", "Meter", "Number field", "Pager", "Popover", "Progress", "Radio group", "Scroll area", "Segmented", "Select", "Sheet", "Skeleton", "Slider", "Spinner", "Split pane", "Steps", "Switch", "Table", "Tabs", "Text area", "Toast", "Tooltip"]
+const GROUPS: [str; 8] = ["Chat", "Getting started", "Components", "Recipes", "Patterns", "Layouts", "Accessibility", "Applications"]
+/// Column widths of the table; 0 fills what the others leave.
+const COLUMNS: [f32; 8] = [64.0, 80.0, 0.0, 96.0, 96.0, 128.0, 96.0, 96.0]
+const HEADINGS: [str; 8] = ["#", "Symbol", "Name", "Price", "Change", "Volume", "High", "Low"]
+const BUTTONS: [str; 6] = ["Save", "Copy", "Export...", "Share...", "Archive", "Rename..."]
+const TAGS: [str; 5] = ["Draft", "Shared", "Archived", "Internal", "Beta"]
+const HINTS: [str; 4] = ["Name", "Email address", "Search", "Project"]
+const TOGGLES: [str; 4] = ["Notifications", "Sync", "Auto-save", "Dark mode"]
+const AUTHORS: [str; 5] = ["Rena Ostrom", "Ilya Varn", "Mai Tanaka", "Oskar Lind", "Pia Moreau"]
+const INITIALS: [str; 5] = ["RO", "IV", "MT", "OL", "PM"]
+const HUES: [u32; 5] = [0xC2410CFFu32, 0x0E7490FFu32, 0x7C3AEDFFu32, 0x15803DFFu32, 0xBE185DFFu32]
+const SENTENCES: [str; 6] = [
+    "The table keeps up while it scrolls.",
+    "Only the rows that moved are built again, and every other node keeps the instances it had last frame.",
+    "Can you look at the sidebar too?",
+    "Most of a frame went to text that had not changed; now a changed text patches its own glyphs and nothing else, so a scroll costs a few rows.",
+    "Looks right to me.",
+    "A long page moves as one layer, so a scroll writes no instances until it leaves the band.",
+]
+
+// ── Numbers as the showcase prints them ─────────────────────────────────────
+
+fn pad(n: u64, width: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    for _ in s.len()..width { out = "${out}0" }
+    "${out}${s}"
+}
+
+/// `x` with two decimals.
+fn fix2(x: f64) -> str {
+    let neg = x < 0.0
+    let c = ((if neg { -x } else { x }) * 100.0 + 0.5).to_i64().to_u64()
+    let s = "${c / 100u64}.${pad(c % 100u64, 2u64)}"
+    if neg { "-${s}" } else { s }
+}
+
+/// `1234567` as `1,234,567`.
+fn grouped(v: u64) -> str {
+    let d = "${v}"
+    let n = d.len()
+    let out = ""
+    for i in 0..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 { out = "${out}," }
+        out = "${out}${d[i..i + 1u64]}"
+    }
+    out
+}
+
+fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// A text's width in Organza's 14 px text, with `pad` on each side.
+fn width_of(s: str, pad: f32) -> f32 { s.len().to_f32() * CHAR_W + 2.0 * pad }
+
+// ── The data ────────────────────────────────────────────────────────────────
+
+struct Stocks {
+    symbol: Vec<str>
+    name: Vec<str>
+    price: Vec<f64>
+    change: Vec<f64>
+    volume: Vec<u64>
+    high: Vec<f64>
+    low: Vec<f64>
+    tick: u64
+}
+
+fn stocks() -> Stocks {
+    let s = Stocks {
+        symbol: Vec.with_capacity<str>(ROWS)
+        name: Vec.with_capacity<str>(ROWS)
+        price: Vec.with_capacity<f64>(ROWS)
+        change: Vec.filled<f64>(ROWS, 0.0)
+        volume: Vec.with_capacity<u64>(ROWS)
+        high: Vec.with_capacity<f64>(ROWS)
+        low: Vec.with_capacity<f64>(ROWS)
+        tick: 0u64
+    }
+    for ix in 0..ROWS {
+        let price = 10.0 + (ix * 37u64 % 1000u64).to_f64() / 7.0
+        s.symbol.push("S${pad(ix, 4u64)}")
+        s.name.push("Company ${ix}")
+        s.price.push(price)
+        s.volume.push(ix * 7919u64 % 1_000_000u64)
+        s.high.push(price * 1.05)
+        s.low.push(price * 0.95)
+    }
+    s
+}
+
+/// One refresh: a third of the first 2,000 rows change.
+fn Stocks.step(mut s: Stocks) {
+    s.tick = s.tick + 1u64
+    let tick = s.tick
+    for ix in 0..2000u64 {
+        if (ix + tick) % 3u64 != 0u64 { continue }
+        let delta = (((ix * 13u64 + tick * 7u64) % 21u64).to_f64() - 10.0) / 100.0
+        s.price[ix] = max_f(s.price[ix] + delta, 0.01)
+        s.change[ix] = delta
+        s.volume[ix] = s.volume[ix] + ix % 50u64
+        s.high[ix] = max_f(s.high[ix], s.price[ix])
+        s.low[ix] = min_f(s.low[ix], s.price[ix])
+    }
+}
+
+fn Stocks.cell(s: Stocks, r: u64, c: u64) -> str {
+    if c == 0u64 { return "${r + 1u64}" }
+    if c == 1u64 { return s.symbol[r].clone() }
+    if c == 2u64 { return s.name[r].clone() }
+    if c == 3u64 { return fix2(s.price[r]) }
+    if c == 4u64 {
+        let p = s.change[r] * 100.0 / s.price[r]
+        return if p >= 0.0 { "+${fix2(p)}%" } else { "${fix2(p)}%" }
+    }
+    if c == 5u64 { return grouped(s.volume[r]) }
+    if c == 6u64 { return fix2(s.high[r]) }
+    fix2(s.low[r])
+}
+
+fn body_of(ix: u64) -> str {
+    let n = 1u64 + ix * 11u64 % 4u64
+    let out = ""
+    for k in 0..n {
+        let s = SENTENCES[(ix + k * 5u64) % 6u64]
+        out = if k == 0u64 { s.clone() } else { "${out} ${s}" }
+    }
+    out
+}
+
+/// Lines a body takes in Organza's text at width `w`.
+fn lines_of(body: str, w: f32) -> u64 {
+    let per = (w / CHAR_W).to_u64()
+    (body.len() + per - 1u64) / per
+}
+
+// ── The window ──────────────────────────────────────────────────────────────
+
+struct App {
+    scenario: u8
+    page: u8
+    theme: ovel.visual.Theme
+    /// The layer the scenario scrolls (0 when nothing scrolls), its offset,
+    /// its largest offset and the way it goes.
+    layer: u16
+    off: f32
+    max: f32
+    dir: f32
+    spinner: u32
+    unread: u64
+    unread_text: u32
+    status: Vec<u32>
+    next_unread: u64
+    next_refresh: u64
+    next_sample: u64
+    badges: Vec<u32>
+    badge_items: Vec<u64>
+    stocks: Stocks
+    /// Where the rows of the table or the messages start, at scroll 0.
+    top: f32
+    left: f32
+    width: f32
+    view_h: f32
+    /// Table: a row node and its 8 cells per slot. List: a message's 5 nodes per slot.
+    slots: Vec<u32>
+    bound: Vec<u64>
+    tops: Vec<f32>
+    bodies: Vec<str>
+    marked: u64
+}
+
+fn add_text(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, s: str, bg: u32, fg: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, h, bg, fg)
+    t.set_text(id, s)
+    id
+}
+
+fn add_box(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, bg: u32) -> u32 {
+    t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, bg, 0u32)
+}
+
+fn badge_value(item: u64, unread: u64) -> u64 { (item * 7u64 + unread) % 120u64 }
+fn badge_text(v: u64) -> str { if v > 99u64 { "99+" } else { "${v}" } }
+
+fn sidebar_name(group: u64, i: u64) -> str {
+    if group == 0u64 { return "Team chat" }
+    if group == 1u64 { return ["Introduction", "Installation", "Theming"][i].clone() }
+    if group == 2u64 { return PARTS[i] }
+    if group == 7u64 { return "Trading desk" }
+    "${PARTS[i]} ${GROUPS[group].lower()}"
+}
+
+fn sidebar_count(group: u64) -> u64 {
+    if group == 0u64 || group == 7u64 { 1u64 } else if group == 1u64 { 3u64 } else { 48u64 }
+}
+
+fn build(mut t: ovel.core.Tree, scenario: u8) -> App {
+    let theme = ovel.visual.Theme.obsidian()
+    let page = if scenario == SCROLL_TABLE || scenario == REFRESH_TABLE { PAGE_TABLE } else if scenario == SCROLL_LIST { PAGE_LIST } else { PAGE_COMPONENTS }
+    let none = ovel.core.NO_NODE
+    let a = App {
+        scenario, page, theme
+        layer: 0u16, off: 0.0, max: 0.0, dir: 1.0
+        spinner: none
+        unread: 3u64, unread_text: none
+        status: Vec.with_capacity<u32>(9u64)
+        next_unread: 2000u64, next_refresh: 33u64, next_sample: 500u64
+        badges: [], badge_items: []
+        stocks: if page == PAGE_TABLE { stocks() } else { Stocks { symbol: [], name: [], price: [], change: [], volume: [], high: [], low: [], tick: 0u64 } }
+        top: 0.0, left: 0.0, width: 0.0, view_h: 0.0
+        slots: [], bound: [], tops: [], bodies: []
+        marked: 3u64
+    }
+
+    // Toolbar: the name, a spinner while it spins, the scroll choice and two switches.
+    let bar = add_box(mut t, none, 0u16, 0.0, 0.0, W, BAR_H, theme.surface)
+    let _ = add_box(mut t, bar, 0u16, 0.0, BAR_H - 1.0, W, 1.0, theme.border)
+    let _ = add_text(mut t, bar, 0u16, 16.0, 8.0, width_of("Ovel", 8.0), 24.0, "Ovel", theme.accent, theme.bg)
+    if scenario == SPINNER {
+        a.spinner = add_box(mut t, bar, 0u16, 80.0, 14.0, 12.0, 12.0, theme.text)
+        t.set_opacity(a.spinner, 0.2)
+    }
+    let x = 520.0
+    let _ = add_text(mut t, bar, 0u16, x, 10.0, width_of("Auto-scroll", 0.0), 20.0, "Auto-scroll", 0u32, theme.text_muted)
+    let track = add_box(mut t, bar, 0u16, x + 92.0, 6.0, 344.0, 28.0, theme.surface_alt)
+    let _ = track
+    let ox = x + 94.0
+    for o in ["Off", "Sidebar", "Page", "Table", "List", "Watchlist"] {
+        let w = width_of(o, 8.0)
+        let _ = add_text(mut t, bar, 0u16, ox, 8.0, w, 24.0, o, if o == "Off" { theme.bg } else { 0u32 }, theme.text)
+        ox = ox + w + 2.0
+    }
+    let sx = x + 452.0
+    let _ = add_box(mut t, bar, 0u16, sx, 12.0, 1.0, 16.0, theme.border)
+    for (k, label) in [(0u64, "Refresh data"), (1u64, "Stream quotes")] {
+        let on = k == 0u64 && scenario == REFRESH_TABLE
+        let px = sx + 16.0 + k.to_f32() * 140.0
+        let _ = add_box(mut t, bar, 0u16, px, 12.0, 28.0, 16.0, if on { theme.accent } else { theme.border })
+        let _ = add_box(mut t, bar, 0u16, if on { px + 14.0 } else { px + 2.0 }, 14.0, 12.0, 12.0, theme.bg)
+        let _ = add_text(mut t, bar, 0u16, px + 36.0, 10.0, width_of(label, 0.0), 20.0, label, 0u32, theme.text)
+    }
+
+    // Sidebar: 245 pages in 8 groups, in a scroll view, and the unread count under it.
+    let side_h = H - BAR_H - STATUS_H
+    let _ = add_box(mut t, none, 0u16, 0.0, BAR_H, SIDE_W, side_h, theme.surface_alt)
+    let view = ovel.widgets.scroll_view(mut t, none, 0u16, theme, SIDE_W - 1.0, side_h - FOOT_H)
+    t.move_to(view.node_id, 0.0, BAR_H)
+    let y = BAR_H
+    let index = 0u64
+    for g in 0..8u64 {
+        y = y + 16.0
+        let _ = add_text(mut t, view.node_id, view.layer_id, 16.0, y, 224.0, 16.0, GROUPS[g], 0u32, theme.text_muted)
+        y = y + 20.0
+        for i in 0..sidebar_count(g) {
+            let on = index == SELECTED
+            let _ = add_text(mut t, view.node_id, view.layer_id, 8.0, y, 240.0, 28.0, sidebar_name(g, i), if on { theme.surface } else { 0u32 }, theme.text)
+            y = y + 30.0
+            index = index + 1u64
+        }
+    }
+    if scenario == SCROLL_SIDEBAR {
+        a.layer = view.layer_id
+        a.max = y + 16.0 - BAR_H - (side_h - FOOT_H)
+    }
+    let _ = add_box(mut t, none, 0u16, 0.0, H - STATUS_H - FOOT_H, SIDE_W, 1.0, theme.border)
+    a.unread_text = add_text(mut t, none, 0u16, 16.0, H - STATUS_H - FOOT_H + 8.0, 120.0, 16.0, "3 unread", 0u32, theme.text_muted)
+    let _ = add_box(mut t, none, 0u16, SIDE_W - 1.0, BAR_H, 1.0, side_h, theme.border)
+
+    // Header: the page's name and a line about it.
+    let _ = add_text(mut t, none, 0u16, SIDE_W + 24.0, BAR_H + 16.0, 400.0, 28.0, PARTS[5], 0u32, theme.text)
+    let _ = add_text(mut t, none, 0u16, SIDE_W + 24.0, BAR_H + 48.0, 700.0, 16.0, "Default, outline and ghost buttons, at the medium size.", 0u32, theme.text_muted)
+    let _ = add_box(mut t, none, 0u16, SIDE_W, BAR_H + HEAD_H - 1.0, W - SIDE_W, 1.0, theme.border)
+
+    // Status bar: the name and nine numbers that change twice a second.
+    let _ = add_box(mut t, none, 0u16, 0.0, H - STATUS_H, W, STATUS_H, theme.surface_alt)
+    let _ = add_box(mut t, none, 0u16, 0.0, H - STATUS_H, W, 1.0, theme.border)
+    let _ = add_text(mut t, none, 0u16, 16.0, H - STATUS_H + 6.0, 40.0, 16.0, "Ovel", 0u32, theme.text)
+    let fx = 72.0
+    for (label, unit) in [("FPS", ""), ("CPU", ""), ("Main thread", ""), ("P-cores", ""), ("Memory", "MB"), ("Frame", "ms"), ("Laid out", ""), ("Encoded", ""), ("Patched", "")] {
+        let lw = width_of(label, 0.0)
+        let _ = add_text(mut t, none, 0u16, fx, H - STATUS_H + 6.0, lw, 16.0, label, 0u32, theme.text_muted)
+        a.status.push(add_text(mut t, none, 0u16, fx + lw + 4.0, H - STATUS_H + 6.0, 40.0, 16.0, "-", 0u32, theme.text))
+        fx = fx + lw + 48.0
+        if unit != "" {
+            let _ = add_text(mut t, none, 0u16, fx, H - STATUS_H + 6.0, 20.0, 16.0, unit, 0u32, theme.text_muted)
+            fx = fx + 24.0
+        }
+        fx = fx + 12.0
+    }
+
+    let hx = SIDE_W
+    let hy = BAR_H + HEAD_H
+    let hw = W - SIDE_W
+    let hh = H - BAR_H - HEAD_H - STATUS_H
+    if page == PAGE_COMPONENTS { a.build_components(mut t, hx, hy, hw, hh) }
+    if page == PAGE_TABLE { a.build_table(mut t, hx, hy, hw, hh) }
+    if page == PAGE_LIST { a.build_list(mut t, hx, hy, hw, hh) }
+    a
+}
+
+/// 24 sections of buttons, avatars with unread counts, badges, inputs and switches.
+fn App.build_components(mut a: App, mut t: ovel.core.Tree, hx: f32, hy: f32, hw: f32, hh: f32) {
+    let theme = a.theme
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, hw, hh)
+    t.move_to(view.node_id, hx, hy)
+    let p = view.node_id
+    let l = view.layer_id
+    let seed = SELECTED - 1u64
+    let x0 = hx + 24.0
+    let cw = hw - 48.0
+    let y = hy + 24.0
+    for ix in 0..24u64 {
+        let kind = (seed + ix) % 5u64
+        let count = 3u64 + (seed * 7u64 + ix * 5u64) % 9u64
+        let titles = ["Buttons", "Avatars", "Badges", "Inputs", "Switches"]
+        let notes = ["Default, outline and ghost buttons, at the medium size.", "Avatars with a count of unread messages.", "Neutral badges that sort an item.", "Inputs that keep their state; click one to focus it.", "Switches that keep their state; click one to flip it."]
+        let _ = add_text(mut t, p, l, x0, y, 200.0, 20.0, "${titles[kind]} ${ix + 1u64}", 0u32, theme.text)
+        let _ = add_text(mut t, p, l, x0, y + 24.0, cw, 16.0, notes[kind], 0u32, theme.text_muted)
+        y = y + 44.0
+        let frame = add_box(mut t, p, l, x0, y, cw, 0.0, theme.surface)
+        let ix_x = x0 + 16.0
+        let iy = y + 16.0
+        let line_h: f32 = 0.0
+        for item in 0..count {
+            let (w, h): (f32, f32) = if kind == 0u64 { (width_of(BUTTONS[item % 6u64], 12.0), 32.0) }
+                else if kind == 1u64 { (40.0, 40.0) }
+                else if kind == 2u64 { (width_of(TAGS[item % 5u64], 8.0), 22.0) }
+                else if kind == 3u64 { (192.0, 32.0) }
+                else { (36.0 + width_of(TOGGLES[item % 4u64], 0.0), 20.0) }
+            if ix_x + w > x0 + cw - 16.0 {
+                ix_x = x0 + 16.0
+                iy = iy + line_h + 16.0
+                line_h = 0.0
+            }
+            if kind == 0u64 {
+                let b = t.add_node(p, ovel.core.KIND_BUTTON, l, ix_x, iy, w, h, if item % 3u64 == 0u64 { theme.surface_alt } else { 0u32 }, theme.text)
+                t.set_text(b, BUTTONS[item % 6u64])
+            } else if kind == 1u64 {
+                let av = t.add_node(p, ovel.core.KIND_BUTTON, l, ix_x, iy, 40.0, 40.0, HUES[(ix * 31u64 + item * 17u64) % 5u64], theme.text)
+                t.set_text(av, INITIALS[item % 4u64])
+                let v = badge_value(item, a.unread)
+                let bw = width_of(badge_text(v), 4.0)
+                let badge = add_text(mut t, p, l, ix_x + 46.0 - bw, iy - 4.0, bw, 16.0, badge_text(v), theme.danger, theme.text)
+                t.set_visible(badge, v != 0u64)
+                a.badges.push(badge)
+                a.badge_items.push(item)
+            } else if kind == 2u64 {
+                let _ = add_text(mut t, p, l, ix_x, iy, w, h, TAGS[item % 5u64], theme.surface_alt, theme.text)
+            } else if kind == 3u64 {
+                let _ = add_text(mut t, p, l, ix_x, iy, w, h, HINTS[item % 4u64], theme.bg, theme.text_muted)
+            } else {
+                let on = item % 2u64 == 0u64
+                let _ = add_box(mut t, p, l, ix_x, iy + 2.0, 28.0, 16.0, if on { theme.accent } else { theme.border })
+                let _ = add_box(mut t, p, l, if on { ix_x + 14.0 } else { ix_x + 2.0 }, iy + 4.0, 12.0, 12.0, theme.bg)
+                let _ = add_text(mut t, p, l, ix_x + 36.0, iy, w - 36.0, 20.0, TOGGLES[item % 4u64], 0u32, theme.text)
+            }
+            ix_x = ix_x + w + 16.0
+            if h > line_h { line_h = h }
+        }
+        let bottom = iy + line_h + 16.0
+        t.set_rect(frame, x0, y, cw, bottom - y)
+        y = bottom + 24.0
+    }
+    if a.scenario == SCROLL_PAGE {
+        a.layer = l
+        a.max = y - hy - hh
+    }
+}
+
+/// A caption, a header row and a window of rows over 5,000 quotes.
+fn App.build_table(mut a: App, mut t: ovel.core.Tree, hx: f32, hy: f32, hw: f32, hh: f32) {
+    let theme = a.theme
+    let x0 = hx + 24.0
+    let cw = hw - 48.0
+    let caption = if a.scenario == REFRESH_TABLE { "Updating a third of the first 2,000 rows every 33 ms." } else { "5,000 quotes. Turn on Refresh data to update rows every 33 ms." }
+    let _ = add_text(mut t, ovel.core.NO_NODE, 0u16, x0, hy + 24.0, cw, 16.0, caption, 0u32, theme.text_muted)
+    let fy = hy + 52.0
+    let fh = hh - 76.0
+    let _ = add_box(mut t, ovel.core.NO_NODE, 0u16, x0, fy, cw, fh, theme.surface)
+    let head = add_box(mut t, ovel.core.NO_NODE, 0u16, x0, fy, cw, ROW_H, theme.surface_alt)
+    let x = x0
+    for c in 0..8u64 {
+        let w = a.column(c, cw)
+        let _ = add_text(mut t, head, 0u16, x, fy, w, ROW_H, HEADINGS[c], 0u32, theme.text_muted)
+        x = x + w
+    }
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, cw, fh - ROW_H)
+    t.move_to(view.node_id, x0, fy + ROW_H)
+    a.top = fy + ROW_H
+    a.left = x0
+    a.width = cw
+    a.view_h = fh - ROW_H
+    let n = (a.view_h / ROW_H).to_u64() + 2u64
+    for _ in 0..n {
+        let row = add_box(mut t, view.node_id, view.layer_id, x0, a.top, cw, ROW_H, 0u32)
+        a.slots.push(row)
+        for _ in 0..8u64 {
+            a.slots.push(add_text(mut t, row, view.layer_id, x0, a.top, 10.0, ROW_H, "", 0u32, theme.text))
+        }
+        a.bound.push(NO_ROW)
+    }
+    a.layer = if a.scenario == SCROLL_TABLE { view.layer_id } else { 0u16 }
+    a.max = ROWS.to_f32() * ROW_H - a.view_h
+    a.bind_rows(mut t)
+}
+
+fn App.column(a: App, c: u64, width: f32) -> f32 {
+    if COLUMNS[c] > 0.0 { return COLUMNS[c] }
+    let fixed: f32 = 0.0
+    for w in COLUMNS { fixed = fixed + w }
+    width - fixed
+}
+
+/// Bind the rows in view to the slots that do not show them yet.
+fn App.bind_rows(mut a: App, mut t: ovel.core.Tree) {
+    let n = a.bound.len()
+    let first = (a.off / ROW_H).to_u64()
+    for r in first..first + n {
+        if r >= ROWS { break }
+        let k = r % n
+        if a.bound[k] == r { continue }
+        a.bound[k] = r
+        let y = a.top + r.to_f32() * ROW_H
+        let base = k * 9u64
+        t.set_rect(a.slots[base], a.left, y, a.width, ROW_H)
+        t.set_bg(a.slots[base], if r % 2u64 == 1u64 { a.theme.surface_alt } else { 0u32 })
+        let x = a.left
+        for c in 0..8u64 {
+            let w = a.column(c, a.width)
+            let cell = a.slots[base + 1u64 + c]
+            t.set_rect(cell, x, y, w, ROW_H)
+            t.set_text(cell, a.stocks.cell(r, c))
+            if c == 0u64 { t.set_fg(cell, a.theme.text_muted) }
+            if c == 4u64 { t.set_fg(cell, a.change_color(r)) }
+            x = x + w
+        }
+    }
+}
+
+fn App.change_color(a: App, r: u64) -> u32 {
+    let c = a.stocks.change[r]
+    if c > 0.0 { a.theme.ok } else if c < 0.0 { a.theme.danger } else { a.theme.text_muted }
+}
+
+/// The refresh timer: the data changes, and so do the rows in view it touched.
+fn App.refresh_rows(mut a: App, mut t: ovel.core.Tree) {
+    a.stocks.step()
+    let tick = a.stocks.tick
+    for k in 0..a.bound.len() {
+        let r = a.bound[k]
+        if r >= 2000u64 || (r + tick) % 3u64 != 0u64 { continue }
+        for c in 3..8u64 {
+            t.set_text(a.slots[k * 9u64 + 1u64 + c], a.stocks.cell(r, c))
+        }
+        t.set_fg(a.slots[k * 9u64 + 5u64], a.change_color(r))
+    }
+}
+
+/// 5,000 messages of one to four sentences, in a window with 200 px past each edge.
+fn App.build_list(mut a: App, mut t: ovel.core.Tree, hx: f32, hy: f32, hw: f32, hh: f32) {
+    let theme = a.theme
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, hw, hh)
+    t.move_to(view.node_id, hx, hy)
+    a.top = hy
+    a.left = hx
+    a.width = hw
+    a.view_h = hh
+    let body_w = hw - 48.0 - 44.0
+    a.tops = Vec.with_capacity<f32>(MESSAGES + 1u64)
+    a.bodies = Vec.with_capacity<str>(MESSAGES)
+    let y: f32 = 0.0
+    for m in 0..MESSAGES {
+        let b = body_of(m)
+        a.tops.push(y)
+        y = y + 12.0 + LINE + 4.0 + lines_of(b, body_w).to_f32() * LINE + 12.0
+        a.bodies.push(move b)
+    }
+    a.tops.push(y)
+    let shortest = 12.0 + LINE + 4.0 + LINE + 12.0
+    let n = ((hh + 400.0) / shortest).to_u64() + 2u64
+    for _ in 0..n {
+        let row = add_box(mut t, view.node_id, view.layer_id, hx, hy, hw, 10.0, 0u32)
+        a.slots.push(row)
+        let av = t.add_node(row, ovel.core.KIND_BUTTON, view.layer_id, hx, hy, 32.0, 32.0, HUES[0u64], theme.text)
+        a.slots.push(av)
+        a.slots.push(add_text(mut t, row, view.layer_id, hx, hy, 10.0, LINE, "", 0u32, theme.text))
+        a.slots.push(add_text(mut t, row, view.layer_id, hx, hy, 40.0, LINE, "", 0u32, theme.text_muted))
+        a.slots.push(add_text(mut t, row, view.layer_id, hx, hy, body_w, LINE, "", 0u32, theme.text))
+        a.bound.push(NO_ROW)
+    }
+    a.layer = view.layer_id
+    a.max = y - hh
+    a.bind_messages(mut t)
+}
+
+/// The first message whose bottom is below `y`.
+fn App.message_at(a: App, y: f32) -> u64 {
+    let lo = 0u64
+    let hi = MESSAGES
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if a.tops[mid + 1u64] <= y { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn App.bind_messages(mut a: App, mut t: ovel.core.Tree) {
+    let n = a.bound.len()
+    let lo = a.off - 200.0
+    let hi = a.off + a.view_h + 200.0
+    let m = a.message_at(if lo < 0.0 { 0.0 } else { lo })
+    let body_w = a.width - 48.0 - 44.0
+    for _ in 0..n {
+        if m >= MESSAGES || a.tops[m] >= hi { break }
+        let k = m % n
+        if a.bound[k] != m {
+            a.bound[k] = m
+            let y = a.top + a.tops[m]
+            let h = a.tops[m + 1u64] - a.tops[m]
+            let base = k * 5u64
+            let who = m * 7u64 % 5u64
+            let x = a.left + 24.0
+            t.set_rect(a.slots[base], a.left, y, a.width, h)
+            t.set_bg(a.slots[base], if m < a.marked { a.theme.surface } else { 0u32 })
+            t.set_rect(a.slots[base + 1u64], x, y + 12.0, 32.0, 32.0)
+            t.set_bg(a.slots[base + 1u64], HUES[who])
+            t.set_text(a.slots[base + 1u64], INITIALS[who])
+            let aw = width_of(AUTHORS[who], 0.0)
+            t.set_rect(a.slots[base + 2u64], x + 44.0, y + 12.0, aw, LINE)
+            t.set_text(a.slots[base + 2u64], AUTHORS[who])
+            t.set_rect(a.slots[base + 3u64], x + 52.0 + aw, y + 12.0, 40.0, LINE)
+            t.set_text(a.slots[base + 3u64], "${pad(9u64 + m / 60u64 % 12u64, 2u64)}:${pad(m % 60u64, 2u64)}")
+            t.set_rect(a.slots[base + 4u64], x + 44.0, y + 36.0, body_w, h - 48.0)
+            t.set_text(a.slots[base + 4u64], a.bodies[m])
+        }
+        m = m + 1u64
+    }
+}
+
+// ── The timers of a frame ───────────────────────────────────────────────────
+
+/// When a timer due at `next` with period `every` fires at `now`, its next time.
+fn due_next(next: u64, every: u64, now: u64) -> u64 {
+    let n = next + every
+    if n <= now { now + every } else { n }
+}
+
+fn App.set_unread(mut a: App, mut t: ovel.core.Tree, unread: u64) {
+    a.unread = unread
+    t.set_text(a.unread_text, "${unread} unread")
+    for i in 0..a.badges.len() {
+        let v = badge_value(a.badge_items[i], unread)
+        t.set_text(a.badges[i], badge_text(v))
+        t.set_visible(a.badges[i], v != 0u64)
+    }
+    if a.page == PAGE_LIST {
+        a.marked = unread % 20u64
+        for k in 0..a.bound.len() {
+            t.set_bg(a.slots[k * 5u64], if a.bound[k] < a.marked { a.theme.surface } else { 0u32 })
+        }
+    }
+}
+
+fn App.sample(mut a: App, mut t: ovel.core.Tree, f: u64) {
+    let values = ["60", "${1u64 + f % 3u64}%", "${1u64 + f % 2u64}%", "-", "${20u64 + f % 5u64}", "0.0${f % 9u64}", "${f % 4u64}.0", "${f % 90u64}", "${f % 3u64}.0"]
+    for i in 0..9u64 { t.set_text(a.status[i], values[i]) }
+}
+
+fn App.step_scroll(mut a: App, mut t: ovel.core.Tree) {
+    if a.layer == 0u16 { return }
+    let speed = SPEED * a.dir
+    if a.off + speed >= a.max { a.dir = -1.0 } else if a.off + speed <= 0.0 { a.dir = 1.0 }
+    let next = clamp(a.off + speed, 0.0, a.max)
+    if next != a.off {
+        t.scroll_layer(a.layer, 0.0, next - a.off)
+        a.off = next
+    }
+    if a.page == PAGE_TABLE { a.bind_rows(mut t) }
+    if a.page == PAGE_LIST { a.bind_messages(mut t) }
+}
+
+/// Frame `f` of a scenario: its timers on the 60 Hz clock, then its scroll.
+fn App.frame(mut a: App, mut t: ovel.core.Tree, f: u64) {
+    let ms = f * 50u64 / 3u64
+    if ms >= a.next_unread {
+        a.next_unread = due_next(a.next_unread, 2000u64, ms)
+        a.set_unread(mut t, a.unread + 1u64)
+    }
+    if a.scenario == REFRESH_TABLE && ms >= a.next_refresh {
+        a.next_refresh = due_next(a.next_refresh, 33u64, ms)
+        a.refresh_rows(mut t)
+    }
+    if ms >= a.next_sample {
+        a.next_sample = due_next(a.next_sample, 500u64, ms)
+        a.sample(mut t, f)
+    }
+    if a.scenario == SPINNER {
+        let phase = (f % 48u64).to_f32() / 48.0
+        t.set_opacity(a.spinner, 0.2 + 0.8 * phase)
+    }
+    a.step_scroll(mut t)
+}
+
+// ── Measuring ───────────────────────────────────────────────────────────────
+
+struct Result {
+    name: str
+    raster: bool
+    p50: u64
+    p95: u64
+    p99: u64
+    max: u64
+    /// Instances written per frame, on average.
+    written: f64
+    nodes: u64
+    cold_ns: u64
+    heap: u64
+}
+
+/// The end of a frame. Without raster: commit and patch the instance buffers,
+/// returning the instances written. With raster: also paint the damage.
+fn finish(mut hs: ovel.host.HeadlessHost, raster: bool) -> u64 {
+    if raster { return hs.step_frame(1.0 / 60.0).encoded_cmds }
+    let (_, _) = hs.tree.commit_frame()
+    let written = hs.draw_list.sync(hs.tree)
+    hs.draw_list.clear_damage()
+    written
+}
+
+fn measure(scenario: u8, raster: bool) -> Result needs { std.sys.Clock } {
+    let theme = ovel.visual.Theme.obsidian()
+    let b0 = std.perf.heap_bytes()
+    let t0 = std.perf.now_ns()
+    let hs = ovel.host.HeadlessHost.with_capacity(ovel.host.WindowSpec {
+        width: if raster { 1280u32 } else { 1u32 }
+        height: if raster { 820u32 } else { 1u32 }
+        clear_rgba: theme.bg
+        transparent_glass: true
+    }, 2048u64)
+    let a = build(mut hs.tree, scenario)
+    let _ = finish(mut hs, raster)
+    let cold = std.perf.now_ns() - t0
+    let heap = std.perf.heap_bytes() - b0
+    let ns = Vec.with_capacity<u64>(FRAMES)
+    let written: u64 = 0u64
+    let next = std.perf.now_ns()
+    for f in 0..WARMUP + FRAMES {
+        next = next + 16_666_667u64
+        let now = std.perf.now_ns()
+        if next > now { std.time.sleep(std.time.nanos(next - now)) }
+        let s = std.perf.now_ns()
+        a.frame(mut hs.tree, f)
+        let w = finish(mut hs, raster)
+        let d = std.perf.now_ns() - s
+        if f >= WARMUP {
+            ns.push(d)
+            written = written + w
+        }
+    }
+    ns.sort()
+    Result {
+        name: NAMES[scenario.to_u64()]
+        raster
+        p50: ns[ns.len() / 2u64]
+        p95: ns[ns.len() * 95u64 / 100u64]
+        p99: ns[ns.len() * 99u64 / 100u64]
+        max: ns[ns.len() - 1u64]
+        written: written.to_f64() / FRAMES.to_f64()
+        nodes: hs.tree.len()
+        cold_ns: cold
+        heap
+    }
+}
+
+fn us(ns: u64) -> str {
+    let tenths = (ns + 50u64) / 100u64
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Ovel on Organza's showcase scenarios, 1280x820, 60 Hz pacing, ${WARMUP} warm-up + ${FRAMES} frames\n\n")?
+    std.sys.Stdio.write_out("scenario         mode      p50 us   p95 us   p99 us   max us  instances/frame  nodes  first frame us  heap KB\n")?
+    for raster in [false, true] {
+        for sc in 0..6u64 {
+            let r = measure(sc.to_u8(), raster)
+            let mode = if raster { "raster" } else { "buffers" }
+            std.sys.Stdio.write_out("${r.name}  ${mode}  ${us(r.p50)}  ${us(r.p95)}  ${us(r.p99)}  ${us(r.max)}  ${(r.written * 10.0).to_i64()}e-1  ${r.nodes}  ${us(r.cold_ns)}  ${r.heap / 1024u64}\n")?
+            std.sys.Stdio.write_out("data,${mode},${r.name},${r.p50},${r.p95},${r.p99},${r.max},${(r.written * 1000.0).to_i64()},${r.nodes},${r.cold_ns},${r.heap}\n")?
+        }
+    }
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak = std.perf.peak_rss_bytes() ?? 0u64
+    std.sys.Stdio.write_out("\nworking set now ${rss / 1024u64} KB, peak ${peak / 1024u64} KB\n")?
+    std.sys.Stdio.write_out("data,memory,${rss},${peak}\n")?
+}

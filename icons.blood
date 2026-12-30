@@ -1,0 +1,72 @@
+/// Ovel Icons — 42 pixel icons drawn by the built-in font at U+E000 and up.
+/// Put one in any text with its `\u{...}` escape, or use `text(code)`;
+/// `ovel.display.icon` makes a node that shows one.
+namespace ovel.icons
+
+pub const CHECK: u32 = 57344u32
+pub const CLOSE: u32 = 57345u32
+pub const CHEVRON_RIGHT: u32 = 57346u32
+pub const CHEVRON_LEFT: u32 = 57347u32
+pub const CHEVRON_DOWN: u32 = 57348u32
+pub const CHEVRON_UP: u32 = 57349u32
+pub const PLUS: u32 = 57350u32
+pub const MINUS: u32 = 57351u32
+pub const SEARCH: u32 = 57352u32
+pub const STAR: u32 = 57353u32
+pub const HEART: u32 = 57354u32
+pub const GEAR: u32 = 57355u32
+pub const HOME: u32 = 57356u32
+pub const USER: u32 = 57357u32
+pub const BELL: u32 = 57358u32
+pub const FOLDER: u32 = 57359u32
+pub const FILE: u32 = 57360u32
+pub const TRASH: u32 = 57361u32
+pub const PENCIL: u32 = 57362u32
+pub const INFO: u32 = 57363u32
+pub const WARNING: u32 = 57364u32
+pub const MENU: u32 = 57365u32
+pub const MORE: u32 = 57366u32
+pub const CALENDAR: u32 = 57367u32
+pub const CLOCK: u32 = 57368u32
+pub const LOCK: u32 = 57369u32
+pub const PLAY: u32 = 57370u32
+pub const PAUSE: u32 = 57371u32
+pub const ARROW_UP: u32 = 57372u32
+pub const ARROW_DOWN: u32 = 57373u32
+pub const DOT: u32 = 57374u32
+pub const SUN: u32 = 57375u32
+pub const MOON: u32 = 57376u32
+pub const IMAGE: u32 = 57377u32
+pub const GRID: u32 = 57378u32
+pub const DOWNLOAD: u32 = 57379u32
+pub const UPLOAD: u32 = 57380u32
+pub const MAIL: u32 = 57381u32
+pub const BOLT: u32 = 57382u32
+pub const FILTER: u32 = 57383u32
+pub const COPY: u32 = 57384u32
+pub const LINK: u32 = 57385u32
+
+const TEXT: [str; 42] = [
+    "\u{E000}", "\u{E001}", "\u{E002}", "\u{E003}", "\u{E004}", "\u{E005}", "\u{E006}", "\u{E007}",
+    "\u{E008}", "\u{E009}", "\u{E00A}", "\u{E00B}", "\u{E00C}", "\u{E00D}", "\u{E00E}", "\u{E00F}",
+    "\u{E010}", "\u{E011}", "\u{E012}", "\u{E013}", "\u{E014}", "\u{E015}", "\u{E016}", "\u{E017}",
+    "\u{E018}", "\u{E019}", "\u{E01A}", "\u{E01B}", "\u{E01C}", "\u{E01D}", "\u{E01E}", "\u{E01F}",
+    "\u{E020}", "\u{E021}", "\u{E022}", "\u{E023}", "\u{E024}", "\u{E025}", "\u{E026}", "\u{E027}",
+    "\u{E028}", "\u{E029}",
+]
+
+/// Names in code order, for galleries and docs.
+pub const NAMES: [str; 42] = [
+    "check", "close", "chevron-right", "chevron-left", "chevron-down", "chevron-up", "plus", "minus",
+    "search", "star", "heart", "gear", "home", "user", "bell", "folder",
+    "file", "trash", "pencil", "info", "warning", "menu", "more", "calendar",
+    "clock", "lock", "play", "pause", "arrow-up", "arrow-down", "dot", "sun",
+    "moon", "image", "grid", "download", "upload", "mail", "bolt", "filter",
+    "copy", "link",
+]
+
+/// The icon `code` as text, to put in a label; "" for a code that is no icon.
+pub fn text(code: u32) -> str {
+    if code < ovel.font.ICON_FIRST || code >= ovel.font.ICON_FIRST + ovel.font.ICON_COUNT { return "" }
+    TEXT[(code - ovel.font.ICON_FIRST).to_u64()]
+}

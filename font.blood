@@ -1,6 +1,7 @@
 /// Ovel Font — built-in 5x7 bitmap font: printable ASCII, Cyrillic (А..я,
-/// Ё, ё) and a few symbols (« » — – … ° • ← → №), plus a hollow box for any
-/// other character. Text metrics for layout live here too.
+/// Ё, ё), a few symbols (« » — – … ° • ← → №) and the icons of `ovel.icons`
+/// at U+E000 and up, plus a hollow box for any other character. Text metrics
+/// for layout live here too.
 namespace ovel.font
 
 pub const GLYPH_W: i32 = 5i32
@@ -59,10 +60,24 @@ const EXTRA_BITS: [u64; 12] = [
     0x000000015u64, 0x324C00000u64, 0x000E73800u64, 0x0088FA080u64, 0x0082F8880u64, 0x4B5694863u64,
 ]
 
+/// The icons, U+E000 onward, in the order of the codes in `ovel.icons`.
+pub const ICON_FIRST: u32 = 57344u32
+pub const ICON_COUNT: u32 = 42u32
+const ICONS: [u64; 42] = [
+    0x0022A2000u64, 0x022A22A20u64, 0x010411100u64, 0x004441040u64, 0x001151000u64, 0x000454400u64,
+    0x0084F9080u64, 0x0000F8000u64, 0x325260820u64, 0x109F72A20u64, 0x015FFB880u64, 0x015FDFD40u64,
+    0x11DF529C0u64, 0x39CE07FE0u64, 0x11CE77C04u64, 0x031F8C7E0u64, 0x72518C7E0u64, 0x13EA529C0u64,
+    0x046666200u64, 0x100C211C0u64, 0x114AAC7E0u64, 0x03E0F83E0u64, 0x0000A8000u64, 0x2BF1AC7E0u64,
+    0x3AB5BC5C0u64, 0x394AFEFE0u64, 0x010C73100u64, 0x037BDEF60u64, 0x11D521080u64, 0x1084AB880u64,
+    0x01DFFFDC0u64, 0x12AEDBAA4u64, 0x3B10861C0u64, 0x7E33BFC00u64, 0x6F60DEC00u64, 0x1095713E0u64,
+    0x7C8EA9080u64, 0x03FBAC7E0u64, 0x088FF1100u64, 0x7FEE21080u64, 0x72F5E94E0u64, 0x037174760u64,
+]
+
 /// Bitmap of the Unicode character `code`; one the font lacks gets the box.
 pub fn glyph_bits(code: u32) -> u64 {
     if code >= 32u32 && code <= 126u32 { return GLYPHS[(code - 32u32).to_u64()] }
     if code >= 1040u32 && code <= 1103u32 { return CYRILLIC[(code - 1040u32).to_u64()] }
+    if code >= ICON_FIRST && code < ICON_FIRST + ICON_COUNT { return ICONS[(code - ICON_FIRST).to_u64()] }
     let i: u64 = 0u64
     while i < 12u64 {
         if EXTRA_CODES[i] == code { return EXTRA_BITS[i] }
@@ -77,9 +92,11 @@ pub fn lit(bits: u64, col: i32, row: i32) -> bool {
     ((bits >> shift) & 1u64) == 1u64
 }
 
-/// Characters per line that fit in a box `w` px wide, at least 1.
+/// Characters per line that fit in a box `w` px wide, at least 1. The last
+/// character needs no gap after it, so `widgets.text_width` of n characters
+/// fits n.
 pub fn fit_cols(w: f32) -> u64 {
-    let room = w.to_i32() - 2i32 * PAD
+    let room = w.to_i32() - 2i32 * PAD + (ADVANCE - GLYPH_W)
     std.num.max(room / ADVANCE, 1i32).to_u64()
 }
 
