@@ -1641,3 +1641,62 @@ test "host: a frame keeps the rects it repainted" {
     let idle = h.step_frame(1.0 / 60.0)
     assert idle.damage_px == 0u64 && h.damage.len() == 0u64
 }
+
+test "render: a sync lists the instances it wrote, so a GPU host uploads only those" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 100.0, 0x101010FFu32, 0xFFFFFFFFu32)
+    let a = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 100.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(a, "alpha")
+    let b = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 40.0, 100.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(b, "beta")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    // The first frame writes the whole buffer, as one span.
+    assert dl.uploads.len() == 1u64
+    assert dl.uploads[0u64] == ovel.render.Span { lo: 0u32, hi: dl.cmds.len().to_u32() }
+    dl.clear_uploads()
+    // Nothing changed: nothing to upload.
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.uploads.len() == 0u64
+    // A text of the same length patches its run in place: one span, inside that run.
+    t.set_text(b, "bets")
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.uploads.len() == 1u64
+    let s = dl.uploads[0u64]
+    let lo = dl.first[b.to_u64()]
+    assert s.lo >= lo && s.hi > s.lo && s.hi <= dl.cmds.len().to_u32()
+    assert s.hi - s.lo < dl.cmds.len().to_u32()
+    dl.clear_uploads()
+    // A new node goes at the end of the buffer: its span starts past the old end.
+    let old_n = dl.cmds.len().to_u32()
+    let c = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 70.0, 100.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(c, "gamma")
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.uploads.len() == 1u64
+    assert dl.uploads[0u64].lo >= old_n && dl.uploads[0u64].hi == dl.cmds.len().to_u32()
+    // Every span stays inside the buffer, and the spans cover each instance
+    // that differs from the last upload: checked by a copy kept like a GPU's.
+    dl.clear_uploads()
+    let gpu = dl.cmds.clone()
+    t.set_text(a, "a much longer text that outgrows its run")
+    t.set_bg(root, 0x202020FFu32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    while gpu.len() < dl.cmds.len() { gpu.push(dl.cmds[0u64]) }
+    for sp in dl.uploads {
+        let k = sp.lo.to_u64()
+        while k < std.num.min(sp.hi.to_u64(), dl.cmds.len()) {
+            gpu[k] = dl.cmds[k]
+            k = k + 1u64
+        }
+    }
+    let k: u64 = 0u64
+    while k < dl.cmds.len() {
+        assert gpu[k] == dl.cmds[k]
+        k = k + 1u64
+    }
+}
