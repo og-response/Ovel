@@ -713,3 +713,42 @@ fn button_frame(w: f32) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
     let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
     fb
 }
+
+test "render: text a frozen pass left blank comes back once the text that filled the atlas is hidden" { provide { std.sys.Host } { atlas_retry_hidden() } }
+
+/// Glyph instances drawn above or below `y`, in pixels.
+fn glyphs_below(dl: ovel.render.DrawList, y: i32) -> u64 {
+    let n: u64 = 0u64
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS && c.w > 0i32 && c.y >= y { n = n + 1u64 } }
+    n
+}
+
+fn atlas_retry_hidden() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(inter(400.0), jetbrains(2000.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60000.0, 6000.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    // Drawn first, one glyph 2000 px high. The big label after it fills the
+    // atlas more than once; the pass that lays text out again after the last
+    // clear finds no room left for it.
+    let small = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 3000.0, 60000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    t.set_mono(small, true)
+    t.set_text(small, "7")
+    let big = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 60000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(big, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    assert glyphs_below(dl, 3000i32) == 0u64
+    // The big label goes, and nothing asks for a new glyph after it.
+    t.set_visible(big, false)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert atlas_glyphs(dl) == 0u64
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        k = k + 1u64
+    }
+    assert atlas_glyphs(dl) == 1u64
+}

@@ -47,7 +47,8 @@ pub struct Atlas {
     /// that. Until the next clear it stays as it is, and a new glyph draws
     /// nothing; the draw list starts it over a few syncs later.
     full: bool
-    /// A glyph found no room since it filled: some text draws blank.
+    /// A glyph found no room since the last clear, in the frozen pass or
+    /// after it: some text draws blank.
     refused: bool
     /// Pixels changed since `take_dirty`, `[x0, x1) x [y0, y1)`; empty when x0 >= x1.
     dirty_x0: u32
@@ -179,7 +180,7 @@ fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
         if !a.grow() {
             if a.frozen { a.full = true }
             if a.frozen || a.full {
-                if !a.frozen { a.refused = true }
+                a.refused = true
                 return .None
             }
             // Start over; the loop makes the texture again and grows it to fit.
