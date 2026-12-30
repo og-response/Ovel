@@ -17,7 +17,7 @@
 ///     }
 namespace ovel_window
 
-/// The C side: `win32.c` on Windows, `x11.c` on Linux; elsewhere `none.c`, where `open` finds no window yet.
+/// The C side: `win32.c` on Windows, `x11.c` on Linux, `cocoa.m` on macOS.
 pub extern service Native {
     fn open(title: [u8], w: i32, h: i32, clear: u32, flags: i32) -> i32 = "ovel_window_open"
     fn info(mut w: i32, mut h: i32, mut scale: i32, mut dark: i32) = "ovel_window_info"
@@ -51,6 +51,7 @@ const EV_EXPOSE: i32 = 12i32
 const EV_FOCUS: i32 = 13i32
 const EV_THEME: i32 = 14i32
 const EV_WAKE: i32 = 15i32
+const EV_SCROLL: i32 = 16i32
 const EVENT_INTS: u64 = 6u64
 
 const WAIT_EVENT: i32 = 0i32
@@ -175,6 +176,9 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         // 120ths of a line; a line of the kit is one of its rows.
         let line = ovel.font.LINE_BOX / 120.0
         out.push(.Wheel { x, y, dx: c.to_f32() * line, dy: d.to_f32() * line, mods: e.to_u8() })
+    } else if kind == EV_SCROLL {
+        // A trackpad: the content goes as far as the fingers.
+        out.push(.Wheel { x, y, dx: c.to_f32() / 1000.0 / z, dy: d.to_f32() / 1000.0 / z, mods: e.to_u8() })
     } else if kind == EV_KEY {
         let key = a.to_u32()
         let mods = b.to_u8()
