@@ -200,34 +200,42 @@ priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
 
 // ------------------------------------------------------------------ Ovel side
 
-/// Ring slots behind a windowed feed: a 560 px viewport holds 26 rows of 22 px,
-/// plus `OVERSCAN` rows on each side.
-const POOL: u64 = 32
-const OVERSCAN: u64 = 2
-const ROW_PITCH: u64 = 22
 const ROW_X: f32 = 244.0
 const ROW_W: f32 = 552.0
 
 /// Window y of feed row `r`: 4 px of padding, then 18 px rows with 4 px gaps.
 priv fn row_y(r: u64) -> f32 {
-    44.0 + (r * ROW_PITCH).to_f32()
+    44.0 + (r * 22u64).to_f32()
 }
 
-/// A built Ovel scene. All rows: `rows[r]` is the node of row `r`.
-/// Windowed: row `r` lives in ring slot `r % POOL`, and `bound[k]` is the row slot `k` shows.
+/// A built Ovel scene. All rows: `rows[r]` is the node of row `r`, laid out
+/// by the flex solver. Windowed: an `ovel.list.VirtualList` over the texts
+/// (its 18 px rows, 4 px gaps and 4 px padding match the all-rows feed).
 struct OvelFeed {
     windowed: bool
     rows: Vec<u32>
-    bound: Vec<u64>
+    list: ovel.list.VirtualList
     heights: Vec<f32>
     widths: Vec<f32>
     layer: u16
-    scroll_px: u64
-    surface: u32
 }
 
 priv fn hot_rgba(tick: u64) -> u32 {
     (hot_level(tick).to_u32() << 24u32) | 0x50C8FFu32
+}
+
+/// A list value that holds no rows, for the all-rows scene.
+priv fn no_list() -> ovel.list.VirtualList {
+    ovel.list.VirtualList {
+        view: ovel.widgets.WidgetHandle { node_id: ovel.core.NO_NODE, layer_id: 0u16 }
+        spec: ovel.list.ListSpec {}
+        slots: Vec.new<u32>()
+        bound: Vec.new<u64>()
+        rows: 0u64
+        scroll_px: 0.0
+        row_bg: 0u32
+        rebinds: 0u64
+    }
 }
 
 /// The same scene as `feed_draw`, built once into a retained tree.
@@ -239,25 +247,28 @@ priv fn build_ovel(mut t: ovel.core.Tree, texts: Vec<str>, windowed: bool) -> Ov
     t.move_to(side.node_id, 0.0, 40.0)
     let btn = ovel.widgets.button(mut t, side.node_id, 0u16, theme, "Run", 60.0, 20.0)
     t.move_to(btn.node_id, 8.0, 48.0)
-    let feed = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, WIN_W - 240.0, WIN_H - 40.0)
-    t.move_to(feed.node_id, 240.0, 40.0)
-    let n = if windowed { POOL } else { ROWS }
+    let rect = ovel.layout.Rect { x: 240.0, y: 40.0, w: WIN_W - 240.0, h: WIN_H - 40.0 }
+    if windowed {
+        let list = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+        t.set_bg(list.node_of(HOT), hot_rgba(0u64))
+        let layer = list.view.layer_id
+        return OvelFeed { windowed, rows: Vec.new<u32>(), list, heights: Vec.new<f32>(), widths: Vec.new<f32>(), layer }
+    }
+    let feed = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, rect.w, rect.h)
+    t.move_to(feed.node_id, rect.x, rect.y)
     let f = OvelFeed {
         windowed
-        rows: Vec.with_capacity<u32>(n)
-        bound: Vec.with_capacity<u64>(n)
-        heights: Vec.filled<f32>(n, 18.0)
-        widths: Vec.filled<f32>(n, ROW_W)
+        rows: Vec.with_capacity<u32>(ROWS)
+        list: no_list()
+        heights: Vec.filled<f32>(ROWS, 18.0)
+        widths: Vec.filled<f32>(ROWS, ROW_W)
         layer: feed.layer_id
-        scroll_px: 0u64
-        surface: theme.surface
     }
-    for r in 0..n {
+    for r in 0..ROWS {
         let bg = if r == HOT { hot_rgba(0u64) } else { theme.surface }
         let id = t.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, ROW_X, row_y(r), ROW_W, 18.0, bg, theme.text)
         t.set_text(id, texts[r])
         f.rows.push(id)
-        f.bound.push(r)
     }
     relayout(mut t, f)
     f
@@ -272,30 +283,24 @@ priv fn relayout(mut t: ovel.core.Tree, f: OvelFeed) {
     let _ = ovel.layout.solve_flex(mut t, rect, spec, f.rows.view_of(), f.heights.view_of(), f.widths.view_of())
 }
 
-/// The node that shows row `r`; a windowed feed must have it in its window.
+/// The node that shows row `r`; a windowed feed must have it bound.
 priv fn node_of(f: OvelFeed, r: u64) -> u32 {
     if !f.windowed { return f.rows[r] }
-    let k = r % POOL
-    assert f.bound[k] == r
-    f.rows[k]
+    let id = f.list.node_of(r)
+    assert id != ovel.core.NO_NODE
+    id
 }
 
-/// Scroll the feed layer; a windowed feed then rebinds the slots whose row left the window.
+/// Scroll the feed; the list rebinds the rows that came into view, and the
+/// hot row gets its color back if it is one of them.
 priv fn scroll_feed(mut t: ovel.core.Tree, texts: Vec<str>, mut f: OvelFeed, dy: u64) {
-    t.scroll_layer(f.layer, 0.0, dy.to_f32())
-    f.scroll_px = f.scroll_px + dy
-    if !f.windowed { return }
-    let win = ovel.ai.virtual_window(ROWS, ROW_PITCH, f.scroll_px, (WIN_H - 40.0).to_u64(), OVERSCAN)
-    for r in win.first..win.last {
-        let k = r % POOL
-        if f.bound[k] != r {
-            f.bound[k] = r
-            let id = f.rows[k]
-            t.set_text(id, texts[r])
-            t.move_to(id, ROW_X, row_y(r))
-            t.set_bg(id, if r == HOT { hot_rgba(0u64) } else { f.surface })
-        }
+    if !f.windowed {
+        t.scroll_layer(f.layer, 0.0, dy.to_f32())
+        return
     }
+    f.list.scroll_by(mut t, dy.to_f32(), texts)
+    let hot = f.list.node_of(HOT)
+    if hot != ovel.core.NO_NODE { t.set_bg(hot, hot_rgba(0u64)) }
 }
 
 /// One frame. GPU path: commit, then `sync` patches the changed nodes in place
@@ -320,7 +325,7 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
         height: if raster { 600u32 } else { 1u32 }
         clear_rgba: theme.bg
         transparent_glass: true
-    }, (if windowed { POOL } else { ROWS }) + 16u64)
+    }, (if windowed { 32u64 } else { ROWS }) + 16u64)
 
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()

@@ -15,6 +15,8 @@ pub const FLAG_DIRTY: u8 = 1u8
 pub const FLAG_VISIBLE: u8 = 2u8
 pub const FLAG_CLIP: u8 = 4u8
 pub const FLAG_LAYER_ROOT: u8 = 8u8
+/// Tab and Shift+Tab stop here. Buttons get it when added; other controls set it.
+pub const FLAG_FOCUSABLE: u8 = 16u8
 
 /// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
 pub const NO_NODE: u32 = 4294967295u32
@@ -265,7 +267,7 @@ pub fn Tree.add_node(
     let id = t.kinds.len().to_u32()
     t.parents.push(parent)
     t.kinds.push(kind)
-    t.flags.push(FLAG_VISIBLE | FLAG_DIRTY)
+    t.flags.push(FLAG_VISIBLE | FLAG_DIRTY | (if kind == KIND_BUTTON { FLAG_FOCUSABLE } else { 0u8 }))
     t.layer_ids.push(layer_id)
     t.x.push(x)
     t.y.push(y)
@@ -298,6 +300,17 @@ pub fn Tree.set_bg(mut t: Tree, id: u32, color: u32) {
         return
     }
     t.bg[idx] = color
+    mark_dirty(mut t, id)
+}
+
+/// Set the text color only if changed.
+pub fn Tree.set_fg(mut t: Tree, id: u32, color: u32) {
+    let idx = id.to_u64()
+    if t.fg[idx] == color {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.fg[idx] = color
     mark_dirty(mut t, id)
 }
 
@@ -422,6 +435,19 @@ pub fn Tree.set_visible(mut t: Tree, id: u32, on: bool) {
     t.flags[i] = if on { f | FLAG_VISIBLE } else { f & (255u8 ^ FLAG_VISIBLE) }
     t.alpha_gen = t.alpha_gen + 1u64
     mark_dirty(mut t, id)
+}
+
+/// Let Tab stop at this node, or not. Focus does not change how a node looks,
+/// so this marks nothing dirty.
+pub fn Tree.set_focusable(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    t.flags[i] = if on { f | FLAG_FOCUSABLE } else { f & (255u8 ^ FLAG_FOCUSABLE) }
+}
+
+/// The node is focusable and shown, so Tab can stop at it.
+pub fn Tree.can_focus(t: Tree, id: u32) -> bool {
+    (t.flags[id.to_u64()] & FLAG_FOCUSABLE) != 0u8 && t.shown(id)
 }
 
 /// The node and all its ancestors are visible.

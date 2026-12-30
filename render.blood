@@ -385,6 +385,14 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     }
 }
 
+/// Node `i` gets a run: its parents are shown and it touches its layer's band.
+fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
+    let p = t.parents[i]
+    if p != ovel.core.NO_NODE && dl.alpha[p.to_u64()] <= 0.0 { return false }
+    let l = t.layer_ids[i].to_u64()
+    l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
+}
+
 fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn) -> DrawCmd {
     DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink }
 }
@@ -414,21 +422,31 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.first.clear()
     dl.fill_slot.clear()
     dl.glyph_cap.clear()
-    if dl.slack.len() < n { dl.slack.reserve(n - dl.slack.len()) }
+    let missing = if dl.slack.len() < n { n - dl.slack.len() } else { 0u64 }
+    dl.slack.reserve(missing)
     while dl.slack.len() < n { dl.slack.push(0u32) }
     let i: u64 = 0u64
     while i < n {
         let lk = dl.look(t, i)
+        // A node under shown parents and inside its band keeps its run even
+        // while it is hidden, transparent or zero-sized (written empty), so
+        // showing, fading in or growing it later patches in place.
+        let room = dl.has_room(t, i)
+        let fill = room && (t.bg[i] & 255u32) != 0u32
         dl.first.push(dl.cmds.len().to_u32())
-        dl.fill_slot.push(lk.fill)
-        if lk.fill { dl.push(fill_cmd(t, i, lk.rec)) }
+        dl.fill_slot.push(fill)
+        if lk.fill {
+            dl.push(fill_cmd(t, i, lk.rec))
+        } else if fill {
+            dl.push(empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id))
+        }
         let cap: u32 = 0u32
-        if lk.text {
+        if room && t.has_text(i.to_u32()) && (t.fg[i] & 255u32) != 0u32 {
             dl.scratch.clear()
             dl.emit_text(t, i, lk.rec.ink)
             let k: u64 = 0u64
             while k < dl.scratch.len() {
-                let c = dl.scratch[k]
+                let c = if lk.text { dl.scratch[k] } else { empty_cmd(CMD_GLYPH, lk.rec.layer_id) }
                 dl.push(c)
                 k = k + 1u64
             }
@@ -454,19 +472,26 @@ fn DrawList.run_len(dl: DrawList, i: u64) -> u64 {
     (if dl.fill_slot[i] { 1u64 } else { 0u64 }) + dl.glyph_cap[i].to_u64()
 }
 
+/// `patch_node` result: the node no longer fits its run, so the frame needs
+/// a full encode.
+const OUTGROWN: u64 = 18446744073709551615u64
+
 /// Rewrite node `i`'s run in place. False when the node no longer fits it,
 /// because it gained a background or outgrew its glyph slots: the caller then
 /// encodes everything, and a run that outgrew its slots gets spare ones.
-fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
+fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
-    if lk.fill && !dl.fill_slot[i] { return false }
+    // Its run already shows this look: a node both changed and re-faded in
+    // one frame, or one changed and changed back.
+    if lk.rec == dl.drawn[i] { return 0u64 }
+    if lk.fill && !dl.fill_slot[i] { return OUTGROWN }
     dl.scratch.clear()
     if lk.text { dl.emit_text(t, i, lk.rec.ink) }
     let glyphs = dl.scratch.len()
     let cap = dl.glyph_cap[i].to_u64()
     if glyphs > cap {
-        if cap > 0u64 { dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32() }
-        return false
+        dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
+        return OUTGROWN
     }
     let k = dl.first[i].to_u64()
     if dl.fill_slot[i] {
@@ -484,7 +509,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
     }
     dl.note_drawn(i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
-    true
+    dl.run_len(i)
 }
 
 /// Every layer still shows only what the last full encode covered.
@@ -519,11 +544,12 @@ pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     let k: u64 = 0u64
     while k < t.committed.len() + dl.touched.len() {
         let i = if k < t.committed.len() { t.committed[k].to_u64() } else { dl.touched[k - t.committed.len()].to_u64() }
-        if !dl.patch_node(t, i) {
+        let n = dl.patch_node(t, i)
+        if n == OUTGROWN {
             dl.encode_all(t)
             return dl.cmds.len()
         }
-        written = written + dl.run_len(i)
+        written = written + n
         k = k + 1u64
     }
     written

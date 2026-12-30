@@ -152,3 +152,132 @@ pub fn run_workspace() -> Workspace {
     }
     Workspace { report: report, frame: move h.fb }
 }
+
+/// What the settings panel run measured; tests assert on it.
+@derive(Eq, Show)
+pub struct SettingsReport {
+    nodes: u64
+    controls: u64
+    first_frame_instances: u64
+    /// A click on the checkbox label: the mark shows and the focus ring
+    /// moves to the box.
+    toggle_dirty: u64
+    toggle_written: u64
+    toggle_damage_px: u64
+    /// Shift+Tab to the last tab, then Left: the middle tab is selected.
+    selected_tab: u64
+    tab_written: u64
+    slider_permille: u32
+    typed: str
+    type_written: u64
+    /// A 40 px list scroll: the layer moves and two new rows are bound.
+    list_scroll_written: u64
+    list_scroll_damage_px: u64
+    list_rebinds: u64
+    a11y_updates: u64
+    full_encodes: u64
+    matches_full_redraw: bool
+}
+
+/// Builds a 240x160 settings panel from every control, drives it through
+/// `HeadlessHost` with pointer and key input, and reports what each frame
+/// cost. Each control change patches its own nodes in place.
+pub fn run_settings() -> SettingsReport {
+    let theme = ovel.visual.Theme.obsidian()
+    let spec = ovel.host.WindowSpec {
+        width: 240u32
+        height: 160u32
+        clear_rgba: theme.bg
+        transparent_glass: false
+    }
+    let h = ovel.host.HeadlessHost.with_capacity(spec, 64u64)
+    let none = ovel.core.NO_NODE
+
+    let names = ["General", "Display", "About"]
+    let tabs = ovel.controls.tabs(mut h.tree, none, 0u16, theme, names, 8.0, 4.0, 0u64)
+    let beta = ovel.widgets.badge(mut h.tree, none, 0u16, theme, "beta", 172.0, 6.0)
+    let _ = ovel.widgets.divider(mut h.tree, none, 0u16, theme, 8.0, 22.0, 224.0)
+    let wrap = ovel.controls.checkbox(mut h.tree, none, 0u16, theme, "Wrap lines", 8.0, 28.0, false)
+    let dark = ovel.controls.switch(mut h.tree, none, 0u16, theme, 8.0, 46.0, true)
+    let _ = ovel.widgets.label(mut h.tree, none, 0u16, theme, "Dark mode", 40.0, 47.0)
+    let size = ovel.controls.radio_group(mut h.tree, none, 0u16, theme, ["Small", "Medium", "Large"], 8.0, 66.0, 1u64)
+    let zoom = ovel.controls.slider(mut h.tree, none, 0u16, theme, 8.0, 118.0, 110.0, 0.5)
+    let load = ovel.controls.progress_bar(mut h.tree, none, 0u16, theme, 8.0, 132.0, 110.0, 0.3)
+    let name = ovel.controls.text_input(mut h.tree, none, 0u16, theme, "Name", 8.0, 140.0, 110.0)
+    let items = Vec.with_capacity<str>(200u64)
+    for r in 0..200u64 { items.push("Item $r") }
+    let list_rect = ovel.layout.Rect { x: 128.0, y: 28.0, w: 104.0, h: 126.0 }
+    let list = ovel.list.virtual_list(mut h.tree, none, 0u16, theme, list_rect, ovel.list.ListSpec {}, items)
+    let tip = ovel.controls.tooltip(mut h.tree, theme)
+    let ring = ovel.controls.focus_ring(mut h.tree, theme)
+
+    for i in 0..tabs.tabs.len() { let _ = h.sem.add(tabs.tabs[i], .Tab, names[i]) }
+    let _ = h.sem.add(wrap.box_id, .Checkbox, "Wrap lines")
+    let _ = h.sem.add(dark.track, .Switch, "Dark mode")
+    let _ = h.sem.add(size.dots[0u64], .Radio, "Size")
+    let _ = h.sem.add(zoom.area, .Slider, "Zoom")
+    let _ = h.sem.add(load.rail, .ProgressBar, "Indexing")
+    let _ = h.sem.add(name.box_id, .TextInput, "Name")
+    let _ = h.sem.add(list.view.node_id, .List, "Items")
+    let p_first = h.step_frame(1.0 / 60.0)
+
+    // Click the checkbox label: the press focuses the box, the release toggles.
+    let _ = h.input.pointer_down(h.tree, 30.0, 32.0)
+    if h.input.pointer_up(h.tree, 30.0, 32.0) is .Some(n) { let _ = wrap.on_click(mut h.tree, n) }
+    h.sem.set_value(wrap.box_id, if wrap.checked { 1u32 } else { 0u32 })
+    ring.follow(mut h.tree, h.input.focused)
+    let p_toggle = h.step_frame(1.0 / 60.0)
+
+    // Shift+Tab reaches the last tab; Left selects the middle one.
+    let _ = h.input.tab_focus(h.tree, true)
+    let _ = tabs.on_key(mut h.tree, mut h.input, ovel.input.KEY_LEFT)
+    h.sem.set_value(tabs.tabs[0u64], tabs.selected.to_u32())
+    ring.follow(mut h.tree, h.input.focused)
+    let p_tab = h.step_frame(1.0 / 60.0)
+
+    // Press the slider rail at three quarters.
+    let hit = h.input.pointer_down(h.tree, 88.0, 122.0)
+    let _ = zoom.on_press(mut h.tree, hit, 88.0)
+    let _ = h.input.pointer_up(h.tree, 88.0, 122.0)
+    h.sem.set_value(zoom.area, zoom.permille())
+    ring.follow(mut h.tree, h.input.focused)
+    load.set(mut h.tree, 0.6)
+    h.sem.set_value(load.rail, 600u32)
+    let _ = h.step_frame(1.0 / 60.0)
+
+    // Click into the name field and type.
+    let _ = h.input.pointer_down(h.tree, 20.0, 146.0)
+    let _ = h.input.pointer_up(h.tree, 20.0, 146.0)
+    name.show_focus(mut h.tree, h.input.focused)
+    let _ = name.on_text(mut h.tree, h.input.focused, "Ovel")
+    ring.follow(mut h.tree, h.input.focused)
+    let p_type = h.step_frame(1.0 / 60.0)
+
+    tip.show(mut h.tree, beta.node_id, "Preview")
+    let _ = h.step_frame(1.0 / 60.0)
+
+    list.scroll_by(mut h.tree, 40.0, items)
+    let p_list = h.step_frame(1.0 / 60.0)
+
+    let full = ovel.render.FrameBuffer.new(spec.width, spec.height, theme.bg)
+    ovel.render.rasterize(h.draw_list, mut full)
+    SettingsReport {
+        nodes: h.tree.len()
+        controls: 13u64
+        first_frame_instances: p_first.encoded_cmds
+        toggle_dirty: p_toggle.dirty_nodes
+        toggle_written: p_toggle.encoded_cmds
+        toggle_damage_px: p_toggle.damage_px
+        selected_tab: tabs.selected
+        tab_written: p_tab.encoded_cmds
+        slider_permille: zoom.permille()
+        typed: name.content()
+        type_written: p_type.encoded_cmds
+        list_scroll_written: p_list.encoded_cmds
+        list_scroll_damage_px: p_list.damage_px
+        list_rebinds: list.rebinds
+        a11y_updates: h.sem.announced
+        full_encodes: h.draw_list.full_encodes
+        matches_full_redraw: ovel.render.diff_pixels(h.fb, full) == 0u64
+    }
+}

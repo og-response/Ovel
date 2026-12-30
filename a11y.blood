@@ -12,6 +12,12 @@ pub enum Role {
     ScrollArea,
     Modal,
     List,
+    Checkbox,
+    Switch,
+    Radio,
+    Slider,
+    ProgressBar,
+    Tab,
 }
 
 @derive(Copy, Eq, Show)
@@ -19,6 +25,9 @@ pub struct SemNode {
     node_id: u32
     role: Role
     label_hash: u64
+    /// State a screen reader reads out: checked (0/1), selected index, or a
+    /// slider or progress value in thousandths.
+    value: u32
     focused: bool
     disabled: bool
     hidden: bool
@@ -43,6 +52,7 @@ pub fn SemTree.add(mut s: SemTree, node_id: u32, role: Role, label: str) -> u64 
         node_id: node_id
         role: role
         label_hash: ovel.text.hash_str(label)
+        value: 0u32
         focused: false
         disabled: false
         hidden: false
@@ -61,11 +71,24 @@ pub fn SemTree.set_focused(mut s: SemTree, node_id: u32) {
                 node_id: cur.node_id
                 role: cur.role
                 label_hash: cur.label_hash
+                value: cur.value
                 focused: want
                 disabled: cur.disabled
                 hidden: cur.hidden
                 dirty: true
             }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Set the state value of `node_id`; only a change queues an announcement.
+pub fn SemTree.set_value(mut s: SemTree, node_id: u32, value: u32) {
+    let i: u64 = 0u64
+    while i < s.nodes.len() {
+        let cur = s.nodes[i]
+        if cur.node_id == node_id && cur.value != value {
+            s.nodes[i] = SemNode { value, dirty: true, ..cur }
         }
         i = i + 1u64
     }
@@ -81,6 +104,7 @@ pub fn SemTree.flush_dirty(mut s: SemTree) -> u64 {
                 node_id: cur.node_id
                 role: cur.role
                 label_hash: cur.label_hash
+                value: cur.value
                 focused: cur.focused
                 disabled: cur.disabled
                 hidden: cur.hidden

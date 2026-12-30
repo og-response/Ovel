@@ -39,6 +39,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
     let r4 = ovel.bench.bench_virtual_list(10000u64, 50u64)
     std.sys.Stdio.write_out(fmt_row("4. Virtual list (10k rows x 50 ticks)", r4))?
+
+    let s = ovel.showcase.run_settings()
+    std.sys.Stdio.write_out("5. Settings panel: ${s.controls} controls in ${s.nodes} nodes | checkbox click: ${s.toggle_written} instances written, ${s.toggle_damage_px} px repainted | list scroll: ${s.list_scroll_written} written | full encodes: ${s.full_encodes}\n")?
 }
 
 test "A: retained core patches only dirty nodes" {
@@ -408,13 +411,14 @@ test "render: layer scroll moves pixels and the scroll view clips them" {
     assert ovel.input.hit_test(t, 2.0, 3.0) == ovel.input.NO_NODE
 }
 
-test "render: node opacity scales alpha, invisible nodes cost nothing" {
+test "render: node opacity scales alpha, a transparent node draws nothing but keeps its slot" {
     let t = ovel.core.Tree.with_capacity(2u64)
     let n = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 4.0, 4.0, 0xFFFFFFFF, 0xFFFFFFFF)
     t.set_opacity(n, 0.0)
     let dl = ovel.render.DrawList.new()
     ovel.render.encode_tree(t, mut dl)
-    assert dl.instance_count() == 0u64
+    // One zero-sized slot, so fading it in later patches in place.
+    assert dl.instance_count() == 1u64 && dl.cmds[0u64].w == 0i32
 
     t.set_opacity(n, 0.5)
     ovel.render.encode_tree(t, mut dl)
@@ -438,9 +442,10 @@ test "core: a faded or hidden parent fades or hides its whole subtree" {
     assert dl.cmds[2u64].color == 0xFFFFFF40
 
     // Hiding the child hides the grandchild too, in pixels and for the pointer.
+    // The child keeps an empty slot; the grandchild, under a hidden parent, gets none.
     t.set_visible(child, false)
     ovel.render.encode_tree(t, mut dl)
-    assert dl.instance_count() == 1u64
+    assert dl.instance_count() == 2u64 && dl.cmds[1u64].w == 0i32
     assert ovel.input.hit_test(t, 12.0, 4.0) == root
     t.set_visible(child, true)
     assert ovel.input.hit_test(t, 12.0, 4.0) == grand
@@ -714,7 +719,9 @@ test "render: fading or hiding a parent patches its subtree in place" {
     let _ = sync_frame(mut t, mut dl, mut fb)
     t.set_opacity(card.node_id, 0.5)
     let _ = sync_frame(mut t, mut dl, mut fb)
-    assert dl.full_encodes == 1u64 && dl.patched_nodes == 4u64
+    // The card, its button and its text, each once: the card is both
+    // committed and re-faded, and its second patch finds nothing to write.
+    assert dl.full_encodes == 1u64 && dl.patched_nodes == 3u64
     assert diff_from_fresh(t, fb) == 0u64
     t.set_visible(card.node_id, false)
     let _ = sync_frame(mut t, mut dl, mut fb)
@@ -825,4 +832,253 @@ test "alloc: warm patch frames, band scrolls and in-place text edits allocate no
         let _ = sync_frame(mut t, mut dl, mut fb)
     }
     assert std.perf.heap_allocs() == before && dl.full_encodes == 1u64
+}
+
+test "controls: checkbox, switch and radio follow clicks and keys, patching in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let cb = ovel.controls.checkbox(mut t, ovel.core.NO_NODE, 0u16, theme, "Wrap", 10.0, 10.0, false)
+    let sw = ovel.controls.switch(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, false)
+    let rg = ovel.controls.radio_group(mut t, ovel.core.NO_NODE, 0u16, theme, ["One", "Two", "Three"], 10.0, 50.0, 0u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 110u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert !t.shown(cb.mark)
+
+    // A click on the label toggles; so does Space on the focused box.
+    let st = ovel.input.InputState.new()
+    assert cb.on_click(mut t, ovel.input.hit_test(t, 30.0, 14.0))
+    assert cb.checked && t.shown(cb.mark)
+    st.focus(cb.box_id)
+    assert cb.on_key(mut t, st.focused, ovel.input.KEY_SPACE)
+    assert !cb.checked
+    assert !cb.on_key(mut t, st.focused, ovel.input.KEY_ENTER)
+    assert !cb.on_click(mut t, sw.track)
+
+    // The switch moves its knob to the right end and lights its track.
+    assert sw.on_click(mut t, ovel.input.hit_test(t, 14.0, 36.0))
+    assert sw.on && t.bg[sw.track.to_u64()] == theme.accent && t.x[sw.knob.to_u64()] == 24.0
+
+    // A click on a label selects its option; Down on the last wraps to the
+    // first and moves the focus with it.
+    assert rg.on_click(mut t, rg.labels[2u64])
+    assert rg.selected == 2u64 && t.shown(rg.marks[2u64]) && !t.shown(rg.marks[0u64])
+    st.focus(rg.dots[2u64])
+    assert rg.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    assert rg.selected == 0u64 && st.focused == rg.dots[0u64]
+
+    // Every change patched the runs in place: still one full encode.
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    assert fb.pixel_at(28u32, 36u32) == theme.text
+}
+
+test "controls: slider, progress bar and tabs follow the pointer and keys" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let sl = ovel.controls.slider(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 10.0, 110.0, 0.0)
+    let pb = ovel.controls.progress_bar(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, 100.0, 0.25)
+    let tb = ovel.controls.tabs(mut t, ovel.core.NO_NODE, 0u16, theme, ["Chat", "Files", "Logs"], 10.0, 40.0, 0u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(140u32, 70u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // A press on the rail centers the thumb on the pointer: (65 - 10 - 5) / 100.
+    assert t.x[sl.thumb.to_u64()] == 10.0
+    assert sl.on_press(mut t, ovel.input.hit_test(t, 65.0, 14.0), 65.0)
+    assert sl.value == 0.5 && t.x[sl.thumb.to_u64()] == 60.0 && t.w[sl.fill.to_u64()] == 55.0
+    sl.drag_to(mut t, 500.0)
+    assert sl.value == 1.0 && t.x[sl.thumb.to_u64()] == 110.0
+    let st = ovel.input.InputState.new()
+    st.focus(sl.area)
+    assert sl.on_key(mut t, st.focused, ovel.input.KEY_LEFT) && sl.permille() == 950u32
+    assert sl.on_key(mut t, st.focused, ovel.input.KEY_HOME) && sl.permille() == 0u32
+    assert !sl.on_key(mut t, st.focused, ovel.input.KEY_ENTER)
+
+    assert t.w[pb.fill.to_u64()] == 25.0
+    pb.set(mut t, 2.0)
+    assert pb.value == 1.0 && t.w[pb.fill.to_u64()] == 100.0
+
+    // Tabs are 6 px of padding around each label; the bar sits under the selected one.
+    assert t.x[tb.bar.to_u64()] == 10.0 && t.w[tb.bar.to_u64()] == 39.0
+    assert tb.on_click(mut t, tb.tabs[1u64])
+    assert t.x[tb.bar.to_u64()] == 49.0 && t.w[tb.bar.to_u64()] == 45.0
+    assert t.fg[tb.tabs[0u64].to_u64()] == theme.text_muted && t.fg[tb.tabs[1u64].to_u64()] == theme.text
+    st.focus(tb.tabs[1u64])
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tb.selected == 2u64
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tb.selected == 0u64
+    assert tb.on_key(mut t, mut st, ovel.input.KEY_END) && tb.selected == 2u64 && st.focused == tb.tabs[2u64]
+
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: a text input edits through keys, with a placeholder and a caret" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 10.0, 10.0, 100.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 30u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
+    assert !ti.on_text(mut t, ovel.core.NO_NODE, "x")
+
+    // Tab reaches the input, the only focusable node; the caret shows.
+    let st = ovel.input.InputState.new()
+    assert st.tab_focus(t, false) == ti.box_id
+    ti.show_focus(mut t, st.focused)
+    assert t.shown(ti.caret)
+
+    assert ti.on_text(mut t, st.focused, "hi")
+    assert ti.content() == "hi" && t.text_str(ti.text_id) == "hi" && t.fg[ti.text_id.to_u64()] == theme.text
+    // The caret sits in the gap after the second glyph: 10 + 2 + 2 * 6 - 1.
+    assert t.x[ti.caret.to_u64()] == 23.0
+    assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 29.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE) && ti.content() == "hi"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME) && t.x[ti.caret.to_u64()] == 11.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END) && t.x[ti.caret.to_u64()] == 23.0
+    assert ti.undo(mut t) && ti.content() == "hiж"
+    ti.set_content(mut t, "")
+    assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert !t.shown(ti.caret)
+
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: tooltip and focus ring follow their node on screen" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let sv = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 60.0)
+    let btn = ovel.widgets.button(mut t, sv.node_id, sv.layer_id, theme, "Run", 40.0, 14.0)
+    t.move_to(btn.node_id, 10.0, 20.0)
+    let tip = ovel.controls.tooltip(mut t, theme)
+    let fr = ovel.controls.focus_ring(mut t, theme)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 80u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    tip.show(mut t, btn.node_id, "Run all")
+    assert t.shown(tip.node) && t.y[tip.node.to_u64()] == 38.0 && t.w[tip.node.to_u64()] == 45.0
+    fr.follow(mut t, btn.node_id)
+    assert t.shown(fr.top) && t.x[fr.top.to_u64()] == 8.0 && t.y[fr.top.to_u64()] == 18.0 && t.w[fr.top.to_u64()] == 44.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    assert fb.pixel_at(8u32, 25u32) == theme.accent
+
+    // The ring follows the scroll, and hides once the node leaves the view.
+    t.scroll_layer(sv.layer_id, 0.0, 10.0)
+    fr.follow(mut t, btn.node_id)
+    assert t.y[fr.top.to_u64()] == 8.0
+    t.scroll_layer(sv.layer_id, 0.0, 100.0)
+    fr.follow(mut t, btn.node_id)
+    assert !t.shown(fr.top) && !t.shown(fr.right)
+    tip.hide(mut t)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+fn row_texts(n: u64) -> Vec<str> {
+    let v = Vec.with_capacity<str>(n)
+    for r in 0..n { v.push("row $r") }
+    v
+}
+
+test "list: a virtual list binds only the rows in view and rebinds as it scrolls" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 100.0, h: 60.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    // 60 px of 22 px rows: 2 whole rows, 2 partial, 2 overscan past each
+    // edge. Every slot shows a row from the start.
+    assert t.len() == 9u64 && l.slots.len() == 8u64
+    assert l.rebinds == 8u64 && t.text_str(l.node_of(0u64)) == "row 0"
+    assert l.node_of(8u64) == ovel.core.NO_NODE
+    assert t.y[l.node_of(3u64).to_u64()] == 70.0
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 60u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // 30 px keeps 2 rows of overscan above the view: nothing to rebind.
+    l.scroll_by(mut t, 30.0, texts)
+    assert l.rebinds == 8u64 && t.text_str(l.node_of(5u64)) == "row 5"
+    l.scroll_by(mut t, 44.0, texts)
+    assert l.rebinds == 9u64 && t.text_str(l.node_of(8u64)) == "row 8" && l.node_of(0u64) == ovel.core.NO_NODE
+
+    // A jump past the end clamps to the last screenful and binds only its rows.
+    l.scroll_by(mut t, 50000.0, texts)
+    assert l.scroll_px == l.max_scroll(t) && l.scroll_px == 21944.0
+    assert t.text_str(l.node_of(999u64)) == "row 999" && l.node_of(992u64) != ovel.core.NO_NODE
+    assert l.node_of(991u64) == ovel.core.NO_NODE
+    let hit = ovel.input.hit_test(t, 50.0, 30.0)
+    assert hit == l.node_of(998u64) && l.row_at(hit) == 998u64
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Fewer rows: the scroll clamps again and slots past the end hide.
+    let few = row_texts(10u64)
+    l.set_rows(mut t, few)
+    assert l.scroll_px == 164.0 && t.text_str(l.node_of(9u64)) == "row 9"
+    // The last 8 of the 10 rows fill the 8 slots.
+    for k in 0..l.slots.len() {
+        assert t.shown(l.slots[k]) && l.bound[k] >= 2u64 && l.bound[k] < 10u64
+    }
+    // Two rows: the other six slots hide.
+    l.set_rows(mut t, row_texts(2u64))
+    let shown: u64 = 0u64
+    for k in 0..l.slots.len() {
+        if t.shown(l.slots[k]) { shown = shown + 1u64 }
+    }
+    assert shown == 2u64 && l.scroll_px == 0.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "alloc: warm controls and list scrolls allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let cb = ovel.controls.checkbox(mut t, ovel.core.NO_NODE, 0u16, theme, "Wrap", 10.0, 10.0, false)
+    let sw = ovel.controls.switch(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 30.0, false)
+    let sl = ovel.controls.slider(mut t, ovel.core.NO_NODE, 0u16, theme, 10.0, 50.0, 100.0, 0.5)
+    let texts = row_texts(1000u64)
+    let rect = ovel.layout.Rect { x: 120.0, y: 0.0, w: 100.0, h: 80.0 }
+    let l = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
+    let fr = ovel.controls.focus_ring(mut t, theme)
+    let dl = ovel.render.DrawList.with_capacity(64u64)
+    let fb = ovel.render.FrameBuffer.new(220u32, 80u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    // Warm up: one pass over every state and the scroll range.
+    for pass in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..100u64 {
+            let _ = cb.on_click(mut t, cb.box_id)
+            let _ = sw.on_click(mut t, sw.knob)
+            sl.set(mut t, (k % 10u64).to_f32() / 10.0)
+            let _ = st.tab_focus(t, false)
+            fr.follow(mut t, st.focused)
+            l.scroll_by(mut t, if k < 50u64 { 7.0 } else { -7.0 }, texts)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        if pass == 1u64 { assert std.perf.heap_allocs() == before }
+    }
+}
+
+test "showcase: a settings panel drives every control, patching only what changed" {
+    let r = ovel.showcase.run_settings()
+    assert r.nodes == 47u64 && r.controls == 13u64
+    // The click shows the check mark and moves the focus ring: 5 nodes,
+    // one instance each, inside a 16x16 box.
+    assert r.toggle_dirty == 5u64 && r.toggle_written == 5u64 && r.toggle_damage_px == 256u64
+    assert r.selected_tab == 1u64 && r.slider_permille == 750u32 && r.typed == "Ovel"
+    // The list scroll stays inside the encoded band: the layer moves, no
+    // instance is written, and only the list's viewport repaints.
+    assert r.list_scroll_written == 0u64 && r.list_scroll_damage_px == 104u64 * 126u64
+    assert r.list_rebinds == 11u64
+    // One full encode to start, one when the tooltip first gets its text.
+    assert r.full_encodes == 2u64
+    assert r.a11y_updates == 14u64 && r.matches_full_redraw
 }
