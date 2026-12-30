@@ -4,7 +4,7 @@
 
 It combines:
 - **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
-- **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` themes.
+- **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` / `crimson` themes.
 - **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append, `block_text` for display, fenced code blocks that open and close even when a fence arrives split across chunks), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
 - **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing through `Tree.set_rect`: unchanged rects are skipped, moved ones are marked dirty for the next frame.
 - **Font (`font.blood`)**: built-in 5×7 bitmap font for printable ASCII, Cyrillic (А–я, Ё, ё) and « » — – … ° • ← → № (one packed `u64` per glyph, no allocation; Cyrillic letters that share a Latin shape reuse it), a hollow box for any other character, and the text metrics layout uses: `fit_cols`, `fit_lines`, `box_height`. Glyph instances carry the Unicode code point (`ovel.text.decode_at`).
@@ -18,7 +18,11 @@ It combines:
 - **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`, `Checkbox`, `Switch`, `Radio`, `Slider`, `ProgressBar`, `Tab`) with a state value per node (checked, selected index, or thousandths) and dirty-only announcement flushing.
 - **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, `DrawList.sync`, a repaint of the damaged area only, and a11y deltas. `HeadlessHost.with_capacity` sizes the tree and draw list up front. `FramePacket.encoded_cmds` reports the instances written each frame and `damage_px` the pixels repainted; `HeadlessHost.damage` keeps the rects themselves, for a host that presents only what changed.
 - **Showcase (`showcase.blood`)**: `run_settings` builds a 240×160 settings panel from every control and drives it with pointer and key input through `HeadlessHost`: a checkbox click writes 5 instances (the mark and the focus ring) and repaints a 16×16 box, and a list scroll writes none. `run_workspace` is an end-to-end AI glass workspace driven through `HeadlessHost`: streamed Markdown blocks become feed rows that show their text (markers stripped), sized to their wrapped lines and stacked by the flex solver, scrolling the feed moves pixels with 0 dirty nodes and 0 re-encoded instances and repaints only the feed viewport, the header fade repaints only the header, and the final frame equals a full redraw.
-- **Web (`web/`)**: the live scenes of the site as a WebAssembly module with no imports (`blood build web --target wasm32-unknown-unknown --emit cdylib`, about 200 KB). Each scene is a `HeadlessHost` in a `std.hot` box; the page sends it pointer, wheel, key and text events, steps a frame, and copies only the repainted rects into a canvas.
+- **Icons (`icons.blood`)**: 42 pixel icons drawn by the font at U+E000 and up (`ovel.icons.CHECK`, `ovel.icons.STAR`, …) with their names in `NAMES`. Put one in any text with `text(code)` or its `\u{...}` escape.
+- **Display (`display.blood`)**: pieces that show something and take little input: `icon`, `big_glyph`, `avatar` (with an online dot), `callout` (info, ok, warning, danger), `key_cap`, `meter`, `skeleton` (with a shimmer), `empty_state`, `spinner`, `chip` (removable) and `breadcrumb`. Each keeps its node ids in a small struct, and a change writes only the nodes that look different.
+- **Pickers (`pickers.blood`)**: controls that choose a value: `icon_button` (plain or toggle), `segmented`, `number_field`, `steps`, `pager` (with gaps between page numbers), `select`, `menu` (with shortcuts and separators), `combobox` (filters as you type), command `palette` (ranked by `fuzzy_score`), `calendar` and `date_picker`. `on_click` takes the node a press ended on, `on_key` the focused node and a key; both say whether they used it.
+- **Surfaces (`surfaces.blood`)**: pieces that hold content and move it: `accordion`, `dialog` (modal, Escape cancels), `drawer` (slides in a scroll layer), `toaster` (fades each toast as a group), `popover`, `split_pane`, `table` (sorts by a column, numbers as numbers), `tree_view`, `scroll_area` and `virtual_grid` (a ring of cells over 100,000 tiles). They lean on what the core does cheaply: a hidden node hides its subtree, a scroll layer moves its content in O(1), and a group fades as one layer.
+- **Site (`site/`)**: the site, in Blood. `site/app` is a blood-web island with a live scene for each of the 48 components, built to one WebAssembly module; `site/builder` renders each scene's first frame to a PNG and writes every page with blood-web. See `site/README.md`.
 
 ## Quick start
 
@@ -35,9 +39,9 @@ With LLVM/Clang + Visual Studio Build Tools installed, run native wall-clock and
 blood run
 ```
 
-The site lives in `site/`: `node site/build.mjs` writes it to `site/dist` (it needs Node and, for the WebAssembly, `wasm-ld` from LLVM), and `node site/check.mjs` opens every page in Chrome at three widths in both tones. `site/README.md` says how it is put together.
+The site lives in `site/`: `sh site/build.sh` writes it to `site/dist`. It needs Blood, `wasm-ld` from LLVM for the WebAssembly, and git to fetch the blood-web runtime files. `site/README.md` says how it is put together.
 
-The workspace also holds `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), so `blood check` checks both packages.
+The workspace also holds `compare/`, which depends on Blood's `pkg/ui`, and the two site packages, which depend on blood-web (both pinned in `package.lock`), so `blood check` checks them all.
 
 ## Ovel vs real `pkg/ui` (`compare/`)
 
@@ -86,7 +90,7 @@ What it does not show:
 
 ## Ovel vs a model of full rebuild
 
-The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test` (**52/52 passed**):
+The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/ui` itself. Verified by `blood test`:
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|

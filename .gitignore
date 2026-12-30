@@ -8,3 +8,5 @@
 *.obj
 /opal
 /site/dist/
+/site/.blood-web/
+/site/.build/
