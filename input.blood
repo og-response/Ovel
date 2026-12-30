@@ -23,6 +23,11 @@ pub const KEY_DOWN: u32 = 1114115u32
 pub const KEY_HOME: u32 = 1114116u32
 pub const KEY_END: u32 = 1114117u32
 pub const KEY_DELETE: u32 = 1114118u32
+pub const KEY_INSERT: u32 = 1114119u32
+pub const KEY_PAGE_UP: u32 = 1114120u32
+pub const KEY_PAGE_DOWN: u32 = 1114121u32
+/// F1; F2 to F12 follow it, so F5 is `KEY_F1 + 4u32`.
+pub const KEY_F1: u32 = 1114128u32
 
 @derive(Copy, Eq, Show)
 pub struct KeyBinding {

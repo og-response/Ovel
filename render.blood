@@ -390,6 +390,12 @@ pub fn DrawList.clear_damage(mut dl: DrawList) {
     dl.damage.clear()
 }
 
+/// Damage all of `bounds`, for a frame buffer that holds nothing of the last frame.
+pub fn DrawList.damage_all(mut dl: DrawList, bounds: Clip) {
+    dl.damage.clear()
+    dl.add_damage(bounds)
+}
+
 /// Pixels the damage covers inside `bounds`.
 pub fn DrawList.damage_px(dl: DrawList, bounds: Clip) -> u64 {
     let total: u64 = 0u64
@@ -1364,8 +1370,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     let pad = f.pad_px.round().to_i32()
     let block_h = shown.to_f32() * f.line_px - (f.line_px - f.ink_px)
     let top = if center { y0 + ((h.to_f32() - block_h) * 0.5).round().to_i32() } else { y0 + pad }
-    let line_px = f.line_px.to_i32()
-    let ascent = f.ascent_px.to_i32()
+    let ascent = f.ascent_px.round().to_i32()
     let sub_n = ovel.atlas.SUBPIXELS.to_f32()
     // Icons are bitmap cells, centered on the line's ink box.
     let cell = std.f32.max(t.zoom.floor(), 1.0).to_i32()
@@ -1377,7 +1382,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
         let hi = lo + ln.len.to_u64()
         let start = if center { x0 + ((w.to_f32() - f.run_px(b, lo, hi)) * 0.5).round().to_i32() } else { x0 + pad }
         let pen = start.to_f32()
-        let base = top + li.to_i32() * line_px + ascent
+        let base = top + (li.to_f32() * f.line_px).round().to_i32() + ascent
         let prev: u32 = 0u32
         let j = lo
         while j < hi {
