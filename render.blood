@@ -32,7 +32,7 @@ pub struct DrawCmd {
     h: i32
     color: u32
     color_end: u32
-    /// Character code for `CMD_GLYPH`; 0 for other kinds.
+    /// Unicode code point for `CMD_GLYPH`; 0 for other kinds.
     glyph: u32 = 0u32
 }
 
@@ -671,7 +671,7 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
                         h: ovel.font.GLYPH_H
                         color: ink
                         color_end: ink
-                        glyph: if ch < 128u8 { ch.to_u32() } else { ovel.font.MISSING }
+                        glyph: ovel.text.decode_at(b, j)
                     })
                 }
                 pen = pen + ovel.font.ADVANCE

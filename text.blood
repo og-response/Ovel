@@ -96,6 +96,24 @@ pub fn starts_char(b: u8) -> bool {
 }
 
 /// Characters in bytes `[lo, hi)`.
+/// Code point of the UTF-8 character that starts at byte `i`. A broken
+/// sequence gives U+FFFD, which the font draws as its box.
+pub fn decode_at(b: [u8], i: u64) -> u32 {
+    let c = b[i].to_u32()
+    if c < 128u32 { return c }
+    let n = if c >= 240u32 { 3u64 } else if c >= 224u32 { 2u64 } else if c >= 192u32 { 1u64 } else { 0u64 }
+    if n == 0u64 || i + n >= b.len() { return 65533u32 }
+    let cp = c & (63u32 >> n.to_u32())
+    let k: u64 = 1u64
+    while k <= n {
+        let cont = b[i + k].to_u32()
+        if (cont & 192u32) != 128u32 { return 65533u32 }
+        cp = (cp << 6u32) | (cont & 63u32)
+        k = k + 1u64
+    }
+    cp
+}
+
 pub fn count_chars(b: [u8], lo: u64, hi: u64) -> u64 {
     let n: u64 = 0u64
     let i = lo

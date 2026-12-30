@@ -1,5 +1,6 @@
-/// Ovel Font — built-in 5x7 bitmap font: printable ASCII, plus a hollow box
-/// for any other character. Text metrics for layout live here too.
+/// Ovel Font — built-in 5x7 bitmap font: printable ASCII, Cyrillic (А..я,
+/// Ё, ё) and a few symbols (« » — – … ° • ← → №), plus a hollow box for any
+/// other character. Text metrics for layout live here too.
 namespace ovel.font
 
 pub const GLYPH_W: i32 = 5i32
@@ -35,10 +36,39 @@ const GLYPHS: [u64; 96] = [
     0x001F1111Fu64, 0x088441082u64, 0x108421084u64, 0x208411088u64, 0x0008A8800u64, 0x7E318C63Fu64,
 ]
 
-/// Bitmap of `code`; any code outside 32..126 gets the box.
+/// Cyrillic U+0410..U+044F (А..я), in the same 5x7 layout. Letters that
+/// share a Latin shape (А В Е К М Н О Р С Т Х, а е о р с у х) reuse it.
+const CYRILLIC: [u64; 64] = [
+    0x3A31FC631u64, 0x7E10F463Eu64, 0x7A31F463Eu64, 0x7E1084210u64, 0x194A52BF1u64, 0x7E10F421Fu64,
+    0x56AE23AB5u64, 0x3A213062Eu64, 0x4633AE631u64, 0x3A33AE631u64, 0x4654C5251u64, 0x1D294A531u64,
+    0x4775AC631u64, 0x4631FC631u64, 0x3A318C62Eu64, 0x7E318C631u64, 0x7A31F4210u64, 0x3A308422Eu64,
+    0x7C8421084u64, 0x46317862Eu64, 0x11D5AD5C4u64, 0x462A22A31u64, 0x4A5294BE1u64, 0x463178421u64,
+    0x56B5AD6BFu64, 0x56B5AD7E1u64, 0x61087252Eu64, 0x4631CD6B9u64, 0x4210F463Eu64, 0x3A213862Eu64,
+    0x4AB5ED6B2u64, 0x3E3179531u64, 0x000E0BE2Fu64, 0x1D16CC62Eu64, 0x001E8FA3Eu64, 0x001F84210u64,
+    0x000652BF1u64, 0x000E8FE0Eu64, 0x0015711D5u64, 0x001E0B83Eu64, 0x00119D731u64, 0x01D19D731u64,
+    0x0012A6292u64, 0x00074A531u64, 0x0011DD631u64, 0x00118FE31u64, 0x000E8C62Eu64, 0x001F8C631u64,
+    0x001E8FA10u64, 0x000E8422Eu64, 0x001F21084u64, 0x00118BC2Eu64, 0x108EAD5C4u64, 0x001151151u64,
+    0x001294BE1u64, 0x00118BC21u64, 0x0015AD6BFu64, 0x0015AD7E1u64, 0x00184392Eu64, 0x00118E6B9u64,
+    0x001087A3Eu64, 0x000E89E2Eu64, 0x0012AF6B2u64, 0x000F8BD31u64
+]
+
+/// Other characters the font draws: Ё ё « » — – … ° • ← → №.
+const EXTRA_CODES: [u32; 12] = [1025u32, 1105u32, 171u32, 187u32, 8212u32, 8211u32, 8230u32, 176u32, 8226u32, 8592u32, 8594u32, 8470u32]
+const EXTRA_BITS: [u64; 12] = [
+    0x2BF0F421Fu64, 0x280E8FE0Eu64, 0x00AAA28A0u64, 0x028A2AA80u64, 0x0000F8000u64, 0x000070000u64,
+    0x000000015u64, 0x324C00000u64, 0x000E73800u64, 0x0088FA080u64, 0x0082F8880u64, 0x4B5694863u64,
+]
+
+/// Bitmap of the Unicode character `code`; one the font lacks gets the box.
 pub fn glyph_bits(code: u32) -> u64 {
-    if code < 32u32 || code > 126u32 { return GLYPHS[95u64] }
-    GLYPHS[(code - 32u32).to_u64()]
+    if code >= 32u32 && code <= 126u32 { return GLYPHS[(code - 32u32).to_u64()] }
+    if code >= 1040u32 && code <= 1103u32 { return CYRILLIC[(code - 1040u32).to_u64()] }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if EXTRA_CODES[i] == code { return EXTRA_BITS[i] }
+        i = i + 1u64
+    }
+    GLYPHS[95u64]
 }
 
 /// Pixel `(col, row)` of a glyph bitmap is lit; `col < 5`, `row < 7`.
