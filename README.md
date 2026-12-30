@@ -41,7 +41,88 @@ blood run
 
 The site lives in `site/`: `sh site/build.sh` writes it to `site/dist`. It needs Blood, `wasm-ld` from LLVM for the WebAssembly, and git to fetch the blood-web runtime files. `site/README.md` says how it is put together.
 
-The workspace also holds `compare/`, which depends on Blood's `pkg/ui`, and the two site packages, which depend on blood-web (both pinned in `package.lock`), so `blood check` checks them all.
+The workspace also holds `compare/`, which depends on Blood's `pkg/ui`, `compare-organza/`, which depends on Ovel alone, and the two site packages, which depend on blood-web (`pkg/ui` and blood-web are pinned in `package.lock`), so `blood check` checks them all.
+
+## Ovel vs Organza (`compare-organza/`)
+
+[Organza](https://github.com/og-response/organza) is a retained UI framework in Rust that caches layers on the GPU. Its benchmark app, `organza-perf`, drives its showcase through fixed scenes. `compare-organza/main.blood` builds the same showcase in Ovel: a 1280×820 window with a 40 px toolbar, a 256 px sidebar of 245 pages in 8 groups, a 28 px status bar, and the page each scene needs: 24 sections of components, a table of 5,000 quotes in 8 columns, or a list of 5,000 messages. The timers are the same: the unread count every 2 s, the status sample every 0.5 s, the table refresh every 33 ms, a spinner with a 0.8 s period, and a scroll of 32 px a frame that turns back at each end. Each scene runs 30 frames to warm up, then 240 frames at 60 Hz.
+
+```powershell
+blood run ovel_vs_organza.main --release
+```
+
+In Organza's repository: `cargo run --release -p organza-perf -- --headless --auto`, then the same with `--gpu`, and with `--gpu --scale 1`.
+
+Scenes: **Spinner** turns the toolbar spinner; **ScrollSidebar** scrolls the sidebar; **ScrollPage** scrolls the components page; **ScrollTable** scrolls the table; **RefreshTable** updates a third of the first 2,000 rows every 33 ms; **ScrollList** scrolls the message list.
+
+Medians of three rounds, run in turn on one PC: Intel Core i5-10500, Intel UHD Graphics 630, 32 GB, Windows 11. Organza at commit `7bfd57a`; both release builds. Ovel's median frame is 4.4× to 20.5× shorter.
+
+Frame time in µs, median and p95 of 240 frames:
+
+| Scene | Ovel, median | Ovel, p95 | Organza, median | Organza, p95 |
+|---|---:|---:|---:|---:|
+| Spinner | **8.6** | 31.0 | 42.5 | 99.1 |
+| ScrollSidebar | **2.6** | 33.9 | 48.3 | 96.5 |
+| ScrollPage | **2.4** | 31.8 | 49.1 | 102 |
+| ScrollTable | **13.0** | 49.4 | 171 | 341 |
+| RefreshTable | **21.0** | 57.2 | 92.2 | 183 |
+| ScrollList | **6.0** | 50.7 | 104 | 224 |
+
+Instances written to the buffer the GPU reads, a frame on average, and their size: 36 B each in Ovel, 64 B in Organza. Both scroll by moving a layer. Organza keeps every instance of a layer encoded, so a scroll writes only the rows a virtual list brings in. Ovel keeps instances only for what shows plus one view past each edge, and writes more each time the scroll leaves that band.
+
+| Scene | Ovel, instances | Ovel, KB | Organza, instances | Organza, KB |
+|---|---:|---:|---:|---:|
+| Spinner | 6.4 | 0.2 | 0.5 | 0.0 |
+| ScrollSidebar | 107.8 | 3.9 | 0.0 | 0.0 |
+| ScrollPage | 54.5 | 2.0 | 0.0 | 0.0 |
+| ScrollTable | 152.3 | 5.5 | 82.7 | 5.3 |
+| RefreshTable | 46.1 | 1.7 | 0.1 | 0.0 |
+| ScrollList | 218.2 | 7.9 | 52.5 | 3.4 |
+
+Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added.
+
+| Scene | Ovel, CPU | Organza, GPU 1× | Organza, GPU 2× |
+|---|---:|---:|---:|
+| Spinner | **11.9** | 862 | 852 |
+| ScrollSidebar | **217** | 1,058 | 1,648 |
+| ScrollPage | **517** | 1,359 | 2,909 |
+| ScrollTable | **558** | 1,771 | 3,921 |
+| RefreshTable | **112** | 1,142 | 1,832 |
+| ScrollList | **615** | 1,234 | 2,004 |
+
+Memory:
+
+| Measure | Ovel | Organza | BamboUI |
+|---|---:|---:|---:|
+| process, peak | **10.1 MiB** | 37.4 MiB | - |
+| heap, biggest scene | **6.9 MiB** | 9.9 MiB | - |
+| a tree node | **44 B** | 904 B | - |
+| a GPU instance | **36 B** | 64 B | 128 B |
+
+What it does not show:
+
+- Ovel's frame time is the wall time of the frame's work on the main thread. Organza's is its main thread's CPU time. Wall time also counts waits, so this favors Organza.
+- Ovel draws a 5×7 bitmap font with no shaping. Organza shapes text with a real font and keeps a glyph atlas. Proportional text would cost Ovel more.
+- Ovel's tree has about half the nodes for the same screen (485 against 932 on the table page), because a text lives in its node.
+- Organza's process holds a GPU device even with no window; Ovel makes none. Organza's heap is the most it held at once, read with a counting allocator added to `organza-perf` for this measure only. Ovel's is every byte allocated to build the scene and draw it once, freed or not, with its 4 MiB CPU framebuffer, so it is an upper bound.
+- Ovel has no GPU host in this repository yet. The instance table counts what each frame writes for a GPU; the finished-pixels table sets Ovel's CPU rasterizer against Organza's GPU.
+- Organza's three workspace scenes are not built in Ovel.
+- From round to round, a median moved by up to 38% for Ovel and 33% for Organza.
+
+## Ovel and BamboUI
+
+[BamboUI](https://github.com/Scrakk-Team/bamboui) is a C++20 framework on Dawn (WebGPU), with FreeType, HarfBuzz and ICU for text and flex, block and grid layout over a retained scene. It is not run here: its Windows build needs the Visual Studio 2022 C++ Build Tools, CMake, Ninja and vcpkg for its text libraries, and fetches Dawn, and this PC has no C++ toolchain. Its own benchmarks run on Linux, on another machine and with other scenes, so their numbers do not go next to Ovel's.
+
+What its source at `ed4e365` shows:
+
+| | Ovel | BamboUI |
+|---|---|---|
+| GPU instance, a glyph | **36 B** | 128 B |
+| GPU instance, a rect | **36 B** | 448 B: 28 four-float fields for shadows, gradients, clips and transforms |
+| Text | 5×7 bitmap font, no shaping | FreeType, HarfBuzz, ICU: shaping, bidi, any script |
+| Graphics | CPU rasterizer and GPU-ready buffers; no GPU host yet | Dawn on Vulkan, D3D12 or Metal |
+| A change costs | the changed slots of the changed nodes | a paint, a relayout inside a fixed box, or a full layout |
+| Repaint | up to 8 damage rects | damage rects over a kept frame; the whole frame past 60% of it |
 
 ## Ovel vs real `pkg/ui` (`compare/`)
 
