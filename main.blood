@@ -566,10 +566,9 @@ test "markdown: code fences open and close across chunk splits" {
 test "showcase: end-to-end AI glass workspace via HeadlessHost" {
     let ws = ovel.showcase.run_workspace()
     let r = ws.report
-    // Painter order: header, its title, sidebar + button, "Run", feed box, then
-    // per feed row a background and its text. Text between two rects starts a
-    // new batch, so 5 text rows give 10 batches.
-    assert r.first_frame_batches == 15u64
+    // Three draws: the glass header (its own pipeline), then everything else
+    // in the window layer, then the feed rows with their text in the feed layer.
+    assert r.first_frame_batches == 3u64
     // 6 rects + 86 glyphs (spaces cost nothing)
     assert r.first_frame_instances == 92u64
     // The fade repaints the 160x16 header, not the 160x100 window.
@@ -1081,4 +1080,24 @@ test "showcase: a settings panel drives every control, patching only what change
     // One full encode to start, one when the tooltip first gets its text.
     assert r.full_encodes == 2u64
     assert r.a11y_updates == 14u64 && r.matches_full_redraw
+}
+
+test "render: text rows on their backgrounds share one draw per layer" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 120.0)
+    let _ = feed_rows(mut t, view, theme, 10u64)
+    let card = ovel.widgets.glass_card(mut t, ovel.core.NO_NODE, 0u16, theme, 40.0, 20.0)
+    t.move_to(card.node_id, 0.0, 130.0)
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    // The view in layer 0; ten rows of a fill and 4 glyphs ("row N", the
+    // space draws nothing) in layer 1; the glass card in layer 0 on its own
+    // pipeline.
+    assert dl.batch_count() == 3u64
+    assert dl.batches[1u64].pipeline == ovel.render.PIPE_QUAD && dl.batches[1u64].count == 10u64 + 10u64 * 4u64
+    assert dl.batches[2u64].pipeline == ovel.render.PIPE_GLASS
+    let fb = ovel.render.FrameBuffer.new(100u32, 160u32, 0x000000FF)
+    ovel.render.rasterize(dl, mut fb)
+    assert fb.pixel_at(50u32, 5u32) == theme.surface
 }

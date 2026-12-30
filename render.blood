@@ -9,6 +9,17 @@ pub const CMD_GRADIENT_BAR: u8 = 2u8
 pub const CMD_GLYPH: u8 = 3u8
 pub const CMD_LAYER_SHIFT: u8 = 4u8
 
+/// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
+/// whose shader picks the fill by instance kind, so a text row on its
+/// background stays in one draw. Glass reads the backdrop, so it has its own.
+pub const PIPE_QUAD: u8 = 0u8
+pub const PIPE_GLASS: u8 = 1u8
+
+/// The pipeline that draws an instance of `kind`.
+pub fn pipeline_of(kind: u8) -> u8 {
+    if kind == CMD_GLASS_RECT { PIPE_GLASS } else { PIPE_QUAD }
+}
+
 /// One rect instance, in painter order and in content coordinates
 /// (its layer's scroll is applied at raster time, like a GPU uniform).
 @derive(Copy, Eq, Show)
@@ -25,11 +36,11 @@ pub struct DrawCmd {
     glyph: u32 = 0u32
 }
 
-/// A run of consecutive instances that share pipeline state (kind + layer):
-/// one instanced GPU draw of `count` rects starting at `first`.
+/// A run of consecutive instances that share pipeline state (pipeline +
+/// layer): one instanced GPU draw of `count` instances starting at `first`.
 @derive(Copy, Eq, Show)
 pub struct Batch {
-    kind: u8
+    pipeline: u8
     layer_id: u16
     first: u32
     count: u32
@@ -208,20 +219,21 @@ fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
     dl.damage = dl.damage.union(c)
 }
 
-/// Append an instance. It joins the previous batch when kind and layer match;
-/// colors are per instance, so they never split a batch.
+/// Append an instance. It joins the previous batch when pipeline and layer
+/// match; kind and colors are per instance, so they never split a batch.
 pub fn DrawList.push(mut dl: DrawList, cmd: DrawCmd) {
     let n = dl.batches.len()
+    let pipe = pipeline_of(cmd.kind)
     if n > 0u64 {
         let last = dl.batches[n - 1u64]
-        if last.kind == cmd.kind && last.layer_id == cmd.layer_id {
+        if last.pipeline == pipe && last.layer_id == cmd.layer_id {
             dl.batches[n - 1u64] = Batch { count: last.count + 1u32, ..last }
             dl.cmds.push(cmd)
             return
         }
     }
     dl.batches.push(Batch {
-        kind: cmd.kind
+        pipeline: pipe
         layer_id: cmd.layer_id
         first: dl.cmds.len().to_u32()
         count: 1u32
