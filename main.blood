@@ -41,7 +41,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(fmt_row("4. Virtual list (10k rows x 50 ticks)", r4))?
 
     let s = ovel.showcase.run_settings()
-    std.sys.Stdio.write_out("5. Settings panel: ${s.controls} controls in ${s.nodes} nodes | checkbox click: ${s.toggle_written} instances written, ${s.toggle_damage_px} px repainted | list scroll: ${s.list_scroll_written} written | full encodes: ${s.full_encodes}\n")?
+    std.sys.Stdio.write_out("5. Settings panel: ${s.controls} controls in ${s.nodes} nodes | checkbox click: ${s.toggle_written} instances written, ${s.toggle_damage_px} px repainted | list scroll: ${s.list_scroll_written} written | full encodes: ${s.full_encodes}, regrows: ${s.regrows}\n")?
 }
 
 test "A: retained core patches only dirty nodes" {
@@ -684,13 +684,14 @@ test "render: sync patches changed nodes in place and encodes only the band" {
     assert diff_from_fresh(t, fb) == 0u64
 
 
-    // A scroll inside the band writes nothing; one past it encodes again.
+    // A scroll inside the band writes nothing. One past it regrows: kept
+    // runs move in place, and rows that entered the band get fresh runs.
     t.scroll_layer(view.layer_id, 0.0, 20.0)
     assert sync_frame(mut t, mut dl, mut fb) == 0u64 && dl.full_encodes == 1u64
     assert diff_from_fresh(t, fb) == 0u64
     t.scroll_layer(view.layer_id, 0.0, 60.0)
     let _ = sync_frame(mut t, mut dl, mut fb)
-    assert dl.full_encodes == 2u64 && dl.glyph_cap[rows[13].to_u64()] == 5u32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && dl.glyph_cap[rows[13].to_u64()] == 5u32
     assert diff_from_fresh(t, fb) == 0u64
 }
 
@@ -701,10 +702,10 @@ test "render: a growing text gets spare glyph slots, then patches in place" {
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(120u32, 12u32, 0x000000FF)
     let _ = sync_frame(mut t, mut dl, mut fb)
-    // Outgrowing its one slot re-encodes with room to spare: 2 + 2 / 2 + 8.
+    // Outgrowing its one slot regrows it with room to spare: 2 + 2 / 2 + 8.
     t.set_text(n.node_id, "ab")
     let _ = sync_frame(mut t, mut dl, mut fb)
-    assert dl.full_encodes == 2u64 && dl.glyph_cap[0u64] == 11u32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && dl.glyph_cap[0u64] == 11u32
     let s = "ab"
     for c in ["c", "d", "e", "f", "g", "h", "i", "j", "k"] {
         s.push(c)
@@ -712,11 +713,11 @@ test "render: a growing text gets spare glyph slots, then patches in place" {
         assert sync_frame(mut t, mut dl, mut fb) == 12u64
         assert diff_from_fresh(t, fb) == 0u64
     }
-    assert dl.full_encodes == 2u64
+    assert dl.regrows == 1u64
     // Shrinking leaves zero-sized slots that draw nothing.
     t.set_text(n.node_id, "z")
     let _ = sync_frame(mut t, mut dl, mut fb)
-    assert dl.full_encodes == 2u64 && dl.cmds[2u64].w == 0i32
+    assert dl.regrows == 1u64 && dl.cmds[2u64].w == 0i32
     assert diff_from_fresh(t, fb) == 0u64
 }
 
@@ -822,8 +823,8 @@ test "render: incremental frames always equal a fresh full encode" {
         let _ = sync_frame(mut t, mut dl, mut fb)
         assert diff_from_fresh(t, fb) == 0u64
     }
-    // Most frames patched instead of encoding everything.
-    assert dl.full_encodes < 40u64
+    // Only the first frame encoded everything; most frames patched in place.
+    assert dl.full_encodes == 1u64 && dl.regrows < 40u64
 }
 
 /// Heap counters need a native run; `blood test` picks one for this test.
@@ -1091,8 +1092,8 @@ test "showcase: a settings panel drives every control, patching only what change
     // instance is written, and only the list's viewport repaints.
     assert r.list_scroll_written == 0u64 && r.list_scroll_damage_px == 104u64 * 126u64
     assert r.list_rebinds == 11u64
-    // One full encode to start, one when the tooltip first gets its text.
-    assert r.full_encodes == 2u64
+    // One full encode to start; the tooltip's first text moved runs in place.
+    assert r.full_encodes == 1u64 && r.regrows == 1u64
     assert r.a11y_updates == 14u64 && r.matches_full_redraw
 }
 
@@ -1157,4 +1158,70 @@ test "render: far-apart changes repaint only their own rects" {
     assert dl.damage.len() <= ovel.render.MAX_DAMAGE
     let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
     assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: regrow moves runs in place and appends added nodes" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let rows = Vec.with_capacity<u32>(40u64)
+    for r in 0..12u64 {
+        let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "r$r")
+        rows.push(id)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 200u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // A middle row outgrows its run: the rows after it shift right in place.
+    t.set_text(rows[5u64], "a much longer row")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    // An early row, two at once with a change in between, and the tail.
+    t.set_text(rows[0u64], "first row grows")
+    t.set_bg(rows[3u64], theme.accent)
+    t.set_text(rows[11u64], "last row grows too")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == 2u64 && diff_from_fresh(t, fb) == 0u64
+    // Showing a child under a parent that was hidden lays it out fresh.
+    let box_id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 150.0, 50.0, 20.0, theme.surface, theme.text)
+    let kid = t.add_node(box_id, ovel.core.KIND_BOX, 0u16, 4.0, 154.0, 20.0, 11.0, theme.accent, theme.text)
+    t.set_text(kid, "kid")
+    t.set_visible(box_id, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_visible(box_id, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Added nodes go at the end: no regrow, nothing before them is written.
+    let regrows = dl.regrows
+    let before = dl.instance_count()
+    let extra = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 60.0, 0.0, 30.0, 11.0, theme.accent, theme.text)
+    t.set_text(extra, "new")
+    let written = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == regrows && dl.full_encodes == 1u64 && dl.appended_nodes == 3u64
+    assert written == 4u64 && dl.instance_count() == before + 4u64
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "alloc: warm regrows and appends allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.with_capacity(256u64)
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for pass in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        let regrows = dl.regrows
+        // Scroll far past the band and back, so runs drop and come back.
+        for k in 0..40u64 {
+            t.scroll_layer(view.layer_id, 0.0, if k < 20u64 { 50.0 } else { -50.0 })
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        if pass == 1u64 { assert std.perf.heap_allocs() == before && dl.regrows > regrows }
+    }
+    let _ = rows
 }

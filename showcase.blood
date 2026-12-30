@@ -176,6 +176,7 @@ pub struct SettingsReport {
     list_rebinds: u64
     a11y_updates: u64
     full_encodes: u64
+    regrows: u64
     matches_full_redraw: bool
 }
 
@@ -278,6 +279,7 @@ pub fn run_settings() -> SettingsReport {
         list_rebinds: list.rebinds
         a11y_updates: h.sem.announced
         full_encodes: h.draw_list.full_encodes
+        regrows: h.draw_list.regrows
         matches_full_redraw: ovel.render.diff_pixels(h.fb, full) == 0u64
     }
 }

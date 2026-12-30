@@ -20,6 +20,8 @@ const HOT: u64 = 10
 const STREAM_ROW: u64 = 11
 const STREAM_A: str = "Streaming answer, token A"
 const STREAM_B: str = "Streaming answer, token B"
+/// The "grow" frames stream this into the same row, 4 characters a frame.
+const LONG: str = "Streaming answer arrives token by token, and the row keeps growing until it fills its line"
 
 @derive(Copy, Show)
 struct Sample {
@@ -34,9 +36,10 @@ priv fn summarize(mut ns: Vec<u64>, allocs: u64, emitted: u64) -> Sample {
     Sample { median_ns: ns[ns.len() / 2], p95_ns: ns[ns.len() * 95 / 100], allocs, emitted }
 }
 
+/// Texts for the feed and for the rows the "append" frames add.
 priv fn row_texts() -> Vec<str> {
-    let v = Vec.with_capacity<str>(ROWS)
-    for i in 0..ROWS {
+    let v = Vec.with_capacity<str>(ROWS + FRAMES)
+    for i in 0..ROWS + FRAMES {
         v.push("Message $i: retained glass UI")
     }
     v
@@ -52,6 +55,9 @@ struct Feed {
     texts: Vec<str>
     tick: u64
     stream: u64
+    /// Bytes of `LONG` the stream row shows; 0 shows `STREAM_A`/`STREAM_B`.
+    grow: u64
+    rows: u64
     /// Build only the visible rows through `v.list`, as `pkg/ui` advises for long feeds.
     virtual: bool
     list: ui.VList
@@ -60,7 +66,9 @@ struct Feed {
 priv fn feed_row(s: Feed, i: u64, row_st: ui.StyleId, hot_st: ui.StyleId, h: f32, mut v: ui.View<u64>) {
     let st = if i == HOT { hot_st } else { row_st }
     v.row_ix(i, ui.Box { style: st, h: .Fixed(h) }, |mut v| {
-        if i == STREAM_ROW {
+        if i == STREAM_ROW && s.grow > 0u64 {
+            v.text("t", LONG[0u64..s.grow], ui.StyleId.none())
+        } else if i == STREAM_ROW {
             v.text("t", if s.stream % 2u64 == 0u64 { STREAM_A } else { STREAM_B }, ui.StyleId.none())
         } else {
             v.text("t", s.texts[i], ui.StyleId.none())
@@ -90,7 +98,7 @@ priv fn feed_draw(s: Feed, mut v: ui.View<u64>) {
                 })
             } else {
                 v.scroll("feed", ui.Box { gap: 4.0, h: .Fill, pad: ui.Insets.all(4.0) }, |mut v| {
-                    for i in 0..ROWS { feed_row(s, i, row_st, hot_st, 18.0, mut v) }
+                    for i in 0..s.rows { feed_row(s, i, row_st, hot_st, 18.0, mut v) }
                 })
             }
         })
@@ -114,7 +122,14 @@ struct Runs {
     idle: Sample
     color: Sample
     text: Sample
+    grow: Sample
+    append: Sample
     scroll: Sample
+}
+
+/// Length of the streamed text in grow frame `i`: 4 to 88 bytes, then again.
+priv fn grow_len(i: u64) -> u64 {
+    4u64 + (i % 22u64) * 4u64
 }
 
 priv fn feed_list() -> ui.VList {
@@ -124,11 +139,11 @@ priv fn feed_list() -> ui.VList {
         hs.push(ui.engine.units(22.0))
         heads.push(false)
     }
-    ui.VList.from(ROWS, 0u64, hs, heads, WIN_H - 40.0, 40.0)
+    ui.VList.from(ROWS + FRAMES, 0u64, hs, heads, WIN_H - 40.0, 40.0)
 }
 
 priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
-    let app = Feed { texts: texts.clone(), tick: 0u64, stream: 0u64, virtual, list: feed_list() }
+    let app = Feed { texts: texts.clone(), tick: 0u64, stream: 0u64, grow: 0u64, rows: ROWS, virtual, list: feed_list() }
     let ns = Vec.with_capacity<u64>(FRAMES)
     let b0 = std.perf.heap_bytes()
     let w = ui.Scene.open<u64>(ROWS * 2u64 + 32u64, WIN_W, WIN_H)
@@ -180,6 +195,29 @@ priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
     let text = summarize(mut ns, std.perf.heap_allocs() - a3, ui_written(kind, sh))
 
     ns.clear()
+    let a5 = std.perf.heap_allocs()
+    for i in 0..FRAMES {
+        let t = std.perf.now_ns()
+        app.grow = grow_len(i)
+        w.invalidate()
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let grow = summarize(mut ns, std.perf.heap_allocs() - a5, ui_written(kind, sh))
+
+    ns.clear()
+    let a6 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let t = std.perf.now_ns()
+        app.rows = app.rows + 1u64
+        if virtual { let _ = app.list.push(22.0, false) }
+        w.invalidate()
+        kind = w.step_with(app, mut sh, tx, feed_draw)
+        ns.push(std.perf.now_ns() - t)
+    }
+    let append = summarize(mut ns, std.perf.heap_allocs() - a6, ui_written(kind, sh))
+
+    ns.clear()
     let a4 = std.perf.heap_allocs()
     for _ in 0..FRAMES {
         let t = std.perf.now_ns()
@@ -195,7 +233,7 @@ priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
     }
     let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, ui_written(kind, sh))
 
-    Runs { bytes, cold, idle, color, text, scroll }
+    Runs { bytes, cold, idle, color, text, grow, append, scroll }
 }
 
 // ------------------------------------------------------------------ Ovel side
@@ -213,6 +251,10 @@ priv fn row_y(r: u64) -> f32 {
 /// (its 18 px rows, 4 px gaps and 4 px padding match the all-rows feed).
 struct OvelFeed {
     windowed: bool
+    /// Rows in the feed, including appended ones.
+    count: u64
+    /// The feed's scroll view node.
+    feed: u32
     rows: Vec<u32>
     list: ovel.list.VirtualList
     heights: Vec<f32>
@@ -252,18 +294,24 @@ priv fn build_ovel(mut t: ovel.core.Tree, texts: Vec<str>, windowed: bool) -> Ov
         let list = ovel.list.virtual_list(mut t, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, texts)
         t.set_bg(list.node_of(HOT), hot_rgba(0u64))
         let layer = list.view.layer_id
-        return OvelFeed { windowed, rows: Vec.new<u32>(), list, heights: Vec.new<f32>(), widths: Vec.new<f32>(), layer }
+        let feed = list.view.node_id
+        return OvelFeed { windowed, count: ROWS, feed, rows: Vec.new<u32>(), list, heights: Vec.new<f32>(), widths: Vec.new<f32>(), layer }
     }
     let feed = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, rect.w, rect.h)
     t.move_to(feed.node_id, rect.x, rect.y)
     let f = OvelFeed {
         windowed
-        rows: Vec.with_capacity<u32>(ROWS)
+        count: ROWS
+        feed: feed.node_id
+        rows: Vec.with_capacity<u32>(ROWS + FRAMES)
         list: no_list()
         heights: Vec.filled<f32>(ROWS, 18.0)
         widths: Vec.filled<f32>(ROWS, ROW_W)
         layer: feed.layer_id
     }
+    // Room for the rows the "append" frames add.
+    f.heights.reserve(FRAMES)
+    f.widths.reserve(FRAMES)
     for r in 0..ROWS {
         let bg = if r == HOT { hot_rgba(0u64) } else { theme.surface }
         let id = t.add_node(feed.node_id, ovel.core.KIND_BOX, feed.layer_id, ROW_X, row_y(r), ROW_W, 18.0, bg, theme.text)
@@ -289,6 +337,25 @@ priv fn node_of(f: OvelFeed, r: u64) -> u32 {
     let id = f.list.node_of(r)
     assert id != ovel.core.NO_NODE
     id
+}
+
+/// Add the next row to the feed, as a chat does with a new message. All rows:
+/// one more node, laid out with the rest. Windowed: the list learns the new
+/// row count and binds it once it scrolls into view.
+priv fn append_row(mut t: ovel.core.Tree, texts: Vec<str>, mut f: OvelFeed) {
+    f.count = f.count + 1u64
+    if f.windowed {
+        f.list.set_rows(mut t, texts[0u64..f.count])
+        return
+    }
+    let r = f.count - 1u64
+    let theme = ovel.visual.Theme.ovel_glass()
+    let id = t.add_node(f.feed, ovel.core.KIND_BOX, f.layer, ROW_X, row_y(r), ROW_W, 18.0, theme.surface, theme.text)
+    t.set_text(id, texts[r])
+    f.rows.push(id)
+    f.heights.push(18.0)
+    f.widths.push(ROW_W)
+    relayout(mut t, f)
 }
 
 /// Scroll the feed; the list rebinds the rows that came into view, and the
@@ -325,7 +392,7 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
         height: if raster { 600u32 } else { 1u32 }
         clear_rgba: theme.bg
         transparent_glass: true
-    }, (if windowed { 32u64 } else { ROWS }) + 16u64)
+    }, (if windowed { 32u64 } else { ROWS + FRAMES }) + 16u64)
 
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()
@@ -368,6 +435,27 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
     let text = summarize(mut ns, std.perf.heap_allocs() - a3, out)
 
     ns.clear()
+    let a5 = std.perf.heap_allocs()
+    for i in 0..FRAMES {
+        let s = std.perf.now_ns()
+        hs.tree.set_text(stream, LONG[0u64..grow_len(i)])
+        relayout(mut hs.tree, f)
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let grow = summarize(mut ns, std.perf.heap_allocs() - a5, out)
+
+    ns.clear()
+    let a6 = std.perf.heap_allocs()
+    for _ in 0..FRAMES {
+        let s = std.perf.now_ns()
+        append_row(mut hs.tree, texts, mut f)
+        out = ovel_frame(mut hs, raster)
+        ns.push(std.perf.now_ns() - s)
+    }
+    let append = summarize(mut ns, std.perf.heap_allocs() - a6, out)
+
+    ns.clear()
     let a4 = std.perf.heap_allocs()
     for _ in 0..FRAMES {
         let s = std.perf.now_ns()
@@ -377,7 +465,7 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
     }
     let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, out)
 
-    Runs { bytes, cold, idle, color, text, scroll }
+    Runs { bytes, cold, idle, color, text, grow, append, scroll }
 }
 
 // --------------------------------------------------------------------- report
@@ -417,6 +505,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(block("idle", |r| r.idle, all))?
     std.sys.Stdio.write_out(block("color", |r| r.color, all))?
     std.sys.Stdio.write_out(block("text", |r| r.text, all))?
+    std.sys.Stdio.write_out(block("grow", |r| r.grow, all))?
+    std.sys.Stdio.write_out(block("append", |r| r.append, all))?
     std.sys.Stdio.write_out(block("scroll", |r| r.scroll, all))?
     let names = ["Ovel, all rows", "Ovel, window", "Ovel, window + CPU raster", "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"]
     std.sys.Stdio.write_out("\n| variant | KB allocated to build and draw the first frame |\n|---|---:|\n")?
