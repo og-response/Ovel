@@ -25,13 +25,22 @@ const MAX_SIDE: u32 = 2048u32
 /// Clear pixels kept around each glyph, so sampling never bleeds into a neighbour.
 const MARGIN: u32 = 1u32
 
+/// A row of masks: from `y`, `h` texels high, filled up to `x`.
+@derive(Copy, Eq, Show)
+struct Shelf {
+    y: u32
+    h: u32
+    x: u32
+}
+
 pub struct Atlas {
     w: u32
     h: u32
     pixels: Vec<u8>
-    shelf_x: u32
-    shelf_y: u32
-    shelf_h: u32
+    /// Rows top to bottom; the next one starts at `top`. Every row keeps its
+    /// own fill, so the room a wider texture adds goes to the rows above too.
+    shelves: Vec<Shelf>
+    top: u32
     slots: Map<u64, Slot>
     raster: ovel.ttf.Raster
     mask: ovel.ttf.Mask
@@ -64,9 +73,8 @@ pub fn Atlas.new() -> Atlas {
         w: START_W
         h: START_H
         pixels: Vec.new<u8>()
-        shelf_x: 0u32
-        shelf_y: 0u32
-        shelf_h: 0u32
+        shelves: Vec.new<Shelf>()
+        top: 0u32
         slots: Map.with_capacity<u64, Slot>(0u64)
         raster: ovel.ttf.Raster.new()
         mask: ovel.ttf.Mask.new()
@@ -91,9 +99,8 @@ pub fn Atlas.clear(mut a: Atlas) {
     a.w = START_W
     a.h = START_H
     a.pixels = Vec.new<u8>()
-    a.shelf_x = 0u32
-    a.shelf_y = 0u32
-    a.shelf_h = 0u32
+    a.shelves.clear()
+    a.top = 0u32
     a.slots.clear()
     a.full = false
     a.refused = false
@@ -128,8 +135,8 @@ pub fn Atlas.take_dirty(mut a: Atlas) -> (u32, u32, u32, u32) {
     r
 }
 
-/// Double the atlas, height first, keeping every slot at its texel position.
-/// False when it is already as large as it goes.
+/// Double the atlas's shorter side (its width when square), keeping every
+/// slot at its texel position. False when it is already as large as it goes.
 fn Atlas.grow(mut a: Atlas) -> bool {
     if a.h < a.w && a.h < MAX_SIDE {
         a.h = a.h * 2u32
@@ -171,12 +178,19 @@ fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
             a.pixels = Vec.zeroed_u8((a.w * a.h).to_u64())
             a.mark(0u32, 0u32, a.w, a.h)
         }
-        if a.shelf_x + pw > a.w {
-            a.shelf_y = a.shelf_y + a.shelf_h
-            a.shelf_x = 0u32
-            a.shelf_h = 0u32
+        if a.shelf_for(pw, ph) is .Some(k) {
+            let s = a.shelves[k]
+            let row_h = std.num.max(s.h, ph)
+            a.shelves[k] = Shelf { y: s.y, h: row_h, x: s.x + pw }
+            a.top = std.num.max(a.top, s.y + row_h)
+            return .Some((s.x, s.y))
         }
-        if a.shelf_y + ph <= a.h && pw <= a.w { break }
+        if a.top + ph <= a.h && pw <= a.w {
+            let y = a.top
+            a.shelves.push(Shelf { y, h: ph, x: pw })
+            a.top = a.top + ph
+            return .Some((0u32, y))
+        }
         if !a.grow() {
             if a.frozen { a.full = true }
             if a.frozen || a.full {
@@ -187,10 +201,28 @@ fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
             a.clear()
         }
     }
-    let at = (a.shelf_x, a.shelf_y)
-    a.shelf_x = a.shelf_x + pw
-    a.shelf_h = std.num.max(a.shelf_h, ph)
-    .Some(at)
+}
+
+/// The row for a `pw x ph` mask with margin: the lowest-waste row as high as
+/// it with room left, or else the last row if it can grow to it.
+fn Atlas.shelf_for(a: Atlas, pw: u32, ph: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < a.shelves.len() {
+        let s = a.shelves[k]
+        if s.h >= ph && s.x + pw <= a.w {
+            let better = if best is .Some(b) { s.h < a.shelves[b].h } else { true }
+            if better { best = .Some(k) }
+        }
+        k = k + 1u64
+    }
+    if best is .Some(_) { return best }
+    let n = a.shelves.len()
+    if n == 0u64 { return .None }
+    let last = a.shelves[n - 1u64]
+    // The last row has nothing under it, so it may grow taller.
+    if last.x + pw <= a.w && last.y + ph <= a.h { return .Some(n - 1u64) }
+    .None
 }
 
 /// The slot of glyph `gid` of font `font_id` (set by the caller, unique per

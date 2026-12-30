@@ -834,3 +834,27 @@ fn host_atlas_frames() needs { std.sys.Fs } {
     assert !p.needs_next_frame && frames <= 8u64
     assert atlas_glyphs(h.draw_list) == 1u64
 }
+
+test "atlas: it fills most of 2048 x 2048 before it has no room, rows above a widening included" { provide { std.sys.Host } { atlas_fill_ratio() } }
+
+fn atlas_fill_ratio() needs { std.sys.Fs } {
+    let f = inter(200.0)
+    let a = ovel.atlas.Atlas.new()
+    a.frozen = true
+    let used: u64 = 0u64
+    let sub: u32 = 0u32
+    while sub < 4u32 {
+        let code: u32 = 33u32
+        while code < 127u32 {
+            let s = a.glyph(f, 0u32, f.glyph(code), sub)
+            if s.w > 0u32 { used = used + (s.w + 1u32).to_u64() * (s.h + 1u32).to_u64() }
+            code = code + 1u32
+        }
+        sub = sub + 1u32
+    }
+    // More masks than fit: some found no room, and the ones placed, with
+    // their margins, cover at least seven tenths of the texture. Rows that
+    // kept the width they had before the texture widened gave under half.
+    assert a.refused && a.w == 2048u32 && a.h == 2048u32
+    assert used * 10u64 >= 2048u64 * 2048u64 * 7u64
+}
