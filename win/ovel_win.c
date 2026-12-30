@@ -44,8 +44,7 @@ enum { OPEN_ACTIVATE = 1, OPEN_OFFSCREEN = 2, OPEN_WARP = 4 };
 
 #define EVENT_INTS 5
 #define QUEUE 512
-#define MAX_LAYERS 256
-#define MAX_PLANES 8
+#define MAX_PLANES 16
 #define INSTANCE_BYTES 32
 
 typedef struct {
@@ -72,8 +71,10 @@ typedef struct {
     ID3D11VertexShader *vs_quad, *vs_full;
     ID3D11PixelShader *ps_quad, *ps_composite;
     ID3D11InputLayout *layout;
-    ID3D11Buffer *frame_cb, *layers_cb, *inst;
-    uint32_t inst_cap;
+    ID3D11Buffer *frame_cb, *views, *inst;
+    ID3D11ShaderResourceView *views_srv;
+    uint32_t inst_cap, views_cap, layers;
+    float alpha;  // what the frame constants hold now
     ID3D11Texture2D *atlas;
     ID3D11ShaderResourceView *atlas_srv;
     uint32_t atlas_w, atlas_h;
@@ -86,21 +87,13 @@ typedef struct {
     HANDLE timer;
     IDXGIFactory2 *factory;
     DWORD occlusion_cookie;
-    int occluded;  // nothing of the window shows: frames are not drawn
+    int occluded;   // DXGI said nothing of the window shows: frames are not drawn
+    int minimized;  // the same, for a minimized window
+    int buttons;    // mouse buttons held down, a bit each
+    int last_x, last_y;
 } Host;
 
 static Host H;
-static float layer_views[MAX_LAYERS * 8];
-
-// A layer the Blood side named no view for draws unscrolled and unclipped.
-static void reset_views(size_t from) {
-    for (size_t l = from; l < MAX_LAYERS; l++) {
-        float *v = &layer_views[l * 8];
-        v[0] = v[1] = v[2] = v[3] = 0;
-        v[4] = v[5] = -1e9f;
-        v[6] = v[7] = 1e9f;
-    }
-}
 
 static void push_event(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     // A move right after a move replaces it: only the last position counts.
@@ -129,7 +122,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         push_event(EV_CLOSE, 0, 0, 0, 0);
         return 0;
     case WM_SIZE:
-        if (wp != SIZE_MINIMIZED) {
+        if (wp == SIZE_MINIMIZED) {
+            H.minimized = 1;
+        } else {
+            if (H.minimized) {
+                H.minimized = 0;
+                H.full = 1;
+                push_event(EV_EXPOSE, 0, 0, 0, 0);
+            }
             H.want_w = LOWORD(lp);
             H.want_h = HIWORD(lp);
             push_event(EV_RESIZE, H.want_w, H.want_h, 0, 0);
@@ -147,19 +147,36 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, hwnd, 0};
             H.tracking = TrackMouseEvent(&t);
         }
-        push_event(EV_MOVE, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), 0, 0);
+        H.last_x = GET_X_LPARAM(lp);
+        H.last_y = GET_Y_LPARAM(lp);
+        push_event(EV_MOVE, H.last_x, H.last_y, 0, 0);
         return 0;
     case WM_MOUSELEAVE:
         H.tracking = 0;
         push_event(EV_LEAVE, 0, 0, 0, 0);
         return 0;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:
-        SetCapture(hwnd);
-        push_event(EV_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_LBUTTONDOWN ? 0 : msg == WM_RBUTTONDOWN ? 1 : 2, 0);
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
+        int b = msg == WM_LBUTTONDOWN ? 0 : msg == WM_RBUTTONDOWN ? 1 : 2;
+        if (!H.buttons) SetCapture(hwnd);
+        H.buttons |= 1 << b;
+        push_event(EV_DOWN, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b, 0);
         return 0;
-    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP:
-        ReleaseCapture();
-        push_event(EV_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), msg == WM_LBUTTONUP ? 0 : msg == WM_RBUTTONUP ? 1 : 2, 0);
+    }
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+        int b = msg == WM_LBUTTONUP ? 0 : msg == WM_RBUTTONUP ? 1 : 2;
+        if (!(H.buttons & (1 << b))) return 0;
+        H.buttons &= ~(1 << b);
+        push_event(EV_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b, 0);
+        // Releasing capture sends WM_CAPTURECHANGED, which then finds no button held.
+        if (!H.buttons) ReleaseCapture();
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        // Capture lost mid-drag (another window took it): the buttons count as released.
+        for (int b = 0; b < 3; b++) {
+            if (H.buttons & (1 << b)) push_event(EV_UP, H.last_x, H.last_y, b, 0);
+        }
+        H.buttons = 0;
         return 0;
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
         POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -246,9 +263,12 @@ static int make_target_view(void) {
     return FAILED(hr) ? -21 : 0;
 }
 
+// The frame constants: target size, the alpha draws and composites take,
+// and how many layers have views.
 static void update_frame_cb(float alpha) {
-    float f[4] = {(float)H.w, (float)H.h, alpha, 0};
-    ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.frame_cb, 0, NULL, f, 0, 0);
+    struct { float w, h, alpha; uint32_t layers; } f = {(float)H.w, (float)H.h, alpha, H.layers};
+    ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.frame_cb, 0, NULL, &f, 0, 0);
+    H.alpha = alpha;
 }
 
 static int make_pipeline(void) {
@@ -266,8 +286,6 @@ static int make_pipeline(void) {
     b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     b.ByteWidth = 16;
     if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &H.frame_cb))) return -35;
-    b.ByteWidth = sizeof layer_views;
-    if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &H.layers_cb))) return -36;
     D3D11_BLEND_DESC bd = {0};
     bd.RenderTarget[0].BlendEnable = TRUE;
     bd.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
@@ -377,8 +395,6 @@ int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t
     r = make_pipeline();
     if (r) return r;
     update_frame_cb(1);
-    reset_views(0);
-    ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.layers_cb, 0, NULL, layer_views, 0, 0);
     H.full = 1;
     return 0;
 }
@@ -423,7 +439,7 @@ static void pump(void) {
 // hidden a tick comes twice a second, not at every vertical blank.
 int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     pump();
-    if (mode == 1 && H.queued == 0 && H.occluded) {
+    if (mode == 1 && H.queued == 0 && (H.occluded || H.minimized)) {
         MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
     } else if (mode == 1 && H.queued == 0 && H.timer) {
@@ -477,12 +493,43 @@ void ovel_win_upload(uint32_t at, const uint32_t *data, size_t len) {
     ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.inst, 0, &box, data, 0, 0);
 }
 
-// Layer views: eight floats each (dx, dy, 0, 0, x0, y0, x1, y1), in pixels.
-void ovel_win_views(const float *v, size_t len) {
-    if (len > MAX_LAYERS * 8) len = MAX_LAYERS * 8;
-    memcpy(layer_views, v, len * sizeof(float));
-    reset_views(len / 8);
-    ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.layers_cb, 0, NULL, layer_views, 0, 0);
+// Layer views: eight ints each (dx, dy, 0, 0, x0, y0, x1, y1), in pixels,
+// as many layers as the tree has. A layer past them draws unscrolled and
+// unclipped.
+void ovel_win_views(const int32_t *v, size_t len) {
+    uint32_t layers = (uint32_t)(len / 8);
+    if (layers > H.views_cap || !H.views) {
+        uint32_t cap = H.views_cap ? H.views_cap : 64;
+        while (cap < layers) cap *= 2;
+        D3D11_BUFFER_DESC b = {0};
+        b.Usage = D3D11_USAGE_DEFAULT;
+        b.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        b.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        b.StructureByteStride = 16;
+        b.ByteWidth = cap * 32;
+        ID3D11Buffer *next = NULL;
+        ID3D11ShaderResourceView *srv = NULL;
+        if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &next))) return;
+        D3D11_SHADER_RESOURCE_VIEW_DESC d = {0};
+        d.Format = DXGI_FORMAT_UNKNOWN;
+        d.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        d.Buffer.NumElements = cap * 2;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)next, &d, &srv))) {
+            ID3D11Buffer_Release(next);
+            return;
+        }
+        if (H.views_srv) ID3D11ShaderResourceView_Release(H.views_srv);
+        if (H.views) ID3D11Buffer_Release(H.views);
+        H.views = next;
+        H.views_srv = srv;
+        H.views_cap = cap;
+    }
+    if (layers > 0) {
+        D3D11_BOX box = {0, 0, 0, layers * 32, 1, 1};
+        ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.views, 0, &box, v, 0, 0);
+    }
+    H.layers = layers;
+    update_frame_cb(1);
 }
 
 // The glyph atlas is `w` x `h`; copy its rect (x, y, rw, rh) from `px`,
@@ -531,9 +578,9 @@ static void quad_state(void) {
     ID3D11DeviceContext_IASetVertexBuffers(H.ctx, 0, 1, &H.inst, &stride, &offset);
     ID3D11DeviceContext_VSSetShader(H.ctx, H.vs_quad, NULL, 0);
     ID3D11DeviceContext_PSSetShader(H.ctx, H.ps_quad, NULL, 0);
-    ID3D11Buffer *cbs[2] = {H.frame_cb, H.layers_cb};
-    ID3D11DeviceContext_VSSetConstantBuffers(H.ctx, 0, 2, cbs);
-    ID3D11DeviceContext_PSSetConstantBuffers(H.ctx, 0, 2, cbs);
+    ID3D11DeviceContext_VSSetConstantBuffers(H.ctx, 0, 1, &H.frame_cb);
+    ID3D11DeviceContext_PSSetConstantBuffers(H.ctx, 0, 1, &H.frame_cb);
+    ID3D11DeviceContext_VSSetShaderResources(H.ctx, 2, 1, &H.views_srv);
     ID3D11ShaderResourceView *srvs[2] = {H.atlas_srv, NULL};
     ID3D11DeviceContext_PSSetShaderResources(H.ctx, 0, 2, srvs);
 }
@@ -550,14 +597,13 @@ static ID3D11RenderTargetView *target_of(int32_t t) {
 // window is hidden and nothing was drawn, or a negative failure.
 int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects, size_t rects_len, uint32_t clear, int32_t full) {
     resize_if_asked();
-    if (H.w <= 0 || H.h <= 0 || !H.rtv) return 1;
+    if (H.w <= 0 || H.h <= 0 || !H.rtv || H.minimized) return 1;
     if (H.occluded) {
         DXGI_PRESENT_PARAMETERS test = {0};
         if (IDXGISwapChain1_Present1(H.chain, 0, DXGI_PRESENT_TEST, &test) == DXGI_STATUS_OCCLUDED) return 1;
         H.occluded = 0;
         H.full = 1;
     }
-    if (H.waitable) WaitForSingleObjectEx(H.waitable, 1000, TRUE);
     full = full || H.full || rects_len < 4;
     RECT whole = {0, 0, H.w, H.h};
     RECT list[16];
@@ -575,6 +621,9 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
         }
         if (n == 0) return 1;
     }
+    // Wait only for a frame that will present: each wait takes one slot
+    // that only a present gives back.
+    if (H.waitable) WaitForSingleObjectEx(H.waitable, 1000, TRUE);
     float bg[4] = {((clear >> 24) & 255) / 255.0f, ((clear >> 16) & 255) / 255.0f, ((clear >> 8) & 255) / 255.0f, 1.0f};
     float none[4] = {0, 0, 0, 0};
     D3D11_VIEWPORT vp = {0, 0, (float)H.w, (float)H.h, 0, 1};
@@ -589,15 +638,17 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
         int32_t bound = -2;
         for (size_t i = 0; i < prog_len;) {
             int32_t op = prog[i];
-            if (op == OP_DRAW && i + 3 < prog_len) {
+            if (op == OP_DRAW && i + 4 < prog_len) {
                 int32_t first = prog[i + 1], count = prog[i + 2], t = prog[i + 3];
+                float alpha = prog[i + 4] / 255.0f;
                 if (t != bound) {
                     ID3D11RenderTargetView *v = target_of(t);
                     ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 1, &v, NULL);
                     bound = t;
                 }
+                if (alpha != H.alpha) update_frame_cb(alpha);
                 if (count > 0) ID3D11DeviceContext_DrawInstanced(H.ctx, 4, (UINT)count, 0, (UINT)first);
-                i += 4;
+                i += 5;
             } else if (op == OP_BEGIN && i + 1 < prog_len) {
                 Plane *p = plane(prog[i + 1]);
                 if (p) ID3D11DeviceContext1_ClearView(H.ctx1, (ID3D11View *)p->rtv, none, &r, 1);
@@ -716,7 +767,8 @@ void ovel_win_close(void) {
     RELEASE(H.atlas_srv);
     RELEASE(H.atlas);
     RELEASE(H.inst);
-    RELEASE(H.layers_cb);
+    RELEASE(H.views_srv);
+    RELEASE(H.views);
     RELEASE(H.frame_cb);
     RELEASE(H.raster);
     RELEASE(H.blend);

@@ -5,14 +5,13 @@
 
 cbuffer Frame : register(b0) {
     float2 target_size;  // pixels
-    float group_alpha;   // 0..1, for the composite pass
-    float pad0;
+    float group_alpha;   // 0..1: the composite pass's, or a draw's
+    uint layer_count;    // layers with a view
 };
 
-// Per layer: (dx, dy, 0, 0), then its clip (x0, y0, x1, y1), in pixels.
-cbuffer Layers : register(b1) {
-    float4 views[512];
-};
+// Per layer: (dx, dy, 0, 0), then its clip (x0, y0, x1, y1), in whole
+// pixels, as the CPU rasterizer rounds them.
+StructuredBuffer<int4> views : register(t2);
 
 Texture2D<float> atlas : register(t0);
 Texture2D<float4> layer : register(t1);
@@ -39,15 +38,19 @@ static const uint CMD_ATLAS = 7;
 QuadOut vs_quad(uint vid : SV_VertexID, Inst i) {
     uint kind = i.data.w & 255;
     uint l = i.data.w >> 8;
-    float4 shift = views[l * 2];
-    float4 clip = views[l * 2 + 1];
-    float2 corner = float2(vid & 1, vid >> 1);
-    float2 at = float2(i.rect.xy) - shift.xy;
-    float2 p = at + corner * float2(i.rect.zw);
+    int4 shift = int4(0, 0, 0, 0);
+    float4 clip = float4(-1e9, -1e9, 1e9, 1e9);
+    if (l < layer_count) {
+        shift = views[l * 2];
+        clip = float4(views[l * 2 + 1]);
+    }
+    int2 corner = int2(vid & 1, vid >> 1);
+    int2 at = i.rect.xy - shift.xy;
+    float2 p = float2(at + corner * i.rect.zw);
     QuadOut o;
     bool none = i.rect.z <= 0 || i.rect.w <= 0 || kind == CMD_LAYER_SHIFT || kind == CMD_GROUP_BEGIN || kind == CMD_GROUP_END;
     o.pos = none ? float4(-2, -2, 0, 1) : float4(p.x / target_size.x * 2 - 1, 1 - p.y / target_size.y * 2, 0, 1);
-    o.rect = int4(int2(at), i.rect.zw);
+    o.rect = int4(at, i.rect.zw);
     o.data = i.data;
     o.clip = float4(p.x - clip.x, p.y - clip.y, clip.z - p.x, clip.w - p.y);
     return o;
@@ -85,7 +88,8 @@ float4 ps_quad(QuadOut i) : SV_Target {
         if (a == 0) discard;
         c.a = float(a) / 255.0;
     }
-    return float4(c.rgb * c.a, c.a);
+    // A group past the GPU's layers draws its children at its alpha.
+    return float4(c.rgb * c.a, c.a) * group_alpha;
 }
 
 // The composite pass: one triangle over the target, scissored to the damage

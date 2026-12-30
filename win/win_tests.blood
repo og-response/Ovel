@@ -133,3 +133,53 @@ fn gpu_ttf() needs { Native, std.sys.Fs } {
     assert bad == 0u64
     host.close()
 }
+
+test "win: twenty groups open at once, a fractional scroll and layer 300 match the CPU" { provide { Native } { gpu_edges() } }
+
+/// What the GPU does at its limits: more groups open than it has layers
+/// (each card's span reaches past the others once a child is appended to
+/// every card), a scroll by a fraction of a pixel, and a layer numbered past
+/// 300. The cards' children do not overlap, so a group drawn child by child
+/// at its alpha looks the same as one drawn through a layer.
+fn gpu_edges() needs { Native } {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 120.0, 0x101018FFu32, 0xFFFFFFFFu32)
+    let cards = Vec.with_capacity<u32>(20u64)
+    for i in 0..20u64 {
+        let x = (i % 10u64).to_f32() * 20.0
+        let y = (i / 10u64).to_f32() * 30.0
+        let card = t.add_node(root, ovel.core.KIND_BOX, 0u16, x, y, 18.0, 28.0, 0u32, 0xFFFFFFFFu32)
+        let _ = t.add_node(card, ovel.core.KIND_BOX, 0u16, x + 1.0, y + 1.0, 16.0, 12.0, 0x3050A0FFu32 + (i.to_u32() << 16u32), 0xFFFFFFFFu32)
+        t.set_group(card, true)
+        t.set_opacity(card, 0.25 + i.to_f32() * 0.035)
+        cards.push(card)
+    }
+    for _ in 0..300u64 { let _ = t.add_layer() }
+    let view = ovel.widgets.scroll_view(mut t, root, 0u16, theme, 100.0, 40.0)
+    t.move_to(view.node_id, 0.0, 70.0)
+    assert view.layer_id > 300u16
+    let _ = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 0.0, 70.0, 100.0, 90.0, 0x7C3AEDFFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(view.node_id, ovel.core.KIND_TEXT, view.layer_id, 4.0, 84.0, 90.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "layer 300+")
+    t.scroll_layer(view.layer_id, 0.0, 7.6)
+    let .Some(host) = WinHost.offscreen(200i32, 120i32, 0x000000FFu32, true) else { assert false; return }
+    assert host.frame(mut t)
+    let (bad0, _) = diff(host.read(), cpu_pixels(t, 200u32, 120u32, 0x000000FFu32), 2u32)
+    assert bad0 == 0u64
+    for i in 0..20u64 {
+        let x = (i % 10u64).to_f32() * 20.0
+        let y = (i / 10u64).to_f32() * 30.0
+        let _ = t.add_node(cards[i], ovel.core.KIND_BOX, 0u16, x + 1.0, y + 15.0, 16.0, 12.0, 0xF5A524FFu32 - (i.to_u32() << 8u32), 0xFFFFFFFFu32)
+    }
+    // 19.9 px in all: the CPU cuts it to 19, and the GPU must too.
+    t.scroll_layer(view.layer_id, 0.0, 12.3)
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 200u32, 120u32, 0x000000FFu32)
+    assert gpu.len() == cpu.len() && colors(gpu) > 40u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    host.close()
+}

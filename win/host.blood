@@ -15,7 +15,7 @@ pub extern service Native {
     fn wait(mode: i32, mut out: [i32]) -> i32 = "ovel_win_wait"
     fn reserve(n: u32) -> i32 = "ovel_win_reserve"
     fn upload(at: u32, data: [u32]) = "ovel_win_upload"
-    fn views(v: [f32]) = "ovel_win_views"
+    fn views(v: [i32]) = "ovel_win_views"
     fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) = "ovel_win_atlas"
     fn draw(prog: [i32], rects: [i32], clear: u32, full: i32) -> i32 = "ovel_win_draw"
     fn read(mut out: [u32]) -> i32 = "ovel_win_read"
@@ -59,8 +59,10 @@ const OPEN_WARP: i32 = 4i32
 const OP_DRAW: i32 = 1i32
 const OP_BEGIN: i32 = 2i32
 const OP_COMPOSITE: i32 = 3i32
-/// Group layers the GPU keeps open at once; a deeper group draws into its outer target.
-const MAX_PLANES: u64 = 8u64
+/// Group layers the GPU keeps open at once, as in `ovel_win.c`. A group
+/// past them draws into its outer group's layer, each child at the group's
+/// alpha, so its overlapping children show through each other.
+const MAX_PLANES: u64 = 16u64
 const NO_NODE: u32 = 4294967295u32
 
 @derive(Copy, Eq, Show)
@@ -76,7 +78,7 @@ pub struct WinHost {
     dl: ovel.render.DrawList
     /// Instances packed for the GPU, eight u32 each; scratch for one span.
     packed: Vec<u32>
-    views: Vec<f32>
+    views: Vec<i32>
     prog: Vec<i32>
     rects: Vec<i32>
     raw: Vec<i32>
@@ -93,6 +95,10 @@ pub struct WinHost {
     plane_group: Vec<u32>
     plane_alpha: Vec<i32>
     plane_outer: Vec<u32>
+    /// Groups open past the layers: the group, the layer it draws into, its alpha.
+    over_group: Vec<u32>
+    over_plane: Vec<i32>
+    over_alpha: Vec<i32>
     frames: u64
 }
 
@@ -102,7 +108,7 @@ fn WinHost.made(clear: u32) -> WinHost {
     WinHost {
         dl: ovel.render.DrawList.with_capacity(2048u64)
         packed: Vec.with_capacity<u32>(4096u64)
-        views: Vec.with_capacity<f32>(64u64)
+        views: Vec.with_capacity<i32>(64u64)
         prog: Vec.with_capacity<i32>(64u64)
         rects: Vec.with_capacity<i32>(32u64)
         raw
@@ -115,6 +121,9 @@ fn WinHost.made(clear: u32) -> WinHost {
         plane_group: Vec.with_capacity<u32>(MAX_PLANES)
         plane_alpha: Vec.with_capacity<i32>(MAX_PLANES)
         plane_outer: Vec.with_capacity<u32>(MAX_PLANES)
+        over_group: Vec.new<u32>()
+        over_plane: Vec.new<i32>()
+        over_alpha: Vec.new<i32>()
         frames: 0u64
     }
 }
@@ -177,7 +186,7 @@ pub fn WinHost.wait(mut h: WinHost, mode: i32) needs { Native } {
 
 /// Commit `t`'s changes, bring the GPU up to date and present, if anything
 /// changed. Returns whether it drew: not when nothing changed, nor while
-/// the window is hidden (covered, minimized or on a locked screen).
+/// the window is hidden (minimized, or on a locked screen).
 pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Native } {
     let (_, _) = t.commit_frame()
     let _ = h.dl.sync(t)
@@ -201,7 +210,9 @@ pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Nati
     if !h.full && h.dl.damage.len() == 0u64 { return false }
     h.views.clear()
     for v in h.dl.views {
-        for f in [v.dx, v.dy, 0.0, 0.0, v.x0, v.y0, v.x1, v.y1] { h.views.push(f) }
+        // Whole pixels, cut as the CPU rasterizer cuts them, so both agree
+        // with the damage rects.
+        for x in [v.dx.to_i32(), v.dy.to_i32(), 0i32, 0i32, v.x0.to_i32(), v.y0.to_i32(), v.x1.to_i32(), v.y1.to_i32()] { h.views.push(x) }
     }
     Native.views(h.views)
     h.program()
@@ -251,68 +262,112 @@ fn WinHost.program(mut h: WinHost) {
     h.prog.clear()
     let n = h.dl.cmds.len()
     if h.dl.grp.len() == 0u64 {
-        for x in [OP_DRAW, 0i32, n.to_i32(), -1i32] { h.prog.push(x) }
+        for x in [OP_DRAW, 0i32, n.to_i32(), -1i32, 255i32] { h.prog.push(x) }
         return
     }
     h.plane_group.clear()
     h.plane_alpha.clear()
     h.plane_outer.clear()
-    let target: i32 = -1i32
+    h.over_group.clear()
+    h.over_plane.clear()
+    h.over_alpha.clear()
+    // The run being gathered: its first instance, layer and alpha; -2 starts a new one.
     let start: u64 = 0u64
+    let plane: i32 = -2i32
+    let alpha: i32 = 255i32
     let k: u64 = 0u64
     while k < n {
         let c = h.dl.cmds[k]
-        if c.kind == ovel.render.CMD_GROUP_BEGIN {
-            h.draw_run(start, k, target)
+        if c.kind == ovel.render.CMD_GROUP_BEGIN || c.kind == ovel.render.CMD_GROUP_END {
+            h.draw_run(start, k, plane, alpha)
             start = k + 1u64
-            let p = h.free_plane()
-            if p >= 0i32 {
-                let pi = p.to_u64()
-                h.plane_group[pi] = c.group
-                h.plane_alpha[pi] = (c.color & 255u32).to_i32()
-                h.plane_outer[pi] = c.color_end
-                for x in [OP_BEGIN, p] { h.prog.push(x) }
+            plane = -2i32
+            if c.kind == ovel.render.CMD_GROUP_BEGIN {
+                h.open_group(c.group, (c.color & 255u32).to_i32(), c.color_end)
+            } else {
+                h.close_group(c.group)
             }
-        } else if c.kind == ovel.render.CMD_GROUP_END {
-            h.draw_run(start, k, target)
-            start = k + 1u64
-            let p = h.plane_of(c.group)
-            if p >= 0i32 {
-                let pi = p.to_u64()
-                if h.plane_alpha[pi] > 0i32 {
-                    for x in [OP_COMPOSITE, p, h.plane_of(h.plane_outer[pi]), h.plane_alpha[pi]] { h.prog.push(x) }
-                }
-                h.plane_group[pi] = NO_NODE
-            }
-            target = -2i32
         } else {
-            let to = h.plane_of(c.group)
-            if to != target {
-                h.draw_run(start, k, target)
+            let (to, a) = h.target(c.group)
+            if to != plane || a != alpha {
+                h.draw_run(start, k, plane, alpha)
                 start = k
-                target = to
+                plane = to
+                alpha = a
             }
         }
         k = k + 1u64
     }
-    h.draw_run(start, n, target)
+    h.draw_run(start, n, plane, alpha)
 }
 
-fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, target: i32) {
-    if lo >= hi { return }
-    let to = if target == -2i32 { -1i32 } else { target }
-    for x in [OP_DRAW, lo.to_i32(), (hi - lo).to_i32(), to] { h.prog.push(x) }
+fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, plane: i32, alpha: i32) {
+    if lo >= hi || plane == -2i32 { return }
+    for x in [OP_DRAW, lo.to_i32(), (hi - lo).to_i32(), plane, alpha] { h.prog.push(x) }
 }
 
-/// The layer group `g` draws into, or -1: the frame.
-fn WinHost.plane_of(h: WinHost, g: u32) -> i32 {
-    if g == NO_NODE { return -1i32 }
+/// Where group `g`'s instances draw: a layer (-1 is the frame) and an alpha.
+fn WinHost.target(h: WinHost, g: u32) -> (i32, i32) {
+    if g == NO_NODE { return (-1i32, 255i32) }
     let p: u64 = 0u64
     while p < h.plane_group.len() {
-        if h.plane_group[p] == g { return p.to_i32() }
+        if h.plane_group[p] == g { return (p.to_i32(), 255i32) }
         p = p + 1u64
     }
-    -1i32
+    let o: u64 = 0u64
+    while o < h.over_group.len() {
+        if h.over_group[o] == g { return (h.over_plane[o], h.over_alpha[o]) }
+        o = o + 1u64
+    }
+    (-1i32, 255i32)
+}
+
+/// Mix two alphas, rounded as the CPU composites.
+fn mul_alpha(a: i32, b: i32) -> i32 {
+    (a * b + 127i32) / 255i32
+}
+
+fn WinHost.open_group(mut h: WinHost, g: u32, alpha: i32, outer: u32) {
+    let p = h.free_plane()
+    if p < 0i32 {
+        let (to, a) = h.target(outer)
+        h.over_group.push(g)
+        h.over_plane.push(to)
+        h.over_alpha.push(mul_alpha(a, alpha))
+        return
+    }
+    let pi = p.to_u64()
+    h.plane_group[pi] = g
+    h.plane_alpha[pi] = alpha
+    h.plane_outer[pi] = outer
+    for x in [OP_BEGIN, p] { h.prog.push(x) }
+}
+
+fn WinHost.close_group(mut h: WinHost, g: u32) {
+    let p: u64 = 0u64
+    while p < h.plane_group.len() {
+        if h.plane_group[p] == g {
+            // Into the outer group's target, at both alphas when that group
+            // draws its children at its own.
+            let (to, a) = h.target(h.plane_outer[p])
+            let alpha = mul_alpha(a, h.plane_alpha[p])
+            if alpha > 0i32 {
+                for x in [OP_COMPOSITE, p.to_i32(), to, alpha] { h.prog.push(x) }
+            }
+            h.plane_group[p] = NO_NODE
+            return
+        }
+        p = p + 1u64
+    }
+    let o: u64 = 0u64
+    while o < h.over_group.len() {
+        if h.over_group[o] == g {
+            // Closed: the slot stays, and no group matches it again.
+            h.over_group[o] = NO_NODE
+            return
+        }
+        o = o + 1u64
+    }
 }
 
 fn WinHost.free_plane(mut h: WinHost) -> i32 {
