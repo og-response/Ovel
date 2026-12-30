@@ -93,6 +93,7 @@ typedef struct {
     int minimized;  // the same, for a minimized window
     int buttons;    // mouse buttons held down, a bit each
     int last_x, last_y;
+    int close_asked;  // the user asked to close; reported after the queue
     int warp;       // the device is Windows' software rasterizer
     // Messages are pumped on a fiber of their own. Moving or sizing the
     // window runs a modal loop inside DispatchMessage; on that fiber the
@@ -113,7 +114,19 @@ static void push_event(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d)
         H.queue[(H.queued - 1) * EVENT_INTS + 2] = b;
         return;
     }
-    if (H.queued == QUEUE) return;
+    if (H.queued == QUEUE) {
+        // The app has not waited for a while. Motion goes first: the newest
+        // move or wheel is dropped, and to make room for any other event,
+        // the oldest one; with none queued, the oldest event of all.
+        if (kind == EV_MOVE || kind == EV_WHEEL) return;
+        int at = 0;
+        for (int i = 0; i < H.queued; i++) {
+            int32_t k = H.queue[i * EVENT_INTS];
+            if (k == EV_MOVE || k == EV_WHEEL) { at = i; break; }
+        }
+        memmove(H.queue + at * EVENT_INTS, H.queue + (at + 1) * EVENT_INTS, (size_t)(H.queued - at - 1) * EVENT_INTS * sizeof(int32_t));
+        H.queued--;
+    }
     int32_t *e = &H.queue[H.queued * EVENT_INTS];
     e[0] = kind; e[1] = a; e[2] = b; e[3] = c; e[4] = d;
     H.queued++;
@@ -141,7 +154,8 @@ static void retest_occlusion(void) {
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
-        push_event(EV_CLOSE, 0, 0, 0, 0);
+        // Kept apart from the queue, so no burst of other events can drop it.
+        H.close_asked = 1;
         return 0;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED) {
@@ -209,12 +223,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         push_event(EV_WHEEL, p.x, p.y, msg == WM_MOUSEWHEEL ? d : 0, msg == WM_MOUSEHWHEEL ? d : 0);
         return 0;
     }
-    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+    case WM_KEYDOWN:
         push_event(EV_KEY, (int32_t)wp, mods(), 1, 0);
-        if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
         return 0;
-    case WM_KEYUP: case WM_SYSKEYUP:
+    case WM_KEYUP:
         push_event(EV_KEY, (int32_t)wp, mods(), 0, 0);
+        return 0;
+    // Alt and F10 keys go to the app and to Windows: Alt+F4 closes, Alt+Space
+    // and F10 open the window menu.
+    case WM_SYSKEYDOWN:
+        push_event(EV_KEY, (int32_t)wp, mods(), 1, 0);
+        break;
+    case WM_SYSKEYUP:
+        push_event(EV_KEY, (int32_t)wp, mods(), 0, 0);
+        break;
+    case WM_SYSCHAR:
+        // Alt+letter is the app's; Windows would only beep, as there is no menu bar.
+        if (wp == ' ') break;
         return 0;
     case WM_CHAR: {
         WCHAR c = (WCHAR)wp;
@@ -534,6 +559,8 @@ static void arm_tick(void) {
     SetWaitableTimer(H.timer, &due, 0, NULL, NULL, FALSE);
 }
 
+static int has_events(void) { return H.queued > 0 || H.close_asked; }
+
 static void pump(void) {
     if (H.pump_fiber) {
         SwitchToFiber(H.pump_fiber);
@@ -554,23 +581,23 @@ int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     pump();
     if (mode == 1 && H.in_size_move) {
         // Inside a drag the modal loop's timer gives the ticks.
-    } else if (mode == 1 && H.queued == 0 && (H.occluded || H.minimized)) {
+    } else if (mode == 1 && !has_events() && (H.occluded || H.minimized)) {
         MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
         retest_occlusion();
-    } else if (mode == 1 && H.queued == 0 && !H.timer) {
+    } else if (mode == 1 && !has_events() && !H.timer) {
         MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
-    } else if (mode == 1 && H.queued == 0) {
+    } else if (mode == 1 && !has_events()) {
         arm_tick();
         for (;;) {
             DWORD r = MsgWaitForMultipleObjectsEx(1, &H.timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             pump();
-            if (r == WAIT_OBJECT_0 || H.queued > 0) break;
+            if (r == WAIT_OBJECT_0 || has_events()) break;
         }
         CancelWaitableTimer(H.timer);
     } else if (mode == 0) {
-        while (H.queued == 0) {
+        while (!has_events()) {
             // Hidden: DXGI's message may come before the window shows, so
             // look again twice a second until it does.
             if (H.occluded) {
@@ -588,7 +615,14 @@ int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     memcpy(out, H.queue, (size_t)n * EVENT_INTS * sizeof(int32_t));
     memmove(H.queue, H.queue + n * EVENT_INTS, (size_t)(H.queued - n) * EVENT_INTS * sizeof(int32_t));
     H.queued -= n;
-    return n * EVENT_INTS;
+    int written = n * EVENT_INTS;
+    if (H.close_asked && H.queued == 0 && (size_t)written + EVENT_INTS <= out_len) {
+        int32_t *e = out + written;
+        e[0] = EV_CLOSE; e[1] = e[2] = e[3] = e[4] = 0;
+        written += EVENT_INTS;
+        H.close_asked = 0;
+    }
+    return written;
 }
 
 // Room on the GPU for `n` instances. 1 when the buffer was made anew: the
