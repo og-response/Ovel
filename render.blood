@@ -690,10 +690,10 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     }
 }
 
-/// Node `i` gets a run: its parents are shown and it touches its layer's band.
+/// Node `i` gets a run: it touches its layer's band. A node under a hidden
+/// or transparent parent gets one too, written empty, so showing the parent
+/// later patches the subtree in place instead of laying the buffer out again.
 fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
-    let p = t.parents[i]
-    if p != ovel.core.NO_NODE && dl.alpha[p.to_u64()] <= 0.0 { return false }
     let l = t.layer_ids[i].to_u64()
     l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
 }
@@ -830,10 +830,9 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
 
 /// Lay node `i` out anew under the current bands and alpha: decide its run
 /// (a background slot, then glyph slots) and append its instances to
-/// `fresh_cmds`. A node under shown parents and inside its band keeps its
-/// run even while it is hidden, transparent or zero-sized (written empty),
-/// so showing, fading in or growing it later patches in place. Returns the
-/// run's length.
+/// `fresh_cmds`. A node inside its band keeps its run even while it or a
+/// parent is hidden, transparent or zero-sized (written empty), so showing,
+/// fading in or growing it later patches in place. Returns the run's length.
 fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
     let room = dl.has_room(t, i)

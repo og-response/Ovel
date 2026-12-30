@@ -442,10 +442,10 @@ test "core: a faded or hidden parent fades or hides its whole subtree" {
     assert dl.cmds[2u64].color == 0xFFFFFF40
 
     // Hiding the child hides the grandchild too, in pixels and for the pointer.
-    // The child keeps an empty slot; the grandchild, under a hidden parent, gets none.
+    // Both keep an empty slot, so showing the child again patches in place.
     t.set_visible(child, false)
     ovel.render.encode_tree(t, mut dl)
-    assert dl.instance_count() == 2u64 && dl.cmds[1u64].w == 0i32
+    assert dl.instance_count() == 3u64 && dl.cmds[1u64].w == 0i32 && dl.cmds[2u64].w == 0i32
     assert ovel.input.hit_test(t, 12.0, 4.0) == root
     t.set_visible(child, true)
     assert ovel.input.hit_test(t, 12.0, 4.0) == grand
