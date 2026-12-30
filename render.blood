@@ -206,7 +206,15 @@ pub struct DrawList {
     fonts_gen: u64
     /// The last sync laid out all text again after an atlas clear.
     full_relayout: bool
+    /// Syncs so far, and the one that last laid out text after a clear.
+    syncs: u64
+    cleared_at: u64
 }
+
+/// Syncs a full atlas keeps refusing new glyphs before it starts over once
+/// more: soon enough that text which fits again comes back, rarely enough
+/// that typing past a full atlas does not lay out all text at every key.
+const ATLAS_RETRY: u64 = 8u64
 
 /// A run `regrow` lays out anew: node `node`, `len` instances at `at` in `fresh_cmds`.
 @derive(Copy, Eq, Show)
@@ -259,6 +267,8 @@ pub fn DrawList.new() -> DrawList {
         atlas_gen: 0u64
         fonts_gen: 0u64
         full_relayout: false
+        syncs: 0u64
+        cleared_at: 0u64
     }
 }
 
@@ -749,9 +759,18 @@ fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
 /// what changed on screen is damaged.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.update_views(t)
-    dl.check_fonts(t)
+    dl.check_atlas(t)
     dl.encode_all(t)
     let _ = dl.relayout_if_atlas_cleared(t)
+}
+
+/// Before a layout: start the atlas over when the fonts changed, or when it
+/// has refused glyphs for `ATLAS_RETRY` syncs since it last filled. The
+/// layout after the clear puts back every mask that fits.
+fn DrawList.check_atlas(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.check_fonts(t)
+    dl.syncs = dl.syncs + 1u64
+    if dl.atlas.refused && dl.syncs >= dl.cleared_at + ATLAS_RETRY { dl.atlas.clear() }
 }
 
 /// The tree's fonts changed since the last layout: the old masks are useless
@@ -1112,7 +1131,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
 /// instances written.
 pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.update_views(t)
-    dl.check_fonts(t)
+    dl.check_atlas(t)
     if !dl.encoded {
         dl.encode_all(t)
         return dl.relayout_if_atlas_cleared(t)
@@ -1160,6 +1179,7 @@ fn DrawList.relayout_if_atlas_cleared(mut dl: DrawList, t: ovel.core.Tree) -> u6
         dl.encode_all(t)
         dl.atlas.frozen = false
         dl.atlas_gen = dl.atlas.gen
+        dl.cleared_at = dl.syncs
     }
     dl.cmds.len()
 }
@@ -1236,17 +1256,26 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                     let px = pen.floor()
                     let sub = ((pen - px) * sub_n).to_u32()
                     let slot = dl.atlas.glyph(f, fid.to_u32(), f.glyph(c), sub)
-                    if slot.w > 0u32 {
+                    // Cut to the node's rect, moving the texel origin with
+                    // the cut: a bearing, an accent or a line wider than the
+                    // box never draws where the node's damage does not reach.
+                    let gx = px.to_i32() + slot.left
+                    let gy = base - slot.top
+                    let cx0 = std.num.max(gx, x0)
+                    let cy0 = std.num.max(gy, y0)
+                    let cx1 = std.num.min(gx + slot.w.to_i32(), x0 + w)
+                    let cy1 = std.num.min(gy + slot.h.to_i32(), y0 + h)
+                    if slot.w > 0u32 && cx1 > cx0 && cy1 > cy0 {
                         dl.scratch.push(DrawCmd {
                             kind: CMD_ATLAS
                             layer_id: t.layer_ids[i]
-                            x: px.to_i32() + slot.left
-                            y: base - slot.top
-                            w: slot.w.to_i32()
-                            h: slot.h.to_i32()
+                            x: cx0
+                            y: cy0
+                            w: cx1 - cx0
+                            h: cy1 - cy0
                             color: ink
                             color_end: ink
-                            glyph: (slot.x << 16u32) | slot.y
+                            glyph: ((slot.x + (cx0 - gx).cast_unsigned()) << 16u32) | (slot.y + (cy0 - gy).cast_unsigned())
                             group: tag
                         })
                     }

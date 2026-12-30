@@ -590,3 +590,126 @@ fn atlas_stays_full() needs { std.sys.Fs } {
     assert !a.full
     assert a.glyph(f, 0u32, f.glyph(48u32), 0u32).w > 0u32
 }
+
+test "render: a full atlas starts over a few syncs after it refused a glyph, and the glyph comes back" { provide { std.sys.Host } { atlas_retry() } }
+
+fn atlas_retry() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(inter(400.0), inter(400.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    assert dl.atlas.full
+    // Digits came last, so the full atlas has no room for them now.
+    t.set_text(label, "0123456789")
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert atlas_glyphs(dl) < 10u64 && dl.atlas.refused
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        k = k + 1u64
+    }
+    assert atlas_glyphs(dl) == 10u64
+}
+
+test "ttf: a GPOS that names its kerning lookups over and over parses in bounded time" { provide { std.sys.Host } { ttf_gpos_flood() } }
+
+fn put16(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = (v / 256u64).to_u8()
+    b[at + 1u64] = (v % 256u64).to_u8()
+}
+
+fn ttf_gpos_flood() needs { std.sys.Fs } {
+    let good = test_font_bytes("Inter-Regular.ttf")
+    let .Some(gpos) = ovel.ttf.find_table(good, ovel.ttf.TAG_GPOS) else { assert false; return }
+    let bad = good.clone()
+    let at = gpos + 64u64
+    // A feature list of 6000 'kern' records, all pointing at one feature
+    // that names 6000 different lookups.
+    put16(mut bad, gpos + 6u64, 64u64)
+    let records: u64 = 6000u64
+    put16(mut bad, at, records)
+    let feat_off = 2u64 + records * 6u64
+    let r: u64 = 0u64
+    while r < records {
+        let rec = at + 2u64 + r * 6u64
+        bad[rec] = 107u8
+        bad[rec + 1u64] = 101u8
+        bad[rec + 2u64] = 114u8
+        bad[rec + 3u64] = 110u8
+        put16(mut bad, rec + 4u64, feat_off)
+        r = r + 1u64
+    }
+    let feat = at + feat_off
+    put16(mut bad, feat, 0u64)
+    put16(mut bad, feat + 2u64, 6000u64)
+    let j: u64 = 0u64
+    while j < 6000u64 {
+        put16(mut bad, feat + 4u64 + j * 2u64, j)
+        j = j + 1u64
+    }
+    assert feat + 4u64 + 12000u64 < bad.len()
+    if ovel.font.Font.from_ttf(move bad, 13.0) is .Some(f) { use_font(f) }
+}
+
+test "render: a TrueType glyph never draws outside its node's rect" { provide { std.sys.Host } { glyph_cut() } }
+
+fn glyph_cut() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), inter(13.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0u32, 0u32)
+    // A button narrower than its one letter, and a label starting with a
+    // letter that reaches left of its pen.
+    let b = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 10.0, 10.0, 4.0, 15.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(b, "W")
+    let l = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 30.0, 10.0, 40.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(l, "jump")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let cut = false
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_ATLAS && c.w > 0i32 {
+            let (x0, y0, w, h) = if c.x < 50i32 { (20i32, 20i32, 8i32, 30i32) } else { (60i32, 20i32, 80i32, 22i32) }
+            assert c.x >= x0 && c.y >= y0 && c.x + c.w <= x0 + w && c.y + c.h <= y0 + h
+            if c.x < 50i32 { cut = true }
+        }
+    }
+    // The W was drawn, cut to the button.
+    assert cut
+    // The cut glyph samples the right texels: inside the narrow button it
+    // matches the same W drawn whole, centered on the same point, in a wide one.
+    let narrow = button_frame(4.0)
+    let whole = button_frame(20.0)
+    let y: u32 = 20u32
+    while y < 50u32 {
+        let x: u32 = 20u32
+        while x < 28u32 {
+            assert narrow.pixel_at(x, y) == whole.pixel_at(x, y)
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+/// A "W" button `w` units wide, centered at x = 12, drawn on the CPU.
+fn button_frame(w: f32) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), inter(13.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0u32, 0u32)
+    let b = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 12.0 - w * 0.5, 10.0, w, 15.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(b, "W")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(200u32, 80u32, 0x000000FFu32)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    fb
+}
