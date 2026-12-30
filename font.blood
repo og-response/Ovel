@@ -247,6 +247,15 @@ pub fn Font.set_zoom(mut f: Font, zoom: f32) {
     f.pad_px = f.pad * zoom
 }
 
+/// Top of line `li`'s band, in units below the top of its text node: the
+/// line's ink box where the renderer draws it, widened by half the line
+/// gap on each side. A caret and a selection fill this band, so they sit
+/// on the ink, and the bands of two lines meet with no gap and no overlap.
+pub fn Font.line_top(f: Font, li: u64) -> f32 {
+    let first = if f.face is .None { f.pad } else { f.pad_px.round() / f.zoom }
+    first - (f.line_h - f.ink_h) * 0.5 + li.to_f32() * f.line_h
+}
+
 pub fn Font.is_bitmap(f: Font) -> bool {
     f.face is .None
 }

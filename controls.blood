@@ -524,7 +524,7 @@ priv fn TextInput.cell(ti: TextInput, t: ovel.core.Tree, li: u64, pos: u64) -> (
     let i = ti.text_id.to_u64()
     let f = t.font_of(i)
     let x = t.x[i] + t.fonts[f].pad - 1.0 + ti.x_of(t, pos, li)
-    let y = t.y[i] + t.fonts[f].pad - 1.0 + li.to_f32() * t.fonts[f].line_h
+    let y = t.y[i] + t.fonts[f].line_top(li)
     (x, y)
 }
 
@@ -550,7 +550,8 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
 
     let li = ti.line_of(ti.ed.cursor)
     let (cx, cy) = ti.cell(t, li, ti.ed.cursor)
-    t.move_to(ti.caret, cx, cy)
+    // As tall as a line of the font in use, which a zoom change may resize.
+    let _ = t.set_rect(ti.caret, cx, cy, 1.0, t.fonts[fi].line_h)
     t.set_visible(ti.caret, ti.focused)
     ti.place_selection(mut t)
 
@@ -695,7 +696,7 @@ pub fn TextInput.on_pointer(mut ti: TextInput, mut t: ovel.core.Tree, focused: u
     let i = ti.text_id.to_u64()
     let fi = t.font_of(i)
     let gx = px + v.dx - t.x[i] - t.fonts[fi].pad
-    let gy = py + v.dy - t.y[i] - (t.fonts[fi].pad - 1.0)
+    let gy = py + v.dy - t.y[i] - t.fonts[fi].line_top(0u64)
     let li = if gy > 0.0 { (gy / t.fonts[fi].line_h).to_u64() } else { 0u64 }
     ti.ed.place(ti.pos_at(t, std.num.min(li, ti.line_count() - 1u64), gx), extend)
     ti.after_edit(mut t)

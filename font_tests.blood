@@ -858,3 +858,39 @@ fn atlas_fill_ratio() needs { std.sys.Fs } {
     assert a.refused && a.w == 2048u32 && a.h == 2048u32
     assert used * 10u64 >= 2048u64 * 2048u64 * 7u64
 }
+
+test "controls: in a TrueType font, the caret and the selection cover the line's ink" { provide { std.sys.Host } { input_band_ttf() } }
+
+fn input_band_ttf() needs { std.sys.Fs } {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), jetbrains(13.0))
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 10.0, 10.0, 100.0)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ti.show_focus(mut t, st.focused)
+    assert ti.on_text(mut t, st.focused, "Hgpy")
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, ovel.input.MOD_SHIFT)
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    // Every glyph, capital and descender, lies inside the selection.
+    let s = ti.sel_first.to_u64()
+    let top = (t.y[s] * 2.0).round().to_i32()
+    let bottom = ((t.y[s] + t.h[s]) * 2.0).round().to_i32()
+    let found: u64 = 0u64
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_ATLAS && c.w > 0i32 {
+            if c.y < top || c.y + c.h > bottom { let _ = dbg("glyph ${c.y}..${c.y + c.h} outside ${top}..${bottom}") }
+            assert c.y >= top && c.y + c.h <= bottom
+            found = found + 1u64
+        }
+    }
+    assert found == 4u64
+    // Inter has no line gap: the band is the ink box, and the caret fills it.
+    let f = t.fonts[ovel.core.FONT_UI]
+    assert (bottom - top).to_f32() == f.ink_px
+    let k = ti.caret.to_u64()
+    assert t.y[k] == t.y[s] && t.h[k] == t.h[s]
+}
