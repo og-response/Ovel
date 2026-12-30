@@ -616,3 +616,213 @@ test "render: damage covers only what changed, and a repaint equals a full redra
     ovel.render.rasterize(dl, mut full)
     assert ovel.render.diff_pixels(fb, full) == 0u64
 }
+
+/// One frame the way `HeadlessHost` runs it: commit, sync, repaint the damage.
+fn sync_frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
+    let (_, _) = t.commit_frame()
+    let written = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    written
+}
+
+/// Pixels where `fb` differs from a fresh full encode and raster of `t`.
+fn diff_from_fresh(t: ovel.core.Tree, fb: ovel.render.FrameBuffer) -> u64 {
+    let dl = ovel.render.DrawList.new()
+    ovel.render.encode_tree(t, mut dl)
+    let full = ovel.render.FrameBuffer.new(fb.width, fb.height, 0x000000FF)
+    ovel.render.rasterize(dl, mut full)
+    ovel.render.diff_pixels(fb, full)
+}
+
+fn feed_rows(mut t: ovel.core.Tree, view: ovel.widgets.WidgetHandle, theme: ovel.visual.Theme, n: u64) -> Vec<u32> {
+    let rows = Vec.with_capacity<u32>(n)
+    for r in 0..n {
+        let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 0.0, (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "row $r")
+        rows.push(id)
+    }
+    rows
+}
+
+test "render: sync patches changed nodes in place and encodes only the band" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let first = sync_frame(mut t, mut dl, mut fb)
+    // The 40 px view encodes one view height past each edge: rows at y < 80.
+    assert dl.full_encodes == 1u64 && dl.glyph_cap[rows[6].to_u64()] == 4u32
+    assert !dl.fill_slot[rows[7].to_u64()] && dl.glyph_cap[rows[7].to_u64()] == 0u32
+    assert first == dl.instance_count() && first < 60u64
+    let batches = dl.batch_count()
+
+    // A color change rewrites that row's run only.
+    t.set_bg(rows[3], 0xFF0000FF)
+    assert sync_frame(mut t, mut dl, mut fb) == 5u64
+    assert dl.full_encodes == 1u64 && dl.patched_nodes == 1u64 && dl.batch_count() == batches
+    assert fb.pixel_at(50u32, 37u32) == 0xFF0000FF
+    assert diff_from_fresh(t, fb) == 0u64
+
+
+    // A scroll inside the band writes nothing; one past it encodes again.
+    t.scroll_layer(view.layer_id, 0.0, 20.0)
+    assert sync_frame(mut t, mut dl, mut fb) == 0u64 && dl.full_encodes == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    t.scroll_layer(view.layer_id, 0.0, 60.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 2u64 && dl.glyph_cap[rows[13].to_u64()] == 5u32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: a growing text gets spare glyph slots, then patches in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let n = ovel.widgets.text_block(mut t, ovel.core.NO_NODE, 0u16, theme, "a", 120.0, 12.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 12u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // Outgrowing its one slot re-encodes with room to spare: 2 + 2 / 2 + 8.
+    t.set_text(n.node_id, "ab")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 2u64 && dl.glyph_cap[0u64] == 11u32
+    let s = "ab"
+    for c in ["c", "d", "e", "f", "g", "h", "i", "j", "k"] {
+        s.push(c)
+        t.set_text(n.node_id, s)
+        assert sync_frame(mut t, mut dl, mut fb) == 12u64
+        assert diff_from_fresh(t, fb) == 0u64
+    }
+    assert dl.full_encodes == 2u64
+    // Shrinking leaves zero-sized slots that draw nothing.
+    t.set_text(n.node_id, "z")
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 2u64 && dl.cmds[2u64].w == 0i32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "render: fading or hiding a parent patches its subtree in place" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let card = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 60.0, 30.0)
+    let a = ovel.widgets.button(mut t, card.node_id, 0u16, theme, "OK", 28.0, 12.0)
+    let b = ovel.widgets.text_block(mut t, card.node_id, 0u16, theme, "Hi", 28.0, 12.0)
+    t.move_to(b.node_id, 30.0, 0.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 30u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_opacity(card.node_id, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && dl.patched_nodes == 4u64
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card.node_id, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && fb.pixel_at(10u32, 5u32) == 0x000000FF
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card.node_id, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.full_encodes == 1u64 && diff_from_fresh(t, fb) == 0u64
+    let _ = a
+}
+
+test "core: text lives in one arena, rewritten in place while it fits" {
+    let t = ovel.core.Tree.with_capacity(4u64)
+    let a = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 10.0, 10.0, 0u32, 0u32)
+    let b = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 10.0, 10.0, 0u32, 0u32)
+    t.set_text(a, "hello")
+    t.set_text(b, "world")
+    assert t.text_str(a) == "hello" && t.text_str(b) == "world" && t.text_bytes.len() == 10u64
+    t.set_text(a, "help")
+    assert t.text_str(a) == "help" && t.text_bytes.len() == 10u64
+    // Outgrowing its room moves the text to the end, with half again as much room.
+    t.set_text(a, "hello there")
+    assert t.text_str(a) == "hello there" && t.text_waste == 5u64 && t.text_bytes.len() == 10u64 + 11u64 + 13u64
+    assert t.text_str(b) == "world"
+    // Waste past the live bytes compacts the arena; every text survives.
+    let s = "x"
+    for _ in 0..12u64 {
+        s.push(s.clone())
+        t.set_text(a, s)
+    }
+    assert t.text_str(a) == s && t.text_str(b) == "world"
+    assert t.text_waste * 2u64 < t.text_bytes.len()
+}
+
+/// Deterministic pseudo-random numbers for the frame fuzz below.
+fn lcg(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    seed >> 33u64
+}
+
+test "render: incremental frames always equal a fresh full encode" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let head = ovel.widgets.glass_card(mut t, ovel.core.NO_NODE, 0u16, theme, 120.0, 14.0)
+    t.set_text(head.node_id, "Head")
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 50.0)
+    t.move_to(view.node_id, 10.0, 20.0)
+    let rows = Vec.with_capacity<u32>(64u64)
+    for r in 0..40u64 {
+        let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 10.0, 20.0 + (r * 12u64).to_f32(), 100.0, 11.0, theme.surface, theme.text)
+        t.set_text(id, "row $r")
+        rows.push(id)
+    }
+    let words = ["", "a", "go on", "streaming tokens", "Привет", "x y z w v u t"]
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 80u32, 0x000000FF)
+    let seed: u64 = 7u64
+    for frame in 0..80u64 {
+        let ops = 1u64 + lcg(mut seed) % 3u64
+        for _ in 0..ops {
+            let r = rows[lcg(mut seed) % rows.len()]
+            let op = lcg(mut seed) % 7u64
+            if op == 0u64 {
+                t.set_bg(r, (lcg(mut seed).to_u32() << 8u32) | 255u32)
+            } else if op == 1u64 {
+                t.set_text(r, words[lcg(mut seed) % words.len()])
+            } else if op == 2u64 {
+                t.set_opacity(view.node_id, if lcg(mut seed) % 2u64 == 0u64 { 0.5 } else { 1.0 })
+            } else if op == 3u64 {
+                t.set_visible(r, lcg(mut seed) % 3u64 != 0u64)
+            } else if op == 4u64 {
+                t.move_to(r, 10.0 + (lcg(mut seed) % 20u64).to_f32(), 20.0 + (lcg(mut seed) % 400u64).to_f32())
+            } else if op == 5u64 {
+                let dy = (lcg(mut seed) % 41u64).to_f32() - 20.0
+                t.scroll_layer(view.layer_id, 0.0, dy)
+            } else {
+                t.set_text(head.node_id, words[lcg(mut seed) % words.len()])
+            }
+        }
+        if frame % 20u64 == 19u64 {
+            let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 10.0, 20.0 + (frame * 5u64).to_f32(), 80.0, 11.0, theme.accent, theme.text)
+            t.set_text(id, "new")
+            rows.push(id)
+        }
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert diff_from_fresh(t, fb) == 0u64
+    }
+    // Most frames patched instead of encoding everything.
+    assert dl.full_encodes < 40u64
+}
+
+/// Heap counters need a native run; `blood test` picks one for this test.
+test "alloc: warm patch frames, band scrolls and in-place text edits allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 40.0)
+    let rows = feed_rows(mut t, view, theme, 200u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_bg(rows[2], 0x00FF00FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let before = std.perf.heap_allocs()
+    for k in 0..20u64 {
+        t.set_bg(rows[2], if k % 2u64 == 0u64 { 0x0000FFFF } else { 0x00FF00FF })
+        t.set_text(rows[3], if k % 2u64 == 0u64 { "row x" } else { "row 3" })
+        t.scroll_layer(view.layer_id, 0.0, if k % 2u64 == 0u64 { 2.0 } else { -2.0 })
+        let _ = sync_frame(mut t, mut dl, mut fb)
+    }
+    assert std.perf.heap_allocs() == before && dl.full_encodes == 1u64
+}

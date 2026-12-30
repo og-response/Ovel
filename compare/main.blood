@@ -108,6 +108,8 @@ priv fn ui_written(kind: ui.engine.FrameKind, sh: ui.Window) -> u64 {
 
 /// One variant's samples for each frame kind.
 struct Runs {
+    /// Heap bytes allocated from creating the window state to the end of the first frame.
+    bytes: u64
     cold: Sample
     idle: Sample
     color: Sample
@@ -127,17 +129,19 @@ priv fn feed_list() -> ui.VList {
 
 priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
     let app = Feed { texts: texts.clone(), tick: 0u64, stream: 0u64, virtual, list: feed_list() }
+    let ns = Vec.with_capacity<u64>(FRAMES)
+    let b0 = std.perf.heap_bytes()
     let w = ui.Scene.open<u64>(ROWS * 2u64 + 32u64, WIN_W, WIN_H)
     w.prefer(.Instant)
     let sh = ui.Window.headless(.Dark)
     let tx = ui.OutlineText {}
-    let ns = Vec.with_capacity<u64>(FRAMES)
 
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()
     let kind = w.step_with(app, mut sh, tx, feed_draw)
     ns.push(std.perf.now_ns() - t0)
     let cold = summarize(mut ns, std.perf.heap_allocs() - a0, ui_written(kind, sh))
+    let bytes = std.perf.heap_bytes() - b0
     // Warm up: let buffers reach their working size.
     for _ in 0..3u64 {
         w.invalidate()
@@ -191,7 +195,7 @@ priv fn bench_ui(texts: Vec<str>, virtual: bool) -> Runs {
     }
     let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, ui_written(kind, sh))
 
-    Runs { cold, idle, color, text, scroll }
+    Runs { bytes, cold, idle, color, text, scroll }
 }
 
 // ------------------------------------------------------------------ Ovel side
@@ -294,32 +298,29 @@ priv fn scroll_feed(mut t: ovel.core.Tree, texts: Vec<str>, mut f: OvelFeed, dy:
     }
 }
 
-/// One frame. GPU path: commit, then re-encode or refresh the layer views, and
-/// return the instances written (the damage rect would become the scissor).
-/// Raster path: `HeadlessHost.step_frame`, returning the repainted pixels.
+/// One frame. GPU path: commit, then `sync` patches the changed nodes in place
+/// (or refreshes the layer views), and we return the instances written; the
+/// damage rect would become the scissor. Raster path: `HeadlessHost.step_frame`,
+/// returning the repainted pixels.
 priv fn ovel_frame(mut hs: ovel.host.HeadlessHost, raster: bool) -> u64 {
     if raster { return hs.step_frame(1.0 / 60.0).damage_px }
-    let (_, st) = hs.tree.commit_frame()
-    let written = if st.nodes_encoded > 0u64 {
-        ovel.render.encode_tree(hs.tree, mut hs.draw_list)
-        hs.draw_list.instance_count()
-    } else {
-        if st.layers_shifted > 0u64 { hs.draw_list.update_views(hs.tree) }
-        0u64
-    }
+    let (_, _) = hs.tree.commit_frame()
+    let written = hs.draw_list.sync(hs.tree)
     hs.draw_list.damage = ovel.render.NO_CLIP
     written
 }
 
 priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
     let theme = ovel.visual.Theme.ovel_glass()
-    let hs = ovel.host.HeadlessHost.new(ovel.host.WindowSpec {
-        width: 800u32
-        height: 600u32
+    let ns = Vec.with_capacity<u64>(FRAMES)
+    // The GPU path never rasterizes, so its host gets a 1x1 framebuffer.
+    let b0 = std.perf.heap_bytes()
+    let hs = ovel.host.HeadlessHost.with_capacity(ovel.host.WindowSpec {
+        width: if raster { 800u32 } else { 1u32 }
+        height: if raster { 600u32 } else { 1u32 }
         clear_rgba: theme.bg
         transparent_glass: true
-    })
-    let ns = Vec.with_capacity<u64>(FRAMES)
+    }, (if windowed { POOL } else { ROWS }) + 16u64)
 
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()
@@ -327,6 +328,7 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
     let out = ovel_frame(mut hs, raster)
     ns.push(std.perf.now_ns() - t0)
     let cold = summarize(mut ns, std.perf.heap_allocs() - a0, out)
+    let bytes = std.perf.heap_bytes() - b0
 
     ns.clear()
     let a1 = std.perf.heap_allocs()
@@ -370,7 +372,7 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
     }
     let scroll = summarize(mut ns, std.perf.heap_allocs() - a4, out)
 
-    Runs { cold, idle, color, text, scroll }
+    Runs { bytes, cold, idle, color, text, scroll }
 }
 
 // --------------------------------------------------------------------- report
@@ -411,4 +413,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(block("color", |r| r.color, all))?
     std.sys.Stdio.write_out(block("text", |r| r.text, all))?
     std.sys.Stdio.write_out(block("scroll", |r| r.scroll, all))?
+    let names = ["Ovel, all rows", "Ovel, window", "Ovel, window + CPU raster", "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"]
+    std.sys.Stdio.write_out("\n| variant | KB allocated to build and draw the first frame |\n|---|---:|\n")?
+    for i in 0..all.len() {
+        std.sys.Stdio.write_out("| ${names[i]} | ${all[i].bytes / 1024u64} |\n")?
+    }
 }

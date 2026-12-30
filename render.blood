@@ -52,22 +52,90 @@ struct Drawn {
     text: u64
 }
 
+/// A content-space rect of one layer. Floats, so the huge edges of an
+/// unclipped layer never overflow.
+@derive(Copy, Eq, Show)
+struct Band {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+const ALL_BAND: Band = Band { x0: -1.0e30, y0: -1.0e30, x1: 1.0e30, y1: 1.0e30 }
+
+/// A view at least this wide or tall has no clip on that axis.
+const UNCLIPPED: f32 = 100000000.0
+
+/// What a view shows, in content space.
+fn shown_band(v: ovel.core.LayerView) -> Band {
+    if v.x1 - v.x0 > UNCLIPPED || v.y1 - v.y0 > UNCLIPPED { return ALL_BAND }
+    Band { x0: v.x0 + v.dx, y0: v.y0 + v.dy, x1: v.x1 + v.dx, y1: v.y1 + v.dy }
+}
+
+/// What a full encode covers: what the view shows plus one view size past
+/// each edge, so a scroll of up to a screenful either way re-encodes nothing.
+fn encode_band(v: ovel.core.LayerView) -> Band {
+    let s = shown_band(v)
+    let w = s.x1 - s.x0
+    let h = s.y1 - s.y0
+    if s == ALL_BAND || w <= 0.0 || h <= 0.0 { return s }
+    Band { x0: s.x0 - w, y0: s.y0 - h, x1: s.x1 + w, y1: s.y1 + h }
+}
+
+fn Band.is_empty(b: Band) -> bool {
+    b.x0 >= b.x1 || b.y0 >= b.y1
+}
+
+/// `b` holds all of `s`; an empty `s` is held by anything.
+fn Band.covers(b: Band, s: Band) -> bool {
+    if s.is_empty() { return true }
+    s.x0 >= b.x0 && s.y0 >= b.y0 && s.x1 <= b.x1 && s.y1 <= b.y1
+}
+
+fn Band.touches(b: Band, x: f32, y: f32, w: f32, h: f32) -> bool {
+    !b.is_empty() && x < b.x1 && x + w > b.x0 && y < b.y1 && y + h > b.y0
+}
+
 /// GPU-ready draw list: an instance buffer, the batches over it, and one
 /// transform + clip per layer. It also tracks damage: the screen area whose
 /// pixels changed since the last `repaint`.
+///
+/// Each node owns a fixed run of instances: an optional background slot, then
+/// its glyph slots, unused ones zero-sized. `sync` rewrites the runs of
+/// changed nodes in place; batches never move, so it costs O(changed nodes).
 pub struct DrawList {
     cmds: Vec<DrawCmd>
     batches: Vec<Batch>
     views: Vec<ovel.core.LayerView>
     /// The views of the previous update, that is, where the last paint put each layer.
     prev_views: Vec<ovel.core.LayerView>
+    /// Per layer, the content area the last full encode covered.
+    bands: Vec<Band>
     /// Per node, what it looked like at the last encode.
     drawn: Vec<Drawn>
     damage: Clip
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
-    /// Scratch for text layout, reused across nodes and frames.
+    /// Per node: where its run of instances starts.
+    first: Vec<u32>
+    /// Per node: its run starts with a background slot.
+    fill_slot: Vec<bool>
+    /// Per node: glyph slots in its run.
+    glyph_cap: Vec<u32>
+    /// Per node: spare glyph slots the next full encode adds, for a text that keeps growing.
+    slack: Vec<u32>
+    /// Scratch for text layout and one node's glyphs, reused across nodes and frames.
     lines: Vec<ovel.text.WrapLine>
+    scratch: Vec<DrawCmd>
+    /// Nodes whose inherited alpha changed this frame.
+    touched: Vec<u32>
+    /// `Tree.shape_gen` and `Tree.alpha_gen` at the last encode or sync.
+    shape_gen: u64
+    alpha_gen: u64
+    encoded: bool
+    full_encodes: u64
+    patched_nodes: u64
 }
 
 pub fn DrawList.new() -> DrawList {
@@ -76,11 +144,48 @@ pub fn DrawList.new() -> DrawList {
         batches: Vec.new<Batch>()
         views: Vec.new<ovel.core.LayerView>()
         prev_views: Vec.new<ovel.core.LayerView>()
+        bands: Vec.new<Band>()
         drawn: Vec.new<Drawn>()
         damage: NO_CLIP
         alpha: Vec.new<f32>()
+        first: Vec.new<u32>()
+        fill_slot: Vec.new<bool>()
+        glyph_cap: Vec.new<u32>()
+        slack: Vec.new<u32>()
         lines: Vec.new<ovel.text.WrapLine>()
+        scratch: Vec.new<DrawCmd>()
+        touched: Vec.new<u32>()
+        shape_gen: 0u64
+        alpha_gen: 0u64
+        encoded: false
+        full_encodes: 0u64
+        patched_nodes: 0u64
     }
+}
+
+/// A draw list with room for `nodes` nodes and twice as many instances, so
+/// a tree of that size encodes without growing any buffer.
+pub fn DrawList.with_capacity(nodes: u64) -> DrawList {
+    let dl = DrawList.new()
+    dl.cmds.reserve(nodes * 2u64)
+    dl.batches.reserve(nodes)
+    dl.drawn.reserve(nodes)
+    dl.alpha.reserve(nodes)
+    dl.first.reserve(nodes)
+    dl.fill_slot.reserve(nodes)
+    dl.glyph_cap.reserve(nodes)
+    dl.slack.reserve(nodes)
+    dl.scratch.reserve(64u64)
+    dl.touched.reserve(64u64)
+    dl.views.reserve(4u64)
+    dl.prev_views.reserve(4u64)
+    dl.bands.reserve(4u64)
+    dl
+}
+
+/// Bytes the draw list holds for its instances, batches and per-node records.
+pub fn DrawList.bytes_used(dl: DrawList) -> u64 {
+    dl.cmds.len() * 36u64 + dl.batches.len() * 12u64 + dl.drawn.len() * 40u64 + dl.first.len() * 17u64
 }
 
 /// Forget everything, damage history included: the next update repaints all.
@@ -89,8 +194,14 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.batches.clear()
     dl.views.clear()
     dl.prev_views.clear()
+    dl.bands.clear()
     dl.drawn.clear()
+    dl.first.clear()
+    dl.fill_slot.clear()
+    dl.glyph_cap.clear()
+    dl.slack.clear()
     dl.damage = NO_CLIP
+    dl.encoded = false
 }
 
 fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
@@ -143,6 +254,8 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
         k = k + 1u64
     }
     dl.views.clear()
+    // Keep both view lists at the layer count, so later updates never grow them.
+    if dl.prev_views.len() < t.layers.len() { dl.prev_views.reserve(t.layers.len()) }
     let l: u64 = 0u64
     while l < t.layers.len() {
         let v = t.layer_view(l.to_u16())
@@ -204,50 +317,59 @@ fn DrawList.inherit_alpha(mut dl: DrawList, t: ovel.core.Tree) {
     dl.alpha.clear()
     let i: u64 = 0u64
     while i < t.len() {
-        let own = if (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8 { clamp01(t.opacity[i]) } else { 0.0 }
-        let p = t.parents[i]
-        dl.alpha.push(if p == ovel.core.NO_NODE { own } else { own * dl.alpha[p.to_u64()] })
+        dl.alpha.push(own_alpha(t, i, dl.alpha))
         i = i + 1u64
     }
 }
 
-/// Rebuild the instance buffer from the tree. Hidden, fully transparent and
-/// empty nodes cost nothing. Opacity and visibility pass down to children,
-/// and the result scales the color alpha. Each node is compared with how it
-/// looked last time, so only what changed on screen is damaged.
-pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
-    dl.cmds.clear()
-    dl.batches.clear()
-    dl.update_views(t)
-    dl.inherit_alpha(t)
+/// Node `i`'s opacity times its parent's inherited alpha, 0 when hidden.
+fn own_alpha(t: ovel.core.Tree, i: u64, alpha: Vec<f32>) -> f32 {
+    let own = if (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8 { clamp01(t.opacity[i]) } else { 0.0 }
+    let p = t.parents[i]
+    if p == ovel.core.NO_NODE { own } else { own * alpha[p.to_u64()] }
+}
+
+/// Recompute inherited alpha in place and list the nodes whose value changed:
+/// one cheap pass, then only those nodes are patched.
+fn DrawList.refresh_alpha(mut dl: DrawList, t: ovel.core.Tree) {
     let i: u64 = 0u64
-    let n = t.len()
-    while i < n {
-        let a = dl.alpha[i]
-        let color = scale_alpha(t.bg[i], a)
-        let ink = scale_alpha(t.fg[i], a)
-        let x = t.x[i].to_i32()
-        let y = t.y[i].to_i32()
-        let w = t.w[i].to_i32()
-        let h = t.h[i].to_i32()
-        let fill = (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
-        if fill {
-            dl.push(DrawCmd {
-                kind: cmd_kind(t.kinds[i])
-                layer_id: t.layer_ids[i]
-                x: x
-                y: y
-                w: w
-                h: h
-                color: color
-                color_end: ink
-            })
+    while i < t.len() {
+        let a = own_alpha(t, i, dl.alpha)
+        if a != dl.alpha[i] {
+            dl.alpha[i] = a
+            dl.touched.push(i.to_u32())
         }
-        let text = (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
-        if text {
-            dl.encode_text(t, i, ink)
-        }
-        dl.note_drawn(i, Drawn {
+        i = i + 1u64
+    }
+}
+
+/// A zero-sized instance: it keeps its slot and batch and draws nothing.
+fn empty_cmd(kind: u8, layer_id: u16) -> DrawCmd {
+    DrawCmd { kind, layer_id, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, color_end: 0u32 }
+}
+
+/// How node `i` looks now, under alpha `a` and the band of its layer.
+@derive(Copy)
+struct Look {
+    rec: Drawn
+    fill: bool
+    text: bool
+}
+
+fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
+    let a = dl.alpha[i]
+    let color = scale_alpha(t.bg[i], a)
+    let ink = scale_alpha(t.fg[i], a)
+    let x = t.x[i].to_i32()
+    let y = t.y[i].to_i32()
+    let w = t.w[i].to_i32()
+    let h = t.h[i].to_i32()
+    let l = t.layer_ids[i].to_u64()
+    let inside = l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
+    let fill = inside && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
+    let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
+    Look {
+        rec: Drawn {
             on: fill || text
             layer_id: t.layer_ids[i]
             x: x
@@ -256,20 +378,164 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
             h: h
             color: color
             ink: ink
-            text: if text { ovel.text.hash_str(t.texts[t.text_slot[i].to_u64()]) } else { 0u64 }
-        })
-        i = i + 1u64
+            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) } else { 0u64 }
+        }
+        fill
+        text
     }
 }
 
-/// Lay out node `i`'s text as glyph instances in its rect, after its
-/// background so the text paints on top. A button centers its label; other
-/// nodes start at the top-left inset. Lines that do not fit are dropped.
-fn DrawList.encode_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
-    let k = t.text_slot[i].to_u64()
-    ovel.text.wrap_into(t.texts[k], ovel.font.fit_cols(t.w[i]), mut dl.lines)
+fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn) -> DrawCmd {
+    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink }
+}
+
+/// Rebuild the instance buffer from the tree. Hidden, fully transparent and
+/// empty nodes cost nothing; so do nodes outside their layer's encode band.
+/// Opacity and visibility pass down to children, and the result scales the
+/// color alpha. Each node is compared with how it looked last time, so only
+/// what changed on screen is damaged.
+pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
+    dl.update_views(t)
+    dl.encode_all(t)
+}
+
+/// Full encode under the current views: every node gets a fresh run.
+fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.cmds.clear()
+    dl.batches.clear()
+    dl.inherit_alpha(t)
+    dl.bands.clear()
+    let l: u64 = 0u64
+    while l < dl.views.len() {
+        dl.bands.push(encode_band(dl.views[l]))
+        l = l + 1u64
+    }
+    let n = t.len()
+    dl.first.clear()
+    dl.fill_slot.clear()
+    dl.glyph_cap.clear()
+    if dl.slack.len() < n { dl.slack.reserve(n - dl.slack.len()) }
+    while dl.slack.len() < n { dl.slack.push(0u32) }
+    let i: u64 = 0u64
+    while i < n {
+        let lk = dl.look(t, i)
+        dl.first.push(dl.cmds.len().to_u32())
+        dl.fill_slot.push(lk.fill)
+        if lk.fill { dl.push(fill_cmd(t, i, lk.rec)) }
+        let cap: u32 = 0u32
+        if lk.text {
+            dl.scratch.clear()
+            dl.emit_text(t, i, lk.rec.ink)
+            let k: u64 = 0u64
+            while k < dl.scratch.len() {
+                let c = dl.scratch[k]
+                dl.push(c)
+                k = k + 1u64
+            }
+            let pad: u32 = 0u32
+            while pad < dl.slack[i] {
+                dl.push(empty_cmd(CMD_GLYPH, lk.rec.layer_id))
+                pad = pad + 1u32
+            }
+            cap = dl.scratch.len().to_u32() + dl.slack[i]
+        }
+        dl.glyph_cap.push(cap)
+        dl.note_drawn(i, lk.rec)
+        i = i + 1u64
+    }
+    dl.shape_gen = t.shape_gen
+    dl.alpha_gen = t.alpha_gen
+    dl.encoded = true
+    dl.full_encodes = dl.full_encodes + 1u64
+}
+
+/// Instances in node `i`'s run.
+fn DrawList.run_len(dl: DrawList, i: u64) -> u64 {
+    (if dl.fill_slot[i] { 1u64 } else { 0u64 }) + dl.glyph_cap[i].to_u64()
+}
+
+/// Rewrite node `i`'s run in place. False when the node no longer fits it,
+/// because it gained a background or outgrew its glyph slots: the caller then
+/// encodes everything, and a run that outgrew its slots gets spare ones.
+fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
+    let lk = dl.look(t, i)
+    if lk.fill && !dl.fill_slot[i] { return false }
+    dl.scratch.clear()
+    if lk.text { dl.emit_text(t, i, lk.rec.ink) }
+    let glyphs = dl.scratch.len()
+    let cap = dl.glyph_cap[i].to_u64()
+    if glyphs > cap {
+        if cap > 0u64 { dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32() }
+        return false
+    }
+    let k = dl.first[i].to_u64()
+    if dl.fill_slot[i] {
+        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec) } else { empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id) }
+        k = k + 1u64
+    }
+    let j: u64 = 0u64
+    while j < glyphs {
+        dl.cmds[k + j] = dl.scratch[j]
+        j = j + 1u64
+    }
+    while j < cap {
+        dl.cmds[k + j] = empty_cmd(CMD_GLYPH, lk.rec.layer_id)
+        j = j + 1u64
+    }
+    dl.note_drawn(i, lk.rec)
+    dl.patched_nodes = dl.patched_nodes + 1u64
+    true
+}
+
+/// Every layer still shows only what the last full encode covered.
+fn DrawList.bands_cover(dl: DrawList) -> bool {
+    if dl.bands.len() != dl.views.len() { return false }
+    let l: u64 = 0u64
+    while l < dl.views.len() {
+        if !dl.bands[l].covers(shown_band(dl.views[l])) { return false }
+        l = l + 1u64
+    }
+    true
+}
+
+/// Bring the instance buffer up to date after `Tree.commit_frame`, doing the
+/// least work that is correct: nothing when idle; the layer views only, for a
+/// scroll that stays inside the encode band; an in-place patch of the nodes
+/// the commit drained and of those whose inherited alpha changed; or else,
+/// after nodes or layers were added or a scroll left the band, a full encode.
+/// Returns the instances written.
+pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
+    dl.update_views(t)
+    if !dl.encoded || dl.shape_gen != t.shape_gen || dl.first.len() != t.len() || !dl.bands_cover() {
+        dl.encode_all(t)
+        return dl.cmds.len()
+    }
+    dl.touched.clear()
+    if dl.alpha_gen != t.alpha_gen {
+        dl.refresh_alpha(t)
+        dl.alpha_gen = t.alpha_gen
+    }
+    let written: u64 = 0u64
+    let k: u64 = 0u64
+    while k < t.committed.len() + dl.touched.len() {
+        let i = if k < t.committed.len() { t.committed[k].to_u64() } else { dl.touched[k - t.committed.len()].to_u64() }
+        if !dl.patch_node(t, i) {
+            dl.encode_all(t)
+            return dl.cmds.len()
+        }
+        written = written + dl.run_len(i)
+        k = k + 1u64
+    }
+    written
+}
+
+/// Lay out node `i`'s text as glyph instances in its rect, into `scratch`.
+/// A button centers its label; other nodes start at the top-left inset.
+/// Lines that do not fit are dropped.
+fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let b = t.text(i.to_u32())
+    ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
     let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
-    let b: [u8] = t.texts[k]
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
     let x0 = t.x[i].to_i32()
     let w = t.w[i].to_i32()
@@ -288,7 +554,7 @@ fn DrawList.encode_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
             let ch = b[j]
             if ovel.text.starts_char(ch) {
                 if ch != 32u8 {
-                    dl.push(DrawCmd {
+                    dl.scratch.push(DrawCmd {
                         kind: CMD_GLYPH
                         layer_id: t.layer_ids[i]
                         x: pen
@@ -436,18 +702,30 @@ pub fn FrameBuffer.fill_rect_clipped(mut fb: FrameBuffer, x: i32, y: i32, w: i32
     let alpha = rgba & 255u32
     if alpha == 0u32 { return }
     let v = fb.visible(x, y, w, h, clip)
+    if v.x0 >= v.x1 { return }
+    let stride = fb.width.to_u64()
+    let lo = v.x0.to_u64()
+    let hi = v.x1.to_u64()
     let py = v.y0
-    while py < v.y1 {
-        let px = v.x0
-        let row_off = py.to_u64() * fb.width.to_u64()
-        while px < v.x1 {
-            let idx = row_off + px.to_u64()
-            fb.pixels[idx] = if alpha == 255u32 {
-                rgba
-            } else {
-                blend_rgba(fb.pixels[idx], rgba, alpha)
+    // Opaque fills overwrite; only translucent ones pay for blending.
+    if alpha == 255u32 {
+        while py < v.y1 {
+            let off = py.to_u64() * stride
+            let idx = off + lo
+            while idx < off + hi {
+                fb.pixels[idx] = rgba
+                idx = idx + 1u64
             }
-            px = px + 1i32
+            py = py + 1i32
+        }
+        return
+    }
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let idx = off + lo
+        while idx < off + hi {
+            fb.pixels[idx] = blend_rgba(fb.pixels[idx], rgba, alpha)
+            idx = idx + 1u64
         }
         py = py + 1i32
     }
@@ -508,19 +786,26 @@ pub fn FrameBuffer.stroke_rect(mut fb: FrameBuffer, x: i32, y: i32, w: i32, h: i
 
 /// Draw one font glyph with its top-left corner at `(x, y)`.
 pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rgba: u32, clip: Clip) {
+    // Transparent ink, as in an unused slot of a node's run, draws nothing.
+    let alpha = rgba & 255u32
+    if alpha == 0u32 { return }
     let v = fb.visible(x, y, ovel.font.GLYPH_W, ovel.font.GLYPH_H, clip)
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
     let bits = ovel.font.glyph_bits(code)
-    let row: i32 = 0i32
-    while row < ovel.font.GLYPH_H {
-        let col: i32 = 0i32
-        while col < ovel.font.GLYPH_W {
-            if ovel.font.lit(bits, col, row) {
-                fb.fill_rect_clipped(x + col, y + row, 1i32, 1i32, rgba, clip)
+    let stride = fb.width.to_u64()
+    // Visit only the visible part of the 5x7 cell, writing lit pixels directly.
+    let py = v.y0
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let px = v.x0
+        while px < v.x1 {
+            if ovel.font.lit(bits, px - x, py - y) {
+                let idx = off + px.to_u64()
+                fb.pixels[idx] = if alpha == 255u32 { rgba } else { blend_rgba(fb.pixels[idx], rgba, alpha) }
             }
-            col = col + 1i32
+            px = px + 1i32
         }
-        row = row + 1i32
+        py = py + 1i32
     }
 }
 

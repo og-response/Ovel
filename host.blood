@@ -26,7 +26,7 @@ pub struct WindowSpec {
 pub struct FramePacket {
     frame_index: u64
     dirty_nodes: u64
-    /// Draw instances rebuilt this frame; 0 on idle and scroll-only frames.
+    /// Draw instances written this frame; 0 on idle frames and on scrolls inside the encoded band.
     encoded_cmds: u64
     /// Pixels repainted this frame: the damaged area, 0 when nothing changed.
     damage_px: u64
@@ -54,14 +54,19 @@ pub struct HeadlessHost {
 }
 
 pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
+    HeadlessHost.with_capacity(spec, 64u64)
+}
+
+/// A host with room for `nodes` nodes in its tree and draw list.
+pub fn HeadlessHost.with_capacity(spec: WindowSpec, nodes: u64) -> HeadlessHost {
     HeadlessHost {
         spec: spec
-        tree: ovel.core.Tree.with_capacity(64u64)
+        tree: ovel.core.Tree.with_capacity(nodes)
         input: ovel.input.InputState.new()
         anims: ovel.overlay.AnimPool.new()
         overlays: ovel.overlay.OverlayStack.new()
         sem: ovel.a11y.SemTree.new()
-        draw_list: ovel.render.DrawList.new()
+        draw_list: ovel.render.DrawList.with_capacity(nodes)
         fb: ovel.render.FrameBuffer.new(spec.width, spec.height, spec.clear_rgba)
         frame_index: 0u64
         cursor: .Default
@@ -74,16 +79,10 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     let active_anims = h.anims.tick(mut h.tree, dt_s)
     let (_, stats) = h.tree.commit_frame()
 
-    // Dirty nodes rebuild the instance buffer. A scroll-only frame keeps it and
-    // refreshes the layer views: on a GPU that is one uniform write per layer.
+    // Changed nodes are rewritten in place; a scroll inside the encoded band
+    // only refreshes the layer views (one uniform write per layer on a GPU).
     // Either way only the damaged area is repainted (a scissor rect on a GPU).
-    let encoded: u64 = 0u64
-    if stats.nodes_encoded > 0u64 || h.frame_index == 0u64 {
-        ovel.render.encode_tree(h.tree, mut h.draw_list)
-        encoded = h.draw_list.instance_count()
-    } else if stats.layers_shifted > 0u64 {
-        h.draw_list.update_views(h.tree)
-    }
+    let encoded = h.draw_list.sync(h.tree)
     let damage_px = ovel.render.repaint(mut h.draw_list, mut h.fb, h.spec.clear_rgba)
     let draw_batches = h.draw_list.batch_count()
     let batches_merged = h.draw_list.merged_count()

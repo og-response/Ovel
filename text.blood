@@ -4,7 +4,11 @@ namespace ovel.text
 
 /// FNV-1a 64-bit hash over UTF-8 bytes for zero-alloc shaping cache lookup.
 pub fn hash_str(s: str) -> u64 {
-    let b: [u8] = s
+    hash_bytes(s)
+}
+
+/// FNV-1a 64-bit hash over raw bytes.
+pub fn hash_bytes(b: [u8]) -> u64 {
     let h: u64 = 14695981039346656037u64
     let i: u64 = 0u64
     while i < b.len() {
@@ -105,9 +109,8 @@ pub fn count_chars(b: [u8], lo: u64, hi: u64) -> u64 {
 /// Greedy word wrap into `out`, reusing its capacity. Lines hold at most
 /// `max_cols` characters (not bytes, so Cyrillic counts once per letter);
 /// a break at a space drops that space, and a word longer than a line is cut.
-pub fn wrap_into(text: str, max_cols: u64, mut out: Vec<WrapLine>) {
+pub fn wrap_into(b: [u8], max_cols: u64, mut out: Vec<WrapLine>) {
     out.clear()
-    let b: [u8] = text
     if b.len() == 0u64 || max_cols == 0u64 { return }
     let line_start: u64 = 0u64
     let cols: u64 = 0u64
