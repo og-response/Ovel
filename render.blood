@@ -43,7 +43,8 @@ pub struct DrawCmd {
     h: i32
     color: u32
     color_end: u32
-    /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`; 0 for other kinds.
+    /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`; for
+    /// `CMD_RECT`, its shape (`SHAPE_*`); 0 for other kinds.
     glyph: u32 = 0u32
     /// The innermost group whose layer this instance draws into; `NO_NODE`
     /// draws straight to the frame. For a group's start and end, the group.
@@ -94,7 +95,9 @@ struct Drawn {
     tw: f32
     th: f32
     /// A group's composite alpha, 0 to 255; 0 for other nodes.
-    comp: u32
+    comp: u8
+    /// Its fill's shape in pixels, as `DrawCmd.glyph` holds it for a rect.
+    shape: u32
     /// The group whose layer it draws into (`DrawCmd.group`).
     group: u32
 }
@@ -826,7 +829,8 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             ty: if text { t.y[i] } else { 0.0 }
             tw: if text { t.w[i] } else { 0.0 }
             th: if text { t.h[i] } else { 0.0 }
-            comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]) } else { 0u32 }
+            comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]).to_u8() } else { 0u8 }
+            shape: shape_of(t, i, w, h)
             group: dl.tag_of(t, i)
         }
         fill
@@ -845,7 +849,54 @@ fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
 }
 
 fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
-    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, group }
+    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, glyph: r.shape, group }
+}
+
+/// A rect's shape in `DrawCmd.glyph`: its corner radius in pixels, shifted
+/// by this, or in the low bits the width of its soft edge. 0 is square.
+pub const SHAPE_RADIUS_SHIFT: u32 = 16u32
+/// The largest radius or soft edge, in pixels.
+pub const SHAPE_MAX: i32 = 255i32
+
+/// Node `i`'s shape for a fill `w` x `h` pixels: its radius, at most half
+/// the shorter side, or its soft edge, in whole pixels. Glass stays square.
+fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
+    let v = t.radius[i]
+    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
+    let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
+    if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
+    let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
+    r.cast_unsigned() << SHAPE_RADIUS_SHIFT
+}
+
+/// Coverage 0..255 of pixel (`x`, `y`) of a `w` x `h` rect of shape `s`.
+/// Whole numbers only, the same steps as the GPU shader, so both draw the
+/// same pixels. A corner's edge is anti-aliased over one pixel in sixteen
+/// steps; a soft edge ramps up along a smoothstep inside the rect, on each
+/// axis, and the two multiply, as a blurred box does.
+pub fn shape_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
+    let soft = (s & 65535u32).to_i32()
+    if soft > 0i32 { return (soft_ramp(std.num.min(x, w - 1i32 - x), soft) * soft_ramp(std.num.min(y, h - 1i32 - y), soft) + 127u32) / 255u32 }
+    let r = (s >> SHAPE_RADIUS_SHIFT).to_i32()
+    // Twice the pixel center's offset from the corner circle's center.
+    let cx = if x < r { 2i32 * x + 1i32 - 2i32 * r } else if x >= w - r { 2i32 * x + 1i32 - 2i32 * (w - r) } else { 0i32 }
+    let cy = if y < r { 2i32 * y + 1i32 - 2i32 * r } else if y >= h - r { 2i32 * y + 1i32 - 2i32 * (h - r) } else { 0i32 }
+    if cx == 0i32 || cy == 0i32 { return 255u32 }
+    // Steps m of 16 with 16 * distance <= 16 * r + 8.5 - m: no square root.
+    let d4 = (cx * cx + cy * cy).cast_unsigned() * 256u32
+    let m: i32 = 16i32
+    while m > 0i32 {
+        let edge = 32i32 * r + 17i32 - 2i32 * m
+        if edge >= 0i32 && d4 <= (edge * edge).cast_unsigned() { break }
+        m = m - 1i32
+    }
+    (m.cast_unsigned() * 255u32 + 8u32) / 16u32
+}
+
+/// A soft edge's coverage `d` pixels in from the edge, 0..255.
+fn soft_ramp(d: i32, soft: i32) -> u32 {
+    let t = std.num.min(255u32, ((2i32 * d + 1i32) * 255i32 / (2i32 * soft)).cast_unsigned())
+    t * t * (765u32 - 2u32 * t) / 65025u32
 }
 
 /// Rebuild the instance buffer from the tree. Hidden, fully transparent and
@@ -957,7 +1008,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let k0 = dl.first[i].to_u64()
     let k = k0
     if i < dl.opens.len() && dl.opens[i] {
-        dl.cmds[k] = begin_cmd(i, lk.rec.layer_id, lk.rec.comp, dl.outer_of(i))
+        dl.cmds[k] = begin_cmd(i, lk.rec.layer_id, lk.rec.comp.to_u32(), dl.outer_of(i))
         k = k + 1u64
     }
     if dl.fill_slot[i] {
@@ -1067,7 +1118,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let fill = room && (t.bg[i] & 255u32) != 0u32
     let start = dl.fresh_cmds.len()
     let opens = (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
-    if opens { dl.fresh_cmds.push(begin_cmd(i, lk.rec.layer_id, lk.rec.comp, dl.outer_of(i))) }
+    if opens { dl.fresh_cmds.push(begin_cmd(i, lk.rec.layer_id, lk.rec.comp.to_u32(), dl.outer_of(i))) }
     if lk.fill {
         dl.fresh_cmds.push(fill_cmd(t, i, lk.rec, dl.tag_of(t, i)))
     } else if fill {
@@ -1806,6 +1857,29 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
 
 /// Draw atlas glyph `c` with its top-left corner at `(x, y)`: each pixel
 /// takes the ink with the mask's coverage.
+/// A rect instance with rounded corners or a soft edge, at screen (`x`, `y`).
+pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
+    let alpha = c.color & 255u32
+    if alpha == 0u32 { return }
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    let stride = fb.width.to_u64()
+    let py = v.y0
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let px = v.x0
+        while px < v.x1 {
+            let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
+            if a > 0u32 {
+                let idx = off + px.to_u64()
+                fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
 pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, atlas: ovel.atlas.Atlas, clip: Clip) {
     let alpha = c.color & 255u32
     if alpha == 0u32 { return }
@@ -1911,6 +1985,8 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
                         fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
                     } else if c.kind == CMD_ATLAS {
                         fb.draw_mask(x, y, c, dl.atlas, clip)
+                    } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+                        fb.fill_shape(x, y, c, clip)
                     } else {
                         fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
                     }
@@ -1939,6 +2015,8 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
                 fb.draw_glyph_cell(c.x - dx, c.y - dy, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
             } else if c.kind == CMD_ATLAS {
                 fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
+            } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+                fb.fill_shape(c.x - dx, c.y - dy, c, clip)
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
             }
@@ -1976,6 +2054,12 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let g = lerp_u8((c.color >> 16u32) & 255u32, (c.color_end >> 16u32) & 255u32, t)
                 let b = lerp_u8((c.color >> 8u32) & 255u32, (c.color_end >> 8u32) & 255u32, t)
                 fb.layers[idx] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+            } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+                let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
+                if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
+                }
             } else if c.kind == CMD_ATLAS {
                 let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()
                 let a = (alpha * cov + 127u32) / 255u32

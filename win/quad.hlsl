@@ -28,6 +28,7 @@ struct QuadOut {
     float4 clip : SV_ClipDistance0;     // left, top, right, bottom
 };
 
+static const uint CMD_RECT = 0;
 static const uint CMD_GRADIENT = 2;
 static const uint CMD_GLYPH = 3;
 static const uint CMD_LAYER_SHIFT = 4;
@@ -60,6 +61,38 @@ uint4 bytes_of(uint c) {
     return uint4((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255);
 }
 
+// A soft edge's coverage d pixels in from the edge, 0..255.
+uint soft_ramp(int d, int soft) {
+    uint t = min(255u, uint(2 * d + 1) * 255u / uint(2 * soft));
+    return t * t * (765 - 2 * t) / 65025;
+}
+
+// Coverage 0..255 of pixel p of a w x h rect of shape s (a radius in the
+// high 16 bits, or a soft edge's width in the low 16): the same whole-number
+// steps as shape_cover in render.blood, so both draw the same pixels.
+uint shape_cover(int2 p, int w, int h, uint s) {
+    int soft = int(s & 65535);
+    int r = int(s >> 16);
+    uint cov = 255;
+    if (soft > 0) {
+        cov = (soft_ramp(min(p.x, w - 1 - p.x), soft) * soft_ramp(min(p.y, h - 1 - p.y), soft) + 127) / 255;
+    } else {
+        int cx = p.x < r ? 2 * p.x + 1 - 2 * r : (p.x >= w - r ? 2 * p.x + 1 - 2 * (w - r) : 0);
+        int cy = p.y < r ? 2 * p.y + 1 - 2 * r : (p.y >= h - r ? 2 * p.y + 1 - 2 * (h - r) : 0);
+        if (cx != 0 && cy != 0) {
+            uint d4 = uint(cx * cx + cy * cy) * 256;
+            int m = 16;
+            [loop] while (m > 0) {
+                int edge = 32 * r + 17 - 2 * m;
+                if (edge >= 0 && d4 <= uint(edge * edge)) break;
+                m--;
+            }
+            cov = (uint(m) * 255 + 8) / 16;
+        }
+    }
+    return cov;
+}
+
 float4 ps_quad(QuadOut i) : SV_Target {
     uint kind = i.data.w & 255;
     int2 local = int2(i.pos.xy) - i.rect.xy;
@@ -81,6 +114,10 @@ float4 ps_quad(QuadOut i) : SV_Target {
         uint shift = (6 - row) * 5 + (4 - col);
         uint bit = shift < 32 ? (i.data.z >> shift) & 1 : (i.data.y >> (shift - 32)) & 1;
         if (bit == 0) discard;
+    } else if (kind == CMD_RECT && i.data.z != 0) {
+        uint a = (bytes_of(i.data.x).a * shape_cover(local, i.rect.z, i.rect.w, i.data.z) + 127) / 255;
+        if (a == 0) discard;
+        c.a = float(a) / 255.0;
     } else if (kind == CMD_ATLAS) {
         int2 texel = int2(i.data.z >> 16, i.data.z & 65535) + local;
         float cov = atlas.Load(int3(texel, 0));
