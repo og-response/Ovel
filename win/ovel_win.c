@@ -96,11 +96,12 @@ typedef struct {
     int close_asked;  // the user asked to close; reported after the queue
     int warp;       // the device is Windows' software rasterizer
     // Messages are pumped on a fiber of their own. Moving or sizing the
-    // window runs a modal loop inside DispatchMessage; on that fiber the
-    // loop can hand control back between its messages, so frames go on.
+    // window, and its window menu, run a modal loop inside DispatchMessage;
+    // on that fiber the loop can hand control back between its messages,
+    // so frames go on.
     void *main_fiber, *pump_fiber;
-    int made_fiber;    // this host turned the thread into a fiber
-    int in_size_move;  // inside that modal loop
+    int made_fiber;  // this host turned the thread into a fiber
+    int in_modal;    // inside such a modal loop
 } Host;
 
 static Host H;
@@ -170,7 +171,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             H.want_h = HIWORD(lp);
             push_event(EV_RESIZE, H.want_w, H.want_h, 0, 0);
             // Sized by a drag: draw the new size now, not when the mouse lets go.
-            if (H.in_size_move && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
+            if (H.in_modal && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
         }
         return 0;
     case WM_DPICHANGED: {
@@ -253,17 +254,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (cp >= 32 && cp != 127) push_event(EV_CHAR, (int32_t)cp, 0, 0, 0);
         return 0;
     }
-    case WM_ENTERSIZEMOVE:
-        H.in_size_move = 1;
+    case WM_ENTERSIZEMOVE: case WM_ENTERMENULOOP:
+        H.in_modal = 1;
         SetTimer(hwnd, 1, USER_TIMER_MINIMUM, NULL);
         return 0;
-    case WM_EXITSIZEMOVE:
-        H.in_size_move = 0;
+    case WM_EXITSIZEMOVE: case WM_EXITMENULOOP:
+        H.in_modal = 0;
         KillTimer(hwnd, 1);
         return 0;
+    case WM_SYSCOMMAND:
+        // Alt alone or F10 would put the window in menu mode, where the
+        // next keys go to a menu bar it does not have. Alt+Space still opens
+        // the window menu.
+        if ((wp & 0xFFF0) == SC_KEYMENU && lp == 0) return 0;
+        break;
     case WM_TIMER:
-        // Inside the modal loop: let the app draw a frame, then come back.
-        if (wp == 1 && H.in_size_move && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
+        // Inside a modal loop: let the app draw a frame, then come back.
+        if (wp == 1 && H.in_modal && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
         return 0;
     case WM_OCCLUSION:
         retest_occlusion();
@@ -468,7 +475,12 @@ static int make_gpu(void) {
 
 // Everything make_gpu made. The window, the events and the fibers stay.
 static void release_gpu(void) {
-    if (H.ctx) ID3D11DeviceContext_ClearState(H.ctx);
+    if (H.ctx) {
+        // Destroy what was unbound now, not later: a new swap chain for the
+        // same window fails while the old one still exists.
+        ID3D11DeviceContext_ClearState(H.ctx);
+        ID3D11DeviceContext_Flush(H.ctx);
+    }
     release_planes();
     RELEASE(H.atlas_srv);
     RELEASE(H.atlas);
@@ -579,8 +591,8 @@ static void pump(void) {
 // hidden a tick comes twice a second, not at every vertical blank.
 int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     pump();
-    if (mode == 1 && H.in_size_move) {
-        // Inside a drag the modal loop's timer gives the ticks.
+    if (mode == 1 && H.in_modal) {
+        // Inside a modal loop its timer gives the ticks.
     } else if (mode == 1 && !has_events() && (H.occluded || H.minimized)) {
         MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
@@ -932,7 +944,7 @@ void ovel_win_close(void) {
     if (H.timer) CloseHandle(H.timer);
     if (H.hwnd) DestroyWindow(H.hwnd);
     // A fiber stopped inside a modal loop cannot be deleted; it is left.
-    if (H.pump_fiber && !H.in_size_move) DeleteFiber(H.pump_fiber);
+    if (H.pump_fiber && !H.in_modal) DeleteFiber(H.pump_fiber);
     if (H.made_fiber) ConvertFiberToThread();
     memset(&H, 0, sizeof H);
 }

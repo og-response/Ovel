@@ -94,6 +94,12 @@ fn closed(host: ovel_win.WinHost) -> bool {
     false
 }
 
+/// Whether the window moved to a screen of another scale.
+fn rescaled(host: ovel_win.WinHost) -> bool {
+    for e in host.events { if e.kind == ovel_win.EV_DPI { return true } }
+    false
+}
+
 pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let theme = ovel.visual.Theme.obsidian()
     let auto = has_flag("--auto")
@@ -112,6 +118,8 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         loop {
             host.wait(ovel_win.WAIT_EVENT)
             if closed(host) { break }
+            // Windows sized the window for the new scale: draw at it, text too.
+            if rescaled(host) { let _ = use_fonts(mut t, host.scale(), ui, mono) }
             let _ = host.frame(mut t)
         }
         host.close()
@@ -135,6 +143,7 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         let stop = for f in 0..WINDOW_WARMUP + frames {
             host.wait(ovel_win.WAIT_TICK)
             if closed(host) { break true }
+            if rescaled(host) { let _ = use_fonts(mut t, host.scale(), ui, mono) }
             if f == WINDOW_WARMUP { began = std.perf.now_ns() }
             let c0 = ovel_win.Native.cycles()
             a.frame(mut t, f)
