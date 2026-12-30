@@ -125,7 +125,9 @@ pub struct DrawList {
     bands: Vec<Band>
     /// Per node, what it looked like at the last encode.
     drawn: Vec<Drawn>
-    damage: Clip
+    /// Screen areas whose pixels changed since the last `repaint`: at most
+    /// `MAX_DAMAGE` rects, none overlapping. A GPU host sets one scissor per rect.
+    damage: Vec<Clip>
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
     /// Per node: where its run of instances starts.
@@ -157,7 +159,7 @@ pub fn DrawList.new() -> DrawList {
         prev_views: Vec.new<ovel.core.LayerView>()
         bands: Vec.new<Band>()
         drawn: Vec.new<Drawn>()
-        damage: NO_CLIP
+        damage: Vec.with_capacity<Clip>(MAX_DAMAGE)
         alpha: Vec.new<f32>()
         first: Vec.new<u32>()
         fill_slot: Vec.new<bool>()
@@ -211,12 +213,80 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.fill_slot.clear()
     dl.glyph_cap.clear()
     dl.slack.clear()
-    dl.damage = NO_CLIP
+    dl.damage.clear()
     dl.encoded = false
 }
 
+/// Most damage rects a frame keeps; one more merges the closest pair.
+pub const MAX_DAMAGE: u64 = 8u64
+
+/// Area of a damage rect as a float: unclipped layers make huge rects.
+fn Clip.size(c: Clip) -> f64 {
+    if c.is_empty() { return 0.0 }
+    (c.x1.to_f64() - c.x0.to_f64()) * (c.y1.to_f64() - c.y0.to_f64())
+}
+
+/// The rects overlap, or share part of an edge; touching corners do not count.
+fn Clip.joins(a: Clip, b: Clip) -> bool {
+    let over_x = a.x0 < b.x1 && b.x0 < a.x1
+    let over_y = a.y0 < b.y1 && b.y0 < a.y1
+    let touch_x = a.x0 <= b.x1 && b.x0 <= a.x1
+    let touch_y = a.y0 <= b.y1 && b.y0 <= a.y1
+    (over_x && touch_y) || (touch_x && over_y)
+}
+
+/// Forget the damage, as `repaint` does; a GPU host calls it after drawing.
+pub fn DrawList.clear_damage(mut dl: DrawList) {
+    dl.damage.clear()
+}
+
+/// Pixels the damage covers inside `bounds`.
+pub fn DrawList.damage_px(dl: DrawList, bounds: Clip) -> u64 {
+    let total: u64 = 0u64
+    for r in dl.damage { total = total + r.intersect(bounds).area() }
+    total
+}
+
+/// Add a damaged area. It absorbs every rect it overlaps or borders (the
+/// grown rect may then reach more), so the rects never overlap. Past
+/// `MAX_DAMAGE` rects, it merges with the one whose union wastes least.
 fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
-    dl.damage = dl.damage.union(c)
+    if c.is_empty() { return }
+    let cur = c
+    let k: u64 = 0u64
+    while k < dl.damage.len() {
+        let r = dl.damage[k]
+        if r.joins(cur) {
+            cur = cur.union(r)
+            let last = dl.damage.len() - 1u64
+            dl.damage[k] = dl.damage[last]
+            dl.damage.truncate(last)
+            k = 0u64
+        } else {
+            k = k + 1u64
+        }
+    }
+    if dl.damage.len() < MAX_DAMAGE {
+        dl.damage.push(cur)
+        return
+    }
+    let best: u64 = 0u64
+    let best_waste: f64 = 0.0
+    let j: u64 = 0u64
+    while j < dl.damage.len() {
+        let r = dl.damage[j]
+        let waste = r.union(cur).size() - r.size() - cur.size()
+        if j == 0u64 || waste < best_waste {
+            best = j
+            best_waste = waste
+        }
+        j = j + 1u64
+    }
+    let merged = dl.damage[best].union(cur)
+    let last = dl.damage.len() - 1u64
+    dl.damage[best] = dl.damage[last]
+    dl.damage.truncate(last)
+    dl.add_damage(merged)
 }
 
 /// Append an instance. It joins the previous batch when pipeline and layer
@@ -868,16 +938,24 @@ pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
     raster_within(dl, mut fb, all)
 }
 
-/// Repaint only the damaged area: clear it, then draw every instance cut to
-/// it. Returns the pixels repainted (0 when nothing changed) and forgets the
-/// damage. The result equals a full redraw, at the cost of the damaged area.
+/// Repaint only the damaged areas: clear each, then draw every instance cut
+/// to it. Returns the pixels repainted (0 when nothing changed) and forgets
+/// the damage. The rects never overlap, so no pixel is painted twice, and
+/// the result equals a full redraw at the cost of the damaged pixels.
 pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
-    let area = dl.damage.intersect(fb.bounds())
-    dl.damage = NO_CLIP
-    if area.is_empty() { return 0u64 }
-    fb.clear_rect(area, clear_rgba)
-    raster_within(dl, mut fb, area)
-    area.area()
+    let total: u64 = 0u64
+    let k: u64 = 0u64
+    while k < dl.damage.len() {
+        let area = dl.damage[k].intersect(fb.bounds())
+        if !area.is_empty() {
+            fb.clear_rect(area, clear_rgba)
+            raster_within(dl, mut fb, area)
+            total = total + area.area()
+        }
+        k = k + 1u64
+    }
+    dl.damage.clear()
+    total
 }
 
 /// Rasterize, drawing only inside `limit`.

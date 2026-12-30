@@ -311,7 +311,7 @@ priv fn ovel_frame(mut hs: ovel.host.HeadlessHost, raster: bool) -> u64 {
     if raster { return hs.step_frame(1.0 / 60.0).damage_px }
     let (_, _) = hs.tree.commit_frame()
     let written = hs.draw_list.sync(hs.tree)
-    hs.draw_list.damage = ovel.render.NO_CLIP
+    hs.draw_list.clear_damage()
     written
 }
 

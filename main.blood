@@ -601,15 +601,16 @@ test "render: damage covers only what changed, and a repaint equals a full redra
     // A new color damages that node only.
     t.set_bg(b.node_id, 0xFF0000FF)
     ovel.render.encode_tree(t, mut dl)
-    assert dl.damage == ovel.render.Clip { x0: 10i32, y0: 2i32, x1: 14i32, y1: 6i32 }
+    assert dl.damage.len() == 1u64 && dl.damage[0u64] == ovel.render.Clip { x0: 10i32, y0: 2i32, x1: 14i32, y1: 6i32 }
     assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 16u64
     assert fb.pixel_at(11u32, 3u32) == 0xFF0000FF
 
-    // A move damages where it was and where it is.
+    // A move damages where it was and where it is: two 4x4 rects, not the
+    // 12x12 box around both.
     t.move_to(b.node_id, 2.0, 10.0)
     ovel.render.encode_tree(t, mut dl)
-    assert dl.damage == ovel.render.Clip { x0: 2i32, y0: 2i32, x1: 14i32, y1: 14i32 }
-    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    assert dl.damage.len() == 2u64
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 32u64
     assert fb.pixel_at(11u32, 3u32) == 0x000000FF
 
     // Nothing changed: nothing to repaint.
@@ -1100,4 +1101,47 @@ test "render: text rows on their backgrounds share one draw per layer" {
     let fb = ovel.render.FrameBuffer.new(100u32, 160u32, 0x000000FF)
     ovel.render.rasterize(dl, mut fb)
     assert fb.pixel_at(50u32, 5u32) == theme.surface
+}
+
+test "render: far-apart changes repaint only their own rects" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let cells = Vec.with_capacity<u32>(16u64)
+    for k in 0..16u64 {
+        let c = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+        t.move_to(c.node_id, ((k % 4u64) * 20u64).to_f32(), ((k / 4u64) * 20u64).to_f32())
+        cells.push(c.node_id)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(80u32, 80u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+
+    // Opposite corners: two 4x4 rects, 32 px instead of the 64x64 box.
+    t.set_bg(cells[0u64], 0xFF0000FF)
+    t.set_bg(cells[15u64], 0xFF0000FF)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() == 2u64 && dl.damage_px(fb.bounds()) == 32u64
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FF) == 32u64
+
+    // Two cells that share an edge make one rect.
+    let _ = t.set_rect(cells[1u64], 4.0, 0.0, 4.0, 4.0)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    t.set_bg(cells[0u64], 0x00FF00FF)
+    t.set_bg(cells[1u64], 0x00FF00FF)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() == 1u64 && dl.damage[0u64] == ovel.render.Clip { x0: 0i32, y0: 0i32, x1: 8i32, y1: 4i32 }
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+
+    // Twelve separate changes keep at most eight rects, and still repaint
+    // what a full redraw shows.
+    for k in 2..14u64 { t.set_bg(cells[k], 0x0000FFFF) }
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.damage.len() <= ovel.render.MAX_DAMAGE
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    assert diff_from_fresh(t, fb) == 0u64
 }
