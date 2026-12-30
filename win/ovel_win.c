@@ -127,6 +127,17 @@ static int32_t mods(void) {
     return m;
 }
 
+// While hidden: ask DXGI whether the window shows again, and if it does,
+// tell the app to redraw it whole.
+static void retest_occlusion(void) {
+    if (!H.occluded || !H.chain) return;
+    DXGI_PRESENT_PARAMETERS pp = {0};
+    if (IDXGISwapChain1_Present1(H.chain, 0, DXGI_PRESENT_TEST, &pp) == DXGI_STATUS_OCCLUDED) return;
+    H.occluded = 0;
+    H.full = 1;
+    push_event(EV_EXPOSE, 0, 0, 0, 0);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
@@ -230,14 +241,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 1 && H.in_size_move && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
         return 0;
     case WM_OCCLUSION:
-        if (H.occluded && H.chain) {
-            DXGI_PRESENT_PARAMETERS pp = {0};
-            if (IDXGISwapChain1_Present1(H.chain, 0, DXGI_PRESENT_TEST, &pp) == S_OK) {
-                H.occluded = 0;
-                H.full = 1;
-                push_event(EV_EXPOSE, 0, 0, 0, 0);
-            }
-        }
+        retest_occlusion();
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -553,6 +557,7 @@ int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     } else if (mode == 1 && H.queued == 0 && (H.occluded || H.minimized)) {
         MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
+        retest_occlusion();
     } else if (mode == 1 && H.queued == 0 && !H.timer) {
         MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
@@ -566,8 +571,15 @@ int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
         CancelWaitableTimer(H.timer);
     } else if (mode == 0) {
         while (H.queued == 0) {
-            WaitMessage();
+            // Hidden: DXGI's message may come before the window shows, so
+            // look again twice a second until it does.
+            if (H.occluded) {
+                MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            } else {
+                WaitMessage();
+            }
             pump();
+            retest_occlusion();
         }
     }
     int n = H.queued;
@@ -580,8 +592,10 @@ int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
 }
 
 // Room on the GPU for `n` instances. 1 when the buffer was made anew: the
-// caller then copies every instance again.
+// caller then copies every instance again. -1 when it cannot be made, or
+// there is no device: the caller recovers.
 int32_t ovel_win_reserve(uint32_t n) {
+    if (!H.dev) return -1;
     if (n <= H.inst_cap && H.inst) return 0;
     uint32_t cap = H.inst_cap ? H.inst_cap : 1024;
     while (cap < n) cap *= 2;
@@ -599,7 +613,7 @@ int32_t ovel_win_reserve(uint32_t n) {
 
 // Copy packed instances (eight u32 each) to the GPU, starting at instance `at`.
 void ovel_win_upload(uint32_t at, const uint32_t *data, size_t len) {
-    if (!H.inst || len == 0) return;
+    if (!H.dev || !H.inst || len == 0) return;
     uint32_t count = (uint32_t)(len / 8);
     if (at + count > H.inst_cap) count = at < H.inst_cap ? H.inst_cap - at : 0;
     if (count == 0) return;
@@ -609,8 +623,9 @@ void ovel_win_upload(uint32_t at, const uint32_t *data, size_t len) {
 
 // Layer views: eight ints each (dx, dy, 0, 0, x0, y0, x1, y1), in pixels,
 // as many layers as the tree has. A layer past them draws unscrolled and
-// unclipped.
-void ovel_win_views(const int32_t *v, size_t len) {
+// unclipped. -1 when the buffer cannot grow, or there is no device.
+int32_t ovel_win_views(const int32_t *v, size_t len) {
+    if (!H.dev) return -1;
     uint32_t layers = (uint32_t)(len / 8);
     if (layers > H.views_cap || !H.views) {
         uint32_t cap = H.views_cap ? H.views_cap : 64;
@@ -623,14 +638,14 @@ void ovel_win_views(const int32_t *v, size_t len) {
         b.ByteWidth = cap * 32;
         ID3D11Buffer *next = NULL;
         ID3D11ShaderResourceView *srv = NULL;
-        if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &next))) return;
+        if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &next))) return -1;
         D3D11_SHADER_RESOURCE_VIEW_DESC d = {0};
         d.Format = DXGI_FORMAT_UNKNOWN;
         d.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
         d.Buffer.NumElements = cap * 2;
         if (FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)next, &d, &srv))) {
             ID3D11Buffer_Release(next);
-            return;
+            return -1;
         }
         if (H.views_srv) ID3D11ShaderResourceView_Release(H.views_srv);
         if (H.views) ID3D11Buffer_Release(H.views);
@@ -644,12 +659,13 @@ void ovel_win_views(const int32_t *v, size_t len) {
     }
     H.layers = layers;
     update_frame_cb(1);
+    return 0;
 }
 
 // The glyph atlas is `w` x `h`; copy its rect (x, y, rw, rh) from `px`,
 // the whole atlas, one byte a texel. A new size makes a new texture.
 void ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh) {
-    if (w == 0 || h == 0 || len < (size_t)w * h) return;
+    if (!H.dev || w == 0 || h == 0 || len < (size_t)w * h) return;
     if (w != H.atlas_w || h != H.atlas_h || !H.atlas) {
         if (H.atlas_srv) ID3D11ShaderResourceView_Release(H.atlas_srv);
         if (H.atlas) ID3D11Texture2D_Release(H.atlas);
@@ -670,19 +686,21 @@ void ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint3
     ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.atlas, 0, &box, px + (size_t)y * w + x, w, 0);
 }
 
-static void resize_if_asked(void) {
-    if (H.want_w == H.w && H.want_h == H.h) return;
-    if (!H.chain || H.want_w <= 0 || H.want_h <= 0) return;
+// Resize the swap chain to the client size, if it changed. 0, or -1 when
+// that failed: the caller then makes the device again at the new size.
+static int resize_if_asked(void) {
+    if (H.want_w == H.w && H.want_h == H.h) return 0;
+    if (!H.chain || H.want_w <= 0 || H.want_h <= 0) return 0;
     ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 0, NULL, NULL);
-    if (H.rtv) ID3D11RenderTargetView_Release(H.rtv);
-    H.rtv = NULL;
+    RELEASE(H.rtv);
     release_planes();
     ID3D11DeviceContext_Flush(H.ctx);
-    IDXGISwapChain1_ResizeBuffers(H.chain, 0, H.want_w, H.want_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+    if (FAILED(IDXGISwapChain1_ResizeBuffers(H.chain, 0, H.want_w, H.want_h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))) return -1;
     H.w = H.want_w; H.h = H.want_h;
-    make_target_view();
+    if (make_target_view() != 0) return -1;
     update_frame_cb(1);
     H.full = 1;
+    return 0;
 }
 
 static void quad_state(void) {
@@ -708,10 +726,12 @@ static ID3D11RenderTargetView *target_of(int32_t t) {
 // Draw the frame: per damage rect (x0, y0, x1, y1 each; none, or `full`,
 // means the whole target), clear it to `clear` and run `prog`, scissored
 // to the rect. Then present, naming the rects. 0 when drawn, 1 when the
-// window is hidden and nothing was drawn, or a negative failure.
+// window is hidden and nothing was drawn, 2 when no rect touches the
+// target, or -1 when the device is lost or broken: the caller recovers.
 int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects, size_t rects_len, uint32_t clear, int32_t full) {
-    resize_if_asked();
-    if (H.w <= 0 || H.h <= 0 || !H.rtv || H.minimized) return 1;
+    if (!H.dev) return -1;
+    if (resize_if_asked() != 0 || !H.rtv) return -1;
+    if (H.minimized || H.w <= 0 || H.h <= 0) return 1;
     if (H.occluded) {
         DXGI_PRESENT_PARAMETERS test = {0};
         if (IDXGISwapChain1_Present1(H.chain, 0, DXGI_PRESENT_TEST, &test) == DXGI_STATUS_OCCLUDED) return 1;
@@ -733,7 +753,7 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
             if (r.bottom > H.h) r.bottom = H.h;
             if (r.left < r.right && r.top < r.bottom) list[n++] = r;
         }
-        if (n == 0) return 1;
+        if (n == 0) return 2;
     }
     // Wait only for a frame that will present: each wait takes one slot
     // that only a present gives back.

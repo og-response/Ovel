@@ -12,7 +12,7 @@ void ovel_win_size(int32_t *w, int32_t *h) { *w = 0; *h = 0; }
 int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) { (void)mode; (void)out; (void)out_len; return 0; }
 int32_t ovel_win_reserve(uint32_t n) { (void)n; return -1; }
 void ovel_win_upload(uint32_t at, const uint32_t *data, size_t len) { (void)at; (void)data; (void)len; }
-void ovel_win_views(const int32_t *v, size_t len) { (void)v; (void)len; }
+int32_t ovel_win_views(const int32_t *v, size_t len) { (void)v; (void)len; return -1; }
 void ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh) {
     (void)px; (void)len; (void)w; (void)h; (void)x; (void)y; (void)rw; (void)rh;
 }

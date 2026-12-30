@@ -15,7 +15,7 @@ pub extern service Native {
     fn wait(mode: i32, mut out: [i32]) -> i32 = "ovel_win_wait"
     fn reserve(n: u32) -> i32 = "ovel_win_reserve"
     fn upload(at: u32, data: [u32]) = "ovel_win_upload"
-    fn views(v: [i32]) = "ovel_win_views"
+    fn views(v: [i32]) -> i32 = "ovel_win_views"
     fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) = "ovel_win_atlas"
     fn draw(prog: [i32], rects: [i32], clear: u32, full: i32) -> i32 = "ovel_win_draw"
     fn read(mut out: [u32]) -> i32 = "ovel_win_read"
@@ -217,10 +217,12 @@ pub fn WinHost.recover(mut h: WinHost) -> bool needs { Native } {
 
 /// Send what changed since the last sync and draw: 0 when it drew, 1 when
 /// there was nothing to draw or the window is hidden, below 0 when the
-/// device was lost.
+/// device was lost or a buffer could not grow. Whatever was not drawn is
+/// drawn whole by the next frame that can.
 fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
     let n = h.dl.cmds.len()
     let made = Native.reserve(std.num.max(n, 1u64).to_u32())
+    if made < 0i32 { return h.failed() }
     if made == 1i32 || h.fresh {
         h.upload(0u64, n)
     } else {
@@ -246,18 +248,33 @@ fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
         // with the damage rects.
         for x in [v.dx.to_i32(), v.dy.to_i32(), 0i32, 0i32, v.x0.to_i32(), v.y0.to_i32(), v.x1.to_i32(), v.y1.to_i32()] { h.views.push(x) }
     }
-    Native.views(h.views)
+    if Native.views(h.views) != 0i32 { return h.failed() }
     h.program()
     h.rects.clear()
     for c in h.dl.damage {
         for x in [c.x0, c.y0, c.x1, c.y1] { h.rects.push(x) }
     }
     let r = Native.draw(h.prog, h.rects, h.clear, if h.full { 1i32 } else { 0i32 })
-    if r < 0i32 { return r }
+    if r < 0i32 { return h.failed() }
     h.dl.clear_damage()
+    if r == 1i32 {
+        // Hidden: nothing reached the screen, so it all draws when it shows.
+        h.full = true
+        return 1i32
+    }
     h.full = false
-    if r == 0i32 { h.frames = h.frames + 1u64 }
-    r
+    if r == 0i32 {
+        h.frames = h.frames + 1u64
+        return 0i32
+    }
+    1i32
+}
+
+/// The GPU could not take this frame: send and draw everything next time.
+fn WinHost.failed(mut h: WinHost) -> i32 {
+    h.full = true
+    h.fresh = true
+    -1i32
 }
 
 /// Pack instances `[lo, hi)` and copy them to the GPU.
