@@ -118,8 +118,14 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         loop {
             host.wait(if host.wants_frame() { ovel_win.WAIT_TICK } else { ovel_win.WAIT_EVENT })
             if closed(host) { break }
-            // Windows sized the window for the new scale: draw at it, text too.
-            if rescaled(host) { let _ = use_fonts(mut t, host.scale(), ui, mono) }
+            // Windows sized the window for the new scale. The fonts' sizes in
+            // units change with it, so build the page again at the new zoom.
+            if rescaled(host) {
+                t = ovel.core.Tree.with_capacity(2048u64)
+                let _ = use_fonts(mut t, host.scale(), ui, mono)
+                let _ = build(mut t, SCROLL_PAGE)
+                host.reset()
+            }
             let _ = host.frame(mut t)
         }
         host.close()
@@ -143,7 +149,12 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         let stop = for f in 0..WINDOW_WARMUP + frames {
             host.wait(ovel_win.WAIT_TICK)
             if closed(host) { break true }
-            if rescaled(host) { let _ = use_fonts(mut t, host.scale(), ui, mono) }
+            if rescaled(host) {
+                t = ovel.core.Tree.with_capacity(2048u64)
+                let _ = use_fonts(mut t, host.scale(), ui, mono)
+                a = build(mut t, sc.to_u8())
+                host.reset()
+            }
             if f == WINDOW_WARMUP { began = std.perf.now_ns() }
             let c0 = ovel_win.Native.cycles()
             a.frame(mut t, f)
