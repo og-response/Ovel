@@ -61,7 +61,7 @@ Or open that page in a window, where its fields, boxes, switches, slider and tab
 blood run ovel_gallery.main --release -- --window
 ```
 
-On Linux, building it needs the X11 headers (`libx11-dev` on Debian and Ubuntu), and the window's test needs a display: `xvfb-run blood test -k window:` gives it one.
+On Linux, building it needs the X11 headers (`libx11-dev` on Debian and Ubuntu), and the window's test needs a display: `xvfb-run -s "-screen 0 1280x1024x24 -noreset" blood test -k window:` gives it one. Without `-noreset` that server starts over when the test closes its first window, and may refuse the second.
 
 `fonts/` holds Inter and JetBrains Mono, each under the SIL Open Font License (its text is next to the font). The tests and the gallery read them; the library does not.
 

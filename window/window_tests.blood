@@ -152,8 +152,12 @@ fn whole_life() needs { Native } {
     let twice = s * 2.0
     Native.fake(EV_SCALE, (twice * 1000.0).to_i32(), 0i32, 0i32)
     let moved = collect(mut w, 2u64)
-    assert moved.len() >= 1u64 && moved[0u64] == .Scale(twice)
+    // A size always follows the scale: a window manager may refuse the larger
+    // one, and the host must then hear the size the window kept.
+    assert moved.len() >= 2u64 && moved[0u64] == .Scale(twice) && moved[1u64] is .Resize
     assert w.host.tree.scale == twice
+    let grown = std.perf.now_ns() + 2000000000u64
+    while (w.host.size().0 - width).abs() >= 1.0 && std.perf.now_ns() < grown { let _ = w.poll(false) }
     let (uw, uh) = w.host.size()
     assert (uw - width).abs() < 1.0 && (uh - height).abs() < 1.0
     let _ = w.host.tree.set_rect(root, 0.0, 0.0, uw, uh)

@@ -26,7 +26,7 @@ typedef struct {
     HWND hwnd;
     HANDLE thread, ready, signal, timer;
     // What `open` asks for.
-    WCHAR title[256];
+    WCHAR *title;
     int want_w, want_h, flags;
     uint32_t clear;
     // The window's state. Its thread writes it; `wait` gives it to the app as events.
@@ -85,6 +85,17 @@ static int32_t mods(void) {
     return m;
 }
 
+// UTF-8 to a string for Windows, to free with `free`. NULL when there is no memory.
+static WCHAR *wide_of(const uint8_t *s, size_t len) {
+    // Longer than any title bar; the cut goes between characters.
+    size_t n = len < 32000 ? len : 32000;
+    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
+    // UTF-16 never has more units than UTF-8 has bytes.
+    WCHAR *w = malloc((n + 1) * sizeof(WCHAR));
+    if (w) w[n ? MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, w, (int)n) : 0] = 0;
+    return w;
+}
+
 // The key code of a virtual key, or 0 for one Ovel has no code for.
 static int32_t key_of(WPARAM vk) {
     if (vk >= 'A' && vk <= 'Z') return (int32_t)vk + 32;
@@ -106,8 +117,15 @@ static int32_t key_of(WPARAM vk) {
     }
     // Punctuation: what the key types in this layout. The high bit marks a dead key.
     UINT c = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF;
-    if (c < 32 || c == 127 || c > 0xFFFF) return 0;
-    return (int32_t)(UINT_PTR)CharLowerW((LPWSTR)(UINT_PTR)c);
+    if (c > 126) {
+        // A layout without Latin letters there, such as Russian: take the key
+        // from its place on the keyboard, so shortcuts work in it too.
+        static const char places[] = "\0\0001234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./";
+        UINT place = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
+        c = place < sizeof places - 1 ? (UINT)places[place] : 0;
+    }
+    if (c < 32) return 0;
+    return c >= 'A' && c <= 'Z' ? (int32_t)c + 32 : (int32_t)c;
 }
 
 static int system_dark(void) {
@@ -234,6 +252,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         H.dpi = HIWORD(wp);
         push(EV_SCALE, scale_of(H.dpi), 0, 0, 0, 0);
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // Also when the window kept its size in pixels, as one that fills the
+        // screen may: the app has counted on it growing with the scale.
+        push(EV_RESIZE, H.w, H.h, 0, 0, 0);
         return 0;
     }
     case WM_GETMINMAXINFO:
@@ -330,6 +351,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         H.high = 0;
         // Enter, Tab, Backspace and Ctrl with a letter come as control codes: those are keys.
+        // Ctrl+Space comes as a space all the same. With Alt it is AltGr, which types.
+        if ((mods() & (MOD_CTRL_BIT | MOD_ALT_BIT)) == MOD_CTRL_BIT) return 0;
         if (cp >= 32 && cp != 127) push(EV_CHAR, cp, 0, 0, 0, 0);
         return 0;
     }
@@ -422,7 +445,7 @@ static void make_window(void) {
     H.dpi = (int)GetDpiForSystem();
     RECT r = {0, 0, MulDiv(H.want_w, H.dpi, 96), MulDiv(H.want_h, H.dpi, 96)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, H.dpi);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, H.title, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, H.title ? H.title : L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     if (!hwnd) return;
     int dpi = (int)GetDpiForWindow(hwnd);
     if (dpi != H.dpi) {
@@ -476,8 +499,7 @@ int32_t ovel_window_open(const uint8_t *title, size_t title_len, int32_t w, int3
     H.want_h = h;
     H.clear = clear;
     H.flags = flags;
-    int n = title_len ? MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)title_len, H.title, 255) : 0;
-    H.title[n > 0 ? n : 0] = 0;
+    H.title = wide_of(title, title_len);
     H.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     H.signal = CreateEventW(NULL, TRUE, FALSE, NULL);
     H.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -583,10 +605,9 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
 }
 
 void ovel_window_title(const uint8_t *s, size_t len) {
-    WCHAR t[256];
-    int n = len ? MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)len, t, 255) : 0;
-    t[n > 0 ? n : 0] = 0;
-    if (H.hwnd) SetWindowTextW(H.hwnd, t);
+    WCHAR *t = H.hwnd ? wide_of(s, len) : NULL;
+    if (t) SetWindowTextW(H.hwnd, t);
+    free(t);
 }
 
 // 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.
@@ -635,6 +656,7 @@ void ovel_window_close(void) {
     if (H.signal) CloseHandle(H.signal);
     if (H.timer) CloseHandle(H.timer);
     if (H.brush) DeleteObject(H.brush);
+    free(H.title);
     free(H.paste);
     queue_free();
     memset(&H, 0, sizeof H);

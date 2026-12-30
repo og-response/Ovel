@@ -187,12 +187,15 @@ static void send_min_size(void) {
     XSetWMNormalHints(H.d, H.win, &h);
 }
 
-// The scale goes first: the size that follows is in the new scale's pixels.
+// The scale goes first: the sizes that follow are in the new scale's pixels.
+// The one the window has now goes with it, since the window manager may
+// refuse the new one, and then no other size comes.
 static void change_scale(int scale) {
     if (scale == H.scale) return;
     int w = (int)((int64_t)H.w * scale / H.scale), h = (int)((int64_t)H.h * scale / H.scale);
     H.scale = scale;
     queue_push(EV_SCALE, scale, 0, 0, 0, 0);
+    queue_push(EV_RESIZE, H.w, H.h, 0, 0, 0);
     send_min_size();
     XResizeWindow(H.d, H.win, (unsigned)(w > 0 ? w : 1), (unsigned)(h > 0 ? h : 1));
 }

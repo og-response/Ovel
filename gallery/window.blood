@@ -41,7 +41,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) {
     match e {
         .PointerMove { x, y } => {
             let _ = a.window.host.input.pointer_move(a.window.host.tree, x, y)
-            if a.dragging { a.page.level.drag_to(mut a.window.host.tree, x + a.scrolled().0) }
+            if a.dragging { a.page.level.drag_to(mut a.window.host.tree, x) }
             a.window.host.cursor = a.cursor()
         }
         .PointerDown { x, y, button, mods } => {
@@ -92,7 +92,7 @@ priv fn App.press(mut a: App, x: f32, y: f32, mods: u8) {
     let hit = a.window.host.input.pointer_down(a.window.host.tree, x, y)
     let focused = a.window.host.input.focused
     let extend = (mods & ovel.input.MOD_SHIFT) != 0u8
-    a.dragging = a.page.level.on_press(mut a.window.host.tree, hit, x + a.scrolled().0)
+    a.dragging = a.page.level.on_press(mut a.window.host.tree, hit, x)
     let _ = a.page.name.on_pointer(mut a.window.host.tree, focused, x, y, extend)
     let _ = a.page.notes.on_pointer(mut a.window.host.tree, focused, x, y, extend)
 }

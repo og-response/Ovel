@@ -57,6 +57,8 @@ typedef struct {
     int in_pump;               // the pump's stack is running
     int sending;               // the pump is inside an event, and AppKit may be running a loop there
     int quitting;
+    int leaving;               // the system is ending the session, and AppKit waits for the app's answer
+    int lost;                  // a frame did not reach the window
     uint8_t *stack;
 } Host;
 
@@ -167,13 +169,22 @@ int32_t ovel_window_wait(int32_t mode, int32_t *out, size_t out_len, uint8_t *te
     int64_t now = now_ns();
     H.mode = mode;
     if (mode == WAIT_TICK) {
-        NSInteger hz = window.screen.maximumFramesPerSecond;
-        int64_t step = 1000000000LL / (hz > 0 ? hz : 60);
-        if (H.shown && !(H.flags & OPEN_HIDDEN) && !(window.occlusionState & NSWindowOcclusionStateVisible)) H.until = now + 500000000;
-        else if (H.tick > now) H.until = H.tick;
-        else H.until = H.tick = now + step - (now - H.tick) % step;
+        // The app's side has no pool of its own, and this runs at every tick.
+        @autoreleasepool {
+            NSInteger hz = window.screen.maximumFramesPerSecond;
+            int64_t step = 1000000000LL / (hz > 0 ? hz : 60);
+            if (H.shown && !(H.flags & OPEN_HIDDEN) && !(window.occlusionState & NSWindowOcclusionStateVisible)) H.until = now + 500000000;
+            else if (H.tick > now) H.until = H.tick;
+            else H.until = H.tick = now + step - (now - H.tick) % step;
+        }
+    } else if (H.lost && mode == WAIT_EVENT) {
+        // Try the lost frame again soon, but do not spin on it.
+        H.mode = WAIT_TICK;
+        H.until = now + 100000000;
     }
     run_pump();
+    if (H.lost) queue_push(EV_EXPOSE, 0, 0, 0, 0, 0);
+    H.lost = 0;
     return queue_take(out, out_len, text, text_len);
 }
 
@@ -497,6 +508,14 @@ static void release_buttons(void) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
     (void)app;
     queue_push(EV_CLOSE, 0, 0, 0, 0, 0);
+    // At a logout or a restart the system takes this answer as a refusal and
+    // stops. So ask the app first: if it closes and ends, that is the answer,
+    // and if it goes on and waits for more events, it has refused.
+    if (H.in_pump && !H.sending && !H.quitting && [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent attributeDescriptorForKeyword:kAEQuitReason]) {
+        H.leaving = 1;
+        hand_back();
+        H.leaving = 0;
+    }
     return NSTerminateCancel;
 }
 
@@ -569,13 +588,30 @@ void ovel_window_min_size(int32_t w, int32_t h) {
     if (!window) return;
     H.min_w = w > 0 ? w : 0;
     H.min_h = h > 0 ? h : 0;
-    window.contentMinSize = NSMakeSize(H.min_w, H.min_h);
+    @autoreleasepool { window.contentMinSize = NSMakeSize(H.min_w, H.min_h); }
 }
 
 static void free_surfaces(void) {
     for (int i = 0; i < SURFACES; i++) if (H.s[i].ref) CFRelease(H.s[i].ref);
     memset(H.s, 0, sizeof H.s);
     H.front = -1;
+}
+
+// The stack that AppKit stands on after a close in the middle of the system's
+// question whether the app will quit.
+static uint8_t *left;
+
+// The app opens a window instead of ending: that is its answer. Without one
+// AppKit would take no other request to quit. None of our pools may be open.
+static void stay(void) {
+    if (!left) return;
+    H.stack = left;
+    H.quitting = 1;
+    run_pump();
+    munmap(left, STACK_BYTES);
+    left = NULL;
+    memset(&H, 0, sizeof H);
+    queue_free();
 }
 
 void ovel_window_close(void) {
@@ -601,7 +637,9 @@ void ovel_window_close(void) {
         marked = typed = nil;
         free_surfaces();
     }
-    if (H.stack) munmap(H.stack, STACK_BYTES);
+    // AppKit may still stand on it, waiting for an answer that the program's end gives.
+    if (H.leaving) left = H.stack;
+    else if (H.stack) munmap(H.stack, STACK_BYTES);
     free(H.paste);
     memset(&H, 0, sizeof H);
     queue_free();
@@ -691,6 +729,7 @@ int32_t ovel_window_open(const uint8_t *title, size_t title_len, int32_t w, int3
     int taken = open_now;
     pthread_mutex_unlock(&lock);
     if (taken) return -1;
+    stay();
     H.flags = flags;
     H.front = -1;
     H.last_x = H.last_y = -32768;
@@ -789,9 +828,12 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
     if (!window || w <= 0 || h <= 0 || len < (size_t)w * (size_t)h) return;
     @autoreleasepool {
         int at = next_surface(w, h);
-        if (at < 0) return;
-        IOSurfaceRef s = H.s[at].ref;
-        if (IOSurfaceLock(s, 0, NULL) != 0) return;
+        IOSurfaceRef s = at < 0 ? NULL : H.s[at].ref;
+        if (!s || IOSurfaceLock(s, 0, NULL) != 0) {
+            // The app thinks this frame is shown: `wait` asks for it again.
+            H.lost = 1;
+            return;
+        }
         // First what the frames in between changed, then this frame's own.
         if (!empty(H.s[at].stale)) copy_rect(s, px, w, H.s[at].stale);
         H.s[at].stale = (Rect4){0};
