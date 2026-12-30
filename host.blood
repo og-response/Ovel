@@ -110,6 +110,7 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
         active_anims: active_anims
         a11y_updates: a11y_updates
         cursor: h.cursor
-        needs_next_frame: active_anims > 0u64
+        // Text a full atlas left blank comes back a few frames on.
+        needs_next_frame: active_anims > 0u64 || h.draw_list.wants_frame()
     }
 }

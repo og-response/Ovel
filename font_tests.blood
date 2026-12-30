@@ -744,11 +744,93 @@ fn atlas_retry_hidden() needs { std.sys.Fs } {
     let (_, _) = t.commit_frame()
     let _ = dl.sync(t)
     assert atlas_glyphs(dl) == 0u64
+    // Waiting for the retry, the host is asked to keep syncing.
+    assert dl.wants_frame()
     let k: u64 = 0u64
     while k < 8u64 {
         let (_, _) = t.commit_frame()
         let _ = dl.sync(t)
         k = k + 1u64
     }
-    assert atlas_glyphs(dl) == 1u64
+    assert atlas_glyphs(dl) == 1u64 && !dl.wants_frame()
+}
+
+test "render: hidden or faded text takes no room in the atlas, and draws in place once shown" { provide { std.sys.Host } { atlas_hidden_text() } }
+
+fn atlas_hidden_text() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), inter(13.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 60.0, 0x000000FFu32, 0u32)
+    let hidden = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 150.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(hidden, "Hidden menu item")
+    t.set_visible(hidden, false)
+    let faded = t.add_node(root, ovel.core.KIND_BOX, 0u16, 0.0, 30.0, 200.0, 30.0, 0u32, 0u32)
+    t.set_opacity(faded, 0.0)
+    let inner = t.add_node(faded, ovel.core.KIND_TEXT, 0u16, 4.0, 34.0, 150.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(inner, "Faded tooltip")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    assert dl.atlas.slots.len() == 0u64 && atlas_glyphs(dl) == 0u64
+    // Shown, it fits the slots it kept: patched in place, no new layout.
+    let regrows = dl.regrows
+    t.set_visible(hidden, true)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert atlas_glyphs(dl) == 14u64 && dl.regrows == regrows && dl.encoded
+}
+
+test "render: a screen with more text than the atlas holds asks for frames only until one retry fails" { provide { std.sys.Host } { atlas_overflow_idles() } }
+
+fn atlas_overflow_idles() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(inter(400.0), inter(400.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    assert dl.atlas.refused && dl.wants_frame()
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        k = k + 1u64
+    }
+    // The retry ran and still found no room: nothing changed, so it stops.
+    assert dl.atlas.refused && !dl.wants_frame()
+    let gen = dl.atlas.gen
+    while k < 40u64 {
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        k = k + 1u64
+    }
+    assert dl.atlas.gen == gen
+}
+
+test "host: a headless host asks for the next frame while blank text waits for the atlas" { provide { std.sys.Host } { host_atlas_frames() } }
+
+fn host_atlas_frames() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 64u32, height: 64u32, clear_rgba: 0x000000FFu32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    h.tree.set_fonts(inter(400.0), jetbrains(2000.0))
+    let root = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60000.0, 6000.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    let small = h.tree.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 3000.0, 60000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    h.tree.set_mono(small, true)
+    h.tree.set_text(small, "7")
+    let big = h.tree.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 60000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    h.tree.set_text(big, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz")
+    let _ = h.step_frame(1.0 / 60.0)
+    h.tree.set_visible(big, false)
+    let p = h.step_frame(1.0 / 60.0)
+    assert p.needs_next_frame
+    let frames: u64 = 0u64
+    while p.needs_next_frame && frames < 20u64 {
+        p = h.step_frame(1.0 / 60.0)
+        frames = frames + 1u64
+    }
+    assert !p.needs_next_frame && frames <= 8u64
+    assert atlas_glyphs(h.draw_list) == 1u64
 }

@@ -209,11 +209,18 @@ pub struct DrawList {
     /// Syncs so far, and the one that last laid out text after a clear.
     syncs: u64
     cleared_at: u64
+    /// Something on screen changed in this sync: a node, an alpha, a view.
+    changed_now: bool
+    /// The atlas refused glyphs and the screen changed since: it starts
+    /// over once `ATLAS_RETRY` syncs have passed since its last clear.
+    retry_due: bool
+    /// A layer view moved in the last `update_views`.
+    views_moved: bool
 }
 
-/// Syncs a full atlas keeps refusing new glyphs before it starts over once
-/// more: soon enough that text which fits again comes back, rarely enough
-/// that typing past a full atlas does not lay out all text at every key.
+/// Syncs between two starts over of a full atlas: soon enough that text
+/// which fits again comes back, rarely enough that typing past a full
+/// atlas does not lay out all text at every key.
 const ATLAS_RETRY: u64 = 8u64
 
 /// A run `regrow` lays out anew: node `node`, `len` instances at `at` in `fresh_cmds`.
@@ -269,6 +276,9 @@ pub fn DrawList.new() -> DrawList {
         full_relayout: false
         syncs: 0u64
         cleared_at: 0u64
+        changed_now: false
+        retry_due: false
+        views_moved: false
     }
 }
 
@@ -457,6 +467,7 @@ pub fn DrawList.instance_count(dl: DrawList) -> u64 {
 /// view changed damages its old and new clip: everything in it moved.
 /// Damage assumes each update is painted before the next one.
 pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.views_moved = false
     dl.prev_views.clear()
     let k: u64 = 0u64
     while k < dl.views.len() {
@@ -471,9 +482,11 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
         let v = zoom_view(t.layer_view(l.to_u16()), t.zoom)
         if l >= dl.prev_views.len() {
             dl.add_damage(view_pixels(v).2)
+            dl.views_moved = true
         } else if dl.prev_views[l] != v {
             dl.add_damage(view_pixels(dl.prev_views[l]).2)
             dl.add_damage(view_pixels(v).2)
+            dl.views_moved = true
         }
         dl.views.push(v)
         l = l + 1u64
@@ -764,13 +777,39 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     let _ = dl.relayout_if_atlas_cleared(t)
 }
 
-/// Before a layout: start the atlas over when the fonts changed, or when it
-/// has refused glyphs for `ATLAS_RETRY` syncs since it last filled. The
-/// layout after the clear puts back every mask that fits.
+/// Before a layout: start the atlas over when the fonts changed, or when a
+/// retry is due and `ATLAS_RETRY` syncs have passed since its last clear.
+/// The layout after the clear puts back every mask that fits. A retry that
+/// still finds no room waits for the next change on screen, so an idle
+/// screen with too much text stays idle.
 fn DrawList.check_atlas(mut dl: DrawList, t: ovel.core.Tree) {
     dl.check_fonts(t)
     dl.syncs = dl.syncs + 1u64
-    if dl.atlas.refused && dl.syncs >= dl.cleared_at + ATLAS_RETRY { dl.atlas.clear() }
+    dl.changed_now = t.committed.len() > 0u64 || dl.views_moved || dl.alpha_gen != t.alpha_gen || dl.shape_gen != t.shape_gen || !dl.encoded
+    if dl.atlas.refused && dl.changed_now { dl.retry_due = true }
+    if dl.retry_due && dl.syncs >= dl.cleared_at + ATLAS_RETRY {
+        dl.retry_due = false
+        dl.atlas.clear()
+    }
+}
+
+/// Text a full atlas left blank waits for a retry some syncs on: while
+/// this holds, the host syncs again at the next display tick even with
+/// nothing else to do.
+pub fn DrawList.wants_frame(dl: DrawList) -> bool {
+    dl.retry_due
+}
+
+/// Glyph slots node `i`'s text can need, found without the atlas: one per
+/// character that is not a space or a line break.
+fn glyph_slots(b: [u8]) -> u64 {
+    let n: u64 = 0u64
+    let k: u64 = 0u64
+    while k < b.len() {
+        if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+        k = k + 1u64
+    }
+    n
 }
 
 /// The tree's fonts changed since the last layout: the old masks are useless
@@ -939,9 +978,17 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let cap: u32 = 0u32
     if room && t.has_text(i.to_u32()) && (t.fg[i] & 255u32) != 0u32 {
         dl.scratch.clear()
-        dl.emit_text(t, i, lk.rec.ink)
+        // Hidden or faded text gets empty slots for every glyph it can
+        // draw, and asks the atlas for none: it must not take the room of
+        // text on screen.
+        let n = if lk.text {
+            dl.emit_text(t, i, lk.rec.ink)
+            dl.scratch.len()
+        } else {
+            glyph_slots(t.text(i.to_u32()))
+        }
         let k: u64 = 0u64
-        while k < dl.scratch.len() {
+        while k < n {
             let c = if lk.text { dl.scratch[k] } else { empty_cmd(CMD_GLYPH, lk.rec.layer_id) }
             dl.fresh_cmds.push(c)
             k = k + 1u64
@@ -951,7 +998,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
             dl.fresh_cmds.push(empty_cmd(CMD_GLYPH, lk.rec.layer_id))
             pad = pad + 1u32
         }
-        cap = dl.scratch.len().to_u32() + dl.slack[i]
+        cap = n.to_u32() + dl.slack[i]
     }
     // Groups whose last node this is end after its run, innermost first:
     // they all hold this node, so they are on its chain of groups.
@@ -1181,6 +1228,8 @@ fn DrawList.relayout_if_atlas_cleared(mut dl: DrawList, t: ovel.core.Tree) -> u6
         dl.atlas_gen = dl.atlas.gen
         dl.cleared_at = dl.syncs
     }
+    // Glyphs refused in a sync that changed the screen: try again later.
+    if dl.atlas.refused && dl.changed_now { dl.retry_due = true }
     dl.cmds.len()
 }
 
