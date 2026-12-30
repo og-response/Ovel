@@ -14,6 +14,48 @@ pub enum CursorShape {
     ResizeNS,
 }
 
+/// What a window tells the app. Positions and sizes are in kit units, as in
+/// the tree, so they go to `InputState` and `Tree.set_rect` as they are.
+/// Keys are the codes of `ovel.input`, `mods` its `MOD_` bits.
+@derive(Eq, Show)
+pub enum Event {
+    PointerMove { x: f32, y: f32 }
+    PointerDown { x: f32, y: f32, button: PointerButton, mods: u8 }
+    PointerUp { x: f32, y: f32, button: PointerButton, mods: u8 }
+    /// The pointer left the window.
+    PointerLeave
+    /// How far the content under the pointer should scroll: add it to the layer's offset.
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: u8 }
+    /// A letter key is its lower-case Latin letter whatever the layout, so a
+    /// shortcut works in any of them. What it types comes as `Text`.
+    KeyDown { key: u32, mods: u8, repeat: bool }
+    KeyUp { key: u32, mods: u8 }
+    /// Typed text, after the layout, dead keys and Shift.
+    Text(str)
+    /// Text an input method finished, such as Japanese after its conversion.
+    ImeCommit(str)
+    /// The window's new size. The host's frame buffer already has it.
+    Resize { width: f32, height: f32 }
+    /// The window's screen has this scale now: 1 at 100%, 2 at 200%.
+    Scale(f32)
+    /// The window got the keyboard focus, or lost it.
+    Focus(bool)
+    /// The system's theme changed: dark, or light.
+    Theme { dark: bool }
+    /// The user asked to close the window. It stays open until the app closes it.
+    CloseRequest
+    /// Another thread called `wake`.
+    Wake
+}
+
+@derive(Copy, Eq, Show)
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// `width` and `height` are the frame buffer's, in pixels.
 @derive(Copy, Eq, Show)
 pub struct WindowSpec {
     width: u32
@@ -54,6 +96,8 @@ pub struct HeadlessHost {
     /// The rects the last frame repainted, inside the window: what a host
     /// presents, or a page copies to its canvas. At most `MAX_DAMAGE`.
     damage: Vec<ovel.render.Clip>
+    /// The next frame repaints everything, as after a resize.
+    full: bool
 }
 
 pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
@@ -74,7 +118,46 @@ pub fn HeadlessHost.with_capacity(spec: WindowSpec, nodes: u64) -> HeadlessHost 
         frame_index: 0u64
         cursor: .Default
         damage: Vec.with_capacity<ovel.render.Clip>(ovel.render.MAX_DAMAGE)
+        full: false
     }
+}
+
+/// Give the frame `width` x `height` pixels, at least one each way: a new
+/// frame buffer, all of it repainted by the next frame. The tree stays as
+/// it is; lay it out again for `size` if it should fill the window.
+pub fn HeadlessHost.resize(mut h: HeadlessHost, width: u32, height: u32) {
+    let w = std.num.max(width, 1u32)
+    let ht = std.num.max(height, 1u32)
+    if h.spec.width == w && h.spec.height == ht { return }
+    h.spec.width = w
+    h.spec.height = ht
+    h.fb = ovel.render.FrameBuffer.new(w, ht, h.spec.clear_rgba)
+    h.full = true
+}
+
+/// Draw for a screen of `scale`, 1 at 100% and 2 at 200%: the tree's zoom
+/// and the frame buffer grow with it, so the window keeps its size in kit
+/// units, and text is rasterized again at its new size.
+pub fn HeadlessHost.set_scale(mut h: HeadlessHost, scale: f32) requires scale > 0.0 {
+    let was = h.tree.scale
+    if was == scale { return }
+    h.tree.set_scale(scale)
+    let w = (h.spec.width.to_f32() / was * scale).round().to_u32()
+    let ht = (h.spec.height.to_f32() / was * scale).round().to_u32()
+    h.resize(w, ht)
+    h.full = true
+}
+
+/// The window's size in kit units: what the tree's root fills.
+pub fn HeadlessHost.size(h: HeadlessHost) -> (f32, f32) {
+    (h.spec.width.to_f32() / h.tree.zoom, h.spec.height.to_f32() / h.tree.zoom)
+}
+
+/// The next `step_frame` has something to do: an animation runs, or the
+/// tree, a scroll or the frame's size changed since the last one, or glyphs
+/// a full atlas refused are due for another try. While it is false, a host sleeps until the next event.
+pub fn HeadlessHost.needs_frame(h: HeadlessHost) -> bool {
+    h.full || h.anims.active_count() > 0u64 || h.tree.has_changes() || h.draw_list.fonts_gen != h.tree.fonts_gen || h.draw_list.wants_frame()
 }
 
 /// Step one complete frame: animations -> commit dirty tree -> encode or
@@ -87,6 +170,10 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
     // only refreshes the layer views (one uniform write per layer on a GPU).
     // Either way only the damaged area is repainted (a scissor rect on a GPU).
     let encoded = h.draw_list.sync(h.tree)
+    if h.full {
+        h.draw_list.damage_all(h.fb.bounds())
+        h.full = false
+    }
     h.damage.clear()
     for r in h.draw_list.damage {
         let area = r.intersect(h.fb.bounds())

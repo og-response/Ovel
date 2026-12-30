@@ -1,0 +1,186 @@
+// The host without a window: resizing, screen scale, and when it needs a frame.
+namespace ovel.host_tests
+
+fn host(w: u32, h: u32) -> ovel.host.HeadlessHost {
+    ovel.host.HeadlessHost.new(ovel.host.WindowSpec { width: w, height: h, clear_rgba: 0x101018FFu32, transparent_glass: false })
+}
+
+/// The frame a new host of this size would draw for the same tree.
+fn fresh(h: ovel.host.HeadlessHost) -> ovel.render.FrameBuffer {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(h.tree)
+    let fb = ovel.render.FrameBuffer.new(h.spec.width, h.spec.height, h.spec.clear_rgba)
+    let _ = ovel.render.repaint(mut dl, mut fb, h.spec.clear_rgba)
+    fb
+}
+
+/// Every pixel of the frame is inside a damage rect, and the rects name each once.
+fn damaged_all(h: ovel.host.HeadlessHost) -> bool {
+    let total: u64 = 0u64
+    for r in h.damage { total = total + r.area() }
+    total == h.spec.width.to_u64() * h.spec.height.to_u64()
+}
+
+test "host: a resize repaints the whole new frame and encodes nothing again" {
+    let theme = ovel.visual.Theme.obsidian()
+    let h = host(120u32, 60u32)
+    let root = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 120.0, 60.0, theme.surface, theme.text)
+    let label = ovel.widgets.label(mut h.tree, root, 0u16, theme, "Files", 8.0, 8.0)
+    let _ = h.step_frame(0.016)
+    assert !h.needs_frame()
+    h.resize(200u32, 90u32)
+    assert h.needs_frame()
+    assert h.fb.width == 200u32 && h.fb.height == 90u32 && h.fb.pixels.len() == 18000u64
+    let p = h.step_frame(0.016)
+    assert p.encoded_cmds == 0u64 && damaged_all(h)
+    assert ovel.render.diff_pixels(h.fb, fresh(h)) == 0u64
+    // The page did not grow with the window: the new part shows the clear color.
+    assert h.fb.pixel_at(199u32, 89u32) == 0x101018FFu32
+    // Laid out for the new size, it fills it.
+    let (w, ht) = h.size()
+    let _ = h.tree.set_rect(root, 0.0, 0.0, w, ht)
+    let _ = h.step_frame(0.016)
+    assert h.fb.pixel_at(199u32, 89u32) == theme.surface
+    assert ovel.render.diff_pixels(h.fb, fresh(h)) == 0u64
+    // Smaller again, and to nothing: a frame has at least one pixel.
+    h.resize(40u32, 20u32)
+    let _ = h.step_frame(0.016)
+    assert damaged_all(h) && ovel.render.diff_pixels(h.fb, fresh(h)) == 0u64
+    h.resize(0u32, 0u32)
+    let _ = h.step_frame(0.016)
+    assert h.fb.pixels.len() == 1u64
+    // The same size again is no work.
+    h.resize(1u32, 1u32)
+    assert !h.needs_frame()
+    let _ = label
+}
+
+test "host: a faded group still draws after a resize" {
+    let h = host(80u32, 40u32)
+    let card = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 10.0, 5.0, 40.0, 30.0, 0x30A46CFFu32, 0xFFFFFFFFu32)
+    let _ = h.tree.add_node(card, ovel.core.KIND_BOX, 0u16, 20.0, 10.0, 60.0, 30.0, 0xF5A524FFu32, 0xFFFFFFFFu32)
+    h.tree.set_group(card, true)
+    h.tree.set_opacity(card, 0.5)
+    let _ = h.step_frame(0.016)
+    h.resize(160u32, 100u32)
+    let _ = h.step_frame(0.016)
+    assert h.fb.pixel_at(70u32, 30u32) != 0x101018FFu32
+    assert ovel.render.diff_pixels(h.fb, fresh(h)) == 0u64
+}
+
+test "host: a scale keeps the size in units and gives it more pixels" {
+    let theme = ovel.visual.Theme.obsidian()
+    let h = host(120u32, 60u32)
+    let b = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 10.0, 10.0, 50.0, 20.0, theme.accent, theme.text)
+    let _ = h.step_frame(0.016)
+    h.set_scale(2.0)
+    assert h.needs_frame()
+    let _ = h.step_frame(0.016)
+    assert h.spec.width == 240u32 && h.spec.height == 120u32 && h.size() == (120.0, 60.0)
+    assert damaged_all(h)
+    assert h.fb.pixel_at(20u32, 20u32) == theme.accent && h.fb.pixel_at(119u32, 59u32) == theme.accent
+    assert h.fb.pixel_at(19u32, 20u32) == h.spec.clear_rgba && h.fb.pixel_at(120u32, 59u32) == h.spec.clear_rgba
+    // Units stay units: the same point hits the node at every scale.
+    assert ovel.input.hit_test(h.tree, 59.0, 29.0) == b
+    // A zoom the app picked is multiplied, whichever is set first.
+    h.tree.set_zoom(2.0)
+    assert h.tree.zoom == 4.0 && h.size() == (60.0, 30.0)
+    h.set_scale(1.0)
+    assert h.tree.zoom == 2.0 && h.spec.width == 120u32 && h.spec.height == 60u32
+    h.set_scale(1.0)
+    let _ = h.step_frame(0.016)
+    assert !h.needs_frame()
+}
+
+test "host: it needs a frame for a change, a scroll and an animation, and then rests" {
+    let theme = ovel.visual.Theme.obsidian()
+    let h = host(120u32, 60u32)
+    let view = ovel.widgets.scroll_view(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 60.0, 40.0)
+    let row = h.tree.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 0.0, 0.0, 60.0, 90.0, theme.accent, theme.text)
+    assert h.needs_frame()
+    let _ = h.step_frame(0.016)
+    assert !h.needs_frame()
+    h.tree.set_bg(row, theme.danger)
+    assert h.needs_frame()
+    let _ = h.step_frame(0.016)
+    assert !h.needs_frame()
+    h.tree.scroll_layer(view.layer_id, 0.0, 8.0)
+    assert h.needs_frame()
+    let _ = h.step_frame(0.016)
+    assert !h.needs_frame()
+    h.anims.animate_opacity(row, 0.0, 1.0)
+    let frames: u64 = 0u64
+    while h.needs_frame() && frames < 600u64 {
+        let _ = h.step_frame(0.016)
+        frames = frames + 1u64
+    }
+    assert frames > 1u64 && frames < 600u64
+}
+
+test "host: text keeps its lines and its boxes at every screen scale" { provide { std.sys.Host } { scaled_text() } }
+
+fn read_font(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let ok = try { std.sys.Fs.read_into("fonts/${name}", mut data)?; true } catch { std.sys.IoError { .. } => false }
+    assert ok
+    data.into_vec()
+}
+
+/// The glyphs a tree draws, and the bottom of the lowest one.
+fn glyphs(h: ovel.host.HeadlessHost) -> (u64, i32) {
+    let n: u64 = 0u64
+    let low: i32 = 0i32
+    for c in h.draw_list.cmds {
+        if c.kind == ovel.render.CMD_ATLAS && (c.color & 255u32) != 0u32 {
+            n = n + 1u64
+            low = std.num.max(low, c.y + c.h)
+        }
+    }
+    (n, low)
+}
+
+fn scaled_text() needs { std.sys.Fs } {
+    let theme = ovel.visual.Theme.obsidian()
+    let .Some(ui) = ovel.font.Font.from_ttf(read_font("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(read_font("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let h = host(400u32, 200u32)
+    h.tree.set_zoom(2.0)
+    h.tree.set_fonts(move ui, move mono)
+    let words = "Every frame comes from one tree. A change patches only what it touches."
+    // A label sized to its text, a code line, and a paragraph that wraps.
+    let label = ovel.widgets.label(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Annual report AV To 2026", 4.0, 4.0)
+    let code = h.tree.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 4.0, 18.0, h.tree.fonts[ovel.core.FONT_MONO].box_w("let x = 42;"), 11.0, 0u32, theme.text)
+    h.tree.set_mono(code, true)
+    h.tree.set_text(code, "let x = 42;")
+    let para = ovel.widgets.text_block(mut h.tree, ovel.core.NO_NODE, 0u16, theme, words, 120.0, 60.0)
+    h.tree.move_to(para.node_id, 4.0, 32.0)
+    let width = h.tree.fonts[0u64].box_w(words)
+    let height = h.tree.fonts[0u64].box_h(3u64)
+    let lines = Vec.new<ovel.text.WrapLine>()
+    h.tree.fonts[0u64].wrap_into(words, h.tree.fonts[0u64].inner_w(120.0), mut lines)
+    let _ = h.step_frame(0.016)
+    let (n, low) = glyphs(h)
+    let base = h.fb.pixels.clone()
+    assert n > 60u64
+    for s in [1.25f32, 1.5, 1.75, 2.0, 3.0] {
+        h.set_scale(s)
+        let _ = h.step_frame(0.016)
+        let f = h.tree.fonts[0u64]
+        // No word is lost, and nothing wraps in another place.
+        let now = Vec.new<ovel.text.WrapLine>()
+        f.wrap_into(words, f.inner_w(120.0), mut now)
+        assert now == lines
+        let (m, bottom) = glyphs(h)
+        assert m == n
+        assert (bottom.to_f32() / s - low.to_f32()).abs() <= 1.5
+        assert (f.box_w(words) - width).abs() <= 0.6 && (f.box_h(3u64) - height).abs() < 0.01
+        // Rasterized at this size, not stretched: the em has its pixels.
+        assert (f.size - 13.0 * s).abs() < 0.001
+        assert ovel.render.diff_pixels(h.fb, fresh(h)) == 0u64
+    }
+    // Back at 100% every pixel is as it was.
+    h.set_scale(1.0)
+    let _ = h.step_frame(0.016)
+    assert h.fb.pixels == base
+    let _ = label
+}

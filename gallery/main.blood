@@ -1,6 +1,6 @@
 /// The kit on one page: a gallery of its components, for a look at them in a
 /// font and at a zoom. `main` draws it on the CPU into two images, one in
-/// the built-in bitmap font and one in Inter at zoom 2.
+/// the built-in bitmap font and one in Inter at zoom 2, or opens it in a window.
 namespace ovel_gallery
 
 const NONE: u32 = 4294967295u32
@@ -9,87 +9,101 @@ const NONE: u32 = 4294967295u32
 pub const PAGE_W: f32 = 640.0
 pub const PAGE_H: f32 = 400.0
 
-fn label(mut t: ovel.core.Tree, theme: ovel.visual.Theme, s: str, x: f32, y: f32) -> u32 {
-    ovel.widgets.label(mut t, NONE, 0u16, theme, s, x, y).node_id
+fn label(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32) -> u32 {
+    ovel.widgets.label(mut t, NONE, layer, theme, s, x, y).node_id
 }
 
-fn heading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, s: str, x: f32, y: f32) {
-    let id = label(mut t, theme, s, x, y)
+fn heading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32) {
+    let id = label(mut t, theme, layer, s, x, y)
     t.set_fg(id, theme.text_muted)
 }
 
-fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, s: str, x: f32, y: f32, bg: u32) -> u32 {
+fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32, bg: u32) -> u32 {
     let w = ovel.widgets.text_width(t, s) + 8.0
-    let b = ovel.widgets.button(mut t, NONE, 0u16, theme, s, w, 15.0)
+    let b = ovel.widgets.button(mut t, NONE, layer, theme, s, w, 15.0)
     t.move_to(b.node_id, x, y)
     t.set_bg(b.node_id, bg)
     b.node_id
 }
 
-/// Build the page into `t`, in kit units from (0, 0) to (PAGE_W, PAGE_H).
-pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme) {
-    let _ = t.add_node(NONE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let title = label(mut t, theme, "Ovel kit", 16.0, 8.0)
+/// The page's controls that react to input when it is in a window.
+pub struct Controls {
+    wrap: ovel.controls.Checkbox
+    minimap: ovel.controls.Checkbox
+    dark: ovel.controls.Switch
+    sync: ovel.controls.Switch
+    size: ovel.controls.RadioGroup
+    level: ovel.controls.Slider
+    name: ovel.controls.TextInput
+    notes: ovel.controls.TextInput
+    tabs: ovel.controls.Tabs
+}
+
+/// Build the page into `layer` of `t`, in kit units from (0, 0) to (PAGE_W, PAGE_H).
+pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Controls {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, 0.0, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let title = label(mut t, theme, layer, "Ovel kit", 16.0, 8.0)
     let _ = title
     // Column one: actions and choices.
     let x = 16.0
-    heading(mut t, theme, "Buttons", x, 26.0)
-    let save = button(mut t, theme, "Save", x, 40.0, theme.accent)
+    heading(mut t, theme, layer, "Buttons", x, 26.0)
+    let save = button(mut t, theme, layer, "Save", x, 40.0, theme.accent)
     let _ = save
-    let _ = button(mut t, theme, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
-    let _ = button(mut t, theme, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
-    let _ = ovel.pickers.icon_button(mut t, NONE, 0u16, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
-    let _ = ovel.pickers.icon_button(mut t, NONE, 0u16, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
-    heading(mut t, theme, "Choices", x, 62.0)
-    let _ = ovel.controls.checkbox(mut t, NONE, 0u16, theme, "Wrap lines", x, 76.0, true)
-    let _ = ovel.controls.checkbox(mut t, NONE, 0u16, theme, "Show minimap", x, 94.0, false)
-    let _ = ovel.controls.switch(mut t, NONE, 0u16, theme, x + 110.0, 76.0, true)
-    let _ = label(mut t, theme, "Dark mode", x + 142.0, 77.0)
-    let _ = ovel.controls.switch(mut t, NONE, 0u16, theme, x + 110.0, 94.0, false)
-    let _ = label(mut t, theme, "Sync", x + 142.0, 95.0)
-    let _ = ovel.controls.radio_group(mut t, NONE, 0u16, theme, ["Small", "Medium", "Large"], x, 114.0, 1u64)
-    let _ = ovel.pickers.segmented(mut t, NONE, 0u16, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
-    heading(mut t, theme, "Values", x, 168.0)
-    let _ = ovel.controls.slider(mut t, NONE, 0u16, theme, x, 184.0, 180.0, 0.4)
-    let _ = ovel.controls.progress_bar(mut t, NONE, 0u16, theme, x, 200.0, 180.0, 0.65)
-    let _ = ovel.display.meter(mut t, NONE, 0u16, theme, x, 212.0, 180.0, 10u64, 0.6, 0.7, 0.9)
-    let _ = ovel.pickers.number_field(mut t, NONE, 0u16, theme, x, 232.0, 80.0, 8080i64, 1024i64, 65535i64, 10i64)
-    let _ = ovel.display.spinner(mut t, NONE, 0u16, theme, x + 92.0, 234.0)
-    heading(mut t, theme, "Keys and tags", x, 256.0)
-    let _ = ovel.display.key_cap(mut t, NONE, 0u16, theme, "Ctrl", x, 270.0)
-    let _ = ovel.display.key_cap(mut t, NONE, 0u16, theme, "K", x + 32.0, 270.0)
-    let _ = label(mut t, theme, "command palette", x + 52.0, 271.0)
-    let _ = ovel.display.chip(mut t, NONE, 0u16, theme, "render", x, 290.0, true)
-    let _ = ovel.display.chip(mut t, NONE, 0u16, theme, "text", x + 56.0, 290.0, true)
-    let _ = ovel.widgets.badge(mut t, NONE, 0u16, theme, "beta", x + 104.0, 290.0)
-    let _ = ovel.display.avatar(mut t, NONE, 0u16, theme, "OG", x, 312.0, 24.0, theme.accent)
-    let _ = ovel.display.avatar(mut t, NONE, 0u16, theme, "AK", x + 30.0, 312.0, 24.0, theme.ok)
-    let _ = ovel.display.skeleton(mut t, NONE, 0u16, theme, x, 344.0, 180.0)
+    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
+    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
+    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
+    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
+    heading(mut t, theme, layer, "Choices", x, 62.0)
+    let wrap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Wrap lines", x, 76.0, true)
+    let minimap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Show minimap", x, 94.0, false)
+    let dark = ovel.controls.switch(mut t, NONE, layer, theme, x + 110.0, 76.0, true)
+    let _ = label(mut t, theme, layer, "Dark mode", x + 142.0, 77.0)
+    let sync = ovel.controls.switch(mut t, NONE, layer, theme, x + 110.0, 94.0, false)
+    let _ = label(mut t, theme, layer, "Sync", x + 142.0, 95.0)
+    let size = ovel.controls.radio_group(mut t, NONE, layer, theme, ["Small", "Medium", "Large"], x, 114.0, 1u64)
+    let _ = ovel.pickers.segmented(mut t, NONE, layer, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
+    heading(mut t, theme, layer, "Values", x, 168.0)
+    let level = ovel.controls.slider(mut t, NONE, layer, theme, x, 184.0, 180.0, 0.4)
+    let _ = ovel.controls.progress_bar(mut t, NONE, layer, theme, x, 200.0, 180.0, 0.65)
+    let _ = ovel.display.meter(mut t, NONE, layer, theme, x, 212.0, 180.0, 10u64, 0.6, 0.7, 0.9)
+    let _ = ovel.pickers.number_field(mut t, NONE, layer, theme, x, 232.0, 80.0, 8080i64, 1024i64, 65535i64, 10i64)
+    let _ = ovel.display.spinner(mut t, NONE, layer, theme, x + 92.0, 234.0)
+    heading(mut t, theme, layer, "Keys and tags", x, 256.0)
+    let _ = ovel.display.key_cap(mut t, NONE, layer, theme, "Ctrl", x, 270.0)
+    let _ = ovel.display.key_cap(mut t, NONE, layer, theme, "K", x + 32.0, 270.0)
+    let _ = label(mut t, theme, layer, "command palette", x + 52.0, 271.0)
+    let _ = ovel.display.chip(mut t, NONE, layer, theme, "render", x, 290.0, true)
+    let _ = ovel.display.chip(mut t, NONE, layer, theme, "text", x + 56.0, 290.0, true)
+    let _ = ovel.widgets.badge(mut t, NONE, layer, theme, "beta", x + 104.0, 290.0)
+    let _ = ovel.display.avatar(mut t, NONE, layer, theme, "OG", x, 312.0, 24.0, theme.accent)
+    let _ = ovel.display.avatar(mut t, NONE, layer, theme, "AK", x + 30.0, 312.0, 24.0, theme.ok)
+    let _ = ovel.display.skeleton(mut t, NONE, layer, theme, x, 344.0, 180.0)
 
     // Column two: text and navigation.
     let x2 = 224.0
-    heading(mut t, theme, "Text", x2, 26.0)
-    let _ = ovel.controls.text_input(mut t, NONE, 0u16, theme, "Your name", x2, 40.0, 180.0)
-    let area = ovel.controls.text_area(mut t, NONE, 0u16, theme, "Notes", x2, 60.0, 180.0, 3u64)
-    area.set_content(mut t, "Text wraps to the box and keeps going on the next line.")
-    let _ = ovel.pickers.select(mut t, NONE, 0u16, theme, ["Apple", "Apricot", "Banana", "Cherry"], x2, 108.0, 120.0, 2u64)
-    let body = ovel.widgets.text_block(mut t, NONE, 0u16, theme, "Every frame comes from one tree. A change patches only what it touches.", 180.0, 40.0)
+    heading(mut t, theme, layer, "Text", x2, 26.0)
+    let name = ovel.controls.text_input(mut t, NONE, layer, theme, "Your name", x2, 40.0, 180.0)
+    let notes = ovel.controls.text_area(mut t, NONE, layer, theme, "Notes", x2, 60.0, 180.0, 3u64)
+    notes.set_content(mut t, "Text wraps to the box and keeps going on the next line.")
+    let _ = ovel.pickers.select(mut t, NONE, layer, theme, ["Apple", "Apricot", "Banana", "Cherry"], x2, 108.0, 120.0, 2u64)
+    let body = ovel.widgets.text_block(mut t, NONE, layer, theme, "Every frame comes from one tree. A change patches only what it touches.", 180.0, 40.0)
     t.move_to(body.node_id, x2, 128.0)
-    heading(mut t, theme, "Navigation", x2, 172.0)
-    let _ = ovel.controls.tabs(mut t, NONE, 0u16, theme, ["Code", "Issues", "Pull requests"], x2, 186.0, 0u64)
-    let _ = ovel.display.breadcrumb(mut t, NONE, 0u16, theme, ["Home", "Ovel", "render.blood"], x2, 210.0)
-    let _ = ovel.pickers.pager(mut t, NONE, 0u16, theme, 24u64, x2, 228.0, 0u64)
-    let _ = ovel.pickers.steps(mut t, NONE, 0u16, theme, ["Cart", "Address", "Pay"], x2, 252.0, 60.0, 1u64)
-    let _ = ovel.surfaces.table(mut t, NONE, 0u16, theme, ["File", "Lines", "Tests"], [90.0, 44.0, 44.0], ["core.blood", "620", "14", "render.blood", "1190", "22", "text.blood", "380", "11"], x2, 284.0)
+    heading(mut t, theme, layer, "Navigation", x2, 172.0)
+    let tabs = ovel.controls.tabs(mut t, NONE, layer, theme, ["Code", "Issues", "Pull requests"], x2, 186.0, 0u64)
+    let _ = ovel.display.breadcrumb(mut t, NONE, layer, theme, ["Home", "Ovel", "render.blood"], x2, 210.0)
+    let _ = ovel.pickers.pager(mut t, NONE, layer, theme, 24u64, x2, 228.0, 0u64)
+    let _ = ovel.pickers.steps(mut t, NONE, layer, theme, ["Cart", "Address", "Pay"], x2, 252.0, 60.0, 1u64)
+    let _ = ovel.surfaces.table(mut t, NONE, layer, theme, ["File", "Lines", "Tests"], [90.0, 44.0, 44.0], ["core.blood", "620", "14", "render.blood", "1190", "22", "text.blood", "380", "11"], x2, 284.0)
 
     // Column three: messages and dates.
     let x3 = 424.0
-    heading(mut t, theme, "Messages", x3, 26.0)
-    let _ = ovel.display.callout(mut t, NONE, 0u16, theme, ovel.display.TONE_INFO, "Heads up", "Builds run on every push to main.", x3, 40.0, 200.0)
-    let _ = ovel.display.callout(mut t, NONE, 0u16, theme, ovel.display.TONE_DANGER, "Build failed", "3 tests failed on Windows.", x3, 86.0, 200.0)
-    heading(mut t, theme, "Dates", x3, 132.0)
-    let _ = ovel.pickers.calendar(mut t, NONE, 0u16, theme, x3, 146.0, 2026u32, 12u32, 30u32)
-    let _ = ovel.surfaces.accordion(mut t, NONE, 0u16, theme, ["What is Ovel?", "Does it need a GPU?"], ["A retained UI framework in Blood.", "No. It draws on the CPU too."], x3, 270.0, 200.0, 0u64)
+    heading(mut t, theme, layer, "Messages", x3, 26.0)
+    let _ = ovel.display.callout(mut t, NONE, layer, theme, ovel.display.TONE_INFO, "Heads up", "Builds run on every push to main.", x3, 40.0, 200.0)
+    let _ = ovel.display.callout(mut t, NONE, layer, theme, ovel.display.TONE_DANGER, "Build failed", "3 tests failed on Windows.", x3, 86.0, 200.0)
+    heading(mut t, theme, layer, "Dates", x3, 132.0)
+    let _ = ovel.pickers.calendar(mut t, NONE, layer, theme, x3, 146.0, 2026u32, 12u32, 30u32)
+    let _ = ovel.surfaces.accordion(mut t, NONE, layer, theme, ["What is Ovel?", "Does it need a GPU?"], ["A retained UI framework in Blood.", "No. It draws on the CPU too."], x3, 270.0, 200.0, 0u64)
+    Controls { wrap, minimap, dark, sync, size, level, name, notes, tabs }
 }
 
 /// One drawn page: its frame, and what drawing it cost.
@@ -111,7 +125,7 @@ pub fn render(zoom: f32, move ui: ovel.font.Font, move mono: ovel.font.Font) -> 
     let t = ovel.core.Tree.with_capacity(1024u64)
     t.set_zoom(zoom)
     t.set_fonts(move ui, move mono)
-    build(mut t, theme)
+    let _ = build(mut t, theme, 0u16)
     let (_, _) = t.commit_frame()
     let dl = ovel.render.DrawList.with_capacity(1024u64)
     let t0 = std.sys.Clock.now()
@@ -154,21 +168,27 @@ fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     data.into_vec()
 }
 
+fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = ovel.font.Font.from_ttf(read("fonts/${name}")?, size_px)
+    if f is .None { std.sys.Stdio.eprintln("fonts/${name} is not a font") }
+    f
+}
+
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm` and
-/// `gallery-inter.ppm` to `dir` (default `.`), reading fonts from `fonts/`.
+/// `gallery-inter.ppm` to `dir` (default `.`). With `--window`, open the
+/// page in a window instead. Both read fonts from `fonts/`.
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.sys.Env.arg(0u64) ?? "."
+    let .Some(ui) = font("Inter-Regular.ttf", 13.0)? else { return }
+    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
+    if dir == "--window" {
+        let opened = provide { ovel_window.Native } { run_window(move ui, move mono) }
+        if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
+        return
+    }
     let a = render(1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
     report("bitmap 5x7, zoom 1", a)
     std.sys.Fs.write("${dir}/gallery-bitmap.ppm", ppm(a.fb))?
-    let .Some(ui) = ovel.font.Font.from_ttf(read("fonts/Inter-Regular.ttf")?, 13.0) else {
-        std.sys.Stdio.eprintln("fonts/Inter-Regular.ttf is not a font")
-        return
-    }
-    let .Some(mono) = ovel.font.Font.from_ttf(read("fonts/JetBrainsMonoNL-Regular.ttf")?, 12.0) else {
-        std.sys.Stdio.eprintln("fonts/JetBrainsMonoNL-Regular.ttf is not a font")
-        return
-    }
     let b = render(2.0, move ui, move mono)
     report("Inter 13 px, zoom 2", b)
     std.sys.Fs.write("${dir}/gallery-inter.ppm", ppm(b.fb))?

@@ -362,6 +362,17 @@ test "surfaces: a split pane moves its handle and rewraps both panes" {
     assert !s.on_key(mut t, s.left, ovel.input.KEY_END)
 }
 
+test "controls: a slider in a layer scrolled sideways goes to the point under the pointer" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let page = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 50.0, 0u32, theme.text)
+    let layer = t.add_scroll_layer(page)
+    let s = ovel.controls.slider(mut t, page, layer, theme, 40.0, 10.0, 100.0, 0.0)
+    t.scroll_layer(layer, 30.0, 0.0)
+    // Its middle shows at 60, and that is what the pointer says.
+    assert s.on_press(mut t, s.area, 60.0) && (s.value - 0.5).abs() < 0.001
+}
+
 test "surfaces: a table sorts numbers as numbers and keeps the selected row" {
     assert ovel.surfaces.compare_cells("9", "10") < 0i32 && ovel.surfaces.compare_cells("1,200", "950") > 0i32
     assert ovel.surfaces.compare_cells("apple", "Banana") < 0i32 && ovel.surfaces.leading_number("x1") is .None

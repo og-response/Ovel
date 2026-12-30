@@ -1,0 +1,203 @@
+// A real window, kept off the screen. The tests send it the messages the
+// system sends, so they run the same code as a user's hand. The system
+// gives one window at a time, so one test does it all in turn. The clipboard
+// is the user's, so no test touches it.
+namespace ovel_window
+
+const NO: u32 = 4294967295u32
+
+fn spec(w: u32, h: u32) -> ovel.host.WindowSpec {
+    ovel.host.WindowSpec { width: w, height: h, clear_rgba: 0x204060FFu32, transparent_glass: false }
+}
+
+/// Events until `n` came that are neither a leave, which the system adds
+/// when the real pointer is elsewhere, nor a focus change; at most 2 s.
+fn collect(mut w: WindowHost, n: u64) -> Vec<ovel.host.Event> needs { Native } {
+    let got = Vec.new<ovel.host.Event>()
+    let end = std.perf.now_ns() + 2000000000u64
+    while got.len() < n && std.perf.now_ns() < end {
+        for e in w.poll(false) {
+            match e { .PointerLeave => {}, .Focus(_) => {}, _ => { got.push(e.clone()) } }
+        }
+    }
+    got
+}
+
+/// The window shows the frame buffer, pixel for pixel.
+fn shows_frame(w: WindowHost) -> bool needs { Native } {
+    let fb = w.host.fb
+    let px = Vec.filled<u32>(fb.pixels.len(), 0u32)
+    if Native.read(mut px, fb.width.to_i32(), fb.height.to_i32()) == 0i32 { return false }
+    px == fb.pixels
+}
+
+test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native } { whole_life() } }
+
+fn whole_life() needs { Native } {
+    let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Ovel tests", .Hidden) else { assert false; return }
+    // One window at a time.
+    assert WindowHost.open_as(spec(10u32, 10u32), "Second", .Hidden) is .None
+    let s = w.host.tree.scale
+    assert s >= 1.0 && w.host.size() == (300.0, 200.0)
+    let theme = ovel.visual.Theme.obsidian()
+    let root = w.host.tree.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 300.0, 200.0, theme.surface, theme.text)
+    let card = w.host.tree.add_node(root, ovel.core.KIND_BOX, 0u16, 20.0, 30.0, 40.0, 20.0, 0xE04020FFu32, theme.text)
+    let _ = ovel.widgets.label(mut w.host.tree, root, 0u16, theme, "Window", 80.0, 30.0)
+    assert w.frame().encoded_cmds > 0u64
+    assert shows_frame(w)
+    // Only the damaged part is copied, and the rest stays.
+    w.host.tree.set_bg(card, 0x20C060FFu32)
+    let p = w.frame()
+    assert p.damage_px > 0u64 && p.damage_px < 2000u64 * (s * s).ceil().to_u64()
+    assert shows_frame(w)
+    let _ = collect(mut w, 0u64)
+    drain(mut w)
+
+    // The pointer, in units at this screen's scale.
+    let px = fn_px(40.0, s)
+    let py = fn_px(36.0, s)
+    Native.fake(EV_MOVE, px, py, 0i32)
+    Native.fake(EV_DOWN, px, py, 0i32)
+    Native.fake(EV_UP, px, py, 0i32)
+    Native.fake(EV_DOWN, px, py, 1i32)
+    Native.fake(EV_UP, px, py, 1i32)
+    Native.fake(EV_DOWN, px, py, 2i32)
+    Native.fake(EV_UP, px, py, 2i32)
+    Native.fake(EV_WHEEL, px, py, 120i32)
+    let x = px.to_f32() / s
+    let y = py.to_f32() / s
+    let got = collect(mut w, 8u64)
+    assert got.len() == 8u64
+    assert got[0u64] == .PointerMove { x, y }
+    assert got[1u64] == .PointerDown { x, y, button: .Left, mods: 0u8 }
+    assert got[2u64] == .PointerUp { x, y, button: .Left, mods: 0u8 }
+    assert got[3u64] == .PointerDown { x, y, button: .Right, mods: 0u8 }
+    assert got[4u64] == .PointerUp { x, y, button: .Right, mods: 0u8 }
+    assert got[5u64] == .PointerDown { x, y, button: .Middle, mods: 0u8 }
+    assert got[6u64] == .PointerUp { x, y, button: .Middle, mods: 0u8 }
+    // Turning the wheel away from the user scrolls up.
+    let .Wheel { dx, dy, .. } = got[7u64] else { assert false; return }
+    assert dx == 0.0 && dy < 0.0
+    assert ovel.input.hit_test(w.host.tree, x, y) == card
+
+    // Keys by their code, text by what it types.
+    let keys = [
+        97u32, 53u32, 32u32, ovel.input.KEY_BACKSPACE, ovel.input.KEY_TAB, ovel.input.KEY_ENTER, ovel.input.KEY_ESCAPE,
+        ovel.input.KEY_LEFT, ovel.input.KEY_UP, ovel.input.KEY_RIGHT, ovel.input.KEY_DOWN, ovel.input.KEY_HOME, ovel.input.KEY_END,
+        ovel.input.KEY_DELETE, ovel.input.KEY_INSERT, ovel.input.KEY_PAGE_UP, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_F1, ovel.input.KEY_F1 + 11u32,
+    ]
+    for key in keys {
+        Native.fake(EV_KEY, key.to_i32(), 0i32, 0i32)
+        let up = collect(mut w, 1u64)
+        assert up.len() == 1u64 && up[0u64] == .KeyUp { key, mods: 0u8 }
+    }
+    // F5 types nothing, so its events are only these.
+    let f5 = ovel.input.KEY_F1 + 4u32
+    Native.fake(EV_KEY, f5.to_i32(), 1i32, 0i32)
+    Native.fake(EV_KEY, f5.to_i32(), 2i32, 0i32)
+    let held = collect(mut w, 2u64)
+    assert held.len() == 2u64
+    assert held[0u64] == .KeyDown { key: f5, mods: 0u8, repeat: false }
+    assert held[1u64] == .KeyDown { key: f5, mods: 0u8, repeat: true }
+    Native.fake(EV_CHAR, 1078i32, 0i32, 0i32)
+    Native.fake(EV_CHAR, 0x1F600i32, 0i32, 0i32)
+    // A control code is a key, not text.
+    Native.fake(EV_CHAR, 13i32, 0i32, 0i32)
+    Native.fake(EV_CHAR, 33i32, 0i32, 0i32)
+    let typed = collect(mut w, 3u64)
+    assert typed.len() == 3u64
+    assert typed[0u64] == .Text("ж") && typed[1u64] == .Text("\u{1F600}") && typed[2u64] == .Text("!")
+    // A long commit comes in pieces and loses nothing.
+    Native.fake(EV_IME, 700i32, 0i32, 0i32)
+    let ime = ""
+    let pieces: u64 = 0u64
+    for e in collect(mut w, 6u64) {
+        let .ImeCommit(t) = e else { assert false; return }
+        ime = "${ime}${t}"
+        pieces = pieces + 1u64
+    }
+    assert pieces == 6u64 && ime.len() == 4200u64 && ime.starts_with("日本日本")
+
+    // The system's side: focus, theme, close, and a wake.
+    Native.fake(EV_FOCUS, 1i32, 0i32, 0i32)
+    Native.fake(EV_CLOSE, 0i32, 0i32, 0i32)
+    let asked = collect(mut w, 1u64)
+    assert asked.len() == 1u64 && asked[0u64] is .CloseRequest && w.focused
+    let dark = w.dark
+    Native.fake(EV_THEME, 0i32, 0i32, 0i32)
+    let themed = collect(mut w, 1u64)
+    assert themed.len() == 1u64 && themed[0u64] == .Theme { dark } && w.dark == dark
+    wake()
+    wake()
+    let woken = w.poll(true)
+    assert woken.len() == 1u64 && woken[0u64] is .Wake
+
+    // No smaller than the least size.
+    w.set_min_size(200u32, 100u32)
+    Native.fake(EV_RESIZE, 50i32, 40i32, 0i32)
+    let least = collect(mut w, 1u64)
+    let .Resize { width: mw, height: mh } = least[least.len() - 1u64] else { assert false; return }
+    assert (mw - 200.0).abs() < 1.0 && (mh - 100.0).abs() < 1.0
+    w.set_min_size(0u32, 0u32)
+
+    // A resize reaches the frame buffer before its event.
+    Native.fake(EV_RESIZE, fn_px(400.0, s), fn_px(260.0, s), 0i32)
+    let sized = collect(mut w, 1u64)
+    let .Resize { width, height } = sized[sized.len() - 1u64] else { assert false; return }
+    assert (width, height) == w.host.size() && (width - 400.0).abs() < 1.0 && (height - 260.0).abs() < 1.0
+    let _ = w.host.tree.set_rect(root, 0.0, 0.0, width, height)
+    let _ = w.frame()
+    assert shows_frame(w)
+    // A denser screen: the scale first, then the size in its pixels.
+    let twice = s * 2.0
+    Native.fake(EV_SCALE, (twice * 1000.0).to_i32(), 0i32, 0i32)
+    let moved = collect(mut w, 2u64)
+    // A size always follows the scale: a window manager may refuse the larger
+    // one, and the host must then hear the size the window kept.
+    assert moved.len() >= 2u64 && moved[0u64] == .Scale(twice) && moved[1u64] is .Resize
+    assert w.host.tree.scale == twice
+    let grown = std.perf.now_ns() + 2000000000u64
+    while (w.host.size().0 - width).abs() >= 1.0 && std.perf.now_ns() < grown { let _ = w.poll(false) }
+    let (uw, uh) = w.host.size()
+    assert (uw - width).abs() < 1.0 && (uh - height).abs() < 1.0
+    let _ = w.host.tree.set_rect(root, 0.0, 0.0, uw, uh)
+    let _ = w.frame()
+    assert shows_frame(w)
+
+    // Uncovered with nothing to draw: `poll` puts the pixels back by itself.
+    drain(mut w)
+    let blank = Vec.filled<u32>(w.host.fb.pixels.len(), 0xFFu32)
+    let (fw, fh) = (w.host.spec.width.to_i32(), w.host.spec.height.to_i32())
+    Native.present(blank, fw, fh, [0i32, 0i32, fw, fh])
+    assert !shows_frame(w)
+    Native.fake(EV_EXPOSE, 0i32, 0i32, 0i32)
+    let end = std.perf.now_ns() + 2000000000u64
+    while !shows_frame(w) && std.perf.now_ns() < end { let _ = w.poll(false) }
+    assert shows_frame(w) && !w.host.needs_frame()
+
+    // With an animation `poll` comes back at the next tick, with nothing to tell.
+    w.host.anims.animate_opacity(card, 0.0, 1.0)
+    let _ = w.frame()
+    let t0 = std.perf.now_ns()
+    let _ = w.poll(true)
+    assert std.perf.now_ns() - t0 < 200000000u64
+
+    w.set_title("Ovel — тест")
+    w.set_cursor(.Text)
+    w.close()
+
+    // Closed: nothing hears a wake, and another window can open.
+    wake()
+    let .Some(again) = WindowHost.open_as(spec(64u32, 48u32), "Again", .Hidden) else { assert false; return }
+    let _ = again.frame()
+    assert shows_frame(again)
+    again.close()
+}
+
+fn fn_px(units: f32, scale: f32) -> i32 { (units * scale).round().to_i32() }
+
+/// Let the window's own first messages pass.
+fn drain(mut w: WindowHost) needs { Native } {
+    let end = std.perf.now_ns() + 50000000u64
+    while std.perf.now_ns() < end { let _ = w.poll(false) }
+}

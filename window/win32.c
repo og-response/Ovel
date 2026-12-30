@@ -1,0 +1,753 @@
+// Ovel's window on Windows: one window, its events and its pixels.
+//
+// The window lives on a thread of its own, because Windows runs a loop of
+// its own while the user drags an edge or the title bar: on the app's
+// thread that loop would stop the app, and the window would not redraw
+// until the drag ends. The window thread turns messages into small events
+// in a queue; the app's thread sleeps on `signal` until there is one, and
+// copies its frame buffer to the window itself. With no event and no
+// animation neither thread runs.
+
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <imm.h>
+
+#include "events.h"
+
+// Sent to the window, so that they run on its thread.
+#define WM_APP_QUIT (WM_APP + 1)
+#define WM_APP_CURSOR (WM_APP + 2)
+#define WM_APP_COPY (WM_APP + 3)
+#define WM_APP_PASTE (WM_APP + 4)
+#define WM_APP_COMMIT (WM_APP + 5)
+
+typedef struct {
+    HWND hwnd;
+    HANDLE thread, ready, signal, timer;
+    // What `open` asks for.
+    WCHAR *title;
+    int want_w, want_h, flags;
+    uint32_t clear;
+    // The window's state. Its thread writes it; `wait` gives it to the app as events.
+    int w, h, dpi, dark;
+    int shown;
+    volatile LONG minimized;
+    HBRUSH brush;
+    HCURSOR cursor;
+    int min_w, min_h;  // client size at 100%, 0 for none
+    int tracking, buttons, last_x, last_y;
+    WCHAR high;        // a UTF-16 high surrogate waiting for its pair
+    uint8_t *paste;    // the clipboard's text between its two calls
+    int paste_len;
+} Host;
+
+static Host H;
+// Guards the queue and `open_now`, so `wake` is safe from any thread, also
+// while the window opens or closes.
+static SRWLOCK lock = SRWLOCK_INIT;
+static int open_now;
+
+// Add an event, and wake the app.
+static void push_locked(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+    queue_push(kind, a, b, c, d, e);
+    SetEvent(H.signal);
+}
+
+static void push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+    AcquireSRWLockExclusive(&lock);
+    push_locked(kind, a, b, c, d, e);
+    ReleaseSRWLockExclusive(&lock);
+}
+
+// Queue text an input method finished.
+static void push_commit(const WCHAR *s, int n) {
+    int len = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL) : 0;
+    uint8_t *utf8 = len > 0 ? malloc((size_t)len) : NULL;
+    if (!utf8) return;
+    WideCharToMultiByte(CP_UTF8, 0, s, n, (char *)utf8, len, NULL, NULL);
+    AcquireSRWLockExclusive(&lock);
+    queue_commit(utf8, len);
+    SetEvent(H.signal);
+    ReleaseSRWLockExclusive(&lock);
+    free(utf8);
+}
+
+static int32_t mods(void) {
+    int32_t m = 0;
+    if (GetKeyState(VK_SHIFT) < 0) m |= MOD_SHIFT_BIT;
+    // AltGr comes as left Ctrl with right Alt. It types a character, so it is no shortcut.
+    if (!(GetKeyState(VK_RMENU) < 0 && GetKeyState(VK_LCONTROL) < 0)) {
+        if (GetKeyState(VK_CONTROL) < 0) m |= MOD_CTRL_BIT;
+        if (GetKeyState(VK_MENU) < 0) m |= MOD_ALT_BIT;
+    }
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) m |= MOD_META_BIT;
+    return m;
+}
+
+// UTF-8 to a string for Windows, to free with `free`. NULL when there is no memory.
+static WCHAR *wide_of(const uint8_t *s, size_t len) {
+    // Longer than any title bar; the cut goes between characters.
+    size_t n = len < 32000 ? len : 32000;
+    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
+    // UTF-16 never has more units than UTF-8 has bytes.
+    WCHAR *w = malloc((n + 1) * sizeof(WCHAR));
+    if (w) w[n ? MultiByteToWideChar(CP_UTF8, 0, (const char *)s, (int)n, w, (int)n) : 0] = 0;
+    return w;
+}
+
+// The key code of a virtual key, or 0 for one Ovel has no code for.
+static int32_t key_of(WPARAM vk) {
+    if (vk >= 'A' && vk <= 'Z') return (int32_t)vk + 32;
+    if (vk >= '0' && vk <= '9') return (int32_t)vk;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return '0' + (int32_t)(vk - VK_NUMPAD0);
+    if (vk >= VK_F1 && vk <= VK_F12) return KEY_F1 + (int32_t)(vk - VK_F1);
+    switch (vk) {
+    case VK_BACK: case VK_TAB: case VK_RETURN: case VK_ESCAPE: case VK_SPACE: return (int32_t)vk;
+    case VK_LEFT: return KEY_LEFT;
+    case VK_RIGHT: return KEY_RIGHT;
+    case VK_UP: return KEY_UP;
+    case VK_DOWN: return KEY_DOWN;
+    case VK_HOME: return KEY_HOME;
+    case VK_END: return KEY_END;
+    case VK_DELETE: return KEY_DELETE;
+    case VK_INSERT: return KEY_INSERT;
+    case VK_PRIOR: return KEY_PAGE_UP;
+    case VK_NEXT: return KEY_PAGE_DOWN;
+    }
+    // Punctuation: what the key types in this layout. The high bit marks a dead key.
+    UINT c = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF;
+    if (c > 126) {
+        // A layout without Latin letters there, such as Russian: take the key
+        // from its place on the keyboard, so shortcuts work in it too.
+        static const char places[] = "\0\0001234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./";
+        UINT place = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_VSC);
+        c = place < sizeof places - 1 ? (UINT)places[place] : 0;
+    }
+    if (c < 32) return 0;
+    return c >= 'A' && c <= 'Z' ? (int32_t)c + 32 : (int32_t)c;
+}
+
+static int system_dark(void) {
+    DWORD light = 1, size = sizeof light;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size);
+    return light == 0;
+}
+
+// A title bar in the system's theme.
+static void theme_title(HWND hwnd, BOOL dark) {
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
+}
+
+static int32_t scale_of(int dpi) {
+    return MulDiv(dpi, 1000, 96);
+}
+
+static LPCWSTR cursor_name(int32_t shape) {
+    switch (shape) {
+    case 1: return (LPCWSTR)IDC_HAND;
+    case 2: return (LPCWSTR)IDC_IBEAM;
+    case 3: return (LPCWSTR)IDC_SIZEWE;
+    case 4: return (LPCWSTR)IDC_SIZENS;
+    }
+    return (LPCWSTR)IDC_ARROW;
+}
+
+// Another program may hold the clipboard for a moment.
+static int open_clipboard(HWND hwnd) {
+    for (int i = 0; i < 10; i++) {
+        if (OpenClipboard(hwnd)) return 1;
+        Sleep(5);
+    }
+    return 0;
+}
+
+// UTF-8 to the clipboard, with Windows line ends.
+static LRESULT copy_text(HWND hwnd, const char *s, int len) {
+    int n = len > 0 ? MultiByteToWideChar(CP_UTF8, 0, s, len, NULL, 0) : 0;
+    if (len > 0 && n == 0) return 0;
+    WCHAR *wide = malloc(((size_t)n + 1) * sizeof(WCHAR));
+    if (!wide) return 0;
+    if (n) MultiByteToWideChar(CP_UTF8, 0, s, len, wide, n);
+    size_t out = 1;
+    for (int i = 0; i < n; i++) out += wide[i] == L'\n' && (i == 0 || wide[i - 1] != L'\r') ? 2 : 1;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, out * sizeof(WCHAR));
+    WCHAR *d = mem ? GlobalLock(mem) : NULL;
+    if (d) {
+        for (int i = 0; i < n; i++) {
+            if (wide[i] == L'\n' && (i == 0 || wide[i - 1] != L'\r')) *d++ = L'\r';
+            *d++ = wide[i];
+        }
+        *d = 0;
+        GlobalUnlock(mem);
+    }
+    free(wide);
+    if (!d) {
+        if (mem) GlobalFree(mem);
+        return 0;
+    }
+    if (!open_clipboard(hwnd)) {
+        GlobalFree(mem);
+        return 0;
+    }
+    EmptyClipboard();
+    int ok = SetClipboardData(CF_UNICODETEXT, mem) != NULL;
+    if (!ok) GlobalFree(mem);
+    CloseClipboard();
+    return ok;
+}
+
+// The clipboard's text into `H.paste`, as UTF-8 with plain line ends. Its
+// length, or -1 when it holds no text.
+static LRESULT paste_text(HWND hwnd) {
+    free(H.paste);
+    H.paste = NULL;
+    H.paste_len = 0;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !open_clipboard(hwnd)) return -1;
+    LRESULT r = -1;
+    HANDLE mem = GetClipboardData(CF_UNICODETEXT);
+    const WCHAR *s = mem ? GlobalLock(mem) : NULL;
+    if (s) {
+        // The text ends at its NUL, or at the block's end if it has none.
+        size_t max = GlobalSize(mem) / sizeof(WCHAR), n = 0;
+        while (n < max && s[n]) n++;
+        int len = n > 0 && n < 0x20000000 ? WideCharToMultiByte(CP_UTF8, 0, s, (int)n, NULL, 0, NULL, NULL) : 0;
+        H.paste = malloc((size_t)len + 1);
+        if (H.paste) {
+            if (len) WideCharToMultiByte(CP_UTF8, 0, s, (int)n, (char *)H.paste, len, NULL, NULL);
+            int k = 0;
+            for (int i = 0; i < len; i++) {
+                if (H.paste[i] == '\r' && i + 1 < len && H.paste[i + 1] == '\n') continue;
+                H.paste[k++] = H.paste[i];
+            }
+            H.paste_len = k;
+            r = k;
+        }
+        GlobalUnlock(mem);
+    }
+    CloseClipboard();
+    return r;
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CLOSE:
+        push(EV_CLOSE, 0, 0, 0, 0, 0);
+        return 0;
+    case WM_SIZE:
+        if (wp == SIZE_MINIMIZED) {
+            InterlockedExchange(&H.minimized, 1);
+            return 0;
+        }
+        if (InterlockedExchange(&H.minimized, 0)) push(EV_EXPOSE, 0, 0, 0, 0, 0);
+        if (LOWORD(lp) != H.w || HIWORD(lp) != H.h) {
+            H.w = LOWORD(lp);
+            H.h = HIWORD(lp);
+            push(EV_RESIZE, H.w, H.h, 0, 0, 0);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        // The scale goes first: the size that follows is in the new scale's pixels.
+        RECT *r = (RECT *)lp;
+        H.dpi = HIWORD(wp);
+        push(EV_SCALE, scale_of(H.dpi), 0, 0, 0, 0);
+        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        // Also when the window kept its size in pixels, as one that fills the
+        // screen may: the app has counted on it growing with the scale.
+        push(EV_RESIZE, H.w, H.h, 0, 0, 0);
+        return 0;
+    }
+    case WM_GETMINMAXINFO:
+        if (H.min_w > 0 || H.min_h > 0) {
+            RECT r = {0, 0, MulDiv(H.min_w, H.dpi, 96), MulDiv(H.min_h, H.dpi, 96)};
+            AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, H.dpi);
+            MINMAXINFO *m = (MINMAXINFO *)lp;
+            if (H.min_w > 0) m->ptMinTrackSize.x = r.right - r.left;
+            if (H.min_h > 0) m->ptMinTrackSize.y = r.bottom - r.top;
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (!H.tracking) {
+            TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, hwnd, 0};
+            H.tracking = TrackMouseEvent(&t);
+        }
+        // Windows also sends a move when something under a still pointer changed.
+        if (H.last_x == GET_X_LPARAM(lp) && H.last_y == GET_Y_LPARAM(lp)) return 0;
+        H.last_x = GET_X_LPARAM(lp);
+        H.last_y = GET_Y_LPARAM(lp);
+        push(EV_MOVE, H.last_x, H.last_y, 0, 0, 0);
+        return 0;
+    case WM_MOUSELEAVE:
+        H.tracking = 0;
+        H.last_x = H.last_y = -32768;
+        push(EV_LEAVE, 0, 0, 0, 0, 0);
+        return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
+        int b = msg == WM_LBUTTONDOWN ? 0 : msg == WM_RBUTTONDOWN ? 1 : 2;
+        // Keep getting the pointer while a button is down, also outside the window.
+        if (!H.buttons) SetCapture(hwnd);
+        H.buttons |= 1 << b;
+        H.last_x = GET_X_LPARAM(lp);
+        H.last_y = GET_Y_LPARAM(lp);
+        push(EV_DOWN, H.last_x, H.last_y, b, mods(), 0);
+        return 0;
+    }
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
+        int b = msg == WM_LBUTTONUP ? 0 : msg == WM_RBUTTONUP ? 1 : 2;
+        if (!(H.buttons & (1 << b))) return 0;
+        H.buttons &= ~(1 << b);
+        push(EV_UP, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), b, mods(), 0);
+        // This sends WM_CAPTURECHANGED, which then finds no button held.
+        if (!H.buttons) ReleaseCapture();
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        // Another window took the pointer mid-drag: the buttons count as released.
+        for (int b = 0; b < 3; b++) {
+            if (H.buttons & (1 << b)) push(EV_UP, H.last_x, H.last_y, b, mods(), 0);
+        }
+        H.buttons = 0;
+        return 0;
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+        POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(hwnd, &p);
+        int across = msg == WM_MOUSEHWHEEL;
+        UINT lines = 3;
+        SystemParametersInfoW(across ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        // "One screen at a time" has no line count; a big step stands in.
+        if (lines == WHEEL_PAGESCROLL) lines = 10;
+        // Turning the wheel away from the user is positive and shows what is above.
+        int32_t d = GET_WHEEL_DELTA_WPARAM(wp) * (int32_t)lines;
+        if (!d) return 0;
+        push(EV_WHEEL, p.x, p.y, across ? d : 0, across ? 0 : -d, mods());
+        return 0;
+    }
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+        // An input method is using this key.
+        if (wp == VK_PROCESSKEY) break;
+        int32_t key = key_of(wp);
+        if (key) push(EV_KEY, key, mods(), 1, (lp >> 30) & 1, 0);
+        // Alt+F4 and Alt+Space stay the system's.
+        if (msg == WM_SYSKEYDOWN && (wp == VK_F4 || wp == VK_SPACE)) break;
+        return 0;
+    }
+    case WM_KEYUP: case WM_SYSKEYUP: {
+        int32_t key = key_of(wp);
+        if (key) push(EV_KEY, key, mods(), 0, 0, 0);
+        return 0;
+    }
+    case WM_SYSCHAR:
+        // Alt with a letter would beep, since the window has no menu.
+        if (wp == ' ') break;
+        return 0;
+    case WM_CHAR: {
+        WCHAR c = (WCHAR)wp;
+        if (c >= 0xD800 && c < 0xDC00) { H.high = c; return 0; }
+        int32_t cp = c;
+        if (c >= 0xDC00 && c < 0xE000) {
+            if (!H.high) return 0;
+            cp = 0x10000 + ((H.high - 0xD800) << 10) + (c - 0xDC00);
+        }
+        H.high = 0;
+        // Enter, Tab, Backspace and Ctrl with a letter come as control codes: those are keys.
+        // Ctrl+Space comes as a space all the same. With Alt it is AltGr, which types.
+        if ((mods() & (MOD_CTRL_BIT | MOD_ALT_BIT)) == MOD_CTRL_BIT) return 0;
+        if (cp >= 32 && cp != 127) push(EV_CHAR, cp, 0, 0, 0, 0);
+        return 0;
+    }
+    case WM_IME_COMPOSITION:
+        if (lp & GCS_RESULTSTR) {
+            HIMC ime = ImmGetContext(hwnd);
+            if (ime) {
+                LONG bytes = ImmGetCompositionStringW(ime, GCS_RESULTSTR, NULL, 0);
+                WCHAR *s = bytes > 0 ? malloc((size_t)bytes) : NULL;
+                if (s) {
+                    bytes = ImmGetCompositionStringW(ime, GCS_RESULTSTR, s, (DWORD)bytes);
+                    if (bytes > 0) push_commit(s, (int)(bytes / (LONG)sizeof(WCHAR)));
+                    free(s);
+                }
+                ImmReleaseContext(hwnd, ime);
+            }
+            // Without the result, Windows does not send it again as characters.
+            lp &= ~(LPARAM)GCS_RESULTSTR;
+            if (!lp) return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    case WM_SETFOCUS:
+        push(EV_FOCUS, 1, 0, 0, 0, 0);
+        break;
+    case WM_KILLFOCUS:
+        H.high = 0;
+        push(EV_FOCUS, 0, 0, 0, 0, 0);
+        break;
+    case WM_SETTINGCHANGE:
+        if (lp && lstrcmpiW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) {
+            int dark = system_dark();
+            if (dark != H.dark) {
+                H.dark = dark;
+                theme_title(hwnd, dark);
+                push(EV_THEME, dark, 0, 0, 0, 0);
+            }
+        }
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            SetCursor(H.cursor);
+            return TRUE;
+        }
+        break;
+    case WM_PAINT: {
+        // Windows fills what was uncovered with the clear color; the app then
+        // presents its frame over it.
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        push(EV_EXPOSE, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    case WM_APP_CURSOR: {
+        H.cursor = LoadCursorW(NULL, cursor_name((int32_t)wp));
+        POINT p;
+        // Show it now, not at the next move, if the pointer is over the window.
+        if (GetCursorPos(&p) && WindowFromPoint(p) == hwnd && SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y)) == HTCLIENT) SetCursor(H.cursor);
+        return 0;
+    }
+    case WM_APP_COPY:
+        return copy_text(hwnd, (const char *)lp, (int)wp);
+    case WM_APP_PASTE:
+        return paste_text(hwnd);
+    case WM_APP_COMMIT:
+        push_commit((const WCHAR *)lp, (int)wp);
+        return 0;
+    case WM_APP_QUIT:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Make the window `want_w` x `want_h` at 100%, times its screen's scale.
+static void make_window(void) {
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    H.brush = CreateSolidBrush(RGB((H.clear >> 24) & 255, (H.clear >> 16) & 255, (H.clear >> 8) & 255));
+    H.cursor = LoadCursorW(NULL, IDC_ARROW);
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hbrBackground = H.brush;
+    wc.lpszClassName = L"OvelWindowHost";
+    if (!RegisterClassExW(&wc)) return;
+    H.dpi = (int)GetDpiForSystem();
+    RECT r = {0, 0, MulDiv(H.want_w, H.dpi, 96), MulDiv(H.want_h, H.dpi, 96)};
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, H.dpi);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, H.title ? H.title : L"", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    if (!hwnd) return;
+    int dpi = (int)GetDpiForWindow(hwnd);
+    if (dpi != H.dpi) {
+        H.dpi = dpi;
+        RECT q = {0, 0, MulDiv(H.want_w, dpi, 96), MulDiv(H.want_h, dpi, 96)};
+        AdjustWindowRectExForDpi(&q, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+        SetWindowPos(hwnd, NULL, 0, 0, q.right - q.left, q.bottom - q.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    RECT c;
+    GetClientRect(hwnd, &c);
+    H.w = c.right;
+    H.h = c.bottom;
+    H.dark = system_dark();
+    H.last_x = H.last_y = -32768;
+    theme_title(hwnd, H.dark);
+    // A hidden window is open and gets its pixels, but the desktop leaves it out.
+    BOOL cloak = TRUE;
+    if (H.flags & OPEN_HIDDEN) DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof cloak);
+    H.hwnd = hwnd;
+}
+
+static DWORD WINAPI window_thread(LPVOID unused) {
+    (void)unused;
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    make_window();
+    SetEvent(H.ready);
+    if (H.hwnd) {
+        MSG m;
+        while (GetMessageW(&m, NULL, 0, 0) > 0) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    UnregisterClassW(L"OvelWindowHost", GetModuleHandleW(NULL));
+    return 0;
+}
+
+void ovel_window_close(void);
+
+// Open a window with a client area of `w` x `h` pixels at 100%, times its
+// screen's scale. It shows at its first `present`, so it never flashes
+// empty. 0, or a negative step; one window at a time.
+int32_t ovel_window_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, uint32_t clear, int32_t flags) {
+    AcquireSRWLockExclusive(&lock);
+    int taken = open_now;
+    if (!taken) open_now = 1;
+    ReleaseSRWLockExclusive(&lock);
+    if (taken) return -1;
+    memset(&H, 0, sizeof H);
+    H.want_w = w;
+    H.want_h = h;
+    H.clear = clear;
+    H.flags = flags;
+    H.title = wide_of(title, title_len);
+    H.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    H.signal = CreateEventW(NULL, TRUE, FALSE, NULL);
+    H.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    H.thread = H.ready && H.signal ? CreateThread(NULL, 0, window_thread, NULL, 0, NULL) : NULL;
+    if (H.thread) WaitForSingleObject(H.ready, INFINITE);
+    if (H.hwnd) return 0;
+    ovel_window_close();
+    return -2;
+}
+
+// The client size in pixels, the scale in 1/1000 and whether the system's theme is dark, at `open`.
+void ovel_window_info(int32_t *w, int32_t *h, int32_t *scale, int32_t *dark) {
+    *w = H.w;
+    *h = H.h;
+    *scale = scale_of(H.dpi);
+    *dark = H.dark;
+}
+
+static int32_t take(int32_t *out, size_t out_len, uint8_t *text, size_t text_len) {
+    AcquireSRWLockExclusive(&lock);
+    int32_t n = queue_take(out, out_len, text, text_len);
+    if (!Q.n) ResetEvent(H.signal);
+    ReleaseSRWLockExclusive(&lock);
+    return n;
+}
+
+// Set the timer to just after the next vertical blank.
+static void arm_tick(void) {
+    DWM_TIMING_INFO t = {0};
+    t.cbSize = sizeof t;
+    LARGE_INTEGER now, freq, due;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    int64_t period = freq.QuadPart / 60, next = now.QuadPart + period;
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &t)) && t.qpcRefreshPeriod > 0) {
+        int64_t blank = (int64_t)t.qpcVBlank;
+        period = (int64_t)t.qpcRefreshPeriod;
+        next = blank + ((now.QuadPart - blank) / period + 1) * period;
+    }
+    // Relative, in 100 ns units.
+    due.QuadPart = -((next - now.QuadPart) * 10000000 / freq.QuadPart);
+    if (due.QuadPart > -1) due.QuadPart = -1;
+    SetWaitableTimer(H.timer, &due, 0, NULL, NULL, FALSE);
+}
+
+// Give the app its events. WAIT_EVENT sleeps until there is one; WAIT_TICK
+// returns at the next display tick if none comes first, twice a second while
+// the window is minimized; WAIT_POLL returns at once.
+int32_t ovel_window_wait(int32_t mode, int32_t *out, size_t out_len, uint8_t *text, size_t text_len) {
+    if (!H.hwnd) return 0;
+    int32_t n = take(out, out_len, text, text_len);
+    if (n || mode == WAIT_POLL) return n;
+    if (mode == WAIT_TICK) {
+        if (H.minimized || !H.timer) {
+            WaitForSingleObject(H.signal, H.minimized ? 500 : 16);
+        } else {
+            arm_tick();
+            HANDLE on[2] = {H.signal, H.timer};
+            WaitForMultipleObjects(2, on, FALSE, 1000);
+            CancelWaitableTimer(H.timer);
+        }
+        return take(out, out_len, text, text_len);
+    }
+    while (!n) {
+        WaitForSingleObject(H.signal, INFINITE);
+        n = take(out, out_len, text, text_len);
+    }
+    return n;
+}
+
+// Copy `rects` (x0, y0, x1, y1 each, inside the frame) of the `w` x `h` frame
+// `px`, 0xRRGGBBAA a pixel, to the same place in the window. The first call
+// shows the window.
+void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, const int32_t *rects, size_t rects_len) {
+    if (!H.hwnd || w <= 0 || h <= 0 || len < (size_t)w * (size_t)h) return;
+    if (!H.shown) {
+        H.shown = 1;
+        ShowWindow(H.hwnd, H.flags ? SW_SHOWNOACTIVATE : SW_SHOWNORMAL);
+    }
+    if (H.minimized) return;
+    // The app's thread may still count in the pixels of a 100% screen.
+    DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HDC dc = GetDC(H.hwnd);
+    // Windows reads the frame as it is, with the channels where Ovel has them.
+    struct {
+        BITMAPINFOHEADER head;
+        DWORD red, green, blue;
+    } bmi = {{sizeof(BITMAPINFOHEADER), w, 0, 1, 32, BI_BITFIELDS, 0, 0, 0, 0, 0}, 0xFF000000, 0x00FF0000, 0x0000FF00};
+    for (size_t i = 0; dc && i + 3 < rects_len; i += 4) {
+        int32_t x0 = rects[i], y0 = rects[i + 1], x1 = rects[i + 2], y1 = rects[i + 3];
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        if (x0 >= x1 || y0 >= y1) continue;
+        // The rect's rows as an image of their own, top row first.
+        bmi.head.biHeight = -(y1 - y0);
+        SetDIBitsToDevice(dc, x0, y0, (DWORD)(x1 - x0), (DWORD)(y1 - y0), x0, 0, 0, (UINT)(y1 - y0), px + (size_t)y0 * (size_t)w, (BITMAPINFO *)&bmi, DIB_RGB_COLORS);
+    }
+    GdiFlush();
+    if (dc) ReleaseDC(H.hwnd, dc);
+    SetThreadDpiAwarenessContext(was);
+}
+
+void ovel_window_title(const uint8_t *s, size_t len) {
+    WCHAR *t = H.hwnd ? wide_of(s, len) : NULL;
+    if (t) SetWindowTextW(H.hwnd, t);
+    free(t);
+}
+
+// 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.
+void ovel_window_cursor(int32_t shape) {
+    if (H.hwnd) PostMessageW(H.hwnd, WM_APP_CURSOR, (WPARAM)shape, 0);
+}
+
+// The smallest client size the user can drag to, in pixels at 100%; 0 for no limit.
+void ovel_window_min_size(int32_t w, int32_t h) {
+    H.min_w = w;
+    H.min_h = h;
+}
+
+int32_t ovel_window_copy(const uint8_t *s, size_t len) {
+    if (!H.hwnd || len > 0x20000000) return 0;
+    return (int32_t)SendMessageW(H.hwnd, WM_APP_COPY, (WPARAM)len, (LPARAM)s);
+}
+
+// Fetch the clipboard's text: its bytes, which `paste_into` then copies, or -1 for no text.
+int32_t ovel_window_paste(void) {
+    return H.hwnd ? (int32_t)SendMessageW(H.hwnd, WM_APP_PASTE, 0, 0) : -1;
+}
+
+void ovel_window_paste_into(uint8_t *out, size_t len) {
+    if (H.paste && len >= (size_t)H.paste_len) memcpy(out, H.paste, (size_t)H.paste_len);
+    free(H.paste);
+    H.paste = NULL;
+    H.paste_len = 0;
+}
+
+// Wake the app out of `wait`. Any thread may call it, at any time.
+void ovel_window_wake(void) {
+    AcquireSRWLockExclusive(&lock);
+    if (open_now && H.signal) push_locked(EV_WAKE, 0, 0, 0, 0, 0);
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void ovel_window_close(void) {
+    if (H.thread) {
+        if (H.hwnd) SendMessageW(H.hwnd, WM_APP_QUIT, 0, 0);
+        WaitForSingleObject(H.thread, INFINITE);
+        CloseHandle(H.thread);
+    }
+    AcquireSRWLockExclusive(&lock);
+    if (H.ready) CloseHandle(H.ready);
+    if (H.signal) CloseHandle(H.signal);
+    if (H.timer) CloseHandle(H.timer);
+    if (H.brush) DeleteObject(H.brush);
+    free(H.title);
+    free(H.paste);
+    queue_free();
+    memset(&H, 0, sizeof H);
+    open_now = 0;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+// For tests: the window's own pixels, 0xRRGGBBAA each. 0 when it is not `w` x `h`.
+int32_t ovel_window_read(uint32_t *out, size_t len, int32_t w, int32_t h) {
+    if (!H.hwnd || w != H.w || h != H.h || w <= 0 || h <= 0 || len < (size_t)w * (size_t)h) return 0;
+    DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    BITMAPINFO bmi = {{sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB, 0, 0, 0, 0, 0}, {{0}}};
+    uint32_t *bits = NULL;
+    int32_t ok = 0;
+    HDC dc = GetDC(H.hwnd), mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (mem && bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        ok = BitBlt(mem, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        GdiFlush();
+        for (size_t i = 0; ok && i < (size_t)w * (size_t)h; i++) out[i] = bits[i] << 8 | 0xFF;
+        SelectObject(mem, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (mem) DeleteDC(mem);
+    ReleaseDC(H.hwnd, dc);
+    SetThreadDpiAwarenessContext(was);
+    return ok;
+}
+
+// For tests: send the window what the system sends for an event of `kind`,
+// so a test goes through the same code as the user's hand.
+void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
+    HWND w = H.hwnd;
+    if (!w) return;
+    LPARAM at = MAKELPARAM(a, b);
+    switch (kind) {
+    case EV_CLOSE: PostMessageW(w, WM_CLOSE, 0, 0); break;
+    case EV_RESIZE: {
+        RECT r = {0, 0, a, b};
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, H.dpi);
+        SetWindowPos(w, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        break;
+    }
+    case EV_MOVE: PostMessageW(w, WM_MOUSEMOVE, 0, at); break;
+    case EV_DOWN: PostMessageW(w, c == 0 ? WM_LBUTTONDOWN : c == 1 ? WM_RBUTTONDOWN : WM_MBUTTONDOWN, 0, at); break;
+    case EV_UP: PostMessageW(w, c == 0 ? WM_LBUTTONUP : c == 1 ? WM_RBUTTONUP : WM_MBUTTONUP, 0, at); break;
+    case EV_WHEEL: {
+        POINT p = {a, b};
+        ClientToScreen(w, &p);
+        PostMessageW(w, WM_MOUSEWHEEL, MAKEWPARAM(0, c), MAKELPARAM(p.x, p.y));
+        break;
+    }
+    // `a` is an Ovel key code, `b` is 1 down, 0 up, 2 repeating.
+    case EV_KEY: {
+        WPARAM vk = 1;
+        while (vk < 255 && key_of(vk) != a) vk++;
+        PostMessageW(w, b ? WM_KEYDOWN : WM_KEYUP, vk, b == 1 ? 1 : b == 2 ? 0x40000001 : 0xC0000001);
+        break;
+    }
+    case EV_CHAR:
+        if (a >= 0x10000) {
+            PostMessageW(w, WM_CHAR, 0xD800 + ((a - 0x10000) >> 10), 0);
+            PostMessageW(w, WM_CHAR, 0xDC00 + ((a - 0x10000) & 0x3FF), 0);
+        } else {
+            PostMessageW(w, WM_CHAR, (WPARAM)a, 0);
+        }
+        break;
+    // `a` times the two characters U+65E5 U+672C.
+    case EV_IME: {
+        WCHAR *s = malloc((size_t)a * 2 * sizeof(WCHAR));
+        for (int i = 0; s && i < a; i++) { s[i * 2] = 0x65E5; s[i * 2 + 1] = 0x672C; }
+        if (s) SendMessageW(w, WM_APP_COMMIT, (WPARAM)(a * 2), (LPARAM)s);
+        free(s);
+        break;
+    }
+    // `a` is the scale in 1/1000; the window grows with it, as on a real change.
+    case EV_SCALE: {
+        int dpi = MulDiv(a, 96, 1000);
+        RECT r = {0, 0, MulDiv(H.w, dpi, H.dpi), MulDiv(H.h, dpi, H.dpi)};
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, H.dpi);
+        SendMessageW(w, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), (LPARAM)&r);
+        break;
+    }
+    case EV_LEAVE: PostMessageW(w, WM_MOUSELEAVE, 0, 0); break;
+    case EV_EXPOSE: PostMessageW(w, WM_PAINT, 0, 0); break;
+    case EV_FOCUS: PostMessageW(w, a ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0); break;
+    // As if the last theme seen was the other one.
+    case EV_THEME:
+        H.dark = !H.dark;
+        SendMessageW(w, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet");
+        break;
+    }
+}

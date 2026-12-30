@@ -1,0 +1,131 @@
+/// The page in a window: it scrolls when the window is smaller, and its
+/// check boxes, switches, slider, tabs and text fields work.
+namespace ovel_gallery
+
+struct App {
+    window: ovel_window.WindowHost
+    page: Controls
+    /// The scroll view that holds the page and fills the window.
+    view: ovel.widgets.WidgetHandle
+    ring: ovel.controls.FocusRing
+    dragging: bool
+}
+
+/// Open the page and run until the user closes it. False when there is no window.
+pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool needs { ovel_window.Native } {
+    let theme = ovel.visual.Theme.crimson()
+    let spec = ovel.host.WindowSpec { width: (PAGE_W * 2.0).to_u32(), height: (PAGE_H * 2.0).to_u32(), clear_rgba: theme.bg, transparent_glass: false }
+    let .Some(window) = ovel_window.WindowHost.open(spec, "Ovel gallery") else { return false }
+    window.set_min_size(320u32, 200u32)
+    window.host.tree.set_zoom(2.0)
+    window.host.tree.set_fonts(move ui, move mono)
+    let (w, h) = window.host.size()
+    let view = ovel.widgets.scroll_view(mut window.host.tree, NONE, 0u16, theme, w, h)
+    let page = build(mut window.host.tree, theme, view.layer_id)
+    let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
+    let app = App { window, page, view, ring, dragging: false }
+    let _ = app.window.frame()
+    loop {
+        for e in app.window.poll(true) {
+            if e is .CloseRequest {
+                app.window.close()
+                return true
+            }
+            app.on_event(e)
+        }
+        let _ = app.window.frame()
+    }
+}
+
+priv fn App.on_event(mut a: App, e: ovel.host.Event) {
+    match e {
+        .PointerMove { x, y } => {
+            let _ = a.window.host.input.pointer_move(a.window.host.tree, x, y)
+            if a.dragging { a.page.level.drag_to(mut a.window.host.tree, x) }
+            a.window.host.cursor = a.cursor()
+        }
+        .PointerDown { x, y, button, mods } => {
+            if button is .Left { a.press(x, y, mods) }
+        }
+        .PointerUp { x, y, button, .. } => {
+            if button is .Left { a.release(x, y) }
+        }
+        .Wheel { dx, dy, .. } => { a.scroll(dx, dy) }
+        .KeyDown { key, mods, .. } => { a.key(key, mods) }
+        .Text(s) => { a.type_text(s) }
+        .ImeCommit(s) => { a.type_text(s) }
+        .Resize { width, height } => {
+            let _ = a.window.host.tree.set_rect(a.view.node_id, 0.0, 0.0, width, height)
+            a.scroll(0.0, 0.0)
+        }
+        _ => {}
+    }
+    let focused = a.window.host.input.focused
+    a.page.name.show_focus(mut a.window.host.tree, focused)
+    a.page.notes.show_focus(mut a.window.host.tree, focused)
+    a.ring.follow(mut a.window.host.tree, focused)
+}
+
+priv fn App.scrolled(a: App) -> (f32, f32) {
+    let v = a.window.host.tree.layer_view(a.view.layer_id)
+    (v.dx, v.dy)
+}
+
+/// Scroll the page, no farther than its edges.
+priv fn App.scroll(mut a: App, dx: f32, dy: f32) {
+    let (w, h) = a.window.host.size()
+    let (x, y) = a.scrolled()
+    let to_x = std.num.max(0.0, std.num.min(x + dx, PAGE_W - w))
+    let to_y = std.num.max(0.0, std.num.min(y + dy, PAGE_H - h))
+    if to_x != x || to_y != y { a.window.host.tree.scroll_layer(a.view.layer_id, to_x - x, to_y - y) }
+}
+
+/// A text cursor over text fields, a hand over what a click changes.
+priv fn App.cursor(a: App) -> ovel.host.CursorShape {
+    let t = a.window.host.tree
+    let id = a.window.host.input.hovered
+    while id != NONE && !t.can_focus(id) { id = t.parents[id.to_u64()] }
+    if id == NONE { .Default } else if id == a.page.name.box_id || id == a.page.notes.box_id { .Text } else { .Pointer }
+}
+
+priv fn App.press(mut a: App, x: f32, y: f32, mods: u8) {
+    let hit = a.window.host.input.pointer_down(a.window.host.tree, x, y)
+    let focused = a.window.host.input.focused
+    let extend = (mods & ovel.input.MOD_SHIFT) != 0u8
+    a.dragging = a.page.level.on_press(mut a.window.host.tree, hit, x)
+    let _ = a.page.name.on_pointer(mut a.window.host.tree, focused, x, y, extend)
+    let _ = a.page.notes.on_pointer(mut a.window.host.tree, focused, x, y, extend)
+}
+
+priv fn App.release(mut a: App, x: f32, y: f32) {
+    a.dragging = false
+    let .Some(n) = a.window.host.input.pointer_up(a.window.host.tree, x, y) else { return }
+    let _ = a.page.wrap.on_click(mut a.window.host.tree, n)
+        || a.page.minimap.on_click(mut a.window.host.tree, n)
+        || a.page.dark.on_click(mut a.window.host.tree, n)
+        || a.page.sync.on_click(mut a.window.host.tree, n)
+        || a.page.size.on_click(mut a.window.host.tree, n)
+        || a.page.tabs.on_click(mut a.window.host.tree, n)
+}
+
+priv fn App.key(mut a: App, key: u32, mods: u8) {
+    if key == ovel.input.KEY_TAB {
+        let _ = a.window.host.input.tab_focus(a.window.host.tree, (mods & ovel.input.MOD_SHIFT) != 0u8)
+        return
+    }
+    let focused = a.window.host.input.focused
+    let _ = a.page.name.on_key(mut a.window.host.tree, focused, key, mods)
+        || a.page.notes.on_key(mut a.window.host.tree, focused, key, mods)
+        || a.page.wrap.on_key(mut a.window.host.tree, focused, key)
+        || a.page.minimap.on_key(mut a.window.host.tree, focused, key)
+        || a.page.dark.on_key(mut a.window.host.tree, focused, key)
+        || a.page.sync.on_key(mut a.window.host.tree, focused, key)
+        || a.page.level.on_key(mut a.window.host.tree, focused, key)
+        || a.page.size.on_key(mut a.window.host.tree, mut a.window.host.input, key)
+        || a.page.tabs.on_key(mut a.window.host.tree, mut a.window.host.input, key)
+}
+
+priv fn App.type_text(mut a: App, s: str) {
+    let focused = a.window.host.input.focused
+    let _ = a.page.name.on_text(mut a.window.host.tree, focused, s) || a.page.notes.on_text(mut a.window.host.tree, focused, s)
+}

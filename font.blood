@@ -132,6 +132,9 @@ pub struct Font {
     /// Pixels per em, and pixels per font unit.
     size: f32
     scale: f32
+    /// Pixels per em on a 100% screen, and the screen's scale: `size` is their product.
+    base: f32
+    density: f32
     zoom: f32
     /// Baseline below a line's top, baseline-to-baseline step, ink box height, inset.
     ascent_px: f32
@@ -156,6 +159,8 @@ pub fn Font.bitmap() -> Font {
         face: .None
         size: GLYPH_H.to_f32()
         scale: 1.0
+        base: GLYPH_H.to_f32()
+        density: 1.0
         zoom: 1.0
         ascent_px: GLYPH_H.to_f32()
         line_px: LINE_H.to_f32()
@@ -171,56 +176,82 @@ pub fn Font.bitmap() -> Font {
     }
 }
 
-/// A TrueType font at `size_px` pixels per em, from the bytes of a `.ttf`
-/// file; `.None` when they are not a font this reader takes. Its unit
-/// metrics are set when a tree takes it, at the tree's zoom.
+/// A TrueType font at `size_px` pixels per em on a 100% screen, from the
+/// bytes of a `.ttf` file; `.None` when they are not a font this reader
+/// takes. A tree that takes it sets its scale and zoom.
 pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
     let .Some(face) = ovel.ttf.Face.parse(move data) else { return .None }
-    let scale = size_px / face.upem.to_f32()
-    let ascent = (face.ascent.to_f32() * scale).ceil()
-    let descent = (-face.descent.to_f32() * scale).ceil()
-    let gap = (face.line_gap.to_f32() * scale).round()
     let gids = Vec.with_capacity<u16>(CACHE_CODES.to_u64())
-    let advs = Vec.with_capacity<f32>(CACHE_CODES.to_u64())
     let c: u32 = 0u32
     while c < CACHE_CODES {
-        let g = face.glyph_id(c)
-        gids.push(g.to_u16())
-        advs.push(face.advance(g).to_f32() * scale)
+        gids.push(face.glyph_id(c).to_u16())
         c = c + 1u32
-    }
-    let kerns = Vec.new<i16>()
-    if face.kern.len() > 0u64 {
-        let a = KERN_FIRST
-        while a <= KERN_LAST {
-            let b = KERN_FIRST
-            while b <= KERN_LAST {
-                let k = face.kerning(gids[a.to_u64()].to_u32(), gids[b.to_u64()].to_u32())
-                kerns.push((k.to_f32() * scale * 64.0).round().to_i16())
-                b = b + 1u32
-            }
-            a = a + 1u32
-        }
     }
     let f = Font {
         face: .Some(face)
         size: size_px
-        scale: scale
+        scale: 1.0
+        base: size_px
+        density: 1.0
         zoom: 1.0
-        ascent_px: ascent
-        line_px: ascent + descent + gap
-        ink_px: ascent + descent
+        ascent_px: 0.0
+        line_px: 0.0
+        ink_px: 0.0
         pad_px: 0.0
         line_h: 0.0
         ink_h: 0.0
         pad: 0.0
         gap_px: 0.0
         gids: gids
-        advs: advs
-        kerns: kerns
+        advs: Vec.with_capacity<f32>(CACHE_CODES.to_u64())
+        kerns: Vec.new<i16>()
     }
+    f.measure()
     f.set_zoom(1.0)
     .Some(f)
+}
+
+/// Draw at `density` times the size the font was made at, for a screen of
+/// that scale. Text keeps its width and height in units, given a zoom that
+/// grows with it, so boxes sized at one scale fit at any other. The bitmap
+/// font only follows the zoom.
+pub fn Font.set_scale(mut f: Font, density: f32) {
+    if f.density == density { return }
+    f.density = density
+    if f.face is .None { return }
+    f.measure()
+    f.set_zoom(f.zoom)
+}
+
+/// Pixel metrics of a TrueType font at `base * density` pixels per em. The
+/// line is rounded to whole pixels at the base size and then scaled: rounded
+/// at each size, a line would take another height in units at every scale.
+fn Font.measure(mut f: Font) {
+    let .Some(face) = f.face else { return }
+    let at_base = f.base / face.upem.to_f32()
+    let ascent = (face.ascent.to_f32() * at_base).ceil()
+    let descent = (-face.descent.to_f32() * at_base).ceil()
+    let gap = (face.line_gap.to_f32() * at_base).round()
+    let scale = f.base * f.density / face.upem.to_f32()
+    f.size = f.base * f.density
+    f.scale = scale
+    f.ascent_px = ascent * f.density
+    f.line_px = (ascent + descent + gap) * f.density
+    f.ink_px = (ascent + descent) * f.density
+    f.advs.clear()
+    for g in f.gids { f.advs.push(face.advance(g.to_u32()).to_f32() * scale) }
+    f.kerns.clear()
+    if face.kern.len() == 0u64 { return }
+    let a = KERN_FIRST
+    while a <= KERN_LAST {
+        let b = KERN_FIRST
+        while b <= KERN_LAST {
+            let k = face.kerning(f.gids[a.to_u64()].to_u32(), f.gids[b.to_u64()].to_u32())
+            f.kerns.push((k.to_f32() * scale * 64.0).round().to_i16())
+            b = b + 1u32
+        }
+        a = a + 1u32
+    }
 }
 
 /// Fit the font's unit metrics to `zoom` pixels per unit. A bitmap font

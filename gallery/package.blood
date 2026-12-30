@@ -3,5 +3,8 @@ Package {
     version: "0.1.0"
     entry: "ovel_gallery.main"
     caps: [.Clock, .Env, .Fs, .Stdio]
-    deps: [Dep { name: "ovel" }]
+    deps: [
+        Dep { name: "ovel" }
+        Dep { name: "ovel_window", allow_ffi: true }
+    ]
 }

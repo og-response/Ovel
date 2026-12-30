@@ -825,13 +825,13 @@ fn host_atlas_frames() needs { std.sys.Fs } {
     let _ = h.step_frame(1.0 / 60.0)
     h.tree.set_visible(big, false)
     let p = h.step_frame(1.0 / 60.0)
-    assert p.needs_next_frame
+    assert p.needs_next_frame && h.needs_frame()
     let frames: u64 = 0u64
     while p.needs_next_frame && frames < 20u64 {
         p = h.step_frame(1.0 / 60.0)
         frames = frames + 1u64
     }
-    assert !p.needs_next_frame && frames <= 8u64
+    assert !p.needs_next_frame && !h.needs_frame() && frames <= 8u64
     assert atlas_glyphs(h.draw_list) == 1u64
 }
 
