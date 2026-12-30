@@ -1,0 +1,981 @@
+/// Ovel Surfaces — pieces that hold other content and move it: accordion,
+/// dialog, drawer, toasts, popover, split pane, table, tree view, scroll
+/// area and virtual grid. They lean on what the core does cheaply: hiding a
+/// node hides its subtree, a scroll layer moves its content in O(1), and a
+/// group fades as one layer.
+namespace ovel.surfaces
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const ROW_H: f32 = 11.0
+const HEAD_H: f32 = 15.0
+
+priv fn in_list(ids: Vec<u32>, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == node { return i }
+        i = i + 1u64
+    }
+    ids.len()
+}
+
+priv fn line() -> f32 {
+    ovel.font.box_height(1u64)
+}
+
+priv fn wrapped_h(text: str, w: f32) -> f32 {
+    ovel.font.box_height(ovel.text.wrap_text(text, ovel.font.fit_cols(w)).len())
+}
+
+// ------------------------------------------------------------------ accordion
+
+/// Sections with a header each; one section is open at a time. Opening one
+/// moves the headers under it, so a toggle writes those and the two bodies.
+/// Up and Down move the focus between headers, Space and Enter toggle.
+pub struct Accordion {
+    heads: Vec<u32>
+    titles: Vec<u32>
+    chevrons: Vec<u32>
+    bodies: Vec<u32>
+    body_h: Vec<f32>
+    open: u64
+    x: f32
+    y: f32
+}
+
+pub fn accordion(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, titles: [str], bodies: [str], x: f32, y: f32, w: f32, open: u64) -> Accordion {
+    let n = titles.len()
+    let a = Accordion {
+        heads: Vec.with_capacity<u32>(n)
+        titles: Vec.with_capacity<u32>(n)
+        chevrons: Vec.with_capacity<u32>(n)
+        bodies: Vec.with_capacity<u32>(n)
+        body_h: Vec.with_capacity<f32>(n)
+        open: n
+        x
+        y
+    }
+    for i in 0..n {
+        let head = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEAD_H, theme.surface, theme.text)
+        t.set_focusable(head, true)
+        let tl = ovel.widgets.label(mut t, head, layer, theme, titles[i], x + 3.0, y + 2.0)
+        let ch = ovel.display.icon(mut t, head, layer, ovel.icons.CHEVRON_RIGHT, x + w - ovel.display.ICON_W - 3.0, y + 2.0, theme.text_muted)
+        let bh = wrapped_h(bodies[i], w - 6.0)
+        let body = t.add_node(parent, ovel.core.KIND_TEXT, layer, x + 3.0, y, w - 6.0, bh, 0u32, theme.text_muted)
+        t.set_text(body, bodies[i])
+        t.set_visible(body, false)
+        a.heads.push(head)
+        a.titles.push(tl.node_id)
+        a.chevrons.push(ch)
+        a.bodies.push(body)
+        a.body_h.push(bh)
+    }
+    a.set_open(mut t, open)
+    a
+}
+
+/// Total height with the current section open.
+pub fn Accordion.height(a: Accordion) -> f32 {
+    let h = a.heads.len().to_f32() * (HEAD_H + 1.0)
+    if a.open < a.heads.len() { h + a.body_h[a.open] + 4.0 } else { h }
+}
+
+/// Open section `i`, closing the one that was; an index past the end closes all.
+pub fn Accordion.set_open(mut a: Accordion, mut t: ovel.core.Tree, i: u64) {
+    let n = a.heads.len()
+    a.open = i
+    let pen = a.y
+    for k in 0..n {
+        let hid = a.heads[k]
+        let h = hid.to_u64()
+        let dy = pen - t.y[h]
+        if dy != 0.0 {
+            t.move_to(hid, t.x[h], pen)
+            let tl = a.titles[k].to_u64()
+            t.move_to(a.titles[k], t.x[tl], t.y[tl] + dy)
+            let ch = a.chevrons[k].to_u64()
+            t.move_to(a.chevrons[k], t.x[ch], t.y[ch] + dy)
+        }
+        ovel.display.set_icon(mut t, a.chevrons[k], if k == i { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
+        pen = pen + HEAD_H + 1.0
+        let b = a.bodies[k].to_u64()
+        t.set_visible(a.bodies[k], k == i)
+        if k == i {
+            t.move_to(a.bodies[k], t.x[b], pen + 1.0)
+            pen = pen + a.body_h[k] + 4.0
+        }
+    }
+}
+
+priv fn Accordion.head_of(a: Accordion, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < a.heads.len() {
+        if node == a.heads[i] || node == a.titles[i] || node == a.chevrons[i] { return i }
+        i = i + 1u64
+    }
+    a.heads.len()
+}
+
+pub fn Accordion.toggle(mut a: Accordion, mut t: ovel.core.Tree, i: u64) {
+    a.set_open(mut t, if a.open == i { a.heads.len() } else { i })
+}
+
+pub fn Accordion.on_click(mut a: Accordion, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = a.head_of(node)
+    if i == a.heads.len() { return false }
+    a.toggle(mut t, i)
+    true
+}
+
+pub fn Accordion.on_key(mut a: Accordion, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = in_list(a.heads, st.focused)
+    let n = a.heads.len()
+    if i == n { return false }
+    if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
+        a.toggle(mut t, i)
+    } else if key == ovel.input.KEY_DOWN {
+        st.focus(a.heads[(i + 1u64) % n])
+    } else if key == ovel.input.KEY_UP {
+        st.focus(a.heads[(i + n - 1u64) % n])
+    } else {
+        return false
+    }
+    true
+}
+
+// ------------------------------------------------------------------ dialog
+
+/// A modal question over a dimmed scene: title, text and two buttons. The
+/// scrim is the root of all of it, so opening and closing is one node.
+/// Escape cancels, Enter confirms.
+@derive(Copy, Eq, Show)
+pub struct Dialog {
+    scrim: u32
+    panel: u32
+    cancel: u32
+    confirm: u32
+    open: bool
+    /// What closed it last: 0 nothing yet, 1 cancel, 2 confirm.
+    result: u8
+}
+
+pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title: str, body: str, cancel: str, confirm: str, scene_w: f32, scene_h: f32, w: f32) -> Dialog {
+    let scrim = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, scene_w, scene_h, 0x00000099u32, theme.text)
+    let bh = wrapped_h(body, w - 12.0)
+    let h = 6.0 + line() + 2.0 + bh + 8.0 + 15.0 + 6.0
+    let x = 0.5 * (scene_w - w)
+    let y = 0.5 * (scene_h - h)
+    let panel = t.add_node(scrim, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, y, w, 2.0, theme.accent, theme.text)
+    let _ = ovel.widgets.label(mut t, panel, layer, theme, title, x + 6.0, y + 6.0)
+    let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 6.0, y + 8.0 + line(), w - 12.0, bh, 0u32, theme.text_muted)
+    t.set_text(bd, body)
+    let by = y + h - 21.0
+    let ow = ovel.widgets.text_width(confirm) + 12.0
+    let cw = ovel.widgets.text_width(cancel) + 12.0
+    let ok = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 6.0 - ow, by, ow, 15.0, theme.accent, theme.text)
+    t.set_text(ok, confirm)
+    let no = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 10.0 - ow - cw, by, cw, 15.0, theme.surface_alt, theme.text)
+    t.set_text(no, cancel)
+    t.set_visible(scrim, false)
+    Dialog { scrim, panel, cancel: no, confirm: ok, open: false, result: 0u8 }
+}
+
+pub fn Dialog.set_open(mut d: Dialog, mut t: ovel.core.Tree, on: bool) {
+    d.open = on
+    t.set_visible(d.scrim, on)
+}
+
+/// While open, the dialog takes every click: its buttons close it with
+/// their answer, the scrim closes it as cancel, the panel does nothing.
+pub fn Dialog.on_click(mut d: Dialog, mut t: ovel.core.Tree, node: u32) -> bool {
+    if !d.open { return false }
+    if node == d.confirm {
+        d.result = 2u8
+        d.set_open(mut t, false)
+    } else if node == d.cancel || node == d.scrim {
+        d.result = 1u8
+        d.set_open(mut t, false)
+    }
+    true
+}
+
+pub fn Dialog.on_key(mut d: Dialog, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if !d.open { return false }
+    if key == ovel.input.KEY_ESCAPE || ((key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER) && focused == d.cancel) {
+        d.result = 1u8
+        d.set_open(mut t, false)
+        return true
+    }
+    if key == ovel.input.KEY_ENTER || (key == ovel.input.KEY_SPACE && focused == d.confirm) {
+        d.result = 2u8
+        d.set_open(mut t, false)
+        return true
+    }
+    false
+}
+
+// ------------------------------------------------------------------ drawer
+
+/// A panel that slides in from the right edge over a dimmed scene. It lives
+/// in its own scroll layer, so sliding moves the layer and writes no
+/// instance: only the pixels it passes over are painted again.
+pub struct Drawer {
+    host: u32
+    layer: u16
+    scrim: u32
+    panel: u32
+    items: Vec<u32>
+    w: f32
+    /// 0 closed, 1 open.
+    shown: f32
+    scrim_rgba: u32
+}
+
+pub fn drawer(mut t: ovel.core.Tree, theme: ovel.visual.Theme, title: str, items: [str], scene_w: f32, scene_h: f32, w: f32) -> Drawer {
+    let scrim = t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, scene_w, scene_h, 0x00000000u32, theme.text)
+    let host = t.add_node(NO_NODE, ovel.core.KIND_SCROLL, 0u16, 0.0, 0.0, scene_w, scene_h, 0u32, theme.text)
+    let layer = t.add_scroll_layer(host)
+    let x = scene_w - w
+    let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, x, 0.0, w, scene_h, theme.surface, theme.text)
+    let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, 0.0, 1.0, scene_h, theme.border, theme.text)
+    let _ = ovel.widgets.label(mut t, panel, layer, theme, title, x + 8.0, 8.0)
+    let d = Drawer { host, layer, scrim, panel, items: Vec.with_capacity<u32>(items.len()), w, shown: 1.0, scrim_rgba: 0x00000088u32 }
+    for i in 0..items.len() {
+        let id = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 6.0, 26.0 + i.to_f32() * (ROW_H + 3.0), w - 12.0, ROW_H + 2.0, 0u32, theme.text)
+        t.set_focusable(id, true)
+        t.set_text(id, items[i])
+        d.items.push(id)
+    }
+    d.set_shown(mut t, 0.0)
+    d
+}
+
+/// Slide to `p` of the way in, from 0 (out of sight) to 1 (fully in).
+pub fn Drawer.set_shown(mut d: Drawer, mut t: ovel.core.Tree, p: f32) {
+    let c = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    let dx = (d.shown - c) * d.w
+    if dx != 0.0 { t.scroll_layer(d.layer, -dx, 0.0) }
+    d.shown = c
+    let a = (c * (d.scrim_rgba & 255u32).to_f32()).to_u32()
+    t.set_bg(d.scrim, ovel.display.with_alpha(d.scrim_rgba, a))
+    t.set_visible(d.panel, c > 0.0)
+    for i in 0..d.items.len() { t.set_focusable(d.items[i], c == 1.0) }
+}
+
+pub fn Drawer.is_open(d: Drawer) -> bool {
+    d.shown > 0.0
+}
+
+/// The item a click chose, if the drawer is in; a click on the scrim reports
+/// the item count, so the host can slide it out.
+pub fn Drawer.on_click(d: Drawer, node: u32) -> Option<u64> {
+    if d.shown < 1.0 { return .None }
+    if node == d.scrim { return .Some(d.items.len()) }
+    let i = in_list(d.items, node)
+    if i < d.items.len() { .Some(i) } else { .None }
+}
+
+// ------------------------------------------------------------------ toasts
+
+/// Short notes stacked in a corner that go away by themselves. Each slot is
+/// a group, so a toast fades out as one layer. `tick` ages them and returns
+/// whether any is still showing, so a host knows to keep stepping frames.
+pub struct Toaster {
+    boxes: Vec<u32>
+    bars: Vec<u32>
+    texts: Vec<u32>
+    life: Vec<f32>
+    next: u64
+    theme: ovel.visual.Theme
+}
+
+pub const TOAST_LIFE: f32 = 3.0
+const TOAST_FADE: f32 = 0.5
+
+/// `slots` places for toasts, `w` wide, the lowest with its bottom at `bottom`.
+pub fn toaster(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, x: f32, bottom: f32, w: f32, slots: u64) -> Toaster {
+    let h = line() + 6.0
+    let s = Toaster { boxes: Vec.with_capacity<u32>(slots), bars: Vec.with_capacity<u32>(slots), texts: Vec.with_capacity<u32>(slots), life: Vec.with_capacity<f32>(slots), next: 0u64, theme }
+    for i in 0..slots {
+        let y = bottom - (i + 1u64).to_f32() * (h + 3.0)
+        let b = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
+        t.set_group(b, true)
+        let bar = t.add_node(b, ovel.core.KIND_BOX, layer, x, y, 2.0, h, theme.accent, theme.text)
+        let tx = t.add_node(b, ovel.core.KIND_TEXT, layer, x + 5.0, y + 3.0, w - 8.0, line(), 0u32, theme.text)
+        t.set_visible(b, false)
+        s.boxes.push(b)
+        s.bars.push(bar)
+        s.texts.push(tx)
+        s.life.push(0.0)
+    }
+    s
+}
+
+/// Show `text` in the next slot, replacing the oldest toast when all are taken.
+pub fn Toaster.push(mut s: Toaster, mut t: ovel.core.Tree, text: str, tone: u8) {
+    let n = s.boxes.len()
+    let i: u64 = 0u64
+    while i < n && s.life[i] > 0.0 { i = i + 1u64 }
+    let slot = if i < n { i } else { s.next % n }
+    s.next = slot + 1u64
+    t.set_text(s.texts[slot], text)
+    t.set_bg(s.bars[slot], ovel.display.tone_color(s.theme, tone))
+    t.set_opacity(s.boxes[slot], 1.0)
+    t.set_visible(s.boxes[slot], true)
+    s.life[slot] = TOAST_LIFE
+}
+
+pub fn Toaster.tick(mut s: Toaster, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let any = false
+    for i in 0..s.boxes.len() {
+        if s.life[i] > 0.0 {
+            let l = s.life[i] - dt_s
+            s.life[i] = if l > 0.0 { l } else { 0.0 }
+            if l <= 0.0 {
+                t.set_visible(s.boxes[i], false)
+            } else {
+                any = true
+                if l < TOAST_FADE { t.set_opacity(s.boxes[i], l / TOAST_FADE) }
+            }
+        }
+    }
+    any
+}
+
+pub fn Toaster.showing(s: Toaster) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.life.len() {
+        if s.life[i] > 0.0 { n = n + 1u64 }
+    }
+    n
+}
+
+// ------------------------------------------------------------------ popover
+
+/// A small panel tied to a node by a pointed tip: a title and some text.
+/// `show` puts it under its anchor, where the anchor appears on screen.
+@derive(Copy, Eq, Show)
+pub struct Popover {
+    panel: u32
+    tip: u32
+    tip_top: u32
+    body: u32
+    open: bool
+}
+
+pub fn popover(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title: str, body: str, w: f32) -> Popover {
+    let bh = wrapped_h(body, w - 8.0)
+    let h = 4.0 + line() + bh + 4.0
+    let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface_alt, theme.text)
+    let tip = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 5.0, 2.0, theme.surface_alt, theme.text)
+    let tip_top = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 3.0, 1.0, theme.surface_alt, theme.text)
+    let _ = ovel.widgets.label(mut t, panel, layer, theme, title, 4.0, 4.0)
+    let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, 4.0, 4.0 + line(), w - 8.0, bh, 0u32, theme.text_muted)
+    t.set_text(bd, body)
+    t.set_visible(panel, false)
+    Popover { panel, tip, tip_top, body: bd, open: false }
+}
+
+pub fn Popover.show(mut p: Popover, mut t: ovel.core.Tree, anchor: u32) {
+    let a = anchor.to_u64()
+    let v = t.layer_view(t.layer_ids[a])
+    let ax = t.x[a] - v.dx
+    let ay = t.y[a] - v.dy
+    let px = ax
+    let py = ay + t.h[a] + 5.0
+    let pi = p.panel.to_u64()
+    let dx = px - t.x[pi]
+    let dy = py - t.y[pi]
+    // The panel and its parts are consecutive nodes.
+    let id = p.panel
+    while id <= p.body {
+        let i = id.to_u64()
+        t.move_to(id, t.x[i] + dx, t.y[i] + dy)
+        id = id + 1u32
+    }
+    let cx = std.num.min(ax + 0.5 * t.w[a], px + t.w[pi] - 4.0)
+    t.move_to(p.tip, cx - 2.5, py - 2.0)
+    t.move_to(p.tip_top, cx - 1.5, py - 3.0)
+    p.open = true
+    t.set_visible(p.panel, true)
+}
+
+pub fn Popover.hide(mut p: Popover, mut t: ovel.core.Tree) {
+    p.open = false
+    t.set_visible(p.panel, false)
+}
+
+// ------------------------------------------------------------------ split pane
+
+/// Two panes side by side with a handle between them. Dragging the handle,
+/// or Left and Right while it has focus, moves it; the text in each pane
+/// wraps again to its new width.
+@derive(Copy, Eq, Show)
+pub struct SplitPane {
+    left: u32
+    right: u32
+    handle: u32
+    left_text: u32
+    right_text: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    ratio: f32
+}
+
+const HANDLE_W: f32 = 3.0
+pub const SPLIT_MIN: f32 = 0.2
+pub const SPLIT_MAX: f32 = 0.8
+
+pub fn split_pane(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, left_text: str, right_text: str, x: f32, y: f32, w: f32, h: f32, ratio: f32) -> SplitPane {
+    let left = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 1.0, h, theme.surface, theme.text)
+    let lt = t.add_node(left, ovel.core.KIND_TEXT, layer, x, y, 1.0, h, 0u32, theme.text)
+    t.set_text(lt, left_text)
+    let right = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 1.0, h, theme.surface, theme.text)
+    let rt = t.add_node(right, ovel.core.KIND_TEXT, layer, x, y, 1.0, h, 0u32, theme.text_muted)
+    t.set_text(rt, right_text)
+    let handle = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, HANDLE_W, h, theme.border, theme.text)
+    t.set_focusable(handle, true)
+    let s = SplitPane { left, right, handle, left_text: lt, right_text: rt, x, y, w, h, ratio: -1.0 }
+    s.set_ratio(mut t, ratio)
+    s
+}
+
+pub fn SplitPane.set_ratio(mut s: SplitPane, mut t: ovel.core.Tree, ratio: f32) {
+    let r = if ratio < SPLIT_MIN { SPLIT_MIN } else if ratio > SPLIT_MAX { SPLIT_MAX } else { ratio }
+    if r == s.ratio { return }
+    s.ratio = r
+    let lw = (r * (s.w - HANDLE_W)).floor()
+    let rx = s.x + lw + HANDLE_W
+    let rw = s.w - lw - HANDLE_W
+    let _ = t.set_rect(s.left, s.x, s.y, lw, s.h)
+    let _ = t.set_rect(s.left_text, s.x + 2.0, s.y + 2.0, lw - 4.0, s.h - 4.0)
+    let _ = t.set_rect(s.handle, s.x + lw, s.y, HANDLE_W, s.h)
+    let _ = t.set_rect(s.right, rx, s.y, rw, s.h)
+    let _ = t.set_rect(s.right_text, rx + 2.0, s.y + 2.0, rw - 4.0, s.h - 4.0)
+}
+
+/// Center the handle on a pointer at window x `px`.
+pub fn SplitPane.drag_to(mut s: SplitPane, mut t: ovel.core.Tree, px: f32) {
+    s.set_ratio(mut t, (px - s.x - 0.5 * HANDLE_W) / (s.w - HANDLE_W))
+}
+
+pub fn SplitPane.owns_handle(s: SplitPane, node: u32) -> bool {
+    node == s.handle
+}
+
+pub fn SplitPane.on_key(mut s: SplitPane, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != s.handle { return false }
+    if key == ovel.input.KEY_LEFT { s.set_ratio(mut t, s.ratio - 0.05) } else if key == ovel.input.KEY_RIGHT { s.set_ratio(mut t, s.ratio + 0.05) } else if key == ovel.input.KEY_HOME { s.set_ratio(mut t, SPLIT_MIN) } else if key == ovel.input.KEY_END { s.set_ratio(mut t, SPLIT_MAX) } else { return false }
+    true
+}
+
+// ------------------------------------------------------------------ table
+
+/// Rows of cells under a header. A click on a header sorts by its column,
+/// a second click reverses; numbers sort as numbers. Sorting rewrites the
+/// cells' text in place. A click on a row selects it, and the selection
+/// stays with its row through a sort.
+pub struct Table {
+    heads: Vec<u32>
+    arrow: u32
+    rows_bg: Vec<u32>
+    cells: Vec<u32>
+    data: Vec<str>
+    order: Vec<u64>
+    cols: u64
+    sort_col: u64
+    desc: bool
+    selected: u64
+    zebra: u32
+    plain: u32
+    pick: u32
+}
+
+pub fn table(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, heads: [str], widths: [f32], data: [str], x: f32, y: f32) -> Table {
+    let cols = heads.len()
+    let rows = data.len() / cols
+    let w: f32 = 0.0
+    for c in 0..cols { w = w + widths[c] }
+    let tb = Table {
+        heads: Vec.with_capacity<u32>(cols)
+        arrow: NO_NODE
+        rows_bg: Vec.with_capacity<u32>(rows)
+        cells: Vec.with_capacity<u32>(rows * cols)
+        data: Vec.with_capacity<str>(rows * cols)
+        order: Vec.with_capacity<u64>(rows)
+        cols
+        sort_col: cols
+        desc: false
+        selected: rows
+        zebra: theme.surface_alt
+        plain: theme.surface
+        pick: ovel.display.with_alpha(theme.accent, 90u32)
+    }
+    let head_bg = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ROW_H + 2.0, theme.bg, theme.text)
+    let pen = x
+    for c in 0..cols {
+        let id = t.add_node(head_bg, ovel.core.KIND_TEXT, layer, pen, y + 1.0, widths[c], ROW_H, 0u32, theme.text_muted)
+        t.set_focusable(id, true)
+        t.set_text(id, heads[c])
+        tb.heads.push(id)
+        pen = pen + widths[c]
+    }
+    tb.arrow = ovel.display.icon(mut t, head_bg, layer, ovel.icons.CHEVRON_UP, x, y + 1.0, theme.accent)
+    t.set_visible(tb.arrow, false)
+    for r in 0..rows {
+        let ry = y + ROW_H + 3.0 + r.to_f32() * ROW_H
+        let bg = t.add_node(parent, ovel.core.KIND_BOX, layer, x, ry, w, ROW_H, if r % 2u64 == 1u64 { theme.surface_alt } else { theme.surface }, theme.text)
+        tb.rows_bg.push(bg)
+        tb.order.push(r)
+        let cx = x
+        for c in 0..cols {
+            let cell = t.add_node(bg, ovel.core.KIND_TEXT, layer, cx, ry, widths[c], ROW_H, 0u32, theme.text)
+            t.set_text(cell, data[r * cols + c])
+            tb.cells.push(cell)
+            tb.data.push(data[r * cols + c].clone())
+            cx = cx + widths[c]
+        }
+    }
+    tb
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// The number at the start of `s`, skipping thousands commas, or `None` when
+/// `s` does not start with a digit.
+pub fn leading_number(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0u64 || !is_digit(b[0]) { return .None }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() && (is_digit(b[i]) || b[i] == 44u8) {
+        if b[i] != 44u8 { v = v * 10u64 + (b[i] - 48u8).to_u64() }
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+/// Compare two cells: as numbers when both start with one, else by bytes
+/// with ASCII case ignored. Negative, zero or positive.
+pub fn compare_cells(a: str, b: str) -> i32 {
+    if leading_number(a) is .Some(x) {
+        if leading_number(b) is .Some(y) {
+            return if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+        }
+    }
+    let p: [u8] = a
+    let q: [u8] = b
+    let i: u64 = 0u64
+    while i < p.len() && i < q.len() {
+        let x = if p[i] >= 65u8 && p[i] <= 90u8 { p[i] + 32u8 } else { p[i] }
+        let y = if q[i] >= 65u8 && q[i] <= 90u8 { q[i] + 32u8 } else { q[i] }
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        i = i + 1u64
+    }
+    if p.len() < q.len() { -1i32 } else if p.len() > q.len() { 1i32 } else { 0i32 }
+}
+
+/// Sort by column `col`; the same column again reverses the order. Rows that
+/// compare equal keep their order.
+pub fn Table.sort_by(mut tb: Table, mut t: ovel.core.Tree, col: u64) {
+    if col >= tb.cols { return }
+    tb.desc = if tb.sort_col == col { !tb.desc } else { false }
+    tb.sort_col = col
+    let n = tb.order.len()
+    // Insertion sort: stable, and a table this size sorts in place without allocating.
+    for i in 1..n {
+        let r = tb.order[i]
+        let j = i
+        while j > 0u64 {
+            let c = compare_cells(tb.data[tb.order[j - 1u64] * tb.cols + col], tb.data[r * tb.cols + col])
+            let after = if tb.desc { c < 0i32 } else { c > 0i32 }
+            if !after { break }
+            tb.order[j] = tb.order[j - 1u64]
+            j = j - 1u64
+        }
+        tb.order[j] = r
+    }
+    for i in 0..n {
+        for c in 0..tb.cols { t.set_text(tb.cells[i * tb.cols + c], tb.data[tb.order[i] * tb.cols + c]) }
+    }
+    let h = tb.heads[col].to_u64()
+    let tw = ovel.widgets.text_width(t.text_str(tb.heads[col]))
+    t.move_to(tb.arrow, t.x[h] + tw - 2.0, t.y[h])
+    ovel.display.set_icon(mut t, tb.arrow, if tb.desc { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_UP })
+    t.set_visible(tb.arrow, true)
+    tb.paint_rows(mut t)
+}
+
+priv fn Table.paint_rows(tb: Table, mut t: ovel.core.Tree) {
+    for i in 0..tb.order.len() {
+        let bg = if tb.order[i] == tb.selected { tb.pick } else if i % 2u64 == 1u64 { tb.zebra } else { tb.plain }
+        t.set_bg(tb.rows_bg[i], bg)
+    }
+}
+
+/// The data row shown at display row `i`.
+pub fn Table.row_at(tb: Table, i: u64) -> u64 {
+    tb.order[i]
+}
+
+pub fn Table.on_click(mut tb: Table, mut t: ovel.core.Tree, node: u32) -> bool {
+    let c = in_list(tb.heads, node)
+    if c < tb.cols {
+        tb.sort_by(mut t, c)
+        return true
+    }
+    let i = in_list(tb.rows_bg, node)
+    let k = in_list(tb.cells, node)
+    let row = if i < tb.rows_bg.len() { i } else if k < tb.cells.len() { k / tb.cols } else { return false }
+    tb.selected = tb.order[row]
+    tb.paint_rows(mut t)
+    true
+}
+
+pub fn Table.on_key(mut tb: Table, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    let c = in_list(tb.heads, focused)
+    if c == tb.cols || (key != ovel.input.KEY_SPACE && key != ovel.input.KEY_ENTER) { return false }
+    tb.sort_by(mut t, c)
+    true
+}
+
+// ------------------------------------------------------------------ tree view
+
+/// A hierarchy of rows, indented by depth, given in pre-order. A row with
+/// children has a chevron and a folder; folding it hides its descendants and
+/// moves the rows under it up. Up and Down move the selection, Right opens
+/// or goes in, Left closes or goes to the parent, Space and Enter fold.
+pub struct TreeView {
+    rows: Vec<u32>
+    chevrons: Vec<u32>
+    icons: Vec<u32>
+    labels: Vec<u32>
+    depth: Vec<u8>
+    open: Vec<bool>
+    selected: u64
+    x: f32
+    y: f32
+    pick: u32
+}
+
+const INDENT: f32 = 8.0
+
+pub fn tree_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], depths: [u8], x: f32, y: f32, w: f32) -> TreeView {
+    let n = names.len()
+    let tv = TreeView {
+        rows: Vec.with_capacity<u32>(n)
+        chevrons: Vec.with_capacity<u32>(n)
+        icons: Vec.with_capacity<u32>(n)
+        labels: Vec.with_capacity<u32>(n)
+        depth: Vec.with_capacity<u8>(n)
+        open: Vec.with_capacity<bool>(n)
+        selected: 0u64
+        x
+        y
+        pick: ovel.display.with_alpha(theme.accent, 90u32)
+    }
+    for i in 0..n {
+        let d = depths[i]
+        let kids = i + 1u64 < n && depths[i + 1u64] > d
+        let ix = x + d.to_f32() * INDENT
+        let row = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ROW_H, 0u32, theme.text)
+        let ch = ovel.display.icon(mut t, row, layer, if kids { ovel.icons.CHEVRON_DOWN } else { ovel.icons.DOT }, ix, y, theme.text_muted)
+        t.set_visible(ch, kids)
+        let ic = ovel.display.icon(mut t, row, layer, if kids { ovel.icons.FOLDER } else { ovel.icons.FILE }, ix + 8.0, y, if kids { theme.accent_2 } else { theme.text_muted })
+        let lb = ovel.widgets.label(mut t, row, layer, theme, names[i], ix + 17.0, y)
+        tv.rows.push(row)
+        tv.chevrons.push(ch)
+        tv.icons.push(ic)
+        tv.labels.push(lb.node_id)
+        tv.depth.push(d)
+        tv.open.push(true)
+    }
+    tv.layout(mut t)
+    tv.select(mut t, 0u64)
+    tv
+}
+
+/// Row `i` has children: the next row is deeper.
+pub fn TreeView.has_kids(tv: TreeView, i: u64) -> bool {
+    i + 1u64 < tv.depth.len() && tv.depth[i + 1u64] > tv.depth[i]
+}
+
+/// The parent of row `i`, or the row count for a top row.
+pub fn TreeView.parent_of(tv: TreeView, i: u64) -> u64 {
+    let j = i
+    while j > 0u64 {
+        j = j - 1u64
+        if tv.depth[j] < tv.depth[i] { return j }
+    }
+    tv.depth.len()
+}
+
+/// Row `i` shows: every row above it in its chain is open.
+pub fn TreeView.visible(tv: TreeView, i: u64) -> bool {
+    let p = tv.parent_of(i)
+    while p < tv.depth.len() {
+        if !tv.open[p] { return false }
+        p = tv.parent_of(p)
+    }
+    true
+}
+
+priv fn TreeView.layout(tv: TreeView, mut t: ovel.core.Tree) {
+    let pen = tv.y
+    for i in 0..tv.rows.len() {
+        let show = tv.visible(i)
+        t.set_visible(tv.rows[i], show)
+        if show {
+            let r = tv.rows[i].to_u64()
+            let dy = pen - t.y[r]
+            if dy != 0.0 {
+                t.move_to(tv.rows[i], t.x[r], pen)
+                let c = tv.chevrons[i].to_u64()
+                t.move_to(tv.chevrons[i], t.x[c], pen)
+                let k = tv.icons[i].to_u64()
+                t.move_to(tv.icons[i], t.x[k], pen)
+                let l = tv.labels[i].to_u64()
+                t.move_to(tv.labels[i], t.x[l], pen)
+            }
+            pen = pen + ROW_H
+        }
+    }
+}
+
+pub fn TreeView.select(mut tv: TreeView, mut t: ovel.core.Tree, i: u64) {
+    if i >= tv.rows.len() { return }
+    if tv.selected < tv.rows.len() {
+        t.set_bg(tv.rows[tv.selected], 0u32)
+        t.set_focusable(tv.rows[tv.selected], false)
+    }
+    tv.selected = i
+    t.set_bg(tv.rows[i], tv.pick)
+    t.set_focusable(tv.rows[i], true)
+}
+
+pub fn TreeView.set_open(mut tv: TreeView, mut t: ovel.core.Tree, i: u64, on: bool) {
+    if !tv.has_kids(i) || tv.open[i] == on { return }
+    tv.open[i] = on
+    ovel.display.set_icon(mut t, tv.chevrons[i], if on { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
+    tv.layout(mut t)
+}
+
+/// The row a node belongs to, or the row count.
+pub fn TreeView.row_of(tv: TreeView, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < tv.rows.len() {
+        if node == tv.rows[i] || node == tv.chevrons[i] || node == tv.icons[i] || node == tv.labels[i] { return i }
+        i = i + 1u64
+    }
+    tv.rows.len()
+}
+
+/// A click selects its row; on a chevron, or on a selected folder, it folds.
+pub fn TreeView.on_click(mut tv: TreeView, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = tv.row_of(node)
+    if i == tv.rows.len() { return false }
+    if node == tv.chevrons[i] || i == tv.selected { tv.set_open(mut t, i, !tv.open[i]) }
+    tv.select(mut t, i)
+    true
+}
+
+pub fn TreeView.on_key(mut tv: TreeView, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = tv.row_of(st.focused)
+    let n = tv.rows.len()
+    if i == n { return false }
+    let to = i
+    if key == ovel.input.KEY_DOWN {
+        let j = i + 1u64
+        while j < n && !tv.visible(j) { j = j + 1u64 }
+        if j < n { to = j }
+    } else if key == ovel.input.KEY_UP {
+        let j = i
+        while j > 0u64 {
+            j = j - 1u64
+            if tv.visible(j) {
+                to = j
+                break
+            }
+        }
+    } else if key == ovel.input.KEY_RIGHT {
+        if tv.has_kids(i) && !tv.open[i] { tv.set_open(mut t, i, true) } else if tv.has_kids(i) { to = i + 1u64 }
+    } else if key == ovel.input.KEY_LEFT {
+        if tv.has_kids(i) && tv.open[i] { tv.set_open(mut t, i, false) } else if tv.parent_of(i) < n { to = tv.parent_of(i) }
+    } else if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
+        tv.set_open(mut t, i, !tv.open[i])
+    } else {
+        return false
+    }
+    tv.select(mut t, to)
+    st.focus(tv.rows[to])
+    true
+}
+
+// ------------------------------------------------------------------ scroll area
+
+/// Long text in a box with a scrollbar. The text sits in a scroll layer, so
+/// a scroll moves the layer and writes only the thumb.
+@derive(Copy, Eq, Show)
+pub struct ScrollArea {
+    view: u32
+    layer: u16
+    body: u32
+    rail: u32
+    thumb: u32
+    content_h: f32
+    scroll: f32
+}
+
+pub fn scroll_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, w: f32, h: f32) -> ScrollArea {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let content_h = std.num.max(wrapped_h(text, w - 7.0), h)
+    let body = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, w - 7.0, content_h, 0u32, theme.text)
+    t.set_text(body, text)
+    let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, h - 2.0, theme.surface_alt, theme.text)
+    let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.text_muted, theme.text)
+    let a = ScrollArea { view, layer: inner, body, rail, thumb, content_h, scroll: 0.0 }
+    a.place_thumb(mut t)
+    a
+}
+
+pub fn ScrollArea.max_scroll(a: ScrollArea, t: ovel.core.Tree) -> f32 {
+    std.num.max(a.content_h - t.h[a.view.to_u64()], 0.0)
+}
+
+priv fn ScrollArea.place_thumb(a: ScrollArea, mut t: ovel.core.Tree) {
+    let r = a.rail.to_u64()
+    let rh = t.h[r]
+    let view_h = t.h[a.view.to_u64()]
+    let th = std.num.max((rh * view_h / a.content_h).floor(), 6.0)
+    let m = a.max_scroll(t)
+    let ty = t.y[r] + (if m > 0.0 { (rh - th) * a.scroll / m } else { 0.0 })
+    let _ = t.set_rect(a.thumb, t.x[r], ty.floor(), 3.0, th)
+}
+
+/// Scroll by `dy` px, kept inside the text. Returns whether it moved.
+pub fn ScrollArea.scroll_by(mut a: ScrollArea, mut t: ovel.core.Tree, dy: f32) -> bool {
+    let m = a.max_scroll(t)
+    let to = std.num.min(std.num.max(a.scroll + dy, 0.0), m).floor()
+    if to == a.scroll { return false }
+    t.scroll_layer(a.layer, 0.0, to - a.scroll)
+    a.scroll = to
+    a.place_thumb(mut t)
+    true
+}
+
+pub fn ScrollArea.on_key(mut a: ScrollArea, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != a.view { return false }
+    let page = t.h[a.view.to_u64()] - ROW_H
+    if key == ovel.input.KEY_DOWN { let _ = a.scroll_by(mut t, ROW_H) } else if key == ovel.input.KEY_UP { let _ = a.scroll_by(mut t, -ROW_H) } else if key == ovel.input.KEY_SPACE { let _ = a.scroll_by(mut t, page) } else if key == ovel.input.KEY_HOME { let _ = a.scroll_by(mut t, -a.scroll) } else if key == ovel.input.KEY_END { let _ = a.scroll_by(mut t, a.max_scroll(t)) } else { return false }
+    true
+}
+
+// ------------------------------------------------------------------ virtual grid
+
+/// A grid of `count` tiles, `cols` to a row, that keeps nodes only for the
+/// rows in view plus one. The rows sit in a scroll layer; when a row leaves
+/// the top it moves to the bottom and takes the next tiles, so a scroll
+/// writes only the tiles that came into view.
+pub struct VirtualGrid {
+    view: u32
+    layer: u16
+    tiles: Vec<u32>
+    /// Grid row each ring row shows.
+    bound: Vec<u64>
+    cols: u64
+    ring_rows: u64
+    count: u64
+    tile_w: f32
+    tile_h: f32
+    x: f32
+    y: f32
+    scroll: f32
+    colors: [u32; 6]
+    rebinds: u64
+}
+
+pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, cols: u64, count: u64) -> VirtualGrid {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, theme.bg, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let tile_w = (w / cols.to_f32()).floor()
+    let tile_h = tile_w * 0.75
+    let ring_rows = (h / tile_h).ceil().to_u64() + 1u64
+    let g = VirtualGrid {
+        view
+        layer: inner
+        tiles: Vec.with_capacity<u32>(ring_rows * cols)
+        bound: Vec.with_capacity<u64>(ring_rows)
+        cols
+        ring_rows
+        count
+        tile_w
+        tile_h
+        x
+        y
+        scroll: 0.0
+        colors: [theme.accent, theme.accent_2, theme.surface_alt, theme.ok, theme.warn, theme.text_muted]
+        rebinds: 0u64
+    }
+    for r in 0..ring_rows {
+        for c in 0..cols {
+            g.tiles.push(t.add_node(view, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, tile_w - 2.0, tile_h - 2.0, theme.surface, theme.text))
+        }
+        g.bound.push(r + 1000000u64)
+        g.bind(mut t, r, r)
+    }
+    g
+}
+
+pub fn VirtualGrid.rows(g: VirtualGrid) -> u64 {
+    (g.count + g.cols - 1u64) / g.cols
+}
+
+/// Put grid row `row` into ring row `slot`.
+priv fn VirtualGrid.bind(mut g: VirtualGrid, mut t: ovel.core.Tree, slot: u64, row: u64) {
+    if g.bound[slot] == row { return }
+    g.bound[slot] = row
+    g.rebinds = g.rebinds + 1u64
+    for c in 0..g.cols {
+        let id = g.tiles[slot * g.cols + c]
+        let k = row * g.cols + c
+        let real = k < g.count
+        t.set_visible(id, real)
+        if real {
+            t.move_to(id, g.x + c.to_f32() * g.tile_w + 1.0, g.y + row.to_f32() * g.tile_h + 1.0)
+            t.set_text(id, "${k + 1u64}")
+            t.set_bg(id, with_tile_alpha(g.colors[(k * 7u64 % 6u64)]))
+        }
+    }
+}
+
+priv fn with_tile_alpha(c: u32) -> u32 {
+    ovel.display.with_alpha(c, 200u32)
+}
+
+pub fn VirtualGrid.max_scroll(g: VirtualGrid, t: ovel.core.Tree) -> f32 {
+    std.num.max(g.rows().to_f32() * g.tile_h - t.h[g.view.to_u64()], 0.0)
+}
+
+/// Scroll by `dy` px and bind the rows that came into view. Returns whether it moved.
+pub fn VirtualGrid.scroll_by(mut g: VirtualGrid, mut t: ovel.core.Tree, dy: f32) -> bool {
+    let to = std.num.min(std.num.max(g.scroll + dy, 0.0), g.max_scroll(t)).floor()
+    if to == g.scroll { return false }
+    t.scroll_layer(g.layer, 0.0, to - g.scroll)
+    g.scroll = to
+    let first = (to / g.tile_h).floor().to_u64()
+    for r in first..first + g.ring_rows { g.bind(mut t, r % g.ring_rows, r) }
+    true
+}
+
+pub fn VirtualGrid.on_key(mut g: VirtualGrid, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != g.view { return false }
+    if key == ovel.input.KEY_DOWN { let _ = g.scroll_by(mut t, g.tile_h) } else if key == ovel.input.KEY_UP { let _ = g.scroll_by(mut t, -g.tile_h) } else if key == ovel.input.KEY_HOME { let _ = g.scroll_by(mut t, -g.scroll) } else if key == ovel.input.KEY_END { let _ = g.scroll_by(mut t, g.max_scroll(t)) } else { return false }
+    true
+}

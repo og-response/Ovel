@@ -1,0 +1,1109 @@
+/// Ovel Pickers — controls that choose a value: icon buttons, segmented
+/// controls, number fields, steps, pagination, select, menu, combobox,
+/// command palette, calendar and date picker. Pass the node
+/// `InputState.pointer_up` returned to `on_click` and the focused node with
+/// a key to `on_key`; both return `true` (or `.Some`) when they used it.
+///
+/// Pieces that open over other content (the lists of select, menu, combobox,
+/// palette and date picker) draw in node order like everything else: create
+/// them after the nodes they may cover.
+namespace ovel.pickers
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const ROW_H: f32 = 11.0
+const FIELD_H: f32 = 13.0
+
+priv fn in_list(ids: Vec<u32>, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == node { return i }
+        i = i + 1u64
+    }
+    ids.len()
+}
+
+priv fn line() -> f32 {
+    ovel.font.box_height(1u64)
+}
+
+// ------------------------------------------------------------------ icon button
+
+/// A square button with an icon. A toggle one stays pressed until the next
+/// press, and shows it in the accent color.
+@derive(Copy, Eq, Show)
+pub struct IconButton {
+    node: u32
+    icon_id: u32
+    toggle: bool
+    pressed: bool
+    on_bg: u32
+    off_bg: u32
+}
+
+pub const ICON_BUTTON: f32 = 15.0
+
+pub fn icon_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, code: u32, x: f32, y: f32, toggle: bool) -> IconButton {
+    let node = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, ICON_BUTTON, ICON_BUTTON, theme.surface_alt, theme.text)
+    let icon_id = ovel.display.icon(mut t, node, layer, code, x + 3.0, y + 2.0, theme.text)
+    IconButton { node, icon_id, toggle, pressed: false, on_bg: theme.accent, off_bg: theme.surface_alt }
+}
+
+pub fn IconButton.set_pressed(mut b: IconButton, mut t: ovel.core.Tree, on: bool) {
+    b.pressed = on
+    t.set_bg(b.node, if on { b.on_bg } else { b.off_bg })
+}
+
+priv fn IconButton.press(mut b: IconButton, mut t: ovel.core.Tree) {
+    if b.toggle { b.set_pressed(mut t, !b.pressed) }
+}
+
+pub fn IconButton.on_click(mut b: IconButton, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != b.node && node != b.icon_id { return false }
+    b.press(mut t)
+    true
+}
+
+pub fn IconButton.on_key(mut b: IconButton, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != b.node || (key != ovel.input.KEY_SPACE && key != ovel.input.KEY_ENTER) { return false }
+    b.press(mut t)
+    true
+}
+
+// ------------------------------------------------------------------ segmented
+
+/// A few choices in one track; the chosen one is filled. Left and Right move
+/// the choice and the focus together.
+pub struct Segmented {
+    track: u32
+    segs: Vec<u32>
+    selected: u64
+    on_bg: u32
+    on_ink: u32
+    off_ink: u32
+}
+
+pub fn segmented(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, selected: u64) -> Segmented {
+    let n = names.len()
+    let total: f32 = 2.0
+    for i in 0..n { total = total + ovel.widgets.text_width(names[i]) + 8.0 }
+    let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, FIELD_H + 2.0, theme.surface_alt, theme.text)
+    let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_bg: theme.accent, on_ink: theme.text, off_ink: theme.text_muted }
+    let pen = x + 1.0
+    for i in 0..n {
+        let w = ovel.widgets.text_width(names[i]) + 8.0
+        let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, w, FIELD_H, 0u32, theme.text_muted)
+        t.set_text(id, names[i])
+        g.segs.push(id)
+        pen = pen + w
+    }
+    g.select(mut t, selected)
+    g
+}
+
+pub fn Segmented.select(mut g: Segmented, mut t: ovel.core.Tree, i: u64) {
+    if i >= g.segs.len() { return }
+    if g.selected < g.segs.len() {
+        t.set_bg(g.segs[g.selected], 0u32)
+        t.set_fg(g.segs[g.selected], g.off_ink)
+    }
+    t.set_bg(g.segs[i], g.on_bg)
+    t.set_fg(g.segs[i], g.on_ink)
+    g.selected = i
+}
+
+pub fn Segmented.on_click(mut g: Segmented, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = in_list(g.segs, node)
+    if i == g.segs.len() { return false }
+    g.select(mut t, i)
+    true
+}
+
+pub fn Segmented.on_key(mut g: Segmented, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = in_list(g.segs, st.focused)
+    let n = g.segs.len()
+    if i == n { return false }
+    let next = if key == ovel.input.KEY_LEFT { (i + n - 1u64) % n } else if key == ovel.input.KEY_RIGHT { (i + 1u64) % n } else { return false }
+    g.select(mut t, next)
+    st.focus(g.segs[next])
+    true
+}
+
+// ------------------------------------------------------------------ number field
+
+/// A whole number between `min` and `max` with buttons to step it. Up and
+/// Down step it while the value has focus; a button at a limit dims.
+@derive(Copy, Eq, Show)
+pub struct NumberField {
+    minus: u32
+    value_id: u32
+    plus: u32
+    value: i64
+    min: i64
+    max: i64
+    step: i64
+    ink: u32
+    muted: u32
+}
+
+pub fn number_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, value: i64, min: i64, max: i64, step: i64) -> NumberField {
+    let minus = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_text(minus, ovel.icons.text(ovel.icons.MINUS))
+    let value_id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 1.0, y, w - 2.0 * FIELD_H - 2.0, FIELD_H, theme.surface, theme.text)
+    let plus = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + w - FIELD_H, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_text(plus, ovel.icons.text(ovel.icons.PLUS))
+    let f = NumberField { minus, value_id, plus, value: min - 1i64, min, max, step, ink: theme.text, muted: theme.border }
+    f.set(mut t, value)
+    f
+}
+
+pub fn NumberField.set(mut f: NumberField, mut t: ovel.core.Tree, v: i64) {
+    let c = if v < f.min { f.min } else if v > f.max { f.max } else { v }
+    if c != f.value { t.set_text(f.value_id, "${c}") }
+    f.value = c
+    t.set_fg(f.minus, if c > f.min { f.ink } else { f.muted })
+    t.set_fg(f.plus, if c < f.max { f.ink } else { f.muted })
+}
+
+pub fn NumberField.on_click(mut f: NumberField, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == f.minus {
+        f.set(mut t, f.value - f.step)
+        return true
+    }
+    if node == f.plus {
+        f.set(mut t, f.value + f.step)
+        return true
+    }
+    false
+}
+
+pub fn NumberField.on_key(mut f: NumberField, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != f.value_id && focused != f.minus && focused != f.plus { return false }
+    if key == ovel.input.KEY_UP || key == ovel.input.KEY_RIGHT {
+        f.set(mut t, f.value + f.step)
+    } else if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_LEFT {
+        f.set(mut t, f.value - f.step)
+    } else if key == ovel.input.KEY_HOME {
+        f.set(mut t, f.min)
+    } else if key == ovel.input.KEY_END {
+        f.set(mut t, f.max)
+    } else if (key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER) && focused != f.value_id {
+        return f.on_click(mut t, focused)
+    } else {
+        return false
+    }
+    true
+}
+
+// ------------------------------------------------------------------ steps
+
+/// The stages of a task in a row: done ones are checked, the current one is
+/// filled, later ones are dim. `set` moves the current stage.
+pub struct Steps {
+    marks: Vec<u32>
+    links: Vec<u32>
+    labels: Vec<u32>
+    current: u64
+    accent: u32
+    idle: u32
+    ink: u32
+    muted: u32
+}
+
+pub fn steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, pitch: f32, current: u64) -> Steps {
+    let n = names.len()
+    let s = Steps {
+        marks: Vec.with_capacity<u32>(n)
+        links: Vec.with_capacity<u32>(n)
+        labels: Vec.with_capacity<u32>(n)
+        current: n + 1u64
+        accent: theme.accent
+        idle: theme.surface_alt
+        ink: theme.text
+        muted: theme.text_muted
+    }
+    for i in 0..n {
+        let mx = x + i.to_f32() * pitch
+        if i > 0u64 {
+            s.links.push(t.add_node(parent, ovel.core.KIND_BOX, layer, mx - pitch + FIELD_H + 2.0, y + 6.0, pitch - FIELD_H - 4.0, 1.0, theme.surface_alt, theme.text))
+        }
+        let m = t.add_node(parent, ovel.core.KIND_BUTTON, layer, mx, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text_muted)
+        t.set_focusable(m, false)
+        s.marks.push(m)
+        let lw = ovel.widgets.text_width(names[i])
+        let lb = ovel.widgets.label(mut t, parent, layer, theme, names[i], mx + 0.5 * (FIELD_H - lw), y + FIELD_H + 2.0)
+        s.labels.push(lb.node_id)
+    }
+    s.set(mut t, current)
+    s
+}
+
+pub fn Steps.set(mut s: Steps, mut t: ovel.core.Tree, current: u64) {
+    if current == s.current { return }
+    s.current = current
+    for i in 0..s.marks.len() {
+        let m = s.marks[i]
+        if i < current {
+            t.set_bg(m, s.accent)
+            t.set_fg(m, s.ink)
+            t.set_text(m, ovel.icons.text(ovel.icons.CHECK))
+        } else if i == current {
+            t.set_bg(m, s.accent)
+            t.set_fg(m, s.ink)
+            t.set_text(m, "${i + 1u64}")
+        } else {
+            t.set_bg(m, s.idle)
+            t.set_fg(m, s.muted)
+            t.set_text(m, "${i + 1u64}")
+        }
+        t.set_fg(s.labels[i], if i <= current { s.ink } else { s.muted })
+        if i > 0u64 { t.set_bg(s.links[i - 1u64], if i <= current { s.accent } else { s.idle }) }
+    }
+}
+
+// ------------------------------------------------------------------ pagination
+
+/// Page buttons with arrows at both ends. Seven slots show the first page,
+/// the last, the current one with its neighbours, and a gap where pages are
+/// left out.
+pub struct Pager {
+    prev: u32
+    next: u32
+    slots: Vec<u32>
+    page: u64
+    pages: u64
+    on_bg: u32
+    off_bg: u32
+    ink: u32
+    muted: u32
+}
+
+const PAGER_SLOTS: u64 = 7u64
+
+/// The page slot `k` of 7 shows for page `p` of `n`, or 0 for a gap; pages
+/// count from 1. With 7 pages or fewer, slot `k` shows page `k + 1` and
+/// slots past `n` show 0.
+pub fn pager_slot(k: u64, p: u64, n: u64) -> u64 {
+    if n <= PAGER_SLOTS { return if k < n { k + 1u64 } else { 0u64 } }
+    if k == 0u64 { return 1u64 }
+    if k == 6u64 { return n }
+    if p <= 4u64 { return if k == 5u64 { 0u64 } else { k + 1u64 } }
+    if p >= n - 3u64 { return if k == 1u64 { 0u64 } else { n - 6u64 + k } }
+    if k == 1u64 || k == 5u64 { return 0u64 }
+    p + k - 3u64
+}
+
+pub fn pager(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pages: u64, x: f32, y: f32, page: u64) -> Pager {
+    let cell = FIELD_H + 4.0
+    let g = Pager {
+        prev: t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+        next: NO_NODE
+        slots: Vec.with_capacity<u32>(PAGER_SLOTS)
+        page: 0u64
+        pages
+        on_bg: theme.accent
+        off_bg: 0u32
+        ink: theme.text
+        muted: theme.text_muted
+    }
+    t.set_text(g.prev, ovel.icons.text(ovel.icons.CHEVRON_LEFT))
+    for k in 0..PAGER_SLOTS {
+        g.slots.push(t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 2.0 + k.to_f32() * cell, y, cell - 1.0, FIELD_H, 0u32, theme.text_muted))
+    }
+    g.next = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 3.0 + PAGER_SLOTS.to_f32() * cell, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_text(g.next, ovel.icons.text(ovel.icons.CHEVRON_RIGHT))
+    g.set(mut t, page)
+    g
+}
+
+pub fn Pager.set(mut g: Pager, mut t: ovel.core.Tree, page: u64) {
+    let p = if page < 1u64 { 1u64 } else if page > g.pages { g.pages } else { page }
+    if p == g.page { return }
+    g.page = p
+    for k in 0..PAGER_SLOTS {
+        let id = g.slots[k]
+        let v = pager_slot(k, p, g.pages)
+        let real = v > 0u64
+        t.set_visible(id, real || g.pages > PAGER_SLOTS)
+        t.set_text(id, if real { "${v}" } else { "\u{2026}" })
+        t.set_focusable(id, real && v != p)
+        t.set_bg(id, if v == p { g.on_bg } else { g.off_bg })
+        t.set_fg(id, if v == p { g.ink } else { g.muted })
+    }
+    t.set_fg(g.prev, if p > 1u64 { g.ink } else { g.muted })
+    t.set_fg(g.next, if p < g.pages { g.ink } else { g.muted })
+}
+
+pub fn Pager.on_click(mut g: Pager, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == g.prev {
+        g.set(mut t, g.page - 1u64)
+        return true
+    }
+    if node == g.next {
+        g.set(mut t, g.page + 1u64)
+        return true
+    }
+    let k = in_list(g.slots, node)
+    if k == PAGER_SLOTS { return false }
+    let v = pager_slot(k, g.page, g.pages)
+    if v == 0u64 { return false }
+    g.set(mut t, v)
+    true
+}
+
+pub fn Pager.on_key(mut g: Pager, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER { return g.on_click(mut t, focused) }
+    if focused != g.prev && focused != g.next && in_list(g.slots, focused) == PAGER_SLOTS { return false }
+    if key == ovel.input.KEY_LEFT { g.set(mut t, g.page - 1u64) } else if key == ovel.input.KEY_RIGHT { g.set(mut t, g.page + 1u64) } else { return false }
+    true
+}
+
+// ------------------------------------------------------------------ list popup
+
+/// The panel that select, menu, combobox and palette open: rows of text on
+/// a framed surface, one of them highlighted. Shared so each of them keeps
+/// only what it adds.
+pub struct ListPopup {
+    frame: u32
+    rows: Vec<u32>
+    hot: u64
+    hot_bg: u32
+    open: bool
+}
+
+pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rows: u64) -> ListPopup {
+    let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 1.0, y - 1.0, w + 2.0, rows.to_f32() * ROW_H + 4.0, theme.border, theme.text)
+    let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * ROW_H + 2.0, theme.surface, theme.text)
+    let p = ListPopup { frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.accent, open: false }
+    for i in 0..rows {
+        p.rows.push(t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0 + i.to_f32() * ROW_H, w - 2.0, ROW_H, 0u32, theme.text))
+    }
+    t.set_visible(frame, false)
+    p
+}
+
+pub fn ListPopup.set_open(mut p: ListPopup, mut t: ovel.core.Tree, on: bool) {
+    p.open = on
+    t.set_visible(p.frame, on)
+}
+
+pub fn ListPopup.set_hot(mut p: ListPopup, mut t: ovel.core.Tree, i: u64) {
+    if i == p.hot { return }
+    if p.hot < p.rows.len() { t.set_bg(p.rows[p.hot], 0u32) }
+    if i < p.rows.len() { t.set_bg(p.rows[i], p.hot_bg) }
+    p.hot = i
+}
+
+/// Show only the first `n` rows, and size the panel to them.
+pub fn ListPopup.show_rows(mut p: ListPopup, mut t: ovel.core.Tree, n: u64) {
+    for i in 0..p.rows.len() { t.set_visible(p.rows[i], i < n) }
+    let f = p.frame.to_u64()
+    let panel = p.frame + 1u32
+    let h = std.num.max(n, 1u64).to_f32() * ROW_H
+    let _ = t.set_rect(p.frame, t.x[f], t.y[f], t.w[f], h + 4.0)
+    let _ = t.set_rect(panel, t.x[f] + 1.0, t.y[f] + 1.0, t.w[f] - 2.0, h + 2.0)
+    if p.hot >= n { p.set_hot(mut t, p.rows.len()) }
+}
+
+pub fn ListPopup.row_of(p: ListPopup, node: u32) -> u64 {
+    in_list(p.rows, node)
+}
+
+// ------------------------------------------------------------------ select
+
+/// One option out of a list that opens under the field. Space or Enter opens
+/// it; Up and Down move the highlight, or change the option while closed;
+/// Enter picks and Escape closes.
+pub struct Select {
+    field: u32
+    text_id: u32
+    chevron: u32
+    popup: ListPopup
+    options: Vec<str>
+    selected: u64
+}
+
+pub fn select(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, w: f32, selected: u64) -> Select {
+    let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
+    t.set_focusable(field, true)
+    let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0, w - ovel.display.ICON_W - 2.0, ROW_H, 0u32, theme.text)
+    let chevron = ovel.display.icon(mut t, field, layer, ovel.icons.CHEVRON_DOWN, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
+    let n = options.len()
+    let popup = list_popup(mut t, NO_NODE, layer, theme, x, y + FIELD_H + 2.0, w, n)
+    let s = Select { field, text_id, chevron, popup, options: Vec.with_capacity<str>(n), selected: n }
+    for i in 0..n {
+        s.options.push(options[i].clone())
+        t.set_text(s.popup.rows[i], options[i])
+    }
+    s.choose(mut t, selected)
+    s
+}
+
+pub fn Select.choose(mut s: Select, mut t: ovel.core.Tree, i: u64) {
+    if i >= s.options.len() || i == s.selected { return }
+    s.selected = i
+    t.set_text(s.text_id, s.options[i])
+}
+
+pub fn Select.set_open(mut s: Select, mut t: ovel.core.Tree, on: bool) {
+    s.popup.set_open(mut t, on)
+    ovel.display.set_icon(mut t, s.chevron, if on { ovel.icons.CHEVRON_UP } else { ovel.icons.CHEVRON_DOWN })
+    if on { s.popup.set_hot(mut t, s.selected) }
+}
+
+/// Highlight the option under the pointer while the list is open.
+pub fn Select.hover(mut s: Select, mut t: ovel.core.Tree, node: u32) {
+    if !s.popup.open { return }
+    let i = s.popup.row_of(node)
+    if i < s.options.len() { s.popup.set_hot(mut t, i) }
+}
+
+/// A click on the field opens or closes the list, on an option picks it,
+/// and anywhere else closes an open list without using the click.
+pub fn Select.on_click(mut s: Select, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == s.field || node == s.text_id || node == s.chevron {
+        s.set_open(mut t, !s.popup.open)
+        return true
+    }
+    let i = s.popup.row_of(node)
+    if s.popup.open && i < s.options.len() {
+        s.choose(mut t, i)
+        s.set_open(mut t, false)
+        return true
+    }
+    if s.popup.open { s.set_open(mut t, false) }
+    false
+}
+
+pub fn Select.on_key(mut s: Select, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != s.field { return false }
+    let n = s.options.len()
+    if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
+        if s.popup.open { s.choose(mut t, s.popup.hot) }
+        s.set_open(mut t, !s.popup.open)
+    } else if key == ovel.input.KEY_ESCAPE && s.popup.open {
+        s.set_open(mut t, false)
+    } else if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_UP {
+        let down = key == ovel.input.KEY_DOWN
+        let from = if s.popup.open { s.popup.hot } else { s.selected }
+        let to = if down { std.num.min(from + 1u64, n - 1u64) } else if from > 0u64 { from - 1u64 } else { 0u64 }
+        if s.popup.open { s.popup.set_hot(mut t, to) } else { s.choose(mut t, to) }
+    } else {
+        return false
+    }
+    true
+}
+
+// ------------------------------------------------------------------ menu
+
+/// A list of commands with their shortcuts, opened at a point. A name "-"
+/// is a separator. Up and Down skip separators, Enter runs the highlighted
+/// command and Escape closes.
+pub struct Menu {
+    popup: ListPopup
+    keys: Vec<u32>
+    seps: Vec<bool>
+    w: f32
+}
+
+pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: [str], shortcuts: [str], w: f32) -> Menu {
+    let n = names.len()
+    let popup = list_popup(mut t, NO_NODE, layer, theme, 0.0, 0.0, w, n)
+    let m = Menu { popup, keys: Vec.with_capacity<u32>(n), seps: Vec.with_capacity<bool>(n), w }
+    for i in 0..n {
+        let sep = names[i] == "-"
+        m.seps.push(sep)
+        let row = m.popup.rows[i]
+        if sep {
+            t.set_text(row, "")
+            let _ = t.add_node(row, ovel.core.KIND_BOX, layer, 2.0, i.to_f32() * ROW_H + 6.0, w - 6.0, 1.0, theme.border, theme.text)
+        } else {
+            t.set_text(row, names[i])
+        }
+        let k = if i < shortcuts.len() { shortcuts[i] } else { "" }
+        let kw = ovel.widgets.text_width(k)
+        let kid = t.add_node(row, ovel.core.KIND_TEXT, layer, w - kw - 1.0, 1.0 + i.to_f32() * ROW_H, kw, ROW_H, 0u32, theme.text_muted)
+        t.set_text(kid, k)
+        m.keys.push(kid)
+    }
+    m
+}
+
+/// Open the menu with its top left corner at `(x, y)`.
+pub fn Menu.open_at(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32) {
+    let f = m.popup.frame.to_u64()
+    let dx = x - 1.0 - t.x[f]
+    let dy = y - 1.0 - t.y[f]
+    if dx != 0.0 || dy != 0.0 {
+        // The frame, the panel and every row with its parts are consecutive nodes.
+        let last = m.keys[m.keys.len() - 1u64]
+        let id = m.popup.frame
+        while id <= last {
+            let i = id.to_u64()
+            t.move_to(id, t.x[i] + dx, t.y[i] + dy)
+            id = id + 1u32
+        }
+    }
+    m.popup.set_hot(mut t, m.popup.rows.len())
+    m.popup.set_open(mut t, true)
+}
+
+pub fn Menu.close(mut m: Menu, mut t: ovel.core.Tree) {
+    m.popup.set_open(mut t, false)
+}
+
+pub fn Menu.is_open(m: Menu) -> bool {
+    m.popup.open
+}
+
+priv fn Menu.row_index(m: Menu, node: u32) -> u64 {
+    let i = m.popup.row_of(node)
+    if i < m.seps.len() { return i }
+    let k = in_list(m.keys, node)
+    if k < m.seps.len() { k } else { m.seps.len() }
+}
+
+pub fn Menu.hover(mut m: Menu, mut t: ovel.core.Tree, node: u32) {
+    if !m.popup.open { return }
+    let i = m.row_index(node)
+    if i < m.seps.len() && !m.seps[i] { m.popup.set_hot(mut t, i) }
+}
+
+/// The command a click ran, which closes the menu; a click outside closes it too.
+pub fn Menu.on_click(mut m: Menu, mut t: ovel.core.Tree, node: u32) -> Option<u64> {
+    if !m.popup.open { return .None }
+    let i = m.row_index(node)
+    if i < m.seps.len() && m.seps[i] { return .None }
+    m.close(mut t)
+    if i < m.seps.len() { .Some(i) } else { .None }
+}
+
+pub fn Menu.on_key(mut m: Menu, mut t: ovel.core.Tree, key: u32) -> Option<u64> {
+    if !m.popup.open { return .None }
+    let n = m.seps.len()
+    if key == ovel.input.KEY_ESCAPE {
+        m.close(mut t)
+        return .None
+    }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        let i = m.popup.hot
+        if i < n {
+            m.close(mut t)
+            return .Some(i)
+        }
+        return .None
+    }
+    if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_UP {
+        let down = key == ovel.input.KEY_DOWN
+        let i = if m.popup.hot < n { m.popup.hot } else if down { n - 1u64 } else { 0u64 }
+        for _ in 0..n {
+            i = if down { (i + 1u64) % n } else { (i + n - 1u64) % n }
+            if !m.seps[i] { break }
+        }
+        m.popup.set_hot(mut t, i)
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ text matching
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// `needle` occurs in `hay`, ignoring ASCII case; an empty needle always does.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let h: [u8] = hay
+    let n: [u8] = needle
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let i: u64 = 0u64
+    while i + n.len() <= h.len() {
+        let j: u64 = 0u64
+        while j < n.len() && lower(h[i + j]) == lower(n[j]) { j = j + 1u64 }
+        if j == n.len() { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// ------------------------------------------------------------------ combobox
+
+/// A text field that suggests options containing what you type. Down and Up
+/// move through the suggestions, Enter takes one, Escape closes the list.
+pub struct Combobox {
+    input: ovel.controls.TextInput
+    popup: ListPopup
+    options: Vec<str>
+    /// Option shown in each row.
+    shown: Vec<u64>
+    count: u64
+}
+
+pub fn combobox(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, options: [str], x: f32, y: f32, w: f32, rows: u64) -> Combobox {
+    let input = ovel.controls.text_input(mut t, parent, layer, theme, placeholder, x, y, w)
+    let popup = list_popup(mut t, NO_NODE, layer, theme, x, y + line() + 2.0, w, rows)
+    let c = Combobox { input, popup, options: Vec.with_capacity<str>(options.len()), shown: Vec.with_capacity<u64>(rows), count: 0u64 }
+    for i in 0..options.len() { c.options.push(options[i].clone()) }
+    for _ in 0..rows { c.shown.push(0u64) }
+    c
+}
+
+pub fn Combobox.field(c: Combobox) -> u32 {
+    c.input.box_id
+}
+
+/// Fill the rows with the options that contain the text, in their order.
+priv fn Combobox.refilter(mut c: Combobox, mut t: ovel.core.Tree) {
+    let q = c.input.content()
+    let k: u64 = 0u64
+    let i: u64 = 0u64
+    while i < c.options.len() && k < c.shown.len() {
+        if contains_ci(c.options[i], q) {
+            c.shown[k] = i
+            t.set_text(c.popup.rows[k], c.options[i])
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    c.count = k
+    c.popup.show_rows(mut t, k)
+    c.popup.set_open(mut t, k > 0u64 && !q.is_empty())
+    c.popup.set_hot(mut t, if k > 0u64 { 0u64 } else { c.popup.rows.len() })
+}
+
+pub fn Combobox.take(mut c: Combobox, mut t: ovel.core.Tree, row: u64) {
+    if row >= c.count { return }
+    c.input.set_content(mut t, c.options[c.shown[row]])
+    c.popup.set_open(mut t, false)
+}
+
+pub fn Combobox.on_text(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if !c.input.on_text(mut t, focused, s) { return false }
+    c.refilter(mut t)
+    true
+}
+
+pub fn Combobox.on_key(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    if focused != c.input.box_id { return false }
+    if c.popup.open {
+        if key == ovel.input.KEY_DOWN {
+            c.popup.set_hot(mut t, if c.popup.hot + 1u64 < c.count { c.popup.hot + 1u64 } else { 0u64 })
+            return true
+        }
+        if key == ovel.input.KEY_UP {
+            c.popup.set_hot(mut t, if c.popup.hot > 0u64 && c.popup.hot < c.count { c.popup.hot - 1u64 } else { c.count - 1u64 })
+            return true
+        }
+        if key == ovel.input.KEY_ENTER {
+            c.take(mut t, c.popup.hot)
+            return true
+        }
+        if key == ovel.input.KEY_ESCAPE {
+            c.popup.set_open(mut t, false)
+            return true
+        }
+    }
+    if !c.input.on_key(mut t, focused, key, mods) { return false }
+    c.refilter(mut t)
+    true
+}
+
+pub fn Combobox.on_click(mut c: Combobox, mut t: ovel.core.Tree, node: u32) -> bool {
+    let r = c.popup.row_of(node)
+    if c.popup.open && r < c.count {
+        c.take(mut t, r)
+        return true
+    }
+    if c.popup.open && node != c.input.box_id { c.popup.set_open(mut t, false) }
+    false
+}
+
+pub fn Combobox.hover(mut c: Combobox, mut t: ovel.core.Tree, node: u32) {
+    let r = c.popup.row_of(node)
+    if c.popup.open && r < c.count { c.popup.set_hot(mut t, r) }
+}
+
+// ------------------------------------------------------------------ command palette
+
+/// A search box over a list of commands, ranked by `ovel.ai.fuzzy_score`:
+/// letters in order, with a bonus at word starts and for runs. The best
+/// match is highlighted; Enter runs it.
+pub struct Palette {
+    panel: u32
+    input: ovel.controls.TextInput
+    popup: ListPopup
+    hints: Vec<u32>
+    commands: Vec<str>
+    shortcuts: Vec<str>
+    shown: Vec<u64>
+    count: u64
+    /// Scratch for ranking, kept so typing allocates nothing.
+    scores: Vec<u64>
+}
+
+pub fn palette(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, commands: [str], shortcuts: [str], x: f32, y: f32, w: f32, rows: u64) -> Palette {
+    let n = commands.len()
+    let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, line() + 8.0 + rows.to_f32() * ROW_H + 6.0, theme.surface, theme.text)
+    let _ = ovel.display.icon(mut t, panel, layer, ovel.icons.SEARCH, x + 3.0, y + 3.0, theme.text_muted)
+    let input = ovel.controls.text_input(mut t, panel, layer, theme, "Type a command", x + 13.0, y + 3.0, w - 16.0)
+    let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, y + line() + 6.0, w, 1.0, theme.border, theme.text)
+    let popup = list_popup(mut t, panel, layer, theme, x + 3.0, y + line() + 10.0, w - 6.0, rows)
+    let p = Palette {
+        panel
+        input
+        popup
+        hints: Vec.with_capacity<u32>(rows)
+        commands: Vec.with_capacity<str>(n)
+        shortcuts: Vec.with_capacity<str>(n)
+        shown: Vec.with_capacity<u64>(rows)
+        count: 0u64
+        scores: Vec.with_capacity<u64>(n)
+    }
+    for i in 0..n {
+        p.commands.push(commands[i].clone())
+        p.shortcuts.push(if i < shortcuts.len() { shortcuts[i].clone() } else { "" })
+        p.scores.push(0u64)
+    }
+    for r in 0..rows {
+        let row = p.popup.rows[r].to_u64()
+        let hint = t.add_node(p.popup.rows[r], ovel.core.KIND_TEXT, layer, t.x[row], t.y[row], t.w[row], ROW_H, 0u32, theme.text_muted)
+        p.hints.push(hint)
+        p.shown.push(0u64)
+    }
+    p.popup.set_open(mut t, true)
+    p.rank(mut t)
+    p
+}
+
+pub fn Palette.field(p: Palette) -> u32 {
+    p.input.box_id
+}
+
+/// Rank the commands by score for the text and fill the rows with the best.
+priv fn Palette.rank(mut p: Palette, mut t: ovel.core.Tree) {
+    let q = p.input.content()
+    for i in 0..p.commands.len() { p.scores[i] = ovel.ai.fuzzy_score(q, p.commands[i]) }
+    let k: u64 = 0u64
+    while k < p.shown.len() {
+        let best: u64 = 0u64
+        let at = p.commands.len()
+        for i in 0..p.commands.len() {
+            if p.scores[i] > best {
+                best = p.scores[i]
+                at = i
+            }
+        }
+        if at == p.commands.len() { break }
+        p.scores[at] = 0u64
+        p.shown[k] = at
+        let row = p.popup.rows[k]
+        t.set_text(row, p.commands[at])
+        let h = p.hints[k]
+        let hw = ovel.widgets.text_width(p.shortcuts[at])
+        let r = row.to_u64()
+        let _ = t.set_rect(h, t.x[r] + t.w[r] - hw, t.y[r], hw, ROW_H)
+        t.set_text(h, p.shortcuts[at])
+        k = k + 1u64
+    }
+    p.count = k
+    for r in 0..p.shown.len() { t.set_visible(p.popup.rows[r], r < k) }
+    p.popup.set_hot(mut t, if k > 0u64 { 0u64 } else { p.popup.rows.len() })
+}
+
+/// The command in the highlighted row, if any.
+pub fn Palette.chosen(p: Palette) -> Option<u64> {
+    if p.popup.hot < p.count { .Some(p.shown[p.popup.hot]) } else { .None }
+}
+
+pub fn Palette.on_text(mut p: Palette, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if !p.input.on_text(mut t, focused, s) { return false }
+    p.rank(mut t)
+    true
+}
+
+/// Up and Down move the highlight; Enter returns the command to run.
+pub fn Palette.on_key(mut p: Palette, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> Option<u64> {
+    if focused != p.input.box_id { return .None }
+    if key == ovel.input.KEY_DOWN && p.count > 0u64 {
+        p.popup.set_hot(mut t, (p.popup.hot + 1u64) % p.count)
+    } else if key == ovel.input.KEY_UP && p.count > 0u64 {
+        p.popup.set_hot(mut t, (p.popup.hot + p.count - 1u64) % p.count)
+    } else if key == ovel.input.KEY_ENTER {
+        return p.chosen()
+    } else if p.input.on_key(mut t, focused, key, mods) {
+        p.rank(mut t)
+    }
+    .None
+}
+
+pub fn Palette.hover(mut p: Palette, mut t: ovel.core.Tree, node: u32) {
+    let r = p.popup.row_of(node)
+    let h = in_list(p.hints, node)
+    let i = if r < p.count { r } else { h }
+    if i < p.count { p.popup.set_hot(mut t, i) }
+}
+
+pub fn Palette.on_click(mut p: Palette, mut t: ovel.core.Tree, node: u32) -> Option<u64> {
+    p.hover(mut t, node)
+    let r = p.popup.row_of(node)
+    if r < p.count || in_list(p.hints, node) < p.count { p.chosen() } else { .None }
+}
+
+// ------------------------------------------------------------------ calendar
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+const MONTH_DAYS: [u32; 12] = [31u32, 28u32, 31u32, 30u32, 31u32, 30u32, 31u32, 31u32, 30u32, 31u32, 30u32, 31u32]
+const DOW_KEY: [u32; 12] = [0u32, 3u32, 2u32, 5u32, 0u32, 3u32, 5u32, 1u32, 4u32, 6u32, 2u32, 4u32]
+
+pub fn is_leap(year: u32) -> bool {
+    (year % 4u32 == 0u32 && year % 100u32 != 0u32) || year % 400u32 == 0u32
+}
+
+pub fn days_in_month(year: u32, month: u32) -> u32 {
+    if month == 2u32 && is_leap(year) { 29u32 } else { MONTH_DAYS[(month - 1u32).to_u64()] }
+}
+
+/// Day of the week, Monday 0 to Sunday 6, of a date in the Gregorian calendar.
+pub fn weekday(year: u32, month: u32, day: u32) -> u32 {
+    let y = if month < 3u32 { year - 1u32 } else { year }
+    let sunday0 = (y + y / 4u32 - y / 100u32 + y / 400u32 + DOW_KEY[(month - 1u32).to_u64()] + day) % 7u32
+    (sunday0 + 6u32) % 7u32
+}
+
+pub fn month_name(month: u32) -> str {
+    MONTHS[(month - 1u32).to_u64()]
+}
+
+/// A month as a grid of days, Monday first, with buttons for the months
+/// around it. The arrow keys move the chosen day, across months too; only
+/// the chosen day takes the focus, so Tab passes the grid in one stop.
+pub struct Calendar {
+    panel: u32
+    title: u32
+    prev: u32
+    next: u32
+    cells: Vec<u32>
+    year: u32
+    month: u32
+    day: u32
+    /// Grid index of the month's first day.
+    first: u32
+    on_bg: u32
+    ink: u32
+    muted: u32
+}
+
+pub const CELL_W: f32 = 16.0
+pub const CELL_H: f32 = 12.0
+pub const CALENDAR_W: f32 = 7.0 * CELL_W + 4.0
+pub const CALENDAR_H: f32 = 2.0 + FIELD_H + 2.0 + ROW_H + 6.0 * CELL_H + 2.0
+
+pub fn calendar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, year: u32, month: u32, day: u32) -> Calendar {
+    let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, CALENDAR_W, CALENDAR_H, theme.surface, theme.text)
+    let gx = x + 2.0
+    let prev = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx, y + 2.0, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_text(prev, ovel.icons.text(ovel.icons.CHEVRON_LEFT))
+    let title = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + FIELD_H, y + 2.0, 7.0 * CELL_W - 2.0 * FIELD_H, FIELD_H, 0u32, theme.text)
+    t.set_focusable(title, false)
+    let next = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + 7.0 * CELL_W - FIELD_H, y + 2.0, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_text(next, ovel.icons.text(ovel.icons.CHEVRON_RIGHT))
+    let hy = y + 4.0 + FIELD_H
+    for d in 0..7 {
+        let h = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + d.to_f32() * CELL_W, hy, CELL_W, ROW_H, 0u32, theme.text_muted)
+        t.set_focusable(h, false)
+        t.set_text(h, WEEKDAYS[d])
+    }
+    let c = Calendar { panel, title, prev, next, cells: Vec.with_capacity<u32>(42u64), year: 0u32, month: 1u32, day: 0u32, first: 0u32, on_bg: theme.accent, ink: theme.text, muted: theme.text_muted }
+    let cy = hy + ROW_H
+    for k in 0..42 {
+        let col = (k % 7u64).to_f32()
+        let row = (k / 7u64).to_f32()
+        let id = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + col * CELL_W, cy + row * CELL_H, CELL_W - 1.0, CELL_H - 1.0, 0u32, theme.text)
+        t.set_focusable(id, false)
+        c.cells.push(id)
+    }
+    c.show(mut t, year, month, day)
+    c
+}
+
+/// Show `day` of `month` in `year` as chosen; the grid refills only when
+/// the month changes.
+pub fn Calendar.show(mut c: Calendar, mut t: ovel.core.Tree, year: u32, month: u32, day: u32) {
+    let refill = year != c.year || month != c.month
+    if c.day > 0u32 && !refill {
+        let old = c.cells[(c.first + c.day - 1u32).to_u64()]
+        t.set_bg(old, 0u32)
+        t.set_focusable(old, false)
+    }
+    c.year = year
+    c.month = month
+    c.day = std.num.min(std.num.max(day, 1u32), days_in_month(year, month))
+    if refill {
+        c.first = weekday(year, month, 1u32)
+        t.set_text(c.title, "${month_name(month)} ${year}")
+        let dim = days_in_month(year, month)
+        let pm = if month == 1u32 { 12u32 } else { month - 1u32 }
+        let pdim = days_in_month(if month == 1u32 { year - 1u32 } else { year }, pm)
+        for k in 0..42 {
+            let id = c.cells[k]
+            let kk = k.to_u32()
+            let inside = kk >= c.first && kk < c.first + dim
+            let label = if inside { kk - c.first + 1u32 } else if kk < c.first { pdim - c.first + kk + 1u32 } else { kk - c.first - dim + 1u32 }
+            t.set_text(id, "${label}")
+            t.set_fg(id, if inside { c.ink } else { c.muted })
+            t.set_bg(id, 0u32)
+            t.set_focusable(id, false)
+        }
+    }
+    let cur = c.cells[(c.first + c.day - 1u32).to_u64()]
+    t.set_bg(cur, c.on_bg)
+    t.set_focusable(cur, true)
+}
+
+/// The node of the chosen day, which holds the focus inside the grid.
+pub fn Calendar.day_node(c: Calendar) -> u32 {
+    c.cells[(c.first + c.day - 1u32).to_u64()]
+}
+
+pub fn Calendar.shift_month(mut c: Calendar, mut t: ovel.core.Tree, delta: i32) {
+    let m = c.month.to_i32() - 1i32 + delta
+    let y = c.year.to_i32() + (if m < 0i32 { -1i32 } else if m > 11i32 { 1i32 } else { 0i32 })
+    let mm = ((m % 12i32) + 12i32) % 12i32
+    c.show(mut t, y.to_u32(), mm.to_u32() + 1u32, c.day)
+}
+
+/// Move the chosen day by `delta` days, into the months around if needed.
+pub fn Calendar.shift_day(mut c: Calendar, mut t: ovel.core.Tree, delta: i32) {
+    let d = c.day.to_i32() + delta
+    if d < 1i32 {
+        c.shift_month(mut t, -1i32)
+        c.show(mut t, c.year, c.month, (days_in_month(c.year, c.month).to_i32() + d).to_u32())
+    } else if d > days_in_month(c.year, c.month).to_i32() {
+        let over = d - days_in_month(c.year, c.month).to_i32()
+        c.shift_month(mut t, 1i32)
+        c.show(mut t, c.year, c.month, over.to_u32())
+    } else {
+        c.show(mut t, c.year, c.month, d.to_u32())
+    }
+}
+
+/// A click on a day of this month chooses it; on a day of the months around
+/// it goes there; on an arrow it turns the month.
+pub fn Calendar.on_click(mut c: Calendar, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == c.prev {
+        c.shift_month(mut t, -1i32)
+        return true
+    }
+    if node == c.next {
+        c.shift_month(mut t, 1i32)
+        return true
+    }
+    let k = in_list(c.cells, node)
+    if k == 42u64 { return false }
+    let kk = k.to_u32()
+    // The grid of the month shown now decides the day, before any shift.
+    let first = c.first
+    let dim = days_in_month(c.year, c.month)
+    if kk < first {
+        c.shift_month(mut t, -1i32)
+        c.show(mut t, c.year, c.month, days_in_month(c.year, c.month) - first + kk + 1u32)
+    } else if kk >= first + dim {
+        c.shift_month(mut t, 1i32)
+        c.show(mut t, c.year, c.month, kk - first - dim + 1u32)
+    } else {
+        c.show(mut t, c.year, c.month, kk - first + 1u32)
+    }
+    true
+}
+
+pub fn Calendar.on_key(mut c: Calendar, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if in_list(c.cells, st.focused) == 42u64 {
+        if (st.focused == c.prev || st.focused == c.next) && (key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER) {
+            return c.on_click(mut t, st.focused)
+        }
+        return false
+    }
+    let delta = if key == ovel.input.KEY_LEFT { -1i32 } else if key == ovel.input.KEY_RIGHT { 1i32 } else if key == ovel.input.KEY_UP { -7i32 } else if key == ovel.input.KEY_DOWN { 7i32 } else { 0i32 }
+    if delta == 0i32 { return false }
+    c.shift_day(mut t, delta)
+    st.focus(c.day_node())
+    true
+}
+
+pub fn Calendar.iso(c: Calendar) -> str {
+    let mm = if c.month < 10u32 { "0${c.month}" } else { "${c.month}" }
+    let dd = if c.day < 10u32 { "0${c.day}" } else { "${c.day}" }
+    "${c.year}-${mm}-${dd}"
+}
+
+// ------------------------------------------------------------------ date picker
+
+/// A field that shows a date and opens a calendar under it. Picking a day
+/// writes it into the field and closes the calendar; Escape closes it too.
+pub struct DatePicker {
+    field: u32
+    text_id: u32
+    icon_id: u32
+    cal: Calendar
+    open: bool
+}
+
+pub fn date_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, year: u32, month: u32, day: u32) -> DatePicker {
+    let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
+    t.set_focusable(field, true)
+    let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0, w - ovel.display.ICON_W - 2.0, ROW_H, 0u32, theme.text)
+    let icon_id = ovel.display.icon(mut t, field, layer, ovel.icons.CALENDAR, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
+    let cal = calendar(mut t, NO_NODE, layer, theme, x, y + FIELD_H + 2.0, year, month, day)
+    t.set_visible(cal.panel, false)
+    let p = DatePicker { field, text_id, icon_id, cal, open: false }
+    t.set_text(text_id, p.cal.iso())
+    p
+}
+
+pub fn DatePicker.set_open(mut p: DatePicker, mut t: ovel.core.Tree, on: bool) {
+    p.open = on
+    t.set_visible(p.cal.panel, on)
+}
+
+pub fn DatePicker.on_click(mut p: DatePicker, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == p.field || node == p.text_id || node == p.icon_id {
+        p.set_open(mut t, !p.open)
+        return true
+    }
+    if !p.open { return false }
+    let day_cell = in_list(p.cal.cells, node) < 42u64
+    if p.cal.on_click(mut t, node) {
+        if day_cell {
+            t.set_text(p.text_id, p.cal.iso())
+            p.set_open(mut t, false)
+        }
+        return true
+    }
+    p.set_open(mut t, false)
+    false
+}
+
+pub fn DatePicker.on_key(mut p: DatePicker, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused == p.field {
+        if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER || key == ovel.input.KEY_DOWN {
+            p.set_open(mut t, true)
+            st.focus(p.cal.day_node())
+            return true
+        }
+        return false
+    }
+    if !p.open { return false }
+    if key == ovel.input.KEY_ESCAPE {
+        p.set_open(mut t, false)
+        st.focus(p.field)
+        return true
+    }
+    if (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) && st.focused == p.cal.day_node() {
+        t.set_text(p.text_id, p.cal.iso())
+        p.set_open(mut t, false)
+        st.focus(p.field)
+        return true
+    }
+    p.cal.on_key(mut t, mut st, key)
+}

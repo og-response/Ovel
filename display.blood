@@ -1,0 +1,413 @@
+/// Ovel Display — pieces that show something and take little input: icons,
+/// big pixel glyphs, avatars, callouts, key caps, meters, skeletons, empty
+/// states, spinners, chips and breadcrumbs. Like the controls, each keeps its
+/// node ids in a small struct, and a change writes only the nodes that look
+/// different.
+namespace ovel.display
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// Size of an icon node: one glyph inside the font's padding.
+pub const ICON_W: f32 = 9.0
+pub const ICON_H: f32 = 11.0
+
+pub const TONE_INFO: u8 = 0u8
+pub const TONE_OK: u8 = 1u8
+pub const TONE_WARN: u8 = 2u8
+pub const TONE_DANGER: u8 = 3u8
+
+/// The color of a status tone in `theme`.
+pub fn tone_color(theme: ovel.visual.Theme, tone: u8) -> u32 {
+    if tone == TONE_OK { theme.ok } else if tone == TONE_WARN { theme.warn } else if tone == TONE_DANGER { theme.danger } else { theme.accent_2 }
+}
+
+/// The icon that goes with a status tone.
+pub fn tone_icon(tone: u8) -> u32 {
+    if tone == TONE_OK { ovel.icons.CHECK } else if tone == TONE_WARN { ovel.icons.WARNING } else if tone == TONE_DANGER { ovel.icons.CLOSE } else { ovel.icons.INFO }
+}
+
+/// `rgba` with its alpha replaced.
+pub fn with_alpha(rgba: u32, alpha: u32) -> u32 {
+    (rgba & 0xFFFFFF00u32) | (alpha & 255u32)
+}
+
+// ------------------------------------------------------------------ icon
+
+/// A node that shows the icon `code` (see `ovel.icons`) in `ink`.
+pub fn icon(mut t: ovel.core.Tree, parent: u32, layer: u16, code: u32, x: f32, y: f32, ink: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, ICON_W, ICON_H, 0u32, ink)
+    t.set_text(id, ovel.icons.text(code))
+    id
+}
+
+/// Change the icon a node from `icon` shows; the same icon writes nothing.
+pub fn set_icon(mut t: ovel.core.Tree, id: u32, code: u32) {
+    t.set_text(id, ovel.icons.text(code))
+}
+
+// ------------------------------------------------------------------ big glyph
+
+/// A glyph of the font drawn big: one box of `scale` px per lit pixel, so a
+/// 5x7 glyph at scale 3 is 15 by 21 px. Returns the boxes in reading order.
+pub fn big_glyph(mut t: ovel.core.Tree, parent: u32, layer: u16, code: u32, x: f32, y: f32, scale: f32, ink: u32) -> Vec<u32> {
+    let bits = ovel.font.glyph_bits(code)
+    let out = Vec.with_capacity<u32>(35u64)
+    for row in 0..7 {
+        for col in 0..5 {
+            if ovel.font.lit(bits, col.to_i32(), row.to_i32()) {
+                out.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + col.to_f32() * scale, y + row.to_f32() * scale, scale, scale, ink, ink))
+            }
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ avatar
+
+/// A square tile with initials, and a status dot in its corner.
+@derive(Copy, Eq, Show)
+pub struct Avatar {
+    tile: u32
+    /// Ring in the page color around the dot, so the dot stands off the tile.
+    ring: u32
+    dot: u32
+    online: bool
+}
+
+pub fn avatar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, initials: str, x: f32, y: f32, size: f32, color: u32) -> Avatar {
+    let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, theme.text)
+    t.set_focusable(tile, false)
+    t.set_text(tile, initials)
+    let ring = t.add_node(tile, ovel.core.KIND_BOX, layer, x + size - 5.0, y + size - 5.0, 7.0, 7.0, theme.bg, theme.text)
+    let dot = t.add_node(ring, ovel.core.KIND_BOX, layer, x + size - 4.0, y + size - 4.0, 5.0, 5.0, theme.ok, theme.text)
+    t.set_visible(ring, false)
+    Avatar { tile, ring, dot, online: false }
+}
+
+pub fn Avatar.set_online(mut a: Avatar, mut t: ovel.core.Tree, on: bool) {
+    a.online = on
+    t.set_visible(a.ring, on)
+}
+
+// ------------------------------------------------------------------ callout
+
+/// A note set off from the text around it: a bar and an icon in the tone's
+/// color, a title, and a body that wraps to the width.
+@derive(Copy, Eq, Show)
+pub struct Callout {
+    box_id: u32
+    bar: u32
+    icon_id: u32
+    title: u32
+    body: u32
+    tone: u8
+}
+
+pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, tone: u8, title: str, body: str, x: f32, y: f32, w: f32) -> Callout {
+    let text_w = w - 20.0
+    let lines = ovel.text.wrap_text(body, ovel.font.fit_cols(text_w)).len()
+    let body_h = ovel.font.box_height(lines)
+    let h = 6.0 + ovel.font.box_height(1u64) + body_h + 4.0
+    let color = tone_color(theme, tone)
+    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x, y, 2.0, h, color, theme.text)
+    let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 5.0, y + 4.0, color)
+    let tl = ovel.widgets.label(mut t, box_id, layer, theme, title, x + 16.0, y + 4.0)
+    let bd = t.add_node(box_id, ovel.core.KIND_TEXT, layer, x + 16.0, y + 4.0 + ovel.font.box_height(1u64), text_w, body_h, 0u32, theme.text_muted)
+    t.set_text(bd, body)
+    Callout { box_id, bar, icon_id, title: tl.node_id, body: bd, tone }
+}
+
+/// Change the tone: the bar's and the icon's color, and the icon.
+pub fn Callout.set_tone(mut c: Callout, mut t: ovel.core.Tree, theme: ovel.visual.Theme, tone: u8) {
+    c.tone = tone
+    let color = tone_color(theme, tone)
+    t.set_bg(c.bar, color)
+    t.set_fg(c.icon_id, color)
+    set_icon(mut t, c.icon_id, tone_icon(tone))
+}
+
+// ------------------------------------------------------------------ key cap
+
+/// A keyboard key: a face on a darker base. Pressed, the face sinks onto it.
+@derive(Copy, Eq, Show)
+pub struct KeyCap {
+    base: u32
+    face: u32
+    pressed: bool
+    up_bg: u32
+    down_bg: u32
+}
+
+pub const KEY_H: f32 = 14.0
+
+pub fn key_cap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> KeyCap {
+    let w = std.num.max(ovel.widgets.text_width(text) + 4.0, KEY_H)
+    let base = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, KEY_H, theme.border, theme.text)
+    let face = t.add_node(base, ovel.core.KIND_BUTTON, layer, x, y, w, KEY_H - 2.0, theme.surface_alt, theme.text)
+    t.set_focusable(face, false)
+    t.set_text(face, text)
+    KeyCap { base, face, pressed: false, up_bg: theme.surface_alt, down_bg: theme.accent }
+}
+
+pub fn KeyCap.press(mut k: KeyCap, mut t: ovel.core.Tree, down: bool) {
+    k.pressed = down
+    let b = k.base.to_u64()
+    t.move_to(k.face, t.x[b], t.y[b] + (if down { 2.0 } else { 0.0 }))
+    t.set_bg(k.face, if down { k.down_bg } else { k.up_bg })
+}
+
+// ------------------------------------------------------------------ meter
+
+/// A value shown in cells, colored by where it falls: under `low` in the
+/// danger color, under `high` in the warning color, else in the ok color.
+pub struct Meter {
+    cells: Vec<u32>
+    value: f32
+    low: f32
+    high: f32
+    ok: u32
+    warn: u32
+    danger: u32
+    off: u32
+}
+
+pub fn meter(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, cells: u64, value: f32, low: f32, high: f32) -> Meter {
+    let n = std.num.max(cells, 1u64)
+    let cw = (w - (n - 1u64).to_f32()) / n.to_f32()
+    let m = Meter {
+        cells: Vec.with_capacity<u32>(n)
+        value: -1.0
+        low
+        high
+        ok: theme.ok
+        warn: theme.warn
+        danger: theme.danger
+        off: theme.surface_alt
+    }
+    for i in 0..n {
+        m.cells.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + i.to_f32() * (cw + 1.0), y, cw, 6.0, theme.surface_alt, theme.text))
+    }
+    m.set(mut t, value)
+    m
+}
+
+/// Cells lit for `value` out of `n`, rounded to the nearest.
+pub fn meter_lit(value: f32, n: u64) -> u64 {
+    let v = if value < 0.0 { 0.0 } else if value > 1.0 { 1.0 } else { value }
+    (v * n.to_f32() + 0.5).to_u64()
+}
+
+pub fn Meter.set(mut m: Meter, mut t: ovel.core.Tree, value: f32) {
+    m.value = value
+    let n = m.cells.len()
+    let lit = meter_lit(value, n)
+    let color = if value < m.low { m.danger } else if value < m.high { m.warn } else { m.ok }
+    for i in 0..n {
+        t.set_bg(m.cells[i], if i < lit { color } else { m.off })
+    }
+}
+
+// ------------------------------------------------------------------ skeleton
+
+/// Gray blocks in the shape of the content that is still loading: a square
+/// and two short lines beside it, then three lines under them. `shimmer`
+/// moves a lighter block along them, one block per call.
+pub struct Skeleton {
+    blocks: Vec<u32>
+    at: u64
+    dim: u32
+    lit: u32
+}
+
+pub fn skeleton(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> Skeleton {
+    let s = Skeleton { blocks: Vec.with_capacity<u32>(6u64), at: 0u64, dim: theme.surface_alt, lit: theme.border }
+    let side = w - 26.0
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 20.0, 20.0, theme.surface_alt, theme.text))
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + 26.0, y + 3.0, side * 0.7, 5.0, theme.surface_alt, theme.text))
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + 26.0, y + 12.0, side * 0.45, 5.0, theme.surface_alt, theme.text))
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 28.0, w, 5.0, theme.surface_alt, theme.text))
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 37.0, w * 0.9, 5.0, theme.surface_alt, theme.text))
+    s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 46.0, w * 0.6, 5.0, theme.surface_alt, theme.text))
+    t.set_bg(s.blocks[0], s.lit)
+    s
+}
+
+pub fn Skeleton.shimmer(mut s: Skeleton, mut t: ovel.core.Tree) {
+    let n = s.blocks.len()
+    t.set_bg(s.blocks[s.at % n], s.dim)
+    s.at = (s.at + 1u64) % n
+    t.set_bg(s.blocks[s.at], s.lit)
+}
+
+// ------------------------------------------------------------------ empty state
+
+/// What a view shows when it has nothing yet: a big icon, a title, a hint
+/// and one button that starts the first step. All of it centers in `w`.
+@derive(Copy, Eq, Show)
+pub struct EmptyState {
+    root: u32
+    title: u32
+    hint: u32
+    action: u32
+}
+
+pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, code: u32, title: str, hint: str, action: str, x: f32, y: f32, w: f32) -> EmptyState {
+    let hint_lines = ovel.text.wrap_text(hint, ovel.font.fit_cols(w)).len()
+    let hint_h = ovel.font.box_height(hint_lines)
+    let line = ovel.font.box_height(1u64)
+    let h = 21.0 + 8.0 + line + hint_h + 8.0 + 15.0
+    let root = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let _ = big_glyph(mut t, root, layer, code, x + 0.5 * w - 7.0, y, 3.0, theme.text_muted)
+    let tl = t.add_node(root, ovel.core.KIND_BUTTON, layer, x, y + 29.0, w, line, 0u32, theme.text)
+    t.set_focusable(tl, false)
+    t.set_text(tl, title)
+    let hn = t.add_node(root, ovel.core.KIND_BUTTON, layer, x, y + 29.0 + line, w, hint_h, 0u32, theme.text_muted)
+    t.set_focusable(hn, false)
+    t.set_text(hn, hint)
+    let bw = ovel.widgets.text_width(action) + 12.0
+    let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.text)
+    t.set_text(act, action)
+    EmptyState { root, title: tl, hint: hn, action: act }
+}
+
+// ------------------------------------------------------------------ spinner
+
+/// Eight cells around a square; one is lit and the one behind it glows.
+/// `step` moves them on by one cell and writes three instances.
+pub struct Spinner {
+    cells: Vec<u32>
+    at: u64
+    on: u32
+    tail: u32
+    off: u32
+}
+
+/// Cell positions around a 3x3 square, clockwise from the top left.
+const RING_COL: [u8; 8] = [0u8, 1u8, 2u8, 2u8, 2u8, 1u8, 0u8, 0u8]
+const RING_ROW: [u8; 8] = [0u8, 0u8, 0u8, 1u8, 2u8, 2u8, 2u8, 1u8]
+
+pub fn spinner(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32) -> Spinner {
+    let s = Spinner { cells: Vec.with_capacity<u32>(8u64), at: 0u64, on: theme.accent, tail: with_alpha(theme.accent, 110u32), off: theme.surface_alt }
+    for i in 0..8 {
+        let cx = x + RING_COL[i].to_f32() * 5.0
+        let cy = y + RING_ROW[i].to_f32() * 5.0
+        s.cells.push(t.add_node(parent, ovel.core.KIND_BOX, layer, cx, cy, 4.0, 4.0, theme.surface_alt, theme.text))
+    }
+    s.paint(mut t)
+    s
+}
+
+priv fn Spinner.paint(s: Spinner, mut t: ovel.core.Tree) {
+    t.set_bg(s.cells[s.at], s.on)
+    t.set_bg(s.cells[(s.at + 7u64) % 8u64], s.tail)
+    t.set_bg(s.cells[(s.at + 6u64) % 8u64], s.off)
+}
+
+pub fn Spinner.step(mut s: Spinner, mut t: ovel.core.Tree) {
+    s.at = (s.at + 1u64) % 8u64
+    s.paint(mut t)
+}
+
+// ------------------------------------------------------------------ chip
+
+/// A small labelled token, as for a filter or a recipient. A removable one
+/// has a close icon; a click on it, or Backspace or Delete while the chip
+/// has focus, removes the chip.
+@derive(Copy, Eq, Show)
+pub struct Chip {
+    box_id: u32
+    label: u32
+    close: u32
+    removed: bool
+}
+
+pub fn chip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, removable: bool) -> Chip {
+    let tw = ovel.widgets.text_width(text)
+    let w = tw + (if removable { ICON_W } else { 0.0 })
+    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ICON_H, theme.surface_alt, theme.text)
+    t.set_focusable(box_id, true)
+    let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x, y)
+    let close = if removable { icon(mut t, box_id, layer, ovel.icons.CLOSE, x + tw - 2.0, y, theme.text_muted) } else { NO_NODE }
+    Chip { box_id, label: lb.node_id, close, removed: false }
+}
+
+pub fn Chip.width(c: Chip, t: ovel.core.Tree) -> f32 {
+    t.w[c.box_id.to_u64()]
+}
+
+pub fn Chip.set_removed(mut c: Chip, mut t: ovel.core.Tree, removed: bool) {
+    c.removed = removed
+    t.set_visible(c.box_id, !removed)
+}
+
+pub fn Chip.on_click(mut c: Chip, mut t: ovel.core.Tree, node: u32) -> bool {
+    if c.close == NO_NODE || node != c.close { return false }
+    c.set_removed(mut t, true)
+    true
+}
+
+pub fn Chip.on_key(mut c: Chip, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if c.close == NO_NODE || focused != c.box_id { return false }
+    if key != ovel.input.KEY_BACKSPACE && key != ovel.input.KEY_DELETE { return false }
+    c.set_removed(mut t, true)
+    true
+}
+
+// ------------------------------------------------------------------ breadcrumb
+
+/// Where you are in a hierarchy: names with chevrons between them. The last
+/// is the current place; a click on an earlier one goes up to it, which
+/// hides the names after it.
+pub struct Breadcrumb {
+    items: Vec<u32>
+    seps: Vec<u32>
+    /// Index of the current, last shown name.
+    current: u64
+    ink: u32
+    muted: u32
+}
+
+pub fn breadcrumb(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32) -> Breadcrumb {
+    let n = names.len()
+    let b = Breadcrumb { items: Vec.with_capacity<u32>(n), seps: Vec.with_capacity<u32>(n), current: 0u64, ink: theme.text, muted: theme.text_muted }
+    let pen = x
+    for i in 0..n {
+        if i > 0u64 {
+            b.seps.push(icon(mut t, parent, layer, ovel.icons.CHEVRON_RIGHT, pen - 1.0, y, theme.text_muted))
+            pen = pen + ICON_W - 2.0
+        }
+        let w = ovel.widgets.text_width(names[i])
+        let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, pen, y, w, ICON_H, 0u32, theme.text_muted)
+        t.set_text(id, names[i])
+        b.items.push(id)
+        pen = pen + w
+    }
+    b.go_to(mut t, n - 1u64)
+    b
+}
+
+/// Make name `i` the current one: it and the ones before it show, the
+/// rest hide.
+pub fn Breadcrumb.go_to(mut b: Breadcrumb, mut t: ovel.core.Tree, i: u64) {
+    let n = b.items.len()
+    if i >= n { return }
+    b.current = i
+    for k in 0..n {
+        t.set_visible(b.items[k], k <= i)
+        t.set_fg(b.items[k], if k == i { b.ink } else { b.muted })
+        t.set_focusable(b.items[k], k < i)
+        if k > 0u64 { t.set_visible(b.seps[k - 1u64], k <= i) }
+    }
+}
+
+/// The index of the name `node` is, when it is an earlier one; it becomes current.
+pub fn Breadcrumb.on_click(mut b: Breadcrumb, mut t: ovel.core.Tree, node: u32) -> Option<u64> {
+    for i in 0..b.current {
+        if b.items[i] == node {
+            b.go_to(mut t, i)
+            return .Some(i)
+        }
+    }
+    .None
+}

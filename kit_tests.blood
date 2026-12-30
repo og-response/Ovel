@@ -1,0 +1,400 @@
+// Tests for the display, pickers and surfaces modules: each piece follows
+// its clicks and keys, and a change writes only what it should.
+namespace ovel
+
+fn kit_frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
+    let (_, _) = t.commit_frame()
+    let written = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    written
+}
+
+test "icons: every icon has a bitmap of its own, and text() spells it" {
+    let i: u32 = 0u32
+    while i < ovel.font.ICON_COUNT {
+        let code = ovel.font.ICON_FIRST + i
+        let bits = ovel.font.glyph_bits(code)
+        assert bits != 0u64 && bits != ovel.font.glyph_bits(127u32)
+        assert ovel.icons.text(code).len() == 3u64
+        let j = i + 1u32
+        while j < ovel.font.ICON_COUNT {
+            assert ovel.font.glyph_bits(ovel.font.ICON_FIRST + j) != bits
+            j = j + 1u32
+        }
+        i = i + 1u32
+    }
+    assert ovel.icons.text(65u32) == ""
+    assert ovel.icons.NAMES.len() == ovel.font.ICON_COUNT.to_u64()
+}
+
+test "display: an icon draws its glyph's lit pixels" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let id = ovel.display.icon(mut t, ovel.core.NO_NODE, 0u16, ovel.icons.PLUS, 0.0, 0.0, theme.accent)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(9u32, 11u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    // The plus: a 5 px bar across row 3 and a 5 px bar down column 2.
+    assert fb.pixels[(2u64 + 3u64) * 9u64 + 2u64 + 0u64] == theme.accent
+    assert fb.pixels[(2u64 + 1u64) * 9u64 + 2u64 + 2u64] == theme.accent
+    assert fb.pixels[(2u64 + 1u64) * 9u64 + 2u64 + 0u64] == 0x000000FF
+    ovel.display.set_icon(mut t, id, ovel.icons.MINUS)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert fb.pixels[(2u64 + 1u64) * 9u64 + 2u64 + 2u64] == 0x000000FF
+}
+
+test "display: avatar, callout, key cap, meter, skeleton and spinner patch in place" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let av = ovel.display.avatar(mut t, ovel.core.NO_NODE, 0u16, theme, "OG", 0.0, 0.0, 20.0, theme.accent)
+    let co = ovel.display.callout(mut t, ovel.core.NO_NODE, 0u16, theme, ovel.display.TONE_INFO, "Heads up", "Builds run on every push to main.", 30.0, 0.0, 120.0)
+    let kc = ovel.display.key_cap(mut t, ovel.core.NO_NODE, 0u16, theme, "Ctrl", 0.0, 60.0)
+    let me = ovel.display.meter(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 80.0, 59.0, 10u64, 0.65, 0.2, 0.5)
+    let sk = ovel.display.skeleton(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 90.0, 80.0)
+    let sp = ovel.display.spinner(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 90.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 160u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+
+    assert !t.shown(av.dot)
+    av.set_online(mut t, true)
+    assert t.shown(av.dot)
+
+    co.set_tone(mut t, theme, ovel.display.TONE_DANGER)
+    assert t.bg[co.bar.to_u64()] == theme.danger && t.fg[co.icon_id.to_u64()] == theme.danger
+    assert kit_frame(mut t, mut dl, mut fb) <= 12u64
+
+    kc.press(mut t, true)
+    assert t.y[kc.face.to_u64()] == 62.0 && t.bg[kc.face.to_u64()] == theme.accent
+
+    // 0.65 of 10 cells lights 7 in the ok color; under 0.2 the lit ones turn red.
+    assert ovel.display.meter_lit(0.65, 10u64) == 7u64
+    assert t.bg[me.cells[6].to_u64()] == theme.ok && t.bg[me.cells[7].to_u64()] == theme.surface_alt
+    me.set(mut t, 0.1)
+    assert t.bg[me.cells[0].to_u64()] == theme.danger && t.bg[me.cells[1].to_u64()] == theme.surface_alt
+
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    sk.shimmer(mut t)
+    sp.step(mut t)
+    // A shimmer writes two blocks, a spinner step three cells.
+    assert kit_frame(mut t, mut dl, mut fb) == 5u64
+}
+
+test "display: a chip removes itself, a breadcrumb goes up" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let ch = ovel.display.chip(mut t, ovel.core.NO_NODE, 0u16, theme, "design", 0.0, 0.0, true)
+    let keep = ovel.display.chip(mut t, ovel.core.NO_NODE, 0u16, theme, "fixed", 60.0, 0.0, false)
+    let bc = ovel.display.breadcrumb(mut t, ovel.core.NO_NODE, 0u16, theme, ["Home", "Docs", "Ovel"], 0.0, 20.0)
+    assert !ch.on_click(mut t, ch.label)
+    assert ch.on_click(mut t, ch.close) && ch.removed && !t.shown(ch.box_id)
+    assert !keep.on_key(mut t, keep.box_id, ovel.input.KEY_DELETE)
+    ch.set_removed(mut t, false)
+    assert ch.on_key(mut t, ch.box_id, ovel.input.KEY_BACKSPACE) && ch.removed
+
+    assert bc.current == 2u64 && t.can_focus(bc.items[0]) && !t.can_focus(bc.items[2])
+    assert bc.on_click(mut t, bc.items[2]) is .None
+    assert bc.on_click(mut t, bc.items[1]) is .Some(1u64)
+    assert !t.shown(bc.items[2]) && !t.shown(bc.seps[1]) && t.fg[bc.items[1].to_u64()] == theme.text
+}
+
+test "display: an empty state centers a big icon, its words and a button" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let es = ovel.display.empty_state(mut t, ovel.core.NO_NODE, 0u16, theme, ovel.icons.FOLDER, "No projects", "Make one to start.", "New project", 0.0, 0.0, 160.0)
+    let a = es.action.to_u64()
+    assert t.x[a] + 0.5 * t.w[a] == 80.0
+    assert t.can_focus(es.action) && !t.can_focus(es.title)
+    // The folder at scale 3 is one box per lit pixel of its glyph.
+    let lit: u64 = 0u64
+    for row in 0..7 {
+        for col in 0..5 {
+            if ovel.font.lit(ovel.font.glyph_bits(ovel.icons.FOLDER), col.to_i32(), row.to_i32()) { lit = lit + 1u64 }
+        }
+    }
+    assert es.title.to_u64() == es.root.to_u64() + lit + 1u64
+}
+
+test "pickers: icon button, segmented and number field follow clicks and keys" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let ib = ovel.pickers.icon_button(mut t, ovel.core.NO_NODE, 0u16, theme, ovel.icons.STAR, 0.0, 0.0, true)
+    let sg = ovel.pickers.segmented(mut t, ovel.core.NO_NODE, 0u16, theme, ["Day", "Week", "Month"], 0.0, 20.0, 1u64)
+    let nf = ovel.pickers.number_field(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 40.0, 60.0, 9i64, 0i64, 10i64, 1i64)
+    assert ib.on_click(mut t, ib.icon_id) && ib.pressed && t.bg[ib.node.to_u64()] == theme.accent
+    assert ib.on_key(mut t, ib.node, ovel.input.KEY_SPACE) && !ib.pressed
+
+    assert t.bg[sg.segs[1].to_u64()] == theme.accent
+    assert sg.on_click(mut t, sg.segs[2]) && sg.selected == 2u64 && t.bg[sg.segs[1].to_u64()] == 0u32
+    let st = ovel.input.InputState.new()
+    st.focus(sg.segs[2])
+    assert sg.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && sg.selected == 0u64 && st.focused == sg.segs[0]
+
+    assert t.text_str(nf.value_id) == "9"
+    assert nf.on_click(mut t, nf.plus) && nf.value == 10i64 && t.fg[nf.plus.to_u64()] == theme.border
+    assert nf.on_click(mut t, nf.plus) && nf.value == 10i64
+    assert nf.on_key(mut t, nf.value_id, ovel.input.KEY_HOME) && t.text_str(nf.value_id) == "0"
+    assert t.fg[nf.minus.to_u64()] == theme.border && t.fg[nf.plus.to_u64()] == theme.text
+}
+
+test "pickers: steps and pagination" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let s = ovel.pickers.steps(mut t, ovel.core.NO_NODE, 0u16, theme, ["Cart", "Ship", "Pay"], 0.0, 0.0, 50.0, 1u64)
+    assert t.text_str(s.marks[0]) == ovel.icons.text(ovel.icons.CHECK) && t.text_str(s.marks[1]) == "2"
+    assert t.bg[s.links[0].to_u64()] == theme.accent && t.bg[s.links[1].to_u64()] == theme.surface_alt
+    s.set(mut t, 2u64)
+    assert t.bg[s.links[1].to_u64()] == theme.accent && t.text_str(s.marks[1]) == ovel.icons.text(ovel.icons.CHECK)
+
+    // Seven slots: ends, the current page with its neighbours, and gaps.
+    assert ovel.pickers.pager_slot(5u64, 2u64, 20u64) == 0u64 && ovel.pickers.pager_slot(4u64, 2u64, 20u64) == 5u64
+    assert ovel.pickers.pager_slot(1u64, 10u64, 20u64) == 0u64 && ovel.pickers.pager_slot(3u64, 10u64, 20u64) == 10u64
+    assert ovel.pickers.pager_slot(2u64, 19u64, 20u64) == 16u64 && ovel.pickers.pager_slot(6u64, 19u64, 20u64) == 20u64
+    assert ovel.pickers.pager_slot(3u64, 1u64, 3u64) == 0u64
+    let p = ovel.pickers.pager(mut t, ovel.core.NO_NODE, 0u16, theme, 20u64, 0.0, 40.0, 1u64)
+    assert t.fg[p.prev.to_u64()] == theme.text_muted
+    assert p.on_click(mut t, p.slots[6]) && p.page == 20u64 && t.text_str(p.slots[1]) == "\u{2026}"
+    assert !p.on_click(mut t, p.slots[1])
+    assert p.on_click(mut t, p.prev) && p.page == 19u64
+    assert p.on_key(mut t, p.slots[3], ovel.input.KEY_LEFT) && p.page == 18u64
+}
+
+test "pickers: a select opens, highlights with the keys and picks" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let s = ovel.pickers.select(mut t, ovel.core.NO_NODE, 0u16, theme, ["Small", "Medium", "Large"], 0.0, 0.0, 70.0, 1u64)
+    assert t.text_str(s.text_id) == "Medium" && !t.shown(s.popup.rows[0])
+    assert s.on_click(mut t, s.chevron) && s.popup.open && s.popup.hot == 1u64
+    s.hover(mut t, s.popup.rows[2])
+    assert s.popup.hot == 2u64 && t.bg[s.popup.rows[2].to_u64()] == theme.accent
+    assert s.on_click(mut t, s.popup.rows[2]) && !s.popup.open && t.text_str(s.text_id) == "Large"
+    // Closed, Up changes the option; open, it moves the highlight and Enter picks.
+    assert s.on_key(mut t, s.field, ovel.input.KEY_UP) && s.selected == 1u64
+    assert s.on_key(mut t, s.field, ovel.input.KEY_ENTER) && s.popup.open
+    assert s.on_key(mut t, s.field, ovel.input.KEY_UP) && s.selected == 1u64 && s.popup.hot == 0u64
+    assert s.on_key(mut t, s.field, ovel.input.KEY_ENTER) && !s.popup.open && t.text_str(s.text_id) == "Small"
+    assert s.on_key(mut t, s.field, ovel.input.KEY_SPACE) && s.on_key(mut t, s.field, ovel.input.KEY_ESCAPE) && !s.popup.open
+}
+
+test "pickers: a menu opens at a point, skips separators and runs a command" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let m = ovel.pickers.menu(mut t, 0u16, theme, ["Cut", "Copy", "-", "Delete"], ["Ctrl+X", "Ctrl+C", "", "Del"], 80.0)
+    assert !m.is_open()
+    m.open_at(mut t, 30.0, 20.0)
+    assert m.is_open() && t.x[m.popup.rows[0].to_u64()] == 31.0 && t.y[m.popup.rows[3].to_u64()] == 21.0 + 33.0
+    assert m.on_key(mut t, ovel.input.KEY_DOWN) is .None
+    assert m.popup.hot == 0u64
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    assert m.popup.hot == 3u64
+    assert m.on_key(mut t, ovel.input.KEY_ENTER) is .Some(3u64)
+    assert !m.is_open()
+    m.open_at(mut t, 30.0, 20.0)
+    assert m.on_click(mut t, m.popup.rows[2]) is .None
+    assert m.on_click(mut t, m.keys[1]) is .Some(1u64)
+}
+
+test "pickers: a combobox suggests what contains the text and takes one" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let c = ovel.pickers.combobox(mut t, ovel.core.NO_NODE, 0u16, theme, "Fruit", ["Apple", "Apricot", "Banana", "Grape"], 0.0, 0.0, 80.0, 3u64)
+    assert ovel.pickers.contains_ci("Apricot", "RIC") && !ovel.pickers.contains_ci("Apple", "ricot")
+    assert c.on_text(mut t, c.field(), "ap")
+    assert c.popup.open && c.count == 3u64 && t.text_str(c.popup.rows[2]) == "Grape"
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8) && c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8)
+    assert c.popup.hot == 2u64
+    assert c.on_text(mut t, c.field(), "r")
+    assert c.count == 1u64 && t.text_str(c.popup.rows[0]) == "Apricot" && !t.shown(c.popup.rows[1]) && c.popup.hot == 0u64
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_ENTER, 0u8)
+    assert c.input.content() == "Apricot" && !c.popup.open
+}
+
+test "pickers: the palette ranks commands as you type and returns the chosen one" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let p = ovel.pickers.palette(mut t, ovel.core.NO_NODE, 0u16, theme, ["Open file", "Save all", "Toggle sidebar", "Find in files"], ["Ctrl+O", "Ctrl+S", "Ctrl+B", ""], 0.0, 0.0, 140.0, 4u64)
+    assert p.count == 4u64
+    assert p.on_text(mut t, p.field(), "fi")
+    // Word starts score more: "Find in files" before "Open file".
+    assert p.count == 2u64 && p.chosen() is .Some(3u64)
+    assert t.text_str(p.popup.rows[1]) == "Open file" && t.text_str(p.hints[1]) == "Ctrl+O"
+    assert p.on_key(mut t, p.field(), ovel.input.KEY_DOWN, 0u8) is .None
+    assert p.on_key(mut t, p.field(), ovel.input.KEY_ENTER, 0u8) is .Some(0u64)
+    assert p.on_click(mut t, p.hints[0]) is .Some(3u64)
+}
+
+test "pickers: the calendar knows its weekdays and moves across months" {
+    assert ovel.pickers.weekday(2026u32, 12u32, 30u32) == 2u32
+    assert ovel.pickers.weekday(2000u32, 1u32, 1u32) == 5u32
+    assert ovel.pickers.days_in_month(2024u32, 2u32) == 29u32 && ovel.pickers.days_in_month(1900u32, 2u32) == 28u32
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let c = ovel.pickers.calendar(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 2026u32, 12u32, 30u32)
+    // December 2026 starts on a Tuesday: the grid's first cells are November's.
+    assert c.first == 1u32 && t.text_str(c.cells[0]) == "30" && t.fg[c.cells[0].to_u64()] == theme.text_muted
+    assert t.text_str(c.title) == "December 2026" && t.can_focus(c.day_node())
+    let st = ovel.input.InputState.new()
+    st.focus(c.day_node())
+    assert c.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    assert c.year == 2027u32 && c.month == 1u32 && c.day == 6u32 && st.focused == c.day_node()
+    assert c.iso() == "2027-01-06"
+    // January 2027 starts on a Friday: the first cell is December 28.
+    assert c.on_click(mut t, c.cells[0]) && c.month == 12u32 && c.day == 28u32
+    assert c.on_click(mut t, c.next) && c.month == 1u32 && c.year == 2027u32
+}
+
+test "pickers: a date picker opens a calendar and writes the day it gets" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let p = ovel.pickers.date_picker(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 90.0, 2026u32, 12u32, 30u32)
+    assert t.text_str(p.text_id) == "2026-12-30" && !t.shown(p.cal.panel)
+    assert p.on_click(mut t, p.icon_id) && t.shown(p.cal.panel)
+    assert p.on_click(mut t, p.cal.cells[10]) && !p.open && t.text_str(p.text_id) == "2026-12-10"
+    let st = ovel.input.InputState.new()
+    st.focus(p.field)
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) && p.open && st.focused == p.cal.day_node()
+    assert p.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && p.cal.day == 11u32
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) && !p.open && st.focused == p.field
+    assert t.text_str(p.text_id) == "2026-12-11"
+}
+
+test "surfaces: an accordion opens one section and moves the headers under it" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let a = ovel.surfaces.accordion(mut t, ovel.core.NO_NODE, 0u16, theme, ["One", "Two", "Three"], ["First body.", "Second body, which is longer than one line here.", "Third."], 0.0, 0.0, 100.0, 0u64)
+    let h1 = a.heads[1].to_u64()
+    let y_open0 = t.y[h1]
+    assert t.shown(a.bodies[0]) && y_open0 > 16.0
+    assert a.on_click(mut t, a.titles[0])
+    assert a.open == 3u64 && t.y[h1] == 16.0 && !t.shown(a.bodies[0])
+    let st = ovel.input.InputState.new()
+    st.focus(a.heads[0])
+    assert a.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == a.heads[1]
+    assert a.on_key(mut t, mut st, ovel.input.KEY_ENTER) && a.open == 1u64
+    assert t.y[a.heads[2].to_u64()] > 32.0 + 11.0
+}
+
+test "surfaces: a dialog takes clicks and keys while open" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let d = ovel.surfaces.dialog(mut t, 0u16, theme, "Delete file?", "This cannot be undone.", "Cancel", "Delete", 240.0, 160.0, 150.0)
+    assert !d.on_click(mut t, d.confirm) && !t.shown(d.panel)
+    d.set_open(mut t, true)
+    assert d.on_click(mut t, d.panel) && d.open
+    assert d.on_click(mut t, d.confirm) && !d.open && d.result == 2u8
+    d.set_open(mut t, true)
+    assert d.on_key(mut t, d.confirm, ovel.input.KEY_ESCAPE) && d.result == 1u8 && !t.shown(d.scrim)
+}
+
+test "surfaces: a drawer slides by its layer and writes no instance for it" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 240.0, 160.0, theme.bg, theme.text)
+    let d = ovel.surfaces.drawer(mut t, theme, "Filters", ["Open", "Closed", "Mine"], 240.0, 160.0, 90.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(240u32, 160u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert !d.is_open() && d.on_click(d.items[0]) is .None
+    d.set_shown(mut t, 0.5)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    d.set_shown(mut t, 1.0)
+    // Only the scrim's color changes: the panel moves with its layer.
+    assert kit_frame(mut t, mut dl, mut fb) == 1u64
+    assert ovel.input.hit_test(t, 200.0, 32.0) == d.items[0]
+    assert d.on_click(d.items[0]) is .Some(0u64)
+    assert d.on_click(d.scrim) is .Some(3u64)
+}
+
+test "surfaces: toasts fill slots, fade as groups and go away" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let s = ovel.surfaces.toaster(mut t, 0u16, theme, 100.0, 150.0, 120.0, 2u64)
+    s.push(mut t, "Saved", ovel.display.TONE_OK)
+    s.push(mut t, "Synced", ovel.display.TONE_INFO)
+    s.push(mut t, "Offline", ovel.display.TONE_WARN)
+    assert s.showing() == 2u64 && t.text_str(s.texts[0]) == "Offline" && t.bg[s.bars[0].to_u64()] == theme.warn
+    assert t.is_group(s.boxes[0])
+    assert s.tick(mut t, ovel.surfaces.TOAST_LIFE - 0.25)
+    assert t.opacity[s.boxes[0].to_u64()] == 0.5
+    assert !s.tick(mut t, 0.5) && s.showing() == 0u64 && !t.shown(s.boxes[1])
+}
+
+test "surfaces: a popover sits under its anchor with its tip on the anchor's middle" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let anchor = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BUTTON, 0u16, 40.0, 10.0, 30.0, 15.0, theme.accent, theme.text)
+    let p = ovel.surfaces.popover(mut t, 0u16, theme, "Shortcut", "Press Ctrl+K to search.", 100.0)
+    p.show(mut t, anchor)
+    assert t.x[p.panel.to_u64()] == 40.0 && t.y[p.panel.to_u64()] == 30.0
+    assert t.x[p.tip.to_u64()] == 52.5 && t.y[p.body.to_u64()] == 30.0 + 4.0 + 11.0
+    p.hide(mut t)
+    assert !t.shown(p.body)
+}
+
+test "surfaces: a split pane moves its handle and rewraps both panes" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let s = ovel.surfaces.split_pane(mut t, ovel.core.NO_NODE, 0u16, theme, "Left pane text", "Right pane text", 0.0, 0.0, 203.0, 80.0, 0.5)
+    assert t.w[s.left.to_u64()] == 100.0 && t.x[s.right.to_u64()] == 103.0
+    s.drag_to(mut t, 300.0)
+    assert s.ratio == ovel.surfaces.SPLIT_MAX && t.w[s.right_text.to_u64()] == 203.0 - 160.0 - 3.0 - 4.0
+    assert s.on_key(mut t, s.handle, ovel.input.KEY_HOME) && s.ratio == ovel.surfaces.SPLIT_MIN
+    assert !s.on_key(mut t, s.left, ovel.input.KEY_END)
+}
+
+test "surfaces: a table sorts numbers as numbers and keeps the selected row" {
+    assert ovel.surfaces.compare_cells("9", "10") < 0i32 && ovel.surfaces.compare_cells("1,200", "950") > 0i32
+    assert ovel.surfaces.compare_cells("apple", "Banana") < 0i32 && ovel.surfaces.leading_number("x1") is .None
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let tb = ovel.surfaces.table(mut t, ovel.core.NO_NODE, 0u16, theme, ["Name", "Stars"], [60.0, 40.0], ["ovel", "9", "blood", "1,200", "zed", "950"], 0.0, 0.0)
+    assert tb.on_click(mut t, tb.cells[2])
+    assert tb.selected == 1u64
+    assert tb.on_click(mut t, tb.heads[1])
+    assert t.text_str(tb.cells[0]) == "ovel" && t.text_str(tb.cells[4]) == "blood" && tb.row_at(2u64) == 1u64
+    assert t.bg[tb.rows_bg[2].to_u64()] != theme.surface && t.shown(tb.arrow)
+    assert tb.on_key(mut t, tb.heads[1], ovel.input.KEY_ENTER) && tb.desc
+    assert t.text_str(tb.cells[0]) == "blood" && tb.row_at(0u64) == 1u64
+}
+
+test "surfaces: a tree view folds, moves rows up and walks with the keys" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let tv = ovel.surfaces.tree_view(mut t, ovel.core.NO_NODE, 0u16, theme, ["src", "core.blood", "render.blood", "docs", "guide.md"], [0u8, 1u8, 1u8, 0u8, 1u8], 0.0, 0.0, 120.0)
+    assert tv.has_kids(0u64) && !tv.has_kids(1u64) && tv.parent_of(2u64) == 0u64 && tv.parent_of(3u64) == 5u64
+    assert t.y[tv.rows[3].to_u64()] == 33.0
+    assert tv.on_click(mut t, tv.chevrons[0])
+    assert !t.shown(tv.rows[1]) && t.y[tv.rows[3].to_u64()] == 11.0
+    let st = ovel.input.InputState.new()
+    st.focus(tv.rows[0])
+    assert tv.on_key(mut t, mut st, ovel.input.KEY_DOWN) && tv.selected == 3u64
+    assert tv.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tv.selected == 4u64 && st.focused == tv.rows[4]
+    assert tv.on_key(mut t, mut st, ovel.input.KEY_LEFT) && tv.selected == 3u64
+    assert tv.on_key(mut t, mut st, ovel.input.KEY_LEFT) && !t.shown(tv.rows[4])
+}
+
+test "surfaces: a scroll area and a virtual grid scroll by their layers" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let a = ovel.surfaces.scroll_area(mut t, ovel.core.NO_NODE, 0u16, theme, "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.", 0.0, 0.0, 60.0, 30.0)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(220u32, 100u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert a.scroll_by(mut t, 11.0)
+    // The text moves with its layer: only the thumb is written.
+    assert kit_frame(mut t, mut dl, mut fb) == 1u64
+    assert !a.scroll_by(mut t, -50.0) || a.scroll == 0.0
+    assert a.on_key(mut t, a.view, ovel.input.KEY_END) && a.scroll == a.max_scroll(t)
+
+    assert g.rows() == 250u64 && g.tiles.len() == g.ring_rows * 4u64
+    let before = g.rebinds
+    assert g.scroll_by(mut t, 10.0)
+    assert g.rebinds == before
+    assert g.scroll_by(mut t, g.tile_h)
+    assert g.rebinds == before + 1u64
+    assert g.on_key(mut t, g.view, ovel.input.KEY_END) && g.scroll == g.max_scroll(t)
+    let last = g.tiles[((g.rows() - 1u64) % g.ring_rows) * 4u64 + 3u64]
+    assert t.text_str(last) == "1000"
+}
