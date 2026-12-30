@@ -305,10 +305,36 @@ static Plane *plane(int i) {
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, NULL, &p->tex))) return NULL;
-    ID3D11Device_CreateRenderTargetView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->rtv);
-    ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->srv);
+    if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, NULL, &p->tex)) ||
+        FAILED(ID3D11Device_CreateRenderTargetView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->rtv)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->srv))) {
+        RELEASE(p->srv);
+        RELEASE(p->rtv);
+        RELEASE(p->tex);
+        return NULL;
+    }
     return p;
+}
+
+// Every layer the program names exists, made now if new. 0, or -1 when one
+// cannot be made: drawing without it would lose the group.
+static int make_planes(const int32_t *prog, size_t prog_len) {
+    for (size_t i = 0; i < prog_len;) {
+        int32_t op = prog[i];
+        if (op == OP_DRAW && i + 4 < prog_len) {
+            if (prog[i + 3] >= 0 && !plane(prog[i + 3])) return -1;
+            i += 5;
+        } else if (op == OP_BEGIN && i + 1 < prog_len) {
+            if (!plane(prog[i + 1])) return -1;
+            i += 2;
+        } else if (op == OP_COMPOSITE && i + 3 < prog_len) {
+            if (!plane(prog[i + 1]) || (prog[i + 2] >= 0 && !plane(prog[i + 2]))) return -1;
+            i += 4;
+        } else {
+            break;
+        }
+    }
+    return 0;
 }
 
 static int make_target_view(void) {
@@ -710,8 +736,9 @@ int32_t ovel_win_views(const int32_t *v, size_t len) {
 
 // The glyph atlas is `w` x `h`; copy its rect (x, y, rw, rh) from `px`,
 // the whole atlas, one byte a texel. A new size makes a new texture.
-void ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh) {
-    if (!H.dev || w == 0 || h == 0 || len < (size_t)w * h) return;
+int32_t ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint32_t x, uint32_t y, uint32_t rw, uint32_t rh) {
+    if (!H.dev) return -1;
+    if (w == 0 || h == 0 || len < (size_t)w * h) return 0;
     if (w != H.atlas_w || h != H.atlas_h || !H.atlas) {
         if (H.atlas_srv) ID3D11ShaderResourceView_Release(H.atlas_srv);
         if (H.atlas) ID3D11Texture2D_Release(H.atlas);
@@ -722,14 +749,19 @@ void ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, uint3
         d.Usage = D3D11_USAGE_DEFAULT;
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SUBRESOURCE_DATA init = {px, w, 0};
-        if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, &init, &H.atlas))) return;
-        ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)H.atlas, NULL, &H.atlas_srv);
+        if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, &init, &H.atlas)) ||
+            FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)H.atlas, NULL, &H.atlas_srv))) {
+            RELEASE(H.atlas_srv);
+            RELEASE(H.atlas);
+            return -1;
+        }
         H.atlas_w = w; H.atlas_h = h;
-        return;
+        return 0;
     }
-    if (rw == 0 || rh == 0 || x + rw > w || y + rh > h) return;
+    if (rw == 0 || rh == 0 || x + rw > w || y + rh > h) return 0;
     D3D11_BOX box = {x, y, 0, x + rw, y + rh, 1};
     ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.atlas, 0, &box, px + (size_t)y * w + x, w, 0);
+    return 0;
 }
 
 // Resize the swap chain to the client size, if it changed. 0, or -1 when
@@ -801,6 +833,7 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
         }
         if (n == 0) return 2;
     }
+    if (make_planes(prog, prog_len) != 0) return -1;
     // Wait only for a frame that will present: each wait takes one slot
     // that only a present gives back.
     if (H.waitable) WaitForSingleObjectEx(H.waitable, 1000, TRUE);

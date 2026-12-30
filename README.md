@@ -219,7 +219,7 @@ The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/
 
 - The GPU host runs on Windows only, one per process. Elsewhere Ovel has its CPU rasterizer and the headless host.
 - Glass draws as a translucent rect, on the GPU as on the CPU: no backdrop blur yet.
-- The GPU keeps up to 16 group layers open at once. A group past them draws child by child at its alpha, so its overlapping children show through each other.
+- The GPU keeps up to 16 group layers open at once, each the size of the frame. A group past them draws child by child at its alpha, so its overlapping children show through each other, and it draws where its children are in the buffer, not where it ends: if it overlaps an earlier group that is still open, it shows under that group, where the CPU puts it above.
 - A window covered by other windows keeps drawing; only a minimized window or a locked screen stops it.
 
 - The bitmap font covers ASCII, Cyrillic and a few symbols; other scripts (CJK, Arabic, emoji) draw as a box per character, though editing and wrapping handle them.

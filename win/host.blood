@@ -16,7 +16,7 @@ pub extern service Native {
     fn reserve(n: u32) -> i32 = "ovel_win_reserve"
     fn upload(at: u32, data: [u32]) = "ovel_win_upload"
     fn views(v: [i32]) -> i32 = "ovel_win_views"
-    fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) = "ovel_win_atlas"
+    fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) -> i32 = "ovel_win_atlas"
     fn draw(prog: [i32], rects: [i32], clear: u32, full: i32) -> i32 = "ovel_win_draw"
     fn read(mut out: [u32]) -> i32 = "ovel_win_read"
     fn stats(mut out: [u64]) = "ovel_win_stats"
@@ -60,9 +60,11 @@ const OPEN_WARP: i32 = 4i32
 const OP_DRAW: i32 = 1i32
 const OP_BEGIN: i32 = 2i32
 const OP_COMPOSITE: i32 = 3i32
-/// Group layers the GPU keeps open at once, as in `ovel_win.c`. A group
-/// past them draws into its outer group's layer, each child at the group's
-/// alpha, so its overlapping children show through each other.
+/// Group layers the GPU keeps open at once, as in `ovel_win.c`; each takes
+/// a frame-sized texture. A group past them draws into its outer group's
+/// layer, each child at the group's alpha, so its overlapping children show
+/// through each other, and at its children's place in the buffer: under an
+/// earlier group still open that it overlaps, where the CPU draws it above.
 const MAX_PLANES: u64 = 16u64
 const NO_NODE: u32 = 4294967295u32
 
@@ -241,11 +243,15 @@ fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
     }
     h.dl.clear_uploads()
     let (ax, ay, aw, ah) = h.dl.atlas.take_dirty()
-    if h.fresh && h.dl.atlas.pixels.len() > 0u64 {
+    // A texture that cannot be made sends everything again next time.
+    let sent = if h.fresh && h.dl.atlas.pixels.len() > 0u64 {
         Native.atlas(h.dl.atlas.pixels, h.dl.atlas.w, h.dl.atlas.h, 0u32, 0u32, h.dl.atlas.w, h.dl.atlas.h)
     } else if aw > 0u32 && ah > 0u32 {
         Native.atlas(h.dl.atlas.pixels, h.dl.atlas.w, h.dl.atlas.h, ax, ay, aw, ah)
+    } else {
+        0i32
     }
+    if sent != 0i32 { return h.failed() }
     h.fresh = false
     if !h.full && h.dl.damage.len() == 0u64 { return 1i32 }
     h.views.clear()
