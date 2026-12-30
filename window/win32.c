@@ -290,7 +290,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         H.buttons |= 1 << b;
         H.last_x = GET_X_LPARAM(lp);
         H.last_y = GET_Y_LPARAM(lp);
-        push(EV_DOWN, H.last_x, H.last_y, b, mods(), 0);
+        push(EV_DOWN, H.last_x, H.last_y, b, mods(), (int32_t)GetMessageTime());
         return 0;
     }
     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {

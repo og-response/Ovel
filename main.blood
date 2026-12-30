@@ -240,11 +240,11 @@ test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
 
     let st = ovel.input.InputState.new()
     // Hits b1 at (20, 20)
-    assert st.pointer_move(t, 20.0, 20.0) is .Some(_)
+    assert st.pointer_move(t, 20.0, 20.0) == .Hover { from: ovel.core.NO_NODE, to: b1.node_id }
     // Moving inside b1 does NOT trigger a redundant transition
-    assert st.pointer_move(t, 25.0, 25.0) is .None
-    assert st.pointer_down(t, 20.0, 20.0) == b1.node_id
-    assert st.pointer_up(t, 20.0, 20.0) is .Some(_)
+    assert st.pointer_move(t, 25.0, 25.0) == .Nothing
+    assert st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 0u32) == b1.node_id
+    assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b1.node_id)
 
     // Scroll layer down by 100px: screen point (20, 30) now maps to y=130 -> hits b2!
     t.scroll_layer(sv.layer_id, 0.0, 100.0)
@@ -952,9 +952,9 @@ test "controls: a text input edits through keys, with a placeholder and a caret"
     // The caret sits in the gap after the second glyph: 10 + 2 + 2 * 6 - 1.
     assert t.x[ti.caret.to_u64()] == 23.0
     assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 29.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8) && ti.content() == "hi"
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.x[ti.caret.to_u64()] == 11.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && t.x[ti.caret.to_u64()] == 23.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8).took() && ti.content() == "hi"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && t.x[ti.caret.to_u64()] == 11.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8).took() && t.x[ti.caret.to_u64()] == 23.0
     assert ti.undo(mut t) && ti.content() == "hiж"
     ti.set_content(mut t, "")
     assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
@@ -1177,37 +1177,37 @@ test "controls: a text input scrolls sideways, selects, and places the caret by 
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
     // Home scrolls back; Shift+End selects everything and scrolls again.
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.layers[ti.layer.to_u64()].scroll_x == 0.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, shift)
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && t.layers[ti.layer.to_u64()].scroll_x == 0.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, shift).took()
     let s = ti.sel_first.to_u64()
     assert t.shown(ti.sel_first) && t.x[s] == 11.0 && t.w[s] == 120.0 && !t.shown(ti.sel_mid)
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
     // Shift+Left shrinks it by one character; Left collapses it.
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, shift) && t.w[s] == 114.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, 0u8) && !t.shown(ti.sel_first)
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, shift).took() && t.w[s] == 114.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, 0u8).took() && !t.shown(ti.sel_first)
 
     // Ctrl+A and typing replace everything; a pasted line break becomes a space.
-    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && ti.on_text(mut t, st.focused, "hello\nworld")
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl).took() && ti.on_text(mut t, st.focused, "hello\nworld")
     assert ti.content() == "hello world" && t.layers[ti.layer.to_u64()].scroll_x == 0.0
-    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
-    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_UP, 0u8)
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8).took()
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_UP, 0u8).took()
     // A click between "hello" and " world" puts the caret there; Shift+click selects to the end.
     assert ti.on_pointer(mut t, st.focused, 42.0, 15.0, false) && ti.ed.cursor == 5u64 && ti.ed.anchor == 5u64
     assert ti.on_pointer(mut t, st.focused, 200.0, 15.0, true) && ti.ed.cursor == 11u64 && ti.ed.anchor == 5u64
     assert t.shown(ti.sel_first) && t.x[s] == 41.0 && t.w[s] == 36.0
     assert !ti.on_pointer(mut t, ovel.core.NO_NODE, 42.0, 15.0, false)
     // Delete removes the selection, then the character after the caret.
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8) && ti.content() == "hello"
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8)
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8).took() && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8).took()
     assert ti.content() == "ello"
     // Ctrl+Z twice, Ctrl+Shift+Z once.
-    assert ti.on_key(mut t, st.focused, 122u32, ctrl) && ti.content() == "hello"
-    assert ti.on_key(mut t, st.focused, 90u32, ctrl) && ti.content() == "hello world"
-    assert ti.on_key(mut t, st.focused, 122u32, ctrl | shift) && ti.content() == "hello"
-    assert !ti.on_key(mut t, st.focused, 113u32, ctrl)
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl).took() && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, 90u32, ctrl).took() && ti.content() == "hello world"
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl | shift).took() && ti.content() == "hello"
+    assert !ti.on_key(mut t, st.focused, 113u32, ctrl).took()
     // Losing focus hides the caret and the selection.
-    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && t.shown(ti.sel_first)
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl).took() && t.shown(ti.sel_first)
     ti.show_focus(mut t, ovel.core.NO_NODE)
     assert !t.shown(ti.caret) && !t.shown(ti.sel_first)
     let _ = sync_frame(mut t, mut dl, mut fb)
@@ -1237,14 +1237,14 @@ test "controls: a text area wraps, moves by line, selects across lines and scrol
 
     // Up keeps aiming for column 9 across the shorter "three".
     let up = ovel.input.KEY_UP
-    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 23u64
-    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 13u64
-    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 7u64
+    assert ta.on_key(mut t, st.focused, up, 0u8).took() && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, up, 0u8).took() && ta.ed.cursor == 13u64
+    assert ta.on_key(mut t, st.focused, up, 0u8).took() && ta.ed.cursor == 7u64
     assert t.layers[ta.layer.to_u64()].scroll_y == 0.0
-    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 0u64
+    assert ta.on_key(mut t, st.focused, up, 0u8).took() && ta.ed.cursor == 0u64
     // Shift+Down twice from the start selects across three lines.
-    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift)
-    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift) && ta.ed.cursor == 14u64
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift).took()
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift).took() && ta.ed.cursor == 14u64
     assert t.shown(ta.sel_first) && t.shown(ta.sel_mid) && t.shown(ta.sel_last)
     assert t.w[ta.sel_last.to_u64()] == 0.0 && t.y[ta.sel_mid.to_u64()] == 11.0
     let _ = sync_frame(mut t, mut dl, mut fb)
@@ -1252,8 +1252,8 @@ test "controls: a text area wraps, moves by line, selects across lines and scrol
 
     // End goes to the end of the caret's line, "four five"; Enter breaks
     // the line there, and " six seven" wraps after " six".
-    assert ta.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && ta.ed.cursor == 23u64
-    assert ta.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8).took() && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8).took()
     assert ta.content() == "one two three four five\n six seven" && ta.lines.len() == 5u64
     // A text that ends in a line break puts the caret on an empty line after it.
     ta.set_content(mut t, "ab\n")
@@ -1300,7 +1300,7 @@ test "alloc: warm typing, undo and redo allocate nothing" {
             let _ = sync_frame(mut t, mut dl, mut fb)
         }
         for _ in 0..40u64 {
-            let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT)
+            let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT).took()
             let _ = ti.undo(mut t)
             let _ = sync_frame(mut t, mut dl, mut fb)
         }
@@ -1308,8 +1308,8 @@ test "alloc: warm typing, undo and redo allocate nothing" {
             let _ = ti.redo(mut t)
             let _ = sync_frame(mut t, mut dl, mut fb)
         }
-        let _ = ti.on_key(mut t, st.focused, 97u32, ovel.input.MOD_CTRL)
-        let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8)
+        let _ = ti.on_key(mut t, st.focused, 97u32, ovel.input.MOD_CTRL).took()
+        let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8).took()
         let _ = sync_frame(mut t, mut dl, mut fb)
         last_pass = std.perf.heap_allocs() - before
     }
@@ -1479,7 +1479,7 @@ test "alloc: warm controls and list scrolls allocate nothing" {
 
 test "showcase: a settings panel drives every control, patching only what changed" {
     let r = ovel.showcase.run_settings()
-    assert r.nodes == 50u64 && r.controls == 13u64
+    assert r.nodes == 53u64 && r.controls == 13u64
     // The click shows the check mark and moves the focus ring: 5 nodes,
     // one instance each, inside a 16x16 box.
     assert r.toggle_dirty == 5u64 && r.toggle_written == 5u64 && r.toggle_damage_px == 256u64

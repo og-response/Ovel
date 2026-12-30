@@ -484,7 +484,7 @@ static void button_event(XButtonEvent *e) {
     H.last_y = e->y;
     if (e->type == ButtonPress) {
         H.buttons |= 1 << b;
-        queue_push(EV_DOWN, e->x, e->y, b, mods_of(e->state), 0);
+        queue_push(EV_DOWN, e->x, e->y, b, mods_of(e->state), (int32_t)(uint32_t)e->time);
     } else if (H.buttons & (1 << b)) {
         H.buttons &= ~(1 << b);
         queue_push(EV_UP, e->x, e->y, b, mods_of(e->state), 0);
@@ -834,6 +834,7 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         e.xbutton.x = a;
         e.xbutton.y = b;
         e.xbutton.button = kind == EV_WHEEL ? (c > 0 ? 4 : 5) : c == 0 ? 1 : c == 1 ? 3 : 2;
+        e.xbutton.time = (Time)(uint32_t)(now_ns() / 1000000);
         break;
     // `a` is an Ovel key code, `b` is 1 down, 0 up, 2 repeating.
     case EV_KEY:

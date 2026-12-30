@@ -14,7 +14,7 @@ enum {
     EV_CLOSE = 1,
     EV_RESIZE = 2,  // width, height
     EV_MOVE = 3,    // x, y
-    EV_DOWN = 4,    // x, y, button (0 left, 1 right, 2 middle), mods
+    EV_DOWN = 4,    // x, y, button (0 left, 1 right, 2 middle), mods, time (ms, 32 bits)
     EV_UP = 5,      // x, y, button, mods
     EV_WHEEL = 6,   // x, y, dx, dy (120ths of a line, right and down), mods
     EV_KEY = 7,     // key, mods, 1 down or 0 up, 1 when held down and repeating

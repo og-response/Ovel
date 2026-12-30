@@ -8,7 +8,6 @@ struct App {
     /// The scroll view that holds the page and fills the window.
     view: ovel.widgets.WidgetHandle
     ring: ovel.controls.FocusRing
-    dragging: bool
 }
 
 /// Open the page and run until the user closes it. False when there is no window.
@@ -23,7 +22,7 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let view = ovel.widgets.scroll_view(mut window.host.tree, NONE, 0u16, theme, w, h)
     let page = build(mut window.host.tree, theme, view.layer_id)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
-    let app = App { window, page, view, ring, dragging: false }
+    let app = App { window, page, view, ring }
     let _ = app.window.frame()
     loop {
         for e in app.window.poll(true) {
@@ -37,20 +36,29 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     }
 }
 
-priv fn App.on_event(mut a: App, e: ovel.host.Event) {
+priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native } {
     match e {
         .PointerMove { x, y } => {
-            let _ = a.window.host.input.pointer_move(a.window.host.tree, x, y)
-            if a.dragging { a.page.level.drag_to(mut a.window.host.tree, x) }
+            match a.window.host.input.pointer_move(a.window.host.tree, x, y) {
+                .DragStart(d) => { a.drag(d) }
+                .Drag(d) => { a.drag(d) }
+                _ => {}
+            }
             a.window.host.cursor = a.cursor()
         }
-        .PointerDown { x, y, button, mods } => {
-            if button is .Left { a.press(x, y, mods) }
+        .PointerLeave => { let _ = a.window.host.input.pointer_leave() }
+        .PointerDown { x, y, button, mods, time } => {
+            let hit = a.window.host.input.pointer_down(a.window.host.tree, x, y, button, mods, time)
+            if button is .Left { a.press(hit, x, y, mods) }
         }
         .PointerUp { x, y, button, .. } => {
-            if button is .Left { a.release(x, y) }
+            match a.window.host.input.pointer_up(a.window.host.tree, x, y, button) {
+                .Click(n) => { if button is .Left { a.click(n) } }
+                .Drop(d) => { a.drag(d) }
+                .Nothing => {}
+            }
         }
-        .Wheel { dx, dy, .. } => { a.scroll(dx, dy) }
+        .Wheel { x, y, dx, dy, .. } => { a.wheel(x, y, dx, dy) }
         .KeyDown { key, mods, .. } => { a.key(key, mods) }
         .Text(s) => { a.type_text(s) }
         .ImeCommit(s) => { a.type_text(s) }
@@ -88,18 +96,44 @@ priv fn App.cursor(a: App) -> ovel.host.CursorShape {
     if id == NONE { .Default } else if id == a.page.name.box_id || id == a.page.notes.box_id { .Text } else { .Pointer }
 }
 
-priv fn App.press(mut a: App, x: f32, y: f32, mods: u8) {
-    let hit = a.window.host.input.pointer_down(a.window.host.tree, x, y)
+priv fn App.press(mut a: App, hit: u32, x: f32, y: f32, mods: u8) {
     let focused = a.window.host.input.focused
+    let clicks = a.window.host.input.clicks
     let extend = (mods & ovel.input.MOD_SHIFT) != 0u8
-    a.dragging = a.page.level.on_press(mut a.window.host.tree, hit, x)
-    let _ = a.page.name.on_pointer(mut a.window.host.tree, focused, x, y, extend)
-    let _ = a.page.notes.on_pointer(mut a.window.host.tree, focused, x, y, extend)
+    let held = if a.page.level.on_press(mut a.window.host.tree, hit, x) {
+        a.page.level.area
+    } else if a.page.name.on_press(mut a.window.host.tree, focused, x, y, clicks, extend) {
+        a.page.name.box_id
+    } else if a.page.notes.on_press(mut a.window.host.tree, focused, x, y, clicks, extend) {
+        a.page.notes.box_id
+    } else {
+        return
+    }
+    a.window.host.input.capture(held, 0.0)
 }
 
-priv fn App.release(mut a: App, x: f32, y: f32) {
-    a.dragging = false
-    let .Some(n) = a.window.host.input.pointer_up(a.window.host.tree, x, y) else { return }
+/// The slider follows the pointer, and a text field selects up to it.
+priv fn App.drag(mut a: App, d: ovel.input.Drag) {
+    if d.node == a.page.level.area {
+        a.page.level.drag_to(mut a.window.host.tree, d.x)
+    } else if d.node == a.page.name.box_id {
+        a.page.name.on_drag(mut a.window.host.tree, d.x, d.y)
+    } else if d.node == a.page.notes.box_id {
+        a.page.notes.on_drag(mut a.window.host.tree, d.x, d.y)
+    }
+}
+
+/// The text field under the pointer scrolls first, and at its end the page.
+priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
+    let w = ovel.input.wheel(a.window.host.tree, x, y, dx, dy)
+    while w is .Some(k) {
+        if a.page.name.on_wheel(mut a.window.host.tree, k) || a.page.notes.on_wheel(mut a.window.host.tree, k) { return }
+        w = k.outer(a.window.host.tree)
+    }
+    a.scroll(dx, dy)
+}
+
+priv fn App.click(mut a: App, n: u32) {
     let _ = a.page.wrap.on_click(mut a.window.host.tree, n)
         || a.page.minimap.on_click(mut a.window.host.tree, n)
         || a.page.dark.on_click(mut a.window.host.tree, n)
@@ -108,14 +142,27 @@ priv fn App.release(mut a: App, x: f32, y: f32) {
         || a.page.tabs.on_click(mut a.window.host.tree, n)
 }
 
-priv fn App.key(mut a: App, key: u32, mods: u8) {
+priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
     if key == ovel.input.KEY_TAB {
         let _ = a.window.host.input.tab_focus(a.window.host.tree, (mods & ovel.input.MOD_SHIFT) != 0u8)
         return
     }
     let focused = a.window.host.input.focused
-    let _ = a.page.name.on_key(mut a.window.host.tree, focused, key, mods)
-        || a.page.notes.on_key(mut a.window.host.tree, focused, key, mods)
+    let r = a.page.name.on_key(mut a.window.host.tree, focused, key, mods)
+    if !r.took() { r = a.page.notes.on_key(mut a.window.host.tree, focused, key, mods) }
+    match r {
+        .Copy(s) => { let _ = a.window.set_clipboard(s) }
+        .Cut(s) => {
+            // Another program holds the clipboard: the text must not get lost.
+            if !a.window.set_clipboard(s) {
+                let _ = a.page.name.box_id == focused && a.page.name.undo(mut a.window.host.tree)
+                let _ = a.page.notes.box_id == focused && a.page.notes.undo(mut a.window.host.tree)
+            }
+        }
+        .Paste => { if a.window.clipboard() is .Some(s) { a.type_text(s) } }
+        _ => {}
+    }
+    let _ = r.took()
         || a.page.wrap.on_key(mut a.window.host.tree, focused, key)
         || a.page.minimap.on_key(mut a.window.host.tree, focused, key)
         || a.page.dark.on_key(mut a.window.host.tree, focused, key)

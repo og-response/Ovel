@@ -194,7 +194,7 @@ void ovel_window_wake(void) {
     if (open_now && !woken) {
         woken = 1;
         @autoreleasepool {
-            NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+            NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil subtype:0 data1:0 data2:0];
             [NSApp postEvent:e atStart:NO];
         }
     }
@@ -333,7 +333,7 @@ static void button(NSEvent *e, int b, int down) {
     if (down) {
         H.buttons |= 1 << b;
         H.caret = e.locationInWindow;
-        queue_push(EV_DOWN, x, y, b, mods_of(e.modifierFlags), 0);
+        queue_push(EV_DOWN, x, y, b, mods_of(e.modifierFlags), (int32_t)(uint32_t)(uint64_t)(e.timestamp * 1000));
         return;
     }
     if (!(H.buttons & (1 << b))) return;
@@ -875,12 +875,12 @@ int32_t ovel_window_read(uint32_t *out, size_t len, int32_t w, int32_t h) {
 
 static NSEvent *fake_mouse(NSEventType type, int x, int y) {
     NSPoint at = {x * 1000.0 / H.scale, view.bounds.size.height - y * 1000.0 / H.scale};
-    return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    return [NSEvent mouseEventWithType:type location:at modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
 }
 
 static void fake_key(int32_t key, int down) {
     for (int code = 0; code < 128; code++) {
-        NSEvent *e = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:down == 2 keyCode:(unsigned short)code];
+        NSEvent *e = [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:down == 2 keyCode:(unsigned short)code];
         if (key_of(e) != key) continue;
         if (down) {
             [view keyDown:e];

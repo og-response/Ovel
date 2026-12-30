@@ -871,7 +871,7 @@ fn input_band_ttf() needs { std.sys.Fs } {
     let _ = st.tab_focus(t, false)
     ti.show_focus(mut t, st.focused)
     assert ti.on_text(mut t, st.focused, "Hgpy")
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, ovel.input.MOD_SHIFT)
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, ovel.input.MOD_SHIFT).took()
     let (_, _) = t.commit_frame()
     let dl = ovel.render.DrawList.new()
     let _ = dl.sync(t)

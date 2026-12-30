@@ -6,6 +6,14 @@ namespace ovel_window
 
 const NO: u32 = 4294967295u32
 
+/// A press of `button` at (`x`, `y`) with no keys held, whenever it was.
+fn pressed(e: ovel.host.Event, x: f32, y: f32, button: ovel.input.PointerButton) -> bool {
+    match e {
+        .PointerDown { x: ex, y: ey, button: b, mods, .. } => ex == x && ey == y && b == button && mods == 0u8
+        _ => false
+    }
+}
+
 fn spec(w: u32, h: u32) -> ovel.host.WindowSpec {
     ovel.host.WindowSpec { width: w, height: h, clear_rgba: 0x204060FFu32, transparent_glass: false }
 }
@@ -69,16 +77,26 @@ fn whole_life() needs { Native } {
     let got = collect(mut w, 8u64)
     assert got.len() == 8u64
     assert got[0u64] == .PointerMove { x, y }
-    assert got[1u64] == .PointerDown { x, y, button: .Left, mods: 0u8 }
+    assert pressed(got[1u64], x, y, .Left)
     assert got[2u64] == .PointerUp { x, y, button: .Left, mods: 0u8 }
-    assert got[3u64] == .PointerDown { x, y, button: .Right, mods: 0u8 }
+    assert pressed(got[3u64], x, y, .Right)
     assert got[4u64] == .PointerUp { x, y, button: .Right, mods: 0u8 }
-    assert got[5u64] == .PointerDown { x, y, button: .Middle, mods: 0u8 }
+    assert pressed(got[5u64], x, y, .Middle)
     assert got[6u64] == .PointerUp { x, y, button: .Middle, mods: 0u8 }
     // Turning the wheel away from the user scrolls up.
     let .Wheel { dx, dy, .. } = got[7u64] else { assert false; return }
     assert dx == 0.0 && dy < 0.0
     assert ovel.input.hit_test(w.host.tree, x, y) == card
+
+    // A press carries the system's time, so two quick ones are a double click.
+    for k in [EV_DOWN, EV_UP, EV_DOWN, EV_UP] { Native.fake(k, px, py, 0i32) }
+    for e in collect(mut w, 4u64) {
+        if e is .PointerDown { x, y, button, mods, time } {
+            assert time != 0u32
+            let _ = w.host.input.pointer_down(w.host.tree, x, y, button, mods, time)
+        }
+    }
+    assert w.host.input.clicks == 2u32
 
     // Keys by their code, text by what it types.
     let keys = [

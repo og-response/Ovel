@@ -1,5 +1,6 @@
 /// Ovel Input — Spatial hit-testing (layer-scroll aware), hover/pressed/focus
-/// state machine (dirty-only updates), Tab focus ring, and Keymap chord matcher.
+/// state machine (dirty-only updates), click counts, drags with pointer
+/// capture, wheel targets, Tab focus ring, and Keymap chord matcher.
 namespace ovel.input
 
 pub const NO_NODE: u32 = ovel.core.NO_NODE
@@ -66,6 +67,11 @@ pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
 /// Edges are half-open, so two touching nodes never both claim a pixel.
 /// A node with a hidden ancestor is hidden too.
 pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
+    hit_under(t, px, py, NO_NODE)
+}
+
+/// `hit_test` that looks through `skip` and everything inside it.
+pub fn hit_under(t: ovel.core.Tree, px: f32, py: f32, skip: u32) -> u32 {
     let i = t.len()
     while i > 0u64 {
         i = i - 1u64
@@ -76,44 +82,166 @@ pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
         let x0 = t.x[i] - v.dx
         let y0 = t.y[i] - v.dy
         let inside = px >= x0 && px < x0 + t.w[i] && py >= y0 && py < y0 + t.h[i]
-        if inside && t.shown(i.to_u32()) {
+        if inside && t.shown(i.to_u32()) && (skip == NO_NODE || !within(t, i.to_u32(), skip)) {
             return i.to_u32()
         }
     }
     NO_NODE
 }
 
+@derive(Copy, Eq, Show)
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Longest pause between the presses of a double click.
+pub const MULTI_CLICK_MS: u32 = 500u32
+/// How far apart, in units, the presses of a double click may be.
+pub const MULTI_CLICK_DIST: f32 = 4.0
+/// How far the pointer goes, in units, before a press becomes a drag: less
+/// is a hand that shook during a click.
+pub const DRAG_START: f32 = 4.0
+
+/// A drag of `node`, which holds the pointer until the button comes up.
+@derive(Copy, Eq, Show)
+pub struct Drag {
+    node: u32
+    button: PointerButton
+    /// Where the button went down, and where the pointer is.
+    x0: f32
+    y0: f32
+    x: f32
+    y: f32
+    /// The way since the last event of this drag.
+    dx: f32
+    dy: f32
+    /// The topmost node under the pointer that is not `node` or inside it:
+    /// where a drop lands. `NO_NODE` when there is none.
+    over: u32
+}
+
+/// What a pointer move did.
+@derive(Copy, Eq, Show)
+pub enum Moved {
+    /// Nothing the app can see.
+    Nothing
+    Hover { from: u32, to: u32 }
+    DragStart(Drag)
+    Drag(Drag)
+}
+
+/// What a button that came up did.
+@derive(Copy, Eq, Show)
+pub enum Released {
+    Nothing
+    /// It came up over the node it went down on.
+    Click(u32)
+    Drop(Drag)
+}
+
 /// Tracks hovered, pressed, and focused node IDs and only reports actual transitions.
 @derive(Copy, Eq, Show)
 pub struct InputState {
     hovered: u32 = 4294967295u32
+    /// The node under the last press, while its button is down.
     pressed: u32 = 4294967295u32
     focused: u32 = 4294967295u32
     transitions: u64 = 0u64
+    /// The last press: 1 for a single one, 2 for a double click, and so on.
+    clicks: u32 = 0u32
+    /// The button of the last press, the `MOD_` keys held then, and where
+    /// and when it went down.
+    button: PointerButton = .Left
+    mods: u8 = 0u8
+    down: bool = false
+    press_x: f32 = 0.0
+    press_y: f32 = 0.0
+    press_ms: u32 = 0u32
+    /// The node that holds the pointer, the distance that makes it a drag,
+    /// whether it is one, and where the pointer was last.
+    captor: u32 = 4294967295u32
+    drag_after: f32 = 0.0
+    dragging: bool = false
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
 }
 
 pub fn InputState.new() -> InputState {
     InputState {}
 }
 
-/// Update pointer hover from `(px, py)`. Returns `(old_id, new_id)` if changed.
-pub fn InputState.pointer_move(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Option<(u32, u32)> {
-    let hit = hit_test(t, px, py)
-    if hit == st.hovered {
-        return .None
+/// Milliseconds from `a` to `b` on a clock that starts over at 2^32.
+fn since(a: u32, b: u32) -> u64 {
+    (b.to_u64() + 4294967296u64 - a.to_u64()) % 4294967296u64
+}
+
+/// `id` is `top` or sits inside it.
+fn within(t: ovel.core.Tree, id: u32, top: u32) -> bool {
+    let k = id
+    // A parent's id is always lower than its children's.
+    while k != NO_NODE && k > top { k = t.parents[k.to_u64()] }
+    k == top
+}
+
+/// Update pointer hover from `(px, py)`. While a node holds the pointer the
+/// hover stays as it is, and the move is that node's: the first one past
+/// its distance starts the drag.
+pub fn InputState.pointer_move(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Moved {
+    if st.captor != NO_NODE {
+        let first = !st.dragging
+        if first {
+            let (ax, ay) = (px - st.press_x, py - st.press_y)
+            let far = ax * ax + ay * ay
+            if far == 0.0 || far < st.drag_after * st.drag_after { return .Nothing }
+            st.dragging = true
+        }
+        let d = st.drag_at(t, px, py)
+        return if first { .DragStart(d) } else { .Drag(d) }
     }
+    let hit = hit_test(t, px, py)
+    if hit == st.hovered { return .Nothing }
     let old = st.hovered
     st.hovered = hit
     st.transitions = st.transitions + 1u64
-    .Some((old, hit))
+    .Hover { from: old, to: hit }
 }
 
-/// Press at `(px, py)`: returns the node hit, and moves the focus to the
-/// nearest focusable node at or above it, so a press on a control's label
-/// or knob focuses the control. A press on nothing focusable clears focus.
-pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> u32 {
+/// The pointer left the window: nothing is hovered, unless a node holds the pointer.
+pub fn InputState.pointer_leave(mut st: InputState) -> Moved {
+    if st.captor != NO_NODE || st.hovered == NO_NODE { return .Nothing }
+    let old = st.hovered
+    st.hovered = NO_NODE
+    st.transitions = st.transitions + 1u64
+    .Hover { from: old, to: NO_NODE }
+}
+
+/// A button went down at `(px, py)`: returns the node hit, and moves the
+/// focus to the nearest focusable node at or above it, so a press on a
+/// control's label or knob focuses the control. A press on nothing focusable
+/// clears focus. `clicks` then says whether it is a double click: the same
+/// button, soon after the last press and near it. `time_ms` is any steady
+/// clock in milliseconds; it may start over at 2^32. Ctrl and a click is
+/// the right button on macOS, and the window host says so itself.
+///
+/// A second button that goes down while one is held changes nothing here:
+/// the first one's click or drag goes on.
+pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32, button: PointerButton, mods: u8, time_ms: u32) -> u32 {
     let hit = hit_test(t, px, py)
+    if st.down && button != st.button { return hit }
+    let near = (px - st.press_x).abs() <= MULTI_CLICK_DIST && (py - st.press_y).abs() <= MULTI_CLICK_DIST
+    let again = st.clicks > 0u32 && button == st.button && near && since(st.press_ms, time_ms) <= MULTI_CLICK_MS.to_u64()
+    st.clicks = if again && st.clicks < 1000u32 { st.clicks + 1u32 } else { 1u32 }
+    st.button = button
+    st.mods = mods
+    st.down = true
+    st.press_x = px
+    st.press_y = py
+    st.press_ms = time_ms
     st.pressed = hit
+    st.captor = NO_NODE
+    st.dragging = false
     let target = hit
     while target != NO_NODE && !t.can_focus(target) {
         target = t.parents[target.to_u64()]
@@ -122,15 +250,122 @@ pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, p
     hit
 }
 
-/// Returns `Some(clicked_node_id)` when pointer releases over the same pressed node.
-pub fn InputState.pointer_up(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Option<u32> {
-    let hit = hit_test(t, px, py)
+/// Give the pointer to `node` until the button comes up: call it after a
+/// press on something that can be dragged. The drag starts once the pointer
+/// is `after` units from the press: `DRAG_START` for what a click also works
+/// on, 0 for a slider or a selection, which follow at once. Does nothing
+/// when no button is down.
+///
+/// A drag of 0 leaves the click count alone, so a hand that shakes between
+/// the presses of a double click over text still selects the word.
+pub fn InputState.capture(mut st: InputState, node: u32, after: f32) {
+    if !st.down { return }
+    st.captor = node
+    st.drag_after = after
+    st.dragging = false
+    st.last_x = st.press_x
+    st.last_y = st.press_y
+}
+
+fn InputState.drag_at(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32) -> Drag {
+    let d = Drag {
+        node: st.captor
+        button: st.button
+        x0: st.press_x
+        y0: st.press_y
+        x: px
+        y: py
+        dx: px - st.last_x
+        dy: py - st.last_y
+        over: hit_under(t, px, py, st.captor)
+    }
+    st.last_x = px
+    st.last_y = py
+    d
+}
+
+/// End a drag that must not drop, such as on Escape or when the window
+/// loses the focus. Returns it, so that the app can put things back;
+/// `.None` when nothing was dragged. The button that is still down no longer
+/// clicks.
+pub fn InputState.cancel_drag(mut st: InputState, t: ovel.core.Tree) -> Option<Drag> {
+    let was = st.dragging
+    let d = st.drag_at(t, st.last_x, st.last_y)
+    st.captor = NO_NODE
+    st.dragging = false
+    st.pressed = NO_NODE
+    // The next press is not the second half of a double click.
+    st.clicks = 0u32
+    if was { .Some(d) } else { .None }
+}
+
+/// A button came up. A drag ends in a drop where the pointer is; otherwise
+/// it is a click when it comes up over the node it went down on. The hover
+/// is right again at the next move.
+pub fn InputState.pointer_up(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32, button: PointerButton) -> Released {
+    if !st.down || button != st.button { return .Nothing }
+    st.down = false
     let was = st.pressed
     st.pressed = NO_NODE
-    if was != NO_NODE && was == hit {
-        return .Some(hit)
+    if st.dragging {
+        let d = st.drag_at(t, px, py)
+        st.captor = NO_NODE
+        st.dragging = false
+        // What was dragged for real is not the first half of a double click.
+        if st.drag_after > 0.0 { st.clicks = 0u32 }
+        return .Drop(d)
     }
-    .None
+    st.captor = NO_NODE
+    if was != NO_NODE && was == hit_test(t, px, py) { .Click(was) } else { .Nothing }
+}
+
+/// A turn of the wheel over the scroll layer `layer`, which `view` clips.
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    layer: u16
+    view: u32
+    dx: f32
+    dy: f32
+}
+
+/// The nearest scroll layer around `node`: one that `node` or a node above
+/// it clips, or the one `node` is in. A scroll bar beside the content counts
+/// too, as it sits inside the view.
+fn scroll_layer_of(t: ovel.core.Tree, node: u32, dx: f32, dy: f32) -> Option<Wheel> {
+    if node == NO_NODE { return .None }
+    let own = t.layer_ids[node.to_u64()].to_u64()
+    let best: Option<Wheel> = .None
+    let l: u64 = 0u64
+    while l < t.layers.len() {
+        let view = t.layers[l].owner
+        if view != NO_NODE && (l == own || within(t, node, view)) {
+            // Deeper views have higher ids.
+            let nearer = if best is .Some(b) { view >= b.view } else { true }
+            if nearer { best = .Some(Wheel { layer: l.to_u16(), view, dx, dy }) }
+        }
+        l = l + 1u64
+    }
+    best
+}
+
+/// What a wheel turned by `(dx, dy)` at `(px, py)` scrolls: the nearest
+/// scroll layer under the pointer. `.None` when nothing there scrolls. Offer
+/// it to the component that owns the layer (`on_wheel`), and when that one
+/// is at its end or does not scroll, to the next one out (`Wheel.outer`):
+///
+///     let w = ovel.input.wheel(t, x, y, dx, dy)
+///     while w is .Some(k) && !notes.on_wheel(mut t, k) { w = k.outer(t) }
+pub fn wheel(t: ovel.core.Tree, px: f32, py: f32, dx: f32, dy: f32) -> Option<Wheel> {
+    scroll_layer_of(t, hit_test(t, px, py), dx, dy)
+}
+
+/// The same turn for the scroll layer around this one.
+pub fn Wheel.outer(w: Wheel, t: ovel.core.Tree) -> Option<Wheel> {
+    let up = scroll_layer_of(t, t.parents[w.view.to_u64()], w.dx, w.dy)
+    let id = t.layer_ids[w.view.to_u64()]
+    let owner = t.layers[id.to_u64()].owner
+    if owner == NO_NODE || (up is .Some(u) && u.view >= owner) { return up }
+    .Some(Wheel { layer: id, view: owner, dx: w.dx, dy: w.dy })
 }
 
 /// Focus `id` (or nothing, with `NO_NODE`); counts a transition only on change.
