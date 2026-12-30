@@ -319,7 +319,11 @@ pub fn Tree.set_fg(mut t: Tree, id: u32, color: u32) {
 /// to the arena's end with half again as much room, so a streaming text
 /// moves only now and then. No text node allocates on its own.
 pub fn Tree.set_text(mut t: Tree, id: u32, s: str) {
-    let src: [u8] = s
+    t.set_text_bytes(id, s)
+}
+
+/// `set_text` from UTF-8 bytes, such as a text editor's buffer.
+pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
     let n = src.len()
     let idx = id.to_u64()
     let slot = t.text_slot[idx]

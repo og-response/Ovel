@@ -169,74 +169,151 @@ pub fn wrap_into(b: [u8], max_cols: u64, mut out: Vec<WrapLine>) {
     }
 }
 
-/// Snapshot for undo/redo stack.
-struct EditorSnap {
-    text: str
-    cursor: u64
-    anchor: u64
+/// One step in the editor's history: bytes `[at, at + del_len)` were
+/// replaced by `ins_len` bytes. The log keeps both runs from `bytes_at`,
+/// the removed bytes first, with the caret and anchor from before the step.
+@derive(Copy, Eq, Show)
+struct EditOp {
+    at: u32
+    del_len: u32
+    ins_len: u32
+    bytes_at: u32
+    cursor: u32
+    anchor: u32
 }
 
-/// Lightweight retained text editor with selection, UTF-8-safe caret motion,
-/// and undo/redo. `cursor` and `anchor` are byte offsets on character boundaries.
+/// History limits: past either one the oldest quarter of the steps goes.
+const MAX_OPS: u64 = 128u64
+const MAX_LOG: u64 = 16384u64
+
+/// Retained text editor with selection, UTF-8-safe caret motion, and
+/// undo/redo. The text is a byte buffer edited in place, and the history is
+/// a log of edits whose bytes share one arena, so once the buffers reach
+/// their working size an edit, an undo or a redo allocates nothing.
+/// `cursor` and `anchor` are byte offsets on character boundaries.
 pub struct TextEditor {
-    text: str
+    text: Vec<u8>
     cursor: u64
     anchor: u64
-    undo_stack: Vec<EditorSnap>
-    redo_stack: Vec<EditorSnap>
+    /// Typed or pasted line breaks become spaces.
+    single_line: bool
+    ops: Vec<EditOp>
+    log: Vec<u8>
+    /// Steps applied: undo walks back from here, redo forward.
+    done: u64
 }
 
 pub fn TextEditor.new(initial: str) -> TextEditor {
-    let n = initial.len()
+    let src: [u8] = initial
+    let text = Vec.with_capacity<u8>(src.len() + 16u64)
+    for b in src { text.push(b) }
     TextEditor {
-        text: initial.clone()
-        cursor: n
-        anchor: n
-        undo_stack: Vec.new<EditorSnap>()
-        redo_stack: Vec.new<EditorSnap>()
+        text
+        cursor: src.len()
+        anchor: src.len()
+        single_line: false
+        ops: Vec.new<EditOp>()
+        log: Vec.new<u8>()
+        done: 0u64
     }
 }
 
-fn push_undo(mut ed: TextEditor) {
-    ed.undo_stack.push(EditorSnap {
-        text: ed.text.clone()
-        cursor: ed.cursor
-        anchor: ed.anchor
-    })
-    ed.redo_stack.clear()
+/// Bytes in the text.
+pub fn TextEditor.len(ed: TextEditor) -> u64 {
+    ed.text.len()
+}
+
+/// Replace `del` bytes at `at` with `ins` bytes copied from the log at `from`.
+fn TextEditor.splice(mut ed: TextEditor, at: u64, del: u64, from: u64, ins: u64) {
+    let tail = ed.text.len() - at - del
+    if ins > del {
+        let grow = ins - del
+        ed.text.reserve(grow)
+        for _ in 0..grow { ed.text.push(0u8) }
+        ed.text.copy_within(at + ins, at + del, tail)
+    } else if ins < del {
+        ed.text.copy_within(at + ins, at + del, tail)
+        ed.text.truncate(ed.text.len() - (del - ins))
+    }
+    let j: u64 = 0u64
+    while j < ins {
+        ed.text[at + j] = ed.log[from + j]
+        j = j + 1u64
+    }
+}
+
+/// Drop the oldest quarter of the history while it is past a limit,
+/// always keeping the newest step.
+fn TextEditor.trim_history(mut ed: TextEditor) {
+    while ed.ops.len() > 1u64 && (ed.ops.len() > MAX_OPS || ed.log.len() > MAX_LOG) {
+        let drop = std.num.max(ed.ops.len() / 4u64, 1u64)
+        let cut = ed.ops[drop].bytes_at.to_u64()
+        let keep = ed.ops.len() - drop
+        ed.ops.copy_within(0u64, drop, keep)
+        ed.ops.truncate(keep)
+        let k: u64 = 0u64
+        while k < keep {
+            let o = ed.ops[k]
+            ed.ops[k] = EditOp { bytes_at: o.bytes_at - cut.to_u32(), ..o }
+            k = k + 1u64
+        }
+        ed.log.copy_within(0u64, cut, ed.log.len() - cut)
+        ed.log.truncate(ed.log.len() - cut)
+        ed.done = if ed.done > drop { ed.done - drop } else { 0u64 }
+    }
 }
 
 /// Replace bytes `[lo, hi)` with `s` as one undo step. `lo` and `hi` sit on
-/// character boundaries; if a caller breaks that rule, keep the old text
-/// instead of losing it.
-fn replace_range(mut ed: TextEditor, lo: u64, hi: u64, s: str) {
-    let b: [u8] = ed.text
-    let buf = std.bytes.Bytes.with_capacity(b.len() - (hi - lo) + s.len())
-    buf.push_bytes(b[0u64..lo])
-    buf.push_str(s)
-    buf.push_bytes(b[hi..b.len()])
-    let next = try { buf.to_str()? } catch { std.Malformed { .. } => return }
-    push_undo(mut ed)
-    ed.text = next
+/// character boundaries and `s` is whole characters, so the text stays
+/// UTF-8. A step that changes nothing is not recorded.
+fn replace_range(mut ed: TextEditor, lo: u64, hi: u64, s: [u8]) {
+    if lo == hi && s.len() == 0u64 { return }
+    // A new step drops the steps that were undone.
+    if ed.done < ed.ops.len() {
+        let end = if ed.done == 0u64 { 0u64 } else { ed.ops[ed.done].bytes_at.to_u64() }
+        ed.ops.truncate(ed.done)
+        ed.log.truncate(end)
+    }
+    let bytes_at = ed.log.len()
+    ed.log.reserve(hi - lo + s.len())
+    let i = lo
+    while i < hi {
+        let b = ed.text[i]
+        ed.log.push(b)
+        i = i + 1u64
+    }
+    for b in s { ed.log.push(if ed.single_line && (b == 10u8 || b == 13u8) { 32u8 } else { b }) }
+    ed.ops.push(EditOp {
+        at: lo.to_u32()
+        del_len: (hi - lo).to_u32()
+        ins_len: s.len().to_u32()
+        bytes_at: bytes_at.to_u32()
+        cursor: ed.cursor.to_u32()
+        anchor: ed.anchor.to_u32()
+    })
+    ed.done = ed.ops.len()
+    ed.splice(lo, hi - lo, bytes_at + (hi - lo), s.len())
     ed.cursor = lo + s.len()
     ed.anchor = ed.cursor
+    ed.trim_history()
 }
 
 /// Start of the character that ends at byte `pos` (`pos > 0`).
-fn prev_char(s: str, pos: u64) -> u64 {
-    s.floor_char_boundary(pos - 1u64)
-}
-
-/// End of the character that starts at byte `pos` (`pos < len`).
-fn next_char(s: str, pos: u64) -> u64 {
-    let p = pos + 1u64
-    while p < s.len() && !s.is_char_boundary(p) {
-        p = p + 1u64
-    }
+fn prev_char(b: [u8], pos: u64) -> u64 {
+    let p = pos - 1u64
+    while p > 0u64 && !starts_char(b[p]) { p = p - 1u64 }
     p
 }
 
-pub fn TextEditor.insert(mut ed: TextEditor, s: str) {
+/// End of the character that starts at byte `pos` (`pos < len`).
+pub fn next_char(b: [u8], pos: u64) -> u64 {
+    let p = pos + 1u64
+    while p < b.len() && !starts_char(b[p]) { p = p + 1u64 }
+    p
+}
+
+/// Type or paste `s` over the selection.
+pub fn TextEditor.insert(mut ed: TextEditor, s: [u8]) {
     let lo = std.num.min(ed.cursor, ed.anchor)
     let hi = std.num.max(ed.cursor, ed.anchor)
     replace_range(mut ed, lo, hi, s)
@@ -250,6 +327,24 @@ pub fn TextEditor.backspace(mut ed: TextEditor) {
     if hi == 0u64 { return }
     let cut_lo = if lo == hi { prev_char(ed.text, lo) } else { lo }
     replace_range(mut ed, cut_lo, hi, "")
+}
+
+/// Delete the selection, or the whole character after the caret.
+pub fn TextEditor.delete_forward(mut ed: TextEditor) {
+    let lo = std.num.min(ed.cursor, ed.anchor)
+    let hi = std.num.max(ed.cursor, ed.anchor)
+    if lo == ed.text.len() { return }
+    let cut_hi = if lo == hi { next_char(ed.text, hi) } else { hi }
+    replace_range(mut ed, lo, cut_hi, "")
+}
+
+/// Put the caret at byte `pos` (moved back to a character start);
+/// `extend` (Shift) keeps the anchor.
+pub fn TextEditor.place(mut ed: TextEditor, pos: u64, extend: bool) {
+    let p = std.num.min(pos, ed.text.len())
+    while p > 0u64 && p < ed.text.len() && !starts_char(ed.text[p]) { p = p - 1u64 }
+    ed.cursor = p
+    if !extend { ed.anchor = p }
 }
 
 /// Left arrow; `extend` (Shift) keeps the anchor. Without Shift a selection
@@ -286,33 +381,27 @@ pub fn TextEditor.select_all(mut ed: TextEditor) {
 }
 
 pub fn TextEditor.undo(mut ed: TextEditor) -> bool {
-    if ed.undo_stack.is_empty() { return false }
-    ed.redo_stack.push(EditorSnap {
-        text: ed.text.clone()
-        cursor: ed.cursor
-        anchor: ed.anchor
-    })
-    let snap = try { ed.undo_stack.pop()? } catch { _ => return false }
-    ed.text = snap.text
-    ed.cursor = snap.cursor
-    ed.anchor = snap.anchor
+    if ed.done == 0u64 { return false }
+    ed.done = ed.done - 1u64
+    let o = ed.ops[ed.done]
+    ed.splice(o.at.to_u64(), o.ins_len.to_u64(), o.bytes_at.to_u64(), o.del_len.to_u64())
+    ed.cursor = o.cursor.to_u64()
+    ed.anchor = o.anchor.to_u64()
     true
 }
 
 pub fn TextEditor.redo(mut ed: TextEditor) -> bool {
-    if ed.redo_stack.is_empty() { return false }
-    ed.undo_stack.push(EditorSnap {
-        text: ed.text.clone()
-        cursor: ed.cursor
-        anchor: ed.anchor
-    })
-    let snap = try { ed.redo_stack.pop()? } catch { _ => return false }
-    ed.text = snap.text
-    ed.cursor = snap.cursor
-    ed.anchor = snap.anchor
+    if ed.done >= ed.ops.len() { return false }
+    let o = ed.ops[ed.done]
+    ed.done = ed.done + 1u64
+    ed.splice(o.at.to_u64(), o.del_len.to_u64(), (o.bytes_at + o.del_len).to_u64(), o.ins_len.to_u64())
+    ed.cursor = (o.at + o.ins_len).to_u64()
+    ed.anchor = ed.cursor
     true
 }
 
+/// The text as a new string (allocates; read `text` for the bytes). The
+/// buffer only ever holds whole UTF-8 characters.
 pub fn TextEditor.content(ed: TextEditor) -> str {
-    ed.text.clone()
+    std.text.from_utf8_lossy(ed.text)
 }

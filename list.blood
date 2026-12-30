@@ -233,9 +233,9 @@ pub fn VirtualList.set_rows(mut l: VirtualList, mut t: ovel.core.Tree, texts: [s
 /// bound rows that moved.
 pub fn VirtualList.set_row_h(mut l: VirtualList, mut t: ovel.core.Tree, r: u64, h: f32, texts: [str]) requires r < texts.len() {
     l.rows = texts.len()
-    let h = if h < 1.0 { 1.0 } else { h }
+    let next = if h < 1.0 { 1.0 } else { h }
     let old = l.row_h(r)
-    if h == old { return }
+    if next == old { return }
     // Rows up to r get their heights; tops keeps one more entry than heights.
     if l.tops.len() == 0u64 { l.tops.push(0.0) }
     let more = if r + 1u64 > l.heights.len() { r + 1u64 - l.heights.len() } else { 0u64 }
@@ -247,19 +247,19 @@ pub fn VirtualList.set_row_h(mut l: VirtualList, mut t: ovel.core.Tree, r: u64, 
         l.tops.push(l.tops[n - 1u64] + l.spec.row_h + l.spec.gap)
     }
     let above = l.top(r + 1u64) <= l.scroll_px - l.spec.pad
-    l.heights[r] = h
+    l.heights[r] = next
     let k = r + 1u64
     while k < l.tops.len() {
         l.tops[k] = l.tops[k - 1u64] + l.heights[k - 1u64] + l.spec.gap
         k = k + 1u64
     }
     if above {
-        t.scroll_layer(l.view.layer_id, 0.0, h - old)
-        l.scroll_px = l.scroll_px + h - old
+        t.scroll_layer(l.view.layer_id, 0.0, next - old)
+        l.scroll_px = l.scroll_px + next - old
     }
-    if h < l.min_h {
-        l.min_h = h
-        l.add_slots(mut t, pool_for(t.h[l.view.node_id.to_u64()], h, l.spec))
+    if next < l.min_h {
+        l.min_h = next
+        l.add_slots(mut t, pool_for(t.h[l.view.node_id.to_u64()], next, l.spec))
     }
     l.place_from(mut t, r)
     l.clamp_scroll(mut t)

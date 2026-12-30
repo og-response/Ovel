@@ -950,9 +950,9 @@ test "controls: a text input edits through keys, with a placeholder and a caret"
     // The caret sits in the gap after the second glyph: 10 + 2 + 2 * 6 - 1.
     assert t.x[ti.caret.to_u64()] == 23.0
     assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 29.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE) && ti.content() == "hi"
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME) && t.x[ti.caret.to_u64()] == 11.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END) && t.x[ti.caret.to_u64()] == 23.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8) && ti.content() == "hi"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.x[ti.caret.to_u64()] == 11.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && t.x[ti.caret.to_u64()] == 23.0
     assert ti.undo(mut t) && ti.content() == "hiж"
     ti.set_content(mut t, "")
     assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
@@ -1155,6 +1155,165 @@ test "list: resizing the view moves rows and grows the ring" {
     assert diff_from_fresh(t, fb) == 0u64
 }
 
+test "controls: a text input scrolls sideways, selects, and places the caret by click" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 10.0, 10.0, 100.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 30u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ti.show_focus(mut t, st.focused)
+    let shift = ovel.input.MOD_SHIFT
+    let ctrl = ovel.input.MOD_CTRL
+
+    // 20 characters are wider than the box: the layer scrolls 23 px, so
+    // the caret (content x 131) shows 2 px inside the right edge.
+    assert ti.on_text(mut t, st.focused, "abcdefghijklmnopqrst")
+    let sx = t.layers[ti.layer.to_u64()].scroll_x
+    assert sx == 23.0 && t.x[ti.caret.to_u64()] - sx == 108.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // Home scrolls back; Shift+End selects everything and scrolls again.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && t.layers[ti.layer.to_u64()].scroll_x == 0.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, shift)
+    let s = ti.sel_first.to_u64()
+    assert t.shown(ti.sel_first) && t.x[s] == 11.0 && t.w[s] == 120.0 && !t.shown(ti.sel_mid)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // Shift+Left shrinks it by one character; Left collapses it.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, shift) && t.w[s] == 114.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, 0u8) && !t.shown(ti.sel_first)
+
+    // Ctrl+A and typing replace everything; a pasted line break becomes a space.
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && ti.on_text(mut t, st.focused, "hello\nworld")
+    assert ti.content() == "hello world" && t.layers[ti.layer.to_u64()].scroll_x == 0.0
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
+    assert !ti.on_key(mut t, st.focused, ovel.input.KEY_UP, 0u8)
+    // A click between "hello" and " world" puts the caret there; Shift+click selects to the end.
+    assert ti.on_pointer(mut t, st.focused, 42.0, 15.0, false) && ti.ed.cursor == 5u64 && ti.ed.anchor == 5u64
+    assert ti.on_pointer(mut t, st.focused, 200.0, 15.0, true) && ti.ed.cursor == 11u64 && ti.ed.anchor == 5u64
+    assert t.shown(ti.sel_first) && t.x[s] == 41.0 && t.w[s] == 36.0
+    assert !ti.on_pointer(mut t, ovel.core.NO_NODE, 42.0, 15.0, false)
+    // Delete removes the selection, then the character after the caret.
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8) && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8) && ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8)
+    assert ti.content() == "ello"
+    // Ctrl+Z twice, Ctrl+Shift+Z once.
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl) && ti.content() == "hello"
+    assert ti.on_key(mut t, st.focused, 90u32, ctrl) && ti.content() == "hello world"
+    assert ti.on_key(mut t, st.focused, 122u32, ctrl | shift) && ti.content() == "hello"
+    assert !ti.on_key(mut t, st.focused, 113u32, ctrl)
+    // Losing focus hides the caret and the selection.
+    assert ti.on_key(mut t, st.focused, 97u32, ctrl) && t.shown(ti.sel_first)
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert !t.shown(ti.caret) && !t.shown(ti.sel_first)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "controls: a text area wraps, moves by line, selects across lines and scrolls down" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    // 60 px holds 9 columns; 3 rows make a 31 px box.
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, theme, "Notes", 0.0, 0.0, 60.0, 3u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(80u32, 40u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ta.show_focus(mut t, st.focused)
+    let shift = ovel.input.MOD_SHIFT
+    assert t.h[ta.box_id.to_u64()] == 31.0
+
+    // Four lines: "one two", "three", "four five", "six seven". The caret on
+    // the fourth (content y 29) scrolls the layer 8 px down.
+    assert ta.on_text(mut t, st.focused, "one two three four five six seven")
+    assert ta.lines.len() == 4u64 && t.y[ta.caret.to_u64()] == 29.0
+    assert t.layers[ta.layer.to_u64()].scroll_y == 8.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // Up keeps aiming for column 9 across the shorter "three".
+    let up = ovel.input.KEY_UP
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 13u64
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 7u64
+    assert t.layers[ta.layer.to_u64()].scroll_y == 0.0
+    assert ta.on_key(mut t, st.focused, up, 0u8) && ta.ed.cursor == 0u64
+    // Shift+Down twice from the start selects across three lines.
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift)
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_DOWN, shift) && ta.ed.cursor == 14u64
+    assert t.shown(ta.sel_first) && t.shown(ta.sel_mid) && t.shown(ta.sel_last)
+    assert t.w[ta.sel_last.to_u64()] == 0.0 && t.y[ta.sel_mid.to_u64()] == 11.0
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    // End goes to the end of the caret's line, "four five"; Enter breaks
+    // the line there, and " six seven" wraps after " six".
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8) && ta.ed.cursor == 23u64
+    assert ta.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8)
+    assert ta.content() == "one two three four five\n six seven" && ta.lines.len() == 5u64
+    // A text that ends in a line break puts the caret on an empty line after it.
+    ta.set_content(mut t, "ab\n")
+    assert ta.line_count() == 2u64 && t.y[ta.caret.to_u64()] == 11.0 && t.x[ta.caret.to_u64()] == 1.0
+    // A click on the first line, past its end, lands at its end.
+    assert ta.on_pointer(mut t, st.focused, 50.0, 3.0, false) && ta.ed.cursor == 2u64
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "text: the editor keeps a bounded history in one log" {
+    let ed = ovel.text.TextEditor.new("")
+    for _ in 0..300u64 { ed.insert("ab") }
+    // The oldest quarter goes each time the history passes 128 steps.
+    assert ed.len() == 600u64 && ed.ops.len() <= 128u64 && ed.ops.len() > 64u64
+    assert ed.log.len() == ed.ops.len() * 2u64
+    let undone: u64 = 0u64
+    while ed.undo() { undone = undone + 1u64 }
+    assert undone == ed.ops.len() && ed.len() == 600u64 - 2u64 * undone
+    // A new step after undoing drops the steps that were undone.
+    assert ed.redo() && ed.redo()
+    ed.insert("Ж")
+    assert !ed.redo() && ed.ops.len() == 3u64 && ed.log.len() == 6u64
+    // Undo takes the two-byte letter back out.
+    let n = ed.len()
+    assert ed.undo() && ed.len() == n - 2u64
+}
+
+test "alloc: warm typing, undo and redo allocate nothing" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, theme, "Search", 0.0, 0.0, 100.0)
+    let dl = ovel.render.DrawList.with_capacity(16u64)
+    let fb = ovel.render.FrameBuffer.new(100u32, 20u32, 0x000000FF)
+    let st = ovel.input.InputState.new()
+    let _ = st.tab_focus(t, false)
+    ti.show_focus(mut t, st.focused)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let last_pass: u64 = 1u64
+    for _ in 0..3u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..160u64 {
+            let _ = ti.on_text(mut t, st.focused, if k % 2u64 == 0u64 { "ж" } else { "x" })
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        for _ in 0..40u64 {
+            let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT)
+            let _ = ti.undo(mut t)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        for _ in 0..40u64 {
+            let _ = ti.redo(mut t)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        let _ = ti.on_key(mut t, st.focused, 97u32, ovel.input.MOD_CTRL)
+        let _ = ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64
+}
+
 test "alloc: warm controls and list scrolls allocate nothing" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(64u64)
@@ -1169,7 +1328,8 @@ test "alloc: warm controls and list scrolls allocate nothing" {
     let fb = ovel.render.FrameBuffer.new(220u32, 80u32, 0x000000FF)
     let st = ovel.input.InputState.new()
     // Warm up: one pass over every state and the scroll range.
-    for pass in 0..2u64 {
+    let last_pass: u64 = 1u64
+    for _ in 0..2u64 {
         let before = std.perf.heap_allocs()
         for k in 0..100u64 {
             let _ = cb.on_click(mut t, cb.box_id)
@@ -1180,13 +1340,14 @@ test "alloc: warm controls and list scrolls allocate nothing" {
             l.scroll_by(mut t, if k < 50u64 { 7.0 } else { -7.0 }, texts)
             let _ = sync_frame(mut t, mut dl, mut fb)
         }
-        if pass == 1u64 { assert std.perf.heap_allocs() == before }
+        last_pass = std.perf.heap_allocs() - before
     }
+    assert last_pass == 0u64
 }
 
 test "showcase: a settings panel drives every control, patching only what changed" {
     let r = ovel.showcase.run_settings()
-    assert r.nodes == 47u64 && r.controls == 13u64
+    assert r.nodes == 50u64 && r.controls == 13u64
     // The click shows the check mark and moves the focus ring: 5 nodes,
     // one instance each, inside a 16x16 box.
     assert r.toggle_dirty == 5u64 && r.toggle_written == 5u64 && r.toggle_damage_px == 256u64
@@ -1316,15 +1477,17 @@ test "alloc: warm regrows and appends allocate nothing" {
     let dl = ovel.render.DrawList.with_capacity(256u64)
     let fb = ovel.render.FrameBuffer.new(100u32, 40u32, 0x000000FF)
     let _ = sync_frame(mut t, mut dl, mut fb)
-    for pass in 0..2u64 {
+    let last_pass: u64 = 1u64
+    let regrows = dl.regrows
+    for _ in 0..2u64 {
         let before = std.perf.heap_allocs()
-        let regrows = dl.regrows
         // Scroll far past the band and back, so runs drop and come back.
         for k in 0..40u64 {
             t.scroll_layer(view.layer_id, 0.0, if k < 20u64 { 50.0 } else { -50.0 })
             let _ = sync_frame(mut t, mut dl, mut fb)
         }
-        if pass == 1u64 { assert std.perf.heap_allocs() == before && dl.regrows > regrows }
+        last_pass = std.perf.heap_allocs() - before
     }
+    assert last_pass == 0u64 && dl.regrows > regrows
     let _ = rows
 }
