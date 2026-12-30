@@ -1137,7 +1137,11 @@ fn DrawList.relayout_if_atlas_cleared(mut dl: DrawList, t: ovel.core.Tree) -> u6
     dl.full_relayout = dl.atlas.gen != dl.atlas_gen
     if dl.full_relayout {
         dl.drawn.clear()
+        // Frozen: this pass places glyphs until the atlas is full and leaves
+        // the rest blank, so no glyph it placed points at cleared texels.
+        dl.atlas.frozen = true
         dl.encode_all(t)
+        dl.atlas.frozen = false
         dl.atlas_gen = dl.atlas.gen
     }
     dl.cmds.len()
@@ -1240,26 +1244,37 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
 }
 
 /// `emit_text` in the built-in 5x7 bitmap font: one instance per lit glyph.
+/// Half of `d`, the room around centered text: whole pixels toward zero at
+/// zoom 1, as integer division gives, else rounded down in units.
+fn half_gap(d: f32, unit: bool) -> f32 {
+    if unit { (d.to_i32() / 2i32).to_f32() } else { (d * 0.5).floor() }
+}
+
 fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     let b = t.text(i.to_u32())
     let tag = dl.tag_of(t, i)
     ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
     let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
-    // Lay out in units, then place each cell at `zoom` pixels per unit.
+    // Lay out in units, then place each cell at `zoom` pixels per unit. At
+    // zoom 1 the rect is cut to whole pixels first, as `px_rect` cuts the
+    // node's own box, so text sits where it always did.
     let z = t.zoom
+    let unit = z == 1.0
     let cell = std.f32.max(z.floor(), 1.0).to_i32()
-    let x0 = t.x[i]
-    let w = t.w[i]
+    let x0 = if unit { t.x[i].to_i32().to_f32() } else { t.x[i] }
+    let y0 = if unit { t.y[i].to_i32().to_f32() } else { t.y[i] }
+    let w = if unit { t.w[i].to_i32().to_f32() } else { t.w[i] }
+    let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
     let block_h = (shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)).to_f32()
-    let top = if center { t.y[i] + ((t.h[i] - block_h) * 0.5).floor() } else { t.y[i] + ovel.font.PAD.to_f32() }
+    let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
         let lo = ln.start.to_u64()
         let hi = lo + ln.len.to_u64()
         let width = (ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32).to_f32()
-        let pen = if center { x0 + ((w - width) * 0.5).floor() } else { x0 + ovel.font.PAD.to_f32() }
+        let pen = if center { x0 + half_gap(w - width, unit) } else { x0 + ovel.font.PAD.to_f32() }
         let gy = ((top + (li.to_i32() * ovel.font.LINE_H).to_f32()) * z).round().to_i32()
         let j = lo
         while j < hi {

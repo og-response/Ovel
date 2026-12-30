@@ -22,7 +22,8 @@ pub struct Face {
     /// The chosen `cmap` subtable and its format: 4 or 12.
     cmap: u64
     cmap_fmt: u32
-    /// GPOS pair adjustment subtables of the `kern` feature, in lookup order.
+    /// GPOS pair adjustment subtables of the `kern` feature, in lookup
+    /// order, each lookup's list ended by a 0.
     kern: Vec<u64>
 }
 
@@ -49,7 +50,15 @@ pub fn Outline.clear(mut o: Outline) {
     o.ends.clear()
 }
 
+// Every read goes through these, and one past the end of the file reads 0,
+// so a broken or hostile font gives wrong numbers, never a read out of bounds.
+fn u8_at(d: [u8], at: u64) -> u32 {
+    if at >= d.len() { return 0u32 }
+    d[at].to_u32()
+}
+
 fn u16_at(d: [u8], at: u64) -> u32 {
+    if at + 1u64 >= d.len() { return 0u32 }
     (d[at].to_u32() << 8) | d[at + 1u64].to_u32()
 }
 
@@ -288,8 +297,8 @@ fn Face.outline_at(f: Face, gid: u32, a: f32, b: f32, c: f32, dd: f32, dx: f32, 
             at = at + 4u64
             p
         } else {
-            let x = d[at].to_i32()
-            let y = d[at + 1u64].to_i32()
+            let x = u8_at(d, at).to_i32()
+            let y = u8_at(d, at + 1u64).to_i32()
             at = at + 2u64
             ((if x >= 128i32 { x - 256i32 } else { x }).to_f32(), (if y >= 128i32 { y - 256i32 } else { y }).to_f32())
         }
@@ -341,12 +350,12 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
     let xs_len: u64 = 0u64
     while k < n {
         if p >= hi { return }
-        let fl = d[p].to_u32()
+        let fl = u8_at(d, p)
         p = p + 1u64
         let rep: u64 = 1u64
         if (fl & REPEAT) != 0u32 {
             if p >= hi { return }
-            rep = d[p].to_u64() + 1u64
+            rep = u8_at(d, p).to_u64() + 1u64
             p = p + 1u64
         }
         let w = if (fl & X_SHORT) != 0u32 { 1u64 } else if (fl & X_SAME) != 0u32 { 0u64 } else { 2u64 }
@@ -367,10 +376,10 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
     let i: u64 = 0u64
     while i < n {
         if left == 0u64 {
-            fl = d[fp].to_u32()
+            fl = u8_at(d, fp)
             fp = fp + 1u64
             if (fl & REPEAT) != 0u32 {
-                left = d[fp].to_u64()
+                left = u8_at(d, fp).to_u64()
                 fp = fp + 1u64
             }
         } else {
@@ -378,7 +387,7 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
         }
         if (fl & X_SHORT) != 0u32 {
             if xp >= hi { return }
-            let v = d[xp].to_i32()
+            let v = u8_at(d, xp).to_i32()
             xp = xp + 1u64
             x = if (fl & X_SAME) != 0u32 { x + v } else { x - v }
         } else if (fl & X_SAME) == 0u32 {
@@ -388,7 +397,7 @@ fn Face.simple_at(f: Face, lo: u64, hi: u64, contours: u64, a: f32, b: f32, c: f
         }
         if (fl & Y_SHORT) != 0u32 {
             if yp >= hi { return }
-            let v = d[yp].to_i32()
+            let v = u8_at(d, yp).to_i32()
             yp = yp + 1u64
             y = if (fl & Y_SAME) != 0u32 { y + v } else { y - v }
         } else if (fl & Y_SAME) == 0u32 {
@@ -447,6 +456,7 @@ fn kern_subtables(d: [u8], gpos: u64, mut out: Vec<u64>) {
             }
             s = s + 1u64
         }
+        out.push(0u64)
     }
 }
 
@@ -518,42 +528,55 @@ fn x_advance(d: [u8], v: u32, at: u64) -> i32 {
 }
 
 /// Kerning between glyphs `left` and `right` in font units, from GPOS pair
-/// adjustments; usually negative.
+/// adjustments; usually negative. In each lookup only the first subtable
+/// that applies counts: a list of pairs that has this one, or classes that
+/// cover the left glyph. Fonts put exceptions before class kerning.
 pub fn Face.kerning(f: Face, left: u32, right: u32) -> i32 {
     let d = f.data.view_of()
     let total: i32 = 0i32
+    let done = false
     for sub in f.kern {
-        let fmt = u16_at(d, sub)
-        let .Some(ci) = coverage(d, sub + u16_at(d, sub + 2u64).to_u64(), left) else { continue }
-        let v1 = u16_at(d, sub + 4u64)
-        let v2 = u16_at(d, sub + 6u64)
-        if fmt == 1u32 {
-            let set = sub + u16_at(d, sub + 10u64 + ci * 2u64).to_u64()
-            let n = u16_at(d, set).to_u64()
-            let rec = 2u64 + value_len(v1) + value_len(v2)
-            let lo: u64 = 0u64
-            let hi = n
-            while lo < hi {
-                let mid = (lo + hi) / 2u64
-                let r = set + 2u64 + mid * rec
-                let g = u16_at(d, r)
-                if right < g { hi = mid } else if right > g { lo = mid + 1u64 } else {
-                    total = total + x_advance(d, v1, r + 2u64)
-                    break
-                }
-            }
-        } else if fmt == 2u32 {
-            let c1 = class_of(d, sub + u16_at(d, sub + 8u64).to_u64(), left)
-            let c2 = class_of(d, sub + u16_at(d, sub + 10u64).to_u64(), right)
-            let n1 = u16_at(d, sub + 12u64).to_u64()
-            let n2 = u16_at(d, sub + 14u64).to_u64()
-            if c1 < n1 && c2 < n2 {
-                let rec = value_len(v1) + value_len(v2)
-                total = total + x_advance(d, v1, sub + 16u64 + (c1 * n2 + c2) * rec)
+        if sub == 0u64 {
+            done = false
+        } else if !done {
+            if pair_value(d, sub, left, right) is .Some(v) {
+                total = total + v
+                done = true
             }
         }
     }
     total
+}
+
+/// The X advance pair subtable `sub` gives `left` then `right`, if it
+/// applies to them.
+fn pair_value(d: [u8], sub: u64, left: u32, right: u32) -> Option<i32> {
+    let fmt = u16_at(d, sub)
+    let .Some(ci) = coverage(d, sub + u16_at(d, sub + 2u64).to_u64(), left) else { return .None }
+    let v1 = u16_at(d, sub + 4u64)
+    let v2 = u16_at(d, sub + 6u64)
+    if fmt == 1u32 {
+        let set = sub + u16_at(d, sub + 10u64 + ci * 2u64).to_u64()
+        let n = u16_at(d, set).to_u64()
+        let rec = 2u64 + value_len(v1) + value_len(v2)
+        let lo: u64 = 0u64
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let r = set + 2u64 + mid * rec
+            let g = u16_at(d, r)
+            if right < g { hi = mid } else if right > g { lo = mid + 1u64 } else { return .Some(x_advance(d, v1, r + 2u64)) }
+        }
+        return .None
+    }
+    if fmt != 2u32 { return .None }
+    let c1 = class_of(d, sub + u16_at(d, sub + 8u64).to_u64(), left)
+    let c2 = class_of(d, sub + u16_at(d, sub + 10u64).to_u64(), right)
+    let n1 = u16_at(d, sub + 12u64).to_u64()
+    let n2 = u16_at(d, sub + 14u64).to_u64()
+    if c1 >= n1 || c2 >= n2 { return .Some(0i32) }
+    let rec = value_len(v1) + value_len(v2)
+    .Some(x_advance(d, v1, sub + 16u64 + (c1 * n2 + c2) * rec))
 }
 
 // ---- Rasterizer ----
@@ -581,6 +604,9 @@ pub fn Raster.new() -> Raster {
 
 /// Rasterize glyph `gid` at `scale` pixels per font unit, shifted right by
 /// `sub_x` of a pixel (0 to 1), into `out`. A blank glyph gives a 0x0 mask.
+/// The largest mask side, as large as the atlas grows.
+const MAX_MASK: u64 = 2048u64
+
 pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mut out: Mask) {
     out.pixels.clear()
     let (x0, y0, x1, y1) = f.bounds(gid)
@@ -597,6 +623,14 @@ pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mu
     let bottom = (y0.to_f32() * scale).floor().to_i32()
     let w = (right - left).to_u64()
     let h = (top - bottom).to_u64()
+    if w > MAX_MASK || h > MAX_MASK {
+        // Larger than any atlas holds: a broken font, or a size no screen needs.
+        out.w = 0u32
+        out.h = 0u32
+        out.left = 0i32
+        out.top = 0i32
+        return
+    }
     r.outline.clear()
     f.outline(gid, mut r.outline)
     let stride = w + 2u64

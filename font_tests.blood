@@ -236,3 +236,153 @@ fn render_ttf() needs { std.sys.Fs } {
     for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS { found = found + 1u64 } }
     assert found == 4u64
 }
+
+test "atlas: a full atlas starts over and still places a large glyph; a mask past its largest size gets none" { provide { std.sys.Host } { atlas_full() } }
+
+fn atlas_full() needs { std.sys.Fs } {
+    let f = inter(700.0)
+    let a = ovel.atlas.Atlas.new()
+    let gen = a.gen
+    let code: u32 = 65u32
+    while code < 123u32 {
+        let s = a.glyph(f, 0u32, f.glyph(code), 0u32)
+        assert s.w > 0u32
+        assert a.pixels.len() == (a.w * a.h).to_u64() && s.x + s.w <= a.w && s.y + s.h <= a.h
+        code = code + 1u32
+    }
+    // Fifty-eight 700 px glyphs do not fit in 2048 x 2048: it filled and started over.
+    assert a.gen > gen
+    let huge = inter(4000.0)
+    assert a.glyph(huge, 1u32, huge.glyph(87u32), 0u32).w == 0u32
+}
+
+test "render: text laid out again after a clear never clears the atlas itself" { provide { std.sys.Host } { atlas_relayout() } }
+
+/// More large glyphs on screen than the atlas holds. The pass that lays the
+/// text out again after a clear must not clear it a second time, or the
+/// glyphs it placed before that would point at texels the atlas no longer
+/// holds for them: every glyph drawn has to be a slot the atlas has now.
+fn atlas_relayout() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(inter(400.0), inter(400.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 30000.0, 3000.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "A")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let gen = dl.atlas.gen
+    t.set_text(label, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.atlas.gen > gen && dl.atlas_gen == dl.atlas.gen
+    let slots = dl.atlas.slots.values()
+    let drawn: u64 = 0u64
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_ATLAS {
+            if c.w > 0i32 {
+                drawn = drawn + 1u64
+                let x = c.glyph >> 16u32
+                let y = c.glyph & 65535u32
+                let held = false
+                for s in slots {
+                    if s.x == x && s.y == y && s.w == c.w.to_u32() && s.h == c.h.to_u32() { held = true }
+                }
+                assert held
+            }
+        }
+    }
+    // Sixty-two glyphs, and not all fit: the rest draw nothing.
+    assert drawn > 0u64 && drawn < 62u64
+}
+
+test "render: bitmap text at zoom 1 sits on whole pixels, as it always did" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 100.0, 0x000000FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 10.6, 20.7, 60.4, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "Hi")
+    let ok = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 100.5, 5.5, 41.6, 15.3, 0x303030FFu32, 0xFFFFFFFFu32)
+    t.set_text(ok, "OK")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let glyphs = Vec.new<ovel.render.DrawCmd>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_GLYPH && c.w > 0i32 { glyphs.push(c) } }
+    assert glyphs.len() == 4u64
+    // The rect is cut to whole pixels first, as the node's own box is.
+    assert glyphs[0].x == 10i32 + ovel.font.PAD && glyphs[0].y == 20i32 + ovel.font.PAD
+    assert glyphs[1].x == glyphs[0].x + ovel.font.ADVANCE
+    // A button centers its label with integer halves of the room left.
+    let width = 2i32 * ovel.font.ADVANCE - 1i32
+    assert glyphs[2].x == 100i32 + (41i32 - width) / 2i32
+    assert glyphs[2].y == 5i32 + (15i32 - ovel.font.GLYPH_H) / 2i32
+}
+
+test "ttf: kerning takes the first subtable of a lookup that applies, not every one" { provide { std.sys.Host } { ttf_kerning_lookups() } }
+
+/// Inter lists some pairs both as exceptions and in its class kerning, in
+/// one lookup. Only the first that applies counts.
+fn ttf_kerning_lookups() needs { std.sys.Fs } {
+    let .Some(face) = ovel.ttf.Face.parse(test_font_bytes("Inter-Regular.ttf")) else { assert false; return }
+    let d = face.data.view_of()
+    let both: u64 = 0u64
+    let l: u32 = 33u32
+    while l < 127u32 {
+        let gl = face.glyph_id(l)
+        let r: u32 = 33u32
+        while r < 127u32 {
+            let gr = face.glyph_id(r)
+            let want: i32 = 0i32
+            let found = false
+            for sub in face.kern {
+                if sub == 0u64 {
+                    found = false
+                } else if ovel.ttf.pair_value(d, sub, gl, gr) is .Some(v) {
+                    if found { both = both + 1u64 } else {
+                        want = want + v
+                        found = true
+                    }
+                }
+            }
+            assert face.kerning(gl, gr) == want
+            r = r + 1u32
+        }
+        l = l + 1u32
+    }
+    // The case this test is for comes up in Inter's ASCII pairs.
+    assert both > 0u64
+}
+
+test "ttf: a broken font file gives no font or wrong numbers, never a crash" { provide { std.sys.Host } { ttf_broken() } }
+
+fn use_font(f: ovel.font.Font) {
+    let a = ovel.atlas.Atlas.new()
+    let prev: u32 = 0u32
+    let c: u32 = 32u32
+    while c < 127u32 {
+        let _ = a.glyph(f, 0u32, f.glyph(c), 0u32)
+        let _ = f.kern_px(prev, c)
+        let _ = f.advance_px(c)
+        prev = c
+        c = c + 1u32
+    }
+}
+
+fn ttf_broken() needs { std.sys.Fs } {
+    let good = test_font_bytes("Inter-Regular.ttf")
+    for pct in [5u64, 30u64, 60u64, 95u64] {
+        let cut = good[0u64..good.len() * pct / 100u64].to_vec()
+        if ovel.font.Font.from_ttf(move cut, 13.0) is .Some(f) { use_font(f) }
+    }
+    // Garbage over each table this reader follows offsets in.
+    for tag in [ovel.ttf.TAG_GPOS, ovel.ttf.TAG_CMAP, ovel.ttf.TAG_LOCA, ovel.ttf.TAG_GLYF, ovel.ttf.TAG_HMTX, ovel.ttf.TAG_HEAD, ovel.ttf.TAG_HHEA] {
+        let bad = good.clone()
+        let .Some(at) = ovel.ttf.find_table(bad, tag) else { assert false; return }
+        let k: u64 = 0u64
+        while k < 4096u64 && at + k < bad.len() {
+            bad[at + k] = 255u8
+            k = k + 1u64
+        }
+        if ovel.font.Font.from_ttf(move bad, 13.0) is .Some(f) { use_font(f) }
+    }
+}

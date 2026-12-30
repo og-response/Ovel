@@ -38,6 +38,10 @@ pub struct Atlas {
     /// Bumped when the atlas is cleared or resized: every slot handed out
     /// before is gone, so whatever drew from it must be laid out again.
     gen: u64
+    /// While set, a full atlas does not clear: a glyph that finds no room
+    /// gets no mask. Set while text is laid out again after a clear, so
+    /// that pass cannot clear the glyphs it placed itself.
+    frozen: bool
     /// Pixels changed since `take_dirty`, `[x0, x1) x [y0, y1)`; empty when x0 >= x1.
     dirty_x0: u32
     dirty_y0: u32
@@ -59,6 +63,7 @@ pub fn Atlas.new() -> Atlas {
         raster: ovel.ttf.Raster.new()
         mask: ovel.ttf.Mask.new()
         gen: 0u64
+        frozen: false
         dirty_x0: 0u32
         dirty_y0: 0u32
         dirty_x1: 0u32
@@ -141,10 +146,12 @@ fn Atlas.grow(mut a: Atlas) -> bool {
 }
 
 /// Room for a `w x h` mask: its top-left corner, growing or clearing the
-/// atlas when it is full. A clear bumps `gen`.
-fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> (u32, u32) {
+/// atlas when it is full. A clear bumps `gen`. `.None` for a mask larger
+/// than the atlas grows, or when it is full and frozen.
+fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> Option<(u32, u32)> {
     let pw = w + MARGIN
     let ph = h + MARGIN
+    if pw > MAX_SIDE || ph > MAX_SIDE { return .None }
     loop {
         // A new or just-cleared atlas gets its texture here, at its first glyph.
         if a.pixels.len() == 0u64 {
@@ -158,19 +165,21 @@ fn Atlas.place(mut a: Atlas, w: u32, h: u32) -> (u32, u32) {
         }
         if a.shelf_y + ph <= a.h && pw <= a.w { break }
         if !a.grow() {
+            if a.frozen { return .None }
+            // Start over; the loop makes the texture again and grows it to fit.
             a.clear()
-            if pw > a.w || ph > a.h { return (0u32, 0u32) }
         }
     }
     let at = (a.shelf_x, a.shelf_y)
     a.shelf_x = a.shelf_x + pw
     a.shelf_h = std.num.max(a.shelf_h, ph)
-    at
+    .Some(at)
 }
 
 /// The slot of glyph `gid` of font `font_id` (set by the caller, unique per
 /// face and size) shifted right by `sub` quarter pixels, rasterizing it the
-/// first time. A blank glyph gets a 0x0 slot.
+/// first time. A blank glyph gets a 0x0 slot, and so does one with no room:
+/// too large, or the atlas full while frozen; that one is tried again later.
 pub fn Atlas.glyph(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, sub: u32) -> Slot {
     let key = (font_id.to_u64() << 40u32) | (sub.to_u64() << 32u32) | gid.to_u64()
     if a.slots.get_cloned(key) is .Some(s) { return s }
@@ -179,7 +188,10 @@ pub fn Atlas.glyph(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, sub:
     a.raster.glyph(face, gid, f.scale, sub_x, mut a.mask)
     let w = a.mask.w
     let h = a.mask.h
-    let (x, y) = if w == 0u32 { (0u32, 0u32) } else { a.place(w, h) }
+    let (x, y) = if w == 0u32 { (0u32, 0u32) } else {
+        let .Some(at) = a.place(w, h) else { return Slot { x: 0u32, y: 0u32, w: 0u32, h: 0u32, left: 0i32, top: 0i32 } }
+        at
+    }
     let slot = Slot { x, y, w, h, left: a.mask.left, top: a.mask.top }
     if w > 0u32 {
         let row: u64 = 0u64
