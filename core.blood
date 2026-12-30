@@ -246,7 +246,10 @@ pub fn Tree.set_fonts(mut t: Tree, move ui: ovel.font.Font, move mono: ovel.font
 /// Draw `zoom` pixels per kit unit: 2 on a 100% screen with a TrueType font,
 /// more on a dense one. Layout, hit-testing and the kit stay in units, so a
 /// host lays the root out at its window size divided by `zoom`, and divides
-/// pointer positions by it before `hit_test`.
+/// pointer positions by it before `hit_test`. A TrueType font keeps its
+/// pixel size, so its sizes in units change with the zoom, and boxes the kit
+/// sized from it keep the old ones: after a zoom change, set fonts made for
+/// the new zoom and build the tree again.
 pub fn Tree.set_zoom(mut t: Tree, zoom: f32) requires zoom > 0.0 {
     t.zoom = zoom
     for f in mut t.fonts { f.set_zoom(zoom) }

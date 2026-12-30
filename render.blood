@@ -75,6 +75,13 @@ struct Drawn {
     ink: u32
     /// Hash of its text; 0 when it draws none.
     text: u64
+    /// A text node's rect in units, 0 for other nodes: its wrap and line
+    /// count, and at a zoom that is not whole its glyph positions, follow
+    /// this, not only the rect cut to whole pixels.
+    tx: f32
+    ty: f32
+    tw: f32
+    th: f32
     /// A group's composite alpha, 0 to 255; 0 for other nodes.
     comp: u32
     /// The group whose layer it draws into (`DrawCmd.group`).
@@ -743,6 +750,10 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             color: color
             ink: ink
             text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) } else { 0u64 }
+            tx: if text { t.x[i] } else { 0.0 }
+            ty: if text { t.y[i] } else { 0.0 }
+            tw: if text { t.w[i] } else { 0.0 }
+            th: if text { t.h[i] } else { 0.0 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]) } else { 0u32 }
             group: dl.tag_of(t, i)
         }
@@ -800,14 +811,28 @@ pub fn DrawList.wants_frame(dl: DrawList) -> bool {
     dl.retry_due
 }
 
-/// Glyph slots node `i`'s text can need, found without the atlas: one per
-/// character that is not a space or a line break.
-fn glyph_slots(b: [u8]) -> u64 {
+/// Glyph slots node `i`'s text can need, found without the atlas: on the
+/// lines its box shows, one per character that is not a space.
+fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    let fid = t.font_of(i)
+    if t.fonts[fid].is_bitmap() {
+        // Bitmap text takes nothing from the atlas: lay it out as shown.
+        dl.emit_bitmap_text(t, i, 0u32)
+        return dl.scratch.len()
+    }
+    let b = t.text(i.to_u32())
+    t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines(t.h[i]))
     let n: u64 = 0u64
-    let k: u64 = 0u64
-    while k < b.len() {
-        if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
-        k = k + 1u64
+    let li: u64 = 0u64
+    while li < shown {
+        let lo = dl.lines[li].start.to_u64()
+        let k = lo
+        while k < lo + dl.lines[li].len.to_u64() {
+            if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            k = k + 1u64
+        }
+        li = li + 1u64
     }
     n
 }
@@ -985,7 +1010,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
             dl.emit_text(t, i, lk.rec.ink)
             dl.scratch.len()
         } else {
-            glyph_slots(t.text(i.to_u32()))
+            dl.glyph_slots(t, i)
         }
         let k: u64 = 0u64
         while k < n {
@@ -1289,18 +1314,26 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 let c = ovel.text.decode_at(b, j)
                 pen = pen + f.kern_px(prev, c)
                 if ovel.font.is_icon(c) {
-                    dl.scratch.push(DrawCmd {
-                        kind: CMD_GLYPH
-                        layer_id: t.layer_ids[i]
-                        x: pen.round().to_i32()
-                        y: base - ascent + icon_dy
-                        w: ovel.font.GLYPH_W * cell
-                        h: ovel.font.GLYPH_H * cell
-                        color: ink
-                        color_end: ink
-                        glyph: c
-                        group: tag
-                    })
+                    // An icon is a bitmap cell that cannot be cut: one that
+                    // does not fit whole in the node's rect draws nothing.
+                    let ix = pen.round().to_i32()
+                    let iy = base - ascent + icon_dy
+                    let iw = ovel.font.GLYPH_W * cell
+                    let ih = ovel.font.GLYPH_H * cell
+                    if ix >= x0 && iy >= y0 && ix + iw <= x0 + w && iy + ih <= y0 + h {
+                        dl.scratch.push(DrawCmd {
+                            kind: CMD_GLYPH
+                            layer_id: t.layer_ids[i]
+                            x: ix
+                            y: iy
+                            w: iw
+                            h: ih
+                            color: ink
+                            color_end: ink
+                            glyph: c
+                            group: tag
+                        })
+                    }
                 } else if c != 32u32 {
                     let px = pen.floor()
                     let sub = ((pen - px) * sub_n).to_u32()

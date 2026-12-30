@@ -550,7 +550,7 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
 
     let li = ti.line_of(ti.ed.cursor)
     let (cx, cy) = ti.cell(t, li, ti.ed.cursor)
-    // As tall as a line of the font in use, which a zoom change may resize.
+    // As tall as a line of the text's font, which `set_fonts` may change.
     let _ = t.set_rect(ti.caret, cx, cy, 1.0, t.fonts[fi].line_h)
     t.set_visible(ti.caret, ti.focused)
     ti.place_selection(mut t)

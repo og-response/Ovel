@@ -894,3 +894,116 @@ fn input_band_ttf() needs { std.sys.Fs } {
     let k = ti.caret.to_u64()
     assert t.y[k] == t.y[s] && t.h[k] == t.h[s]
 }
+
+/// Each drawn glyph's rect, in buffer order.
+fn glyph_boxes(dl: ovel.render.DrawList) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    for c in dl.cmds {
+        if (c.kind == ovel.render.CMD_ATLAS || c.kind == ovel.render.CMD_GLYPH) && c.w > 0i32 {
+            out.push(c.x)
+            out.push(c.y)
+            out.push(c.w)
+            out.push(c.h)
+        }
+    }
+    out
+}
+
+test "render: TrueType text wraps again when its box widens by less than a pixel" { provide { std.sys.Host } { ttf_subpixel_wrap() } }
+
+fn ttf_subpixel_wrap() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), jetbrains(13.0))
+    let text = "Wrap me here"
+    let lines = Vec.new<ovel.text.WrapLine>()
+    // The width at which the text just fits on one line, to 0.0005 units.
+    let lo: f32 = 20.0
+    let hi: f32 = 400.0
+    while hi - lo > 0.0005 {
+        let mid = (lo + hi) * 0.5
+        t.fonts[ovel.core.FONT_UI].wrap_into(text, t.fonts[ovel.core.FONT_UI].inner_w(mid), mut lines)
+        if lines.len() > 1u64 { lo = mid } else { hi = mid }
+    }
+    // Both right edges round to the same pixel, so the rect in pixels
+    // stays the same: only the exact width moves.
+    let x = hi.ceil() - hi + 4.0
+    let narrow = lo - 0.1
+    let wide = hi + 0.1
+    assert ((x + narrow) * 2.0).round() == ((x + wide) * 2.0).round()
+    let h = t.fonts[ovel.core.FONT_UI].box_h(2u64)
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 500.0, 60.0, 0x000000FFu32, 0u32)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, x, 4.0, narrow, h, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, text)
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let _ = t.set_rect(label, x, 4.0, wide, h)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let fresh = ovel.render.DrawList.new()
+    let _ = fresh.sync(t)
+    let a = glyph_boxes(dl)
+    let b = glyph_boxes(fresh)
+    assert a.len() == b.len() && a.len() == 40u64
+    let k: u64 = 0u64
+    while k < a.len() {
+        assert a[k] == b[k]
+        k = k + 1u64
+    }
+}
+
+test "render: an icon in TrueType text that crosses its node's rect draws nothing" { provide { std.sys.Host } { ttf_icon_cut() } }
+
+fn ttf_icon_cut() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), jetbrains(13.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 40.0, 0x000000FFu32, 0u32)
+    // A line holds at least one character: centered in a button narrower
+    // than the icon, the icon starts left of the button.
+    let b = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 60.0, 4.0, 4.0, 14.0, 0x202020FFu32, 0xFFFFFFFFu32)
+    t.set_text(b, "\u{E000}")
+    let wide = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 60.0, 20.0, 120.0, 14.0, 0x202020FFu32, 0xFFFFFFFFu32)
+    t.set_text(wide, "\u{E000} Fits")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let icons: u64 = 0u64
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_GLYPH && c.w > 0i32 {
+            icons = icons + 1u64
+            // Only the icon of the button it fits in, inside that button.
+            assert c.x >= 120i32 && c.y >= 40i32 && c.x + c.w <= 360i32 && c.y + c.h <= 68i32
+        }
+    }
+    assert icons == 1u64
+}
+
+test "render: hidden text keeps slots only for the lines its box shows" { provide { std.sys.Host } { hidden_long_text() } }
+
+fn hidden_long_text() needs { std.sys.Fs } {
+    let long = Vec.new<u8>()
+    let k: u64 = 0u64
+    while k < 400u64 {
+        for c in std.bytes.of_str("word ") { long.push(c) }
+        k = k + 1u64
+    }
+    for ttf in [true, false] {
+        let t = ovel.core.Tree.new()
+        if ttf {
+            t.set_zoom(2.0)
+            t.set_fonts(inter(14.0), jetbrains(13.0))
+        }
+        let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 40.0, 0x000000FFu32, 0u32)
+        let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 150.0, t.fonts[ovel.core.FONT_UI].box_h(2u64), 0u32, 0xFFFFFFFFu32)
+        t.set_text_bytes(label, long)
+        t.set_visible(label, false)
+        let (_, _) = t.commit_frame()
+        let dl = ovel.render.DrawList.new()
+        let _ = dl.sync(t)
+        // Two lines of about 30 letters, not the 1600 letters of the text.
+        if dl.cmds.len() >= 200u64 { let _ = dbg("ttf ${ttf}: ${dl.cmds.len()} instances") }
+        assert dl.cmds.len() < 200u64 && dl.atlas.slots.len() == 0u64
+    }
+}
