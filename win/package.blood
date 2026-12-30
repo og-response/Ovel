@@ -12,5 +12,13 @@ Package {
             c_flags: ["-std=c11", "-O2", "-DWIN32_LEAN_AND_MEAN", "-DCOBJMACROS", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00"]
             libs: ["d3d11", "dxgi", "dxguid", "user32", "dwmapi"]
         }
+        linux: Link {
+            c_sources: ["stub.c"]
+            c_flags: ["-std=c11", "-O2"]
+        }
+        macos: Link {
+            c_sources: ["stub.c"]
+            c_flags: ["-std=c11", "-O2"]
+        }
     } }
 }

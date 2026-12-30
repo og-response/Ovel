@@ -1,6 +1,7 @@
 // The GPU host against the CPU rasterizer: the same tree, drawn by both,
 // must give the same pixels. Windows' software rasterizer (WARP) stands in
-// for the GPU, so the tests run on any Windows PC.
+// for the GPU, so the tests run on any Windows PC; elsewhere there is no
+// host to test, and they pass with nothing done.
 namespace ovel_win
 
 const NO: u32 = 4294967295u32
@@ -73,6 +74,7 @@ fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> {
 test "win: the GPU draws the pixels the CPU rasterizer draws" { provide { Native } { gpu_matches_cpu() } }
 
 fn gpu_matches_cpu() needs { Native } {
+    if !std.os.windows() { return }
     let t = ovel.core.Tree.new()
     let (label, card, layer) = test_scene(mut t)
     let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
@@ -113,6 +115,7 @@ fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
 test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
 
 fn gpu_ttf() needs { Native, std.sys.Fs } {
+    if !std.os.windows() { return }
     let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
     let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
     let t = ovel.core.Tree.new()
@@ -123,6 +126,11 @@ fn gpu_ttf() needs { Native, std.sys.Fs } {
     t.set_text(code, "let x = 42;")
     t.set_mono(code, true)
     let .Some(host) = WinHost.offscreen(320i32, 200i32, 0x000000FFu32, true) else { assert false; return }
+    // A process has one host: a second open is refused and leaves the first alone.
+    assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None
+    assert host.frame(mut t)
+    // A lost device: everything is made and sent again, the atlas with it.
+    assert host.recover()
     assert host.frame(mut t)
     let gpu = host.read()
     let cpu = cpu_pixels(t, 320u32, 200u32, 0x000000FFu32)
@@ -142,6 +150,7 @@ test "win: twenty groups open at once, a fractional scroll and layer 300 match t
 /// 300. The cards' children do not overlap, so a group drawn child by child
 /// at its alpha looks the same as one drawn through a layer.
 fn gpu_edges() needs { Native } {
+    if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.new()
     let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 120.0, 0x101018FFu32, 0xFFFFFFFFu32)

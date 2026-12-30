@@ -18,6 +18,8 @@
 
 #include "shaders.h"
 
+#define RELEASE(x) do { if (x) { (x)->lpVtbl->Release(x); (x) = NULL; } } while (0)
+
 // Event kinds, five i32 each: kind, a, b, c, d.
 enum {
     EV_CLOSE = 1,
@@ -91,9 +93,18 @@ typedef struct {
     int minimized;  // the same, for a minimized window
     int buttons;    // mouse buttons held down, a bit each
     int last_x, last_y;
+    int warp;       // the device is Windows' software rasterizer
+    // Messages are pumped on a fiber of their own. Moving or sizing the
+    // window runs a modal loop inside DispatchMessage; on that fiber the
+    // loop can hand control back between its messages, so frames go on.
+    void *main_fiber, *pump_fiber;
+    int made_fiber;    // this host turned the thread into a fiber
+    int in_size_move;  // inside that modal loop
 } Host;
 
 static Host H;
+
+void ovel_win_close(void);
 
 static void push_event(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d) {
     // A move right after a move replaces it: only the last position counts.
@@ -133,6 +144,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             H.want_w = LOWORD(lp);
             H.want_h = HIWORD(lp);
             push_event(EV_RESIZE, H.want_w, H.want_h, 0, 0);
+            // Sized by a drag: draw the new size now, not when the mouse lets go.
+            if (H.in_size_move && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
         }
         return 0;
     case WM_DPICHANGED: {
@@ -204,6 +217,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (cp >= 32 && cp != 127) push_event(EV_CHAR, (int32_t)cp, 0, 0, 0);
         return 0;
     }
+    case WM_ENTERSIZEMOVE:
+        H.in_size_move = 1;
+        SetTimer(hwnd, 1, USER_TIMER_MINIMUM, NULL);
+        return 0;
+    case WM_EXITSIZEMOVE:
+        H.in_size_move = 0;
+        KillTimer(hwnd, 1);
+        return 0;
+    case WM_TIMER:
+        // Inside the modal loop: let the app draw a frame, then come back.
+        if (wp == 1 && H.in_size_move && H.pump_fiber && GetCurrentFiber() == H.pump_fiber) SwitchToFiber(H.main_fiber);
+        return 0;
     case WM_OCCLUSION:
         if (H.occluded && H.chain) {
             DXGI_PRESENT_PARAMETERS pp = {0};
@@ -305,59 +330,76 @@ static int make_pipeline(void) {
     return 0;
 }
 
-// Open the window (or, with OPEN_OFFSCREEN, a target of that size with no
-// window) at `w` x `h` logical pixels, times the screen's scale. It shows
-// at its first frame, so it never flashes empty. 0, or a negative step.
-int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, int32_t flags) {
-    memset(&H, 0, sizeof H);
-    H.activate = (flags & OPEN_ACTIVATE) != 0;
-    H.dpi = 96;
-    if (!(flags & OPEN_OFFSCREEN)) {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        HINSTANCE inst = GetModuleHandleW(NULL);
-        WNDCLASSEXW wc = {sizeof wc};
-        wc.style = CS_OWNDC;
-        wc.lpfnWndProc = wnd_proc;
-        wc.hInstance = inst;
-        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.lpszClassName = L"OvelWindow";
-        RegisterClassExW(&wc);
-        WCHAR name[256];
-        int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)title_len, name, 255);
-        name[n > 0 ? n : 0] = 0;
-        DWORD style = WS_OVERLAPPEDWINDOW;
-        H.dpi = (int)GetDpiForSystem();
-        RECT r = {0, 0, MulDiv(w, H.dpi, 96), MulDiv(h, H.dpi, 96)};
-        AdjustWindowRectExForDpi(&r, style, FALSE, 0, H.dpi);
-        H.hwnd = CreateWindowExW(0, wc.lpszClassName, name, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
-        if (!H.hwnd) return -1;
-        int dpi = (int)GetDpiForWindow(H.hwnd);
-        if (dpi != H.dpi) {
-            H.dpi = dpi;
-            RECT q = {0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96)};
-            AdjustWindowRectExForDpi(&q, style, FALSE, 0, dpi);
-            SetWindowPos(H.hwnd, NULL, 0, 0, q.right - q.left, q.bottom - q.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+static void CALLBACK pump_proc(void *arg) {
+    (void)arg;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
         }
-        RECT c;
-        GetClientRect(H.hwnd, &c);
-        H.w = c.right; H.h = c.bottom;
-    } else {
-        H.w = w; H.h = h;
+        SwitchToFiber(H.main_fiber);
     }
-    H.want_w = H.w; H.want_h = H.h;
+}
+
+static int open_window(const uint8_t *title, size_t title_len, int32_t w, int32_t h) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc = {sizeof wc};
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"OvelWindow";
+    RegisterClassExW(&wc);
+    WCHAR name[256];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)title_len, name, 255);
+    name[n > 0 ? n : 0] = 0;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    H.dpi = (int)GetDpiForSystem();
+    RECT r = {0, 0, MulDiv(w, H.dpi, 96), MulDiv(h, H.dpi, 96)};
+    AdjustWindowRectExForDpi(&r, style, FALSE, 0, H.dpi);
+    H.hwnd = CreateWindowExW(0, wc.lpszClassName, name, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    if (!H.hwnd) return -1;
+    int dpi = (int)GetDpiForWindow(H.hwnd);
+    if (dpi != H.dpi) {
+        H.dpi = dpi;
+        RECT q = {0, 0, MulDiv(w, dpi, 96), MulDiv(h, dpi, 96)};
+        AdjustWindowRectExForDpi(&q, style, FALSE, 0, dpi);
+        SetWindowPos(H.hwnd, NULL, 0, 0, q.right - q.left, q.bottom - q.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    RECT c;
+    GetClientRect(H.hwnd, &c);
+    H.w = c.right; H.h = c.bottom;
+    H.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!H.timer) H.timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    if (IsThreadAFiber()) {
+        H.main_fiber = GetCurrentFiber();
+    } else {
+        H.main_fiber = ConvertThreadToFiber(NULL);
+        H.made_fiber = H.main_fiber != NULL;
+    }
+    // Without fibers, messages are pumped inline and a drag pauses frames.
+    if (H.main_fiber) H.pump_fiber = CreateFiber(0, pump_proc, NULL);
+    return 0;
+}
+
+// The device and everything made from it, at the target's size now.
+static int make_gpu(void) {
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    D3D_DRIVER_TYPE type = (flags & OPEN_WARP) ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+    D3D_DRIVER_TYPE type = H.warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
     if (FAILED(D3D11CreateDevice(NULL, type, NULL, 0, &level, 1, D3D11_SDK_VERSION, &H.dev, NULL, &H.ctx))) return -2;
     if (FAILED(ID3D11DeviceContext_QueryInterface(H.ctx, &IID_ID3D11DeviceContext1, (void **)&H.ctx1))) return -3;
     IDXGIDevice *xdev = NULL;
     IDXGIAdapter *adapter = NULL;
-    IDXGIFactory2 *factory = NULL;
     if (FAILED(ID3D11Device_QueryInterface(H.dev, &IID_IDXGIDevice, (void **)&xdev))) return -4;
-    IDXGIDevice_GetAdapter(xdev, &adapter);
+    HRESULT got = IDXGIDevice_GetAdapter(xdev, &adapter);
     IDXGIDevice_Release(xdev);
+    if (FAILED(got)) return -4;
     IDXGIAdapter_QueryInterface(adapter, &IID_IDXGIAdapter3, (void **)&H.adapter);
-    if (FAILED(IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&factory))) return -5;
+    HRESULT parent = IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void **)&H.factory);
     IDXGIAdapter_Release(adapter);
+    if (FAILED(parent)) return -5;
     if (H.hwnd) {
         DXGI_SWAP_CHAIN_DESC1 d = {0};
         d.Width = H.w; d.Height = H.h;
@@ -369,20 +411,16 @@ int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t
         d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
         d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        HRESULT hr = IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)H.dev, H.hwnd, &d, NULL, NULL, &H.chain);
-        IDXGIFactory2_MakeWindowAssociation(factory, H.hwnd, DXGI_MWA_NO_ALT_ENTER);
-        H.factory = factory;
-        if (FAILED(hr)) return -6;
-        IDXGIFactory2_RegisterOcclusionStatusWindow(factory, H.hwnd, WM_OCCLUSION, &H.occlusion_cookie);
+        if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(H.factory, (IUnknown *)H.dev, H.hwnd, &d, NULL, NULL, &H.chain))) return -6;
+        IDXGIFactory2_MakeWindowAssociation(H.factory, H.hwnd, DXGI_MWA_NO_ALT_ENTER);
+        IDXGIFactory2_RegisterOcclusionStatusWindow(H.factory, H.hwnd, WM_OCCLUSION, &H.occlusion_cookie);
         IDXGISwapChain2 *chain2 = NULL;
         if (SUCCEEDED(IDXGISwapChain1_QueryInterface(H.chain, &IID_IDXGISwapChain2, (void **)&chain2))) {
             IDXGISwapChain2_SetMaximumFrameLatency(chain2, 1);
             H.waitable = IDXGISwapChain2_GetFrameLatencyWaitableObject(chain2);
             IDXGISwapChain2_Release(chain2);
         }
-        H.timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     } else {
-        IDXGIFactory2_Release(factory);
         D3D11_TEXTURE2D_DESC d = {0};
         d.Width = H.w; d.Height = H.h; d.MipLevels = 1; d.ArraySize = 1;
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
@@ -397,6 +435,73 @@ int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t
     update_frame_cb(1);
     H.full = 1;
     return 0;
+}
+
+// Everything make_gpu made. The window, the events and the fibers stay.
+static void release_gpu(void) {
+    if (H.ctx) ID3D11DeviceContext_ClearState(H.ctx);
+    release_planes();
+    RELEASE(H.atlas_srv);
+    RELEASE(H.atlas);
+    RELEASE(H.inst);
+    RELEASE(H.views_srv);
+    RELEASE(H.views);
+    RELEASE(H.frame_cb);
+    RELEASE(H.raster);
+    RELEASE(H.blend);
+    RELEASE(H.layout);
+    RELEASE(H.ps_composite);
+    RELEASE(H.vs_full);
+    RELEASE(H.ps_quad);
+    RELEASE(H.vs_quad);
+    RELEASE(H.rtv);
+    RELEASE(H.offscreen);
+    if (H.factory && H.occlusion_cookie) IDXGIFactory2_UnregisterOcclusionStatus(H.factory, H.occlusion_cookie);
+    H.occlusion_cookie = 0;
+    RELEASE(H.chain);
+    RELEASE(H.factory);
+    RELEASE(H.adapter);
+    RELEASE(H.ctx1);
+    RELEASE(H.ctx);
+    RELEASE(H.dev);
+    if (H.waitable) CloseHandle(H.waitable);
+    H.waitable = NULL;
+    H.inst_cap = H.views_cap = H.layers = 0;
+    H.atlas_w = H.atlas_h = 0;
+    H.occluded = 0;
+}
+
+// Open the window (or, with OPEN_OFFSCREEN, a target of that size with no
+// window) at `w` x `h` logical pixels, times the screen's scale. It shows
+// at its first frame, so it never flashes empty. 0, or a negative step;
+// -100 while another host is open, since there is one per process.
+int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t h, int32_t flags) {
+    if (H.dev || H.hwnd) return -100;
+    memset(&H, 0, sizeof H);
+    H.activate = (flags & OPEN_ACTIVATE) != 0;
+    H.warp = (flags & OPEN_WARP) != 0;
+    H.dpi = 96;
+    int r = 0;
+    if (!(flags & OPEN_OFFSCREEN)) {
+        r = open_window(title, title_len, w, h);
+    } else {
+        H.w = w; H.h = h;
+    }
+    H.want_w = H.w; H.want_h = H.h;
+    if (r == 0) r = make_gpu();
+    if (r != 0) ovel_win_close();
+    return r;
+}
+
+// After the device was lost: make it and everything on it again, for the
+// same window. 0, or a negative step. The caller then sends everything
+// again: instances, the atlas and the views.
+int32_t ovel_win_recover(void) {
+    if (!H.dev && !H.hwnd && !H.w) return -1;
+    release_gpu();
+    H.w = H.want_w > 0 ? H.want_w : H.w;
+    H.h = H.want_h > 0 ? H.want_h : H.h;
+    return make_gpu();
 }
 
 int32_t ovel_win_dpi(void) { return H.dpi; }
@@ -426,6 +531,10 @@ static void arm_tick(void) {
 }
 
 static void pump(void) {
+    if (H.pump_fiber) {
+        SwitchToFiber(H.pump_fiber);
+        return;
+    }
     MSG m;
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
         TranslateMessage(&m);
@@ -439,10 +548,15 @@ static void pump(void) {
 // hidden a tick comes twice a second, not at every vertical blank.
 int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) {
     pump();
-    if (mode == 1 && H.queued == 0 && (H.occluded || H.minimized)) {
+    if (mode == 1 && H.in_size_move) {
+        // Inside a drag the modal loop's timer gives the ticks.
+    } else if (mode == 1 && H.queued == 0 && (H.occluded || H.minimized)) {
         MsgWaitForMultipleObjectsEx(0, NULL, 500, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         pump();
-    } else if (mode == 1 && H.queued == 0 && H.timer) {
+    } else if (mode == 1 && H.queued == 0 && !H.timer) {
+        MsgWaitForMultipleObjectsEx(0, NULL, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        pump();
+    } else if (mode == 1 && H.queued == 0) {
         arm_tick();
         for (;;) {
             DWORD r = MsgWaitForMultipleObjectsEx(1, &H.timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -678,7 +792,7 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
     H.full = 0;
     if (!H.chain) {
         ID3D11DeviceContext_Flush(H.ctx);
-        return 0;
+        return FAILED(ID3D11Device_GetDeviceRemovedReason(H.dev)) ? -1 : 0;
     }
     DXGI_PRESENT_PARAMETERS pp = {0};
     if (!full) {
@@ -759,35 +873,12 @@ uint64_t ovel_win_cycles(void) {
     return c;
 }
 
-#define RELEASE(x) do { if (x) { (x)->lpVtbl->Release(x); (x) = NULL; } } while (0)
-
 void ovel_win_close(void) {
-    if (H.ctx) ID3D11DeviceContext_ClearState(H.ctx);
-    release_planes();
-    RELEASE(H.atlas_srv);
-    RELEASE(H.atlas);
-    RELEASE(H.inst);
-    RELEASE(H.views_srv);
-    RELEASE(H.views);
-    RELEASE(H.frame_cb);
-    RELEASE(H.raster);
-    RELEASE(H.blend);
-    RELEASE(H.layout);
-    RELEASE(H.ps_composite);
-    RELEASE(H.vs_full);
-    RELEASE(H.ps_quad);
-    RELEASE(H.vs_quad);
-    RELEASE(H.rtv);
-    RELEASE(H.offscreen);
-    RELEASE(H.chain);
-    if (H.factory && H.occlusion_cookie) IDXGIFactory2_UnregisterOcclusionStatus(H.factory, H.occlusion_cookie);
-    RELEASE(H.factory);
-    RELEASE(H.adapter);
-    RELEASE(H.ctx1);
-    RELEASE(H.ctx);
-    RELEASE(H.dev);
+    release_gpu();
     if (H.timer) CloseHandle(H.timer);
-    if (H.waitable) CloseHandle(H.waitable);
     if (H.hwnd) DestroyWindow(H.hwnd);
+    // A fiber stopped inside a modal loop cannot be deleted; it is left.
+    if (H.pump_fiber && !H.in_size_move) DeleteFiber(H.pump_fiber);
+    if (H.made_fiber) ConvertFiberToThread();
     memset(&H, 0, sizeof H);
 }

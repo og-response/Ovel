@@ -22,6 +22,7 @@ pub extern service Native {
     fn stats(mut out: [u64]) = "ovel_win_stats"
     fn cycles() -> u64 = "ovel_win_cycles"
     fn close() = "ovel_win_close"
+    fn recover() -> i32 = "ovel_win_recover"
 }
 
 pub const EV_CLOSE: i32 = 1i32
@@ -100,6 +101,8 @@ pub struct WinHost {
     over_plane: Vec<i32>
     over_alpha: Vec<i32>
     frames: u64
+    /// The GPU objects were made anew: send every instance and the whole atlas.
+    fresh: bool
 }
 
 fn WinHost.made(clear: u32) -> WinHost {
@@ -125,12 +128,15 @@ fn WinHost.made(clear: u32) -> WinHost {
         over_plane: Vec.new<i32>()
         over_alpha: Vec.new<i32>()
         frames: 0u64
+        fresh: false
     }
 }
 
 /// Open a window `w` x `h` logical pixels, scaled to its screen, cleared to
 /// `clear` (0xRRGGBBAA). It shows at its first frame. `activate` brings it
 /// to the front; without it the window opens behind the focused one.
+/// `.None` off Windows, without Direct3D 11, or while another host is open:
+/// a process has one.
 pub fn WinHost.open(title: str, w: i32, h: i32, clear: u32, activate: bool) -> Option<WinHost> needs { Native } {
     let flags = if activate { OPEN_ACTIVATE } else { 0i32 }
     if Native.open(std.bytes.of_str(title), w, h, flags) != 0i32 { return .None }
@@ -186,13 +192,36 @@ pub fn WinHost.wait(mut h: WinHost, mode: i32) needs { Native } {
 
 /// Commit `t`'s changes, bring the GPU up to date and present, if anything
 /// changed. Returns whether it drew: not when nothing changed, nor while
-/// the window is hidden (minimized, or on a locked screen).
+/// the window is hidden (minimized, or on a locked screen). When the GPU
+/// device is lost (a driver update, a reset), it makes it again and draws
+/// the whole frame once more.
 pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Native } {
     let (_, _) = t.commit_frame()
     let _ = h.dl.sync(t)
+    let r = h.present()
+    if r < 0i32 {
+        if !h.recover() { return false }
+        return h.present() == 0i32
+    }
+    r == 0i32
+}
+
+/// Make the GPU device and everything on it again, as after a lost device;
+/// the next frame sends and draws everything. False if that failed too.
+pub fn WinHost.recover(mut h: WinHost) -> bool needs { Native } {
+    if Native.recover() != 0i32 { return false }
+    h.full = true
+    h.fresh = true
+    true
+}
+
+/// Send what changed since the last sync and draw: 0 when it drew, 1 when
+/// there was nothing to draw or the window is hidden, below 0 when the
+/// device was lost.
+fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
     let n = h.dl.cmds.len()
     let made = Native.reserve(std.num.max(n, 1u64).to_u32())
-    if made == 1i32 {
+    if made == 1i32 || h.fresh {
         h.upload(0u64, n)
     } else {
         let s: u64 = 0u64
@@ -204,10 +233,13 @@ pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Nati
     }
     h.dl.clear_uploads()
     let (ax, ay, aw, ah) = h.dl.atlas.take_dirty()
-    if aw > 0u32 && ah > 0u32 {
+    if h.fresh && h.dl.atlas.pixels.len() > 0u64 {
+        Native.atlas(h.dl.atlas.pixels, h.dl.atlas.w, h.dl.atlas.h, 0u32, 0u32, h.dl.atlas.w, h.dl.atlas.h)
+    } else if aw > 0u32 && ah > 0u32 {
         Native.atlas(h.dl.atlas.pixels, h.dl.atlas.w, h.dl.atlas.h, ax, ay, aw, ah)
     }
-    if !h.full && h.dl.damage.len() == 0u64 { return false }
+    h.fresh = false
+    if !h.full && h.dl.damage.len() == 0u64 { return 1i32 }
     h.views.clear()
     for v in h.dl.views {
         // Whole pixels, cut as the CPU rasterizer cuts them, so both agree
@@ -221,10 +253,11 @@ pub fn WinHost.frame(mut h: WinHost, mut t: ovel.core.Tree) -> bool needs { Nati
         for x in [c.x0, c.y0, c.x1, c.y1] { h.rects.push(x) }
     }
     let r = Native.draw(h.prog, h.rects, h.clear, if h.full { 1i32 } else { 0i32 })
+    if r < 0i32 { return r }
     h.dl.clear_damage()
     h.full = false
-    h.frames = h.frames + 1u64
-    r == 0i32
+    if r == 0i32 { h.frames = h.frames + 1u64 }
+    r
 }
 
 /// Pack instances `[lo, hi)` and copy them to the GPU.

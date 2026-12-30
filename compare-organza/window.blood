@@ -117,7 +117,7 @@ pub fn run_window() needs { ovel_win.Native, std.sys.Stdio, std.sys.Env, std.sys
         host.close()
         return
     }
-    let frames = (flag_value("--frames") ?? "240").parse_u64() ?? 240u64
+    let frames = std.num.max((flag_value("--frames") ?? "240").parse_u64() ?? 240u64, 1u64)
     let only = flag_value("--only") ?? ""
     let rate = cycle_rate(host)
     std.sys.Stdio.write_out("\nscenario          program  fps  cpu p50  cpu p95  cpu p99  cpu max  memory  private  nodes  instances  text\n")?
