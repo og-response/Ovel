@@ -77,9 +77,11 @@ pub fn lit(bits: u64, col: i32, row: i32) -> bool {
     ((bits >> shift) & 1u64) == 1u64
 }
 
-/// Characters per line that fit in a box `w` px wide, at least 1.
+/// Characters per line that fit in a box `w` px wide, at least 1. The last
+/// character needs no gap after it, so `widgets.text_width` of n characters
+/// fits n.
 pub fn fit_cols(w: f32) -> u64 {
-    let room = w.to_i32() - 2i32 * PAD
+    let room = w.to_i32() - 2i32 * PAD + (ADVANCE - GLYPH_W)
     std.num.max(room / ADVANCE, 1i32).to_u64()
 }
 
