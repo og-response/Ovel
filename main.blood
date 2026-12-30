@@ -793,11 +793,11 @@ test "render: incremental frames always equal a fresh full encode" {
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(120u32, 80u32, 0x000000FF)
     let seed: u64 = 7u64
-    for frame in 0..80u64 {
+    for frame in 0..120u64 {
         let ops = 1u64 + lcg(mut seed) % 3u64
         for _ in 0..ops {
             let r = rows[lcg(mut seed) % rows.len()]
-            let op = lcg(mut seed) % 7u64
+            let op = lcg(mut seed) % 9u64
             if op == 0u64 {
                 t.set_bg(r, (lcg(mut seed).to_u32() << 8u32) | 255u32)
             } else if op == 1u64 {
@@ -811,12 +811,21 @@ test "render: incremental frames always equal a fresh full encode" {
             } else if op == 5u64 {
                 let dy = (lcg(mut seed) % 41u64).to_f32() - 20.0
                 t.scroll_layer(view.layer_id, 0.0, dy)
+            } else if op == 6u64 {
+                // Groups: the view around every row, or one row, made or undone.
+                let g = if lcg(mut seed) % 2u64 == 0u64 { view.node_id } else { r }
+                t.set_group(g, lcg(mut seed) % 2u64 == 0u64)
+            } else if op == 7u64 {
+                t.set_opacity(r, if lcg(mut seed) % 2u64 == 0u64 { 0.5 } else { 1.0 })
             } else {
                 t.set_text(head.node_id, words[lcg(mut seed) % words.len()])
             }
         }
-        if frame % 20u64 == 19u64 {
-            let id = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 10.0, 20.0 + (frame * 5u64).to_f32(), 80.0, 11.0, theme.accent, theme.text)
+        // New nodes go under the view or under a random row, so groups get
+        // children with higher ids than nodes outside them.
+        if frame % 4u64 == 3u64 {
+            let host = if frame % 8u64 == 7u64 { view.node_id } else { rows[lcg(mut seed) % rows.len()] }
+            let id = t.add_node(host, ovel.core.KIND_BOX, view.layer_id, 10.0 + (lcg(mut seed) % 30u64).to_f32(), 20.0 + (lcg(mut seed) % 300u64).to_f32(), 40.0, 11.0, (lcg(mut seed).to_u32() << 8u32) | 255u32, theme.text)
             t.set_text(id, "new")
             rows.push(id)
         }
@@ -824,7 +833,7 @@ test "render: incremental frames always equal a fresh full encode" {
         assert diff_from_fresh(t, fb) == 0u64
     }
     // Only the first frame encoded everything; most frames patched in place.
-    assert dl.full_encodes == 1u64 && dl.regrows < 40u64
+    assert dl.full_encodes == 1u64 && dl.regrows < 60u64
 }
 
 /// Heap counters need a native run; `blood test` picks one for this test.
@@ -1312,6 +1321,136 @@ test "alloc: warm typing, undo and redo allocate nothing" {
         last_pass = std.perf.heap_allocs() - before
     }
     assert last_pass == 0u64
+}
+
+test "render: a group fades as one layer, so its children do not show through each other" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    // A card with no fill of its own, and two opaque children that overlap at x 10..20.
+    let card = t.add_node(none, box_k, 0u16, 0.0, 0.0, 40.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 0.0, 0.0, 20.0, 10.0, 0xFF0000FFu32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 10.0, 0.0, 20.0, 10.0, 0x0000FFFFu32, 0u32)
+    t.set_opacity(card, 0.5)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // Each child fades on its own: red shows through blue.
+    assert fb.pixel_at(15u32, 5u32) == 0x3F0080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+
+    // As a group, the card draws its children at full alpha into a layer
+    // and fades the layer: the overlap is plain half blue.
+    t.set_group(card, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && diff_from_fresh(t, fb) == 0u64
+    // The runs: the card's start, red, then blue and the card's end.
+    assert dl.cmds.len() == 4u64 && dl.cmds[0u64].kind == ovel.render.CMD_GROUP_BEGIN && dl.cmds[0u64].color == 128u32
+    assert dl.cmds[3u64].kind == ovel.render.CMD_GROUP_END && dl.batch_count() == 3u64
+    assert dl.cmds[1u64].group == card && dl.cmds[2u64].group == card
+
+    // Fading the group rewrites its start only, and repaints its children's area.
+    t.set_opacity(card, 0.25)
+    assert sync_frame(mut t, mut dl, mut fb) == 1u64 && dl.cmds[0u64].color == 64u32
+    assert fb.pixel_at(15u32, 5u32) == 0x000040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // Hidden, the group draws nothing; shown again, it draws as before.
+    t.set_visible(card, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000000FFu32 && diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(15u32, 5u32) == 0x000040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // No longer a group: back to each child on its own.
+    t.set_group(card, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.cmds.len() == 2u64 && diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "render: groups nest, and a child added later still draws inside its group" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    let card = t.add_node(none, box_k, 0u16, 0.0, 0.0, 64.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(card, box_k, 0u16, 0.0, 0.0, 10.0, 10.0, 0xFF0000FFu32, 0u32)
+    // Not in the card: green at x 20..40.
+    let _ = t.add_node(none, box_k, 0u16, 20.0, 0.0, 20.0, 10.0, 0x00FF00FFu32, 0u32)
+    t.set_group(card, true)
+    t.set_opacity(card, 0.5)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(64u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(5u32, 5u32) == 0x800000FFu32 && fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32
+
+    // A blue child added now gets a higher id than green, yet draws in the
+    // card's layer: the card's end moves after it, so the card composites
+    // over green.
+    let _ = t.add_node(card, box_k, 0u16, 30.0, 0.0, 15.0, 10.0, 0x0000FFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(35u32, 5u32) == 0x007F80FFu32 && fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32
+    assert dl.full_encodes == 1u64 && dl.regrows == 1u64 && diff_from_fresh(t, fb) == 0u64
+
+    // A half-transparent group inside the card: white at full alpha in the
+    // inner layer, half in the card's layer, a quarter on the frame.
+    let inner = t.add_node(card, box_k, 0u16, 50.0, 0.0, 14.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(inner, box_k, 0u16, 50.0, 0.0, 10.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    t.set_group(inner, true)
+    t.set_opacity(inner, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0x404040FFu32 && diff_from_fresh(t, fb) == 0u64
+    // Fading the outer card repaints the inner group too.
+    t.set_opacity(card, 1.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0x808080FFu32 && fb.pixel_at(35u32, 5u32) == 0x0000FFFFu32
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "render: a group whose span holds another group composites each onto its own target" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let box_k = ovel.core.KIND_BOX
+    let a = t.add_node(none, box_k, 0u16, 0.0, 0.0, 64.0, 10.0, 0u32, 0u32)
+    let _ = t.add_node(a, box_k, 0u16, 0.0, 0.0, 10.0, 10.0, 0xFF0000FFu32, 0u32)
+    // B is not in A, and its id falls inside A's span once A gets a later child.
+    let b = t.add_node(none, box_k, 0u16, 20.0, 0.0, 20.0, 10.0, 0x00FF00FFu32, 0u32)
+    t.set_group(a, true)
+    t.set_opacity(a, 0.5)
+    t.set_group(b, true)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(64u32, 10u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let _ = t.add_node(a, box_k, 0u16, 50.0, 0.0, 10.0, 10.0, 0x0000FFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // B composites onto the frame at its own alpha, not into A's layer.
+    assert fb.pixel_at(25u32, 5u32) == 0x00FF00FFu32 && fb.pixel_at(55u32, 5u32) == 0x000080FFu32
+    assert diff_from_fresh(t, fb) == 0u64
+    // B gets a child after A's last one: the spans overlap without nesting,
+    // and A closes while B is still open.
+    let _ = t.add_node(b, box_k, 0u16, 30.0, 0.0, 30.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(55u32, 5u32) == 0xFFFFFFFFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+    assert diff_from_fresh(t, fb) == 0u64 && dl.full_encodes == 1u64
+}
+
+test "alloc: warm group fades allocate nothing" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let none = ovel.core.NO_NODE
+    let card = t.add_node(none, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60.0, 12.0, 0x202020FFu32, 0xFFFFFFFFu32)
+    let label = t.add_node(card, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 60.0, 12.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(label, "Fade me")
+    t.set_group(card, true)
+    let dl = ovel.render.DrawList.with_capacity(8u64)
+    let fb = ovel.render.FrameBuffer.new(60u32, 12u32, 0x000000FF)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let last_pass: u64 = 1u64
+    for _ in 0..2u64 {
+        let before = std.perf.heap_allocs()
+        for k in 0..40u64 {
+            t.set_opacity(card, (k % 10u64).to_f32() / 10.0)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+        }
+        last_pass = std.perf.heap_allocs() - before
+    }
+    assert last_pass == 0u64 && diff_from_fresh(t, fb) == 0u64
 }
 
 test "alloc: warm controls and list scrolls allocate nothing" {

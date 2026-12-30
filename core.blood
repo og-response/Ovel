@@ -17,6 +17,9 @@ pub const FLAG_CLIP: u8 = 4u8
 pub const FLAG_LAYER_ROOT: u8 = 8u8
 /// Tab and Shift+Tab stop here. Buttons get it when added; other controls set it.
 pub const FLAG_FOCUSABLE: u8 = 16u8
+/// The node and its subtree draw as one layer that fades with the node's
+/// opacity, instead of each node taking the opacity on its own.
+pub const FLAG_GROUP: u8 = 32u8
 
 /// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
 pub const NO_NODE: u32 = 4294967295u32
@@ -447,6 +450,25 @@ pub fn Tree.set_focusable(mut t: Tree, id: u32, on: bool) {
     let i = id.to_u64()
     let f = t.flags[i]
     t.flags[i] = if on { f | FLAG_FOCUSABLE } else { f & (255u8 ^ FLAG_FOCUSABLE) }
+}
+
+/// Draw the node and its subtree as one layer faded by the node's opacity,
+/// so overlapping children of a half-transparent card do not show through
+/// each other. Children's opacity is then relative to the group.
+pub fn Tree.set_group(mut t: Tree, id: u32, on: bool) {
+    let i = id.to_u64()
+    let f = t.flags[i]
+    if ((f & FLAG_GROUP) != 0u8) == on {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.flags[i] = if on { f | FLAG_GROUP } else { f & (255u8 ^ FLAG_GROUP) }
+    t.alpha_gen = t.alpha_gen + 1u64
+    mark_dirty(mut t, id)
+}
+
+pub fn Tree.is_group(t: Tree, id: u32) -> bool {
+    (t.flags[id.to_u64()] & FLAG_GROUP) != 0u8
 }
 
 /// The node is focusable and shown, so Tab can stop at it.

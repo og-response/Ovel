@@ -8,16 +8,24 @@ pub const CMD_GRADIENT_BAR: u8 = 2u8
 /// One character of text; `DrawCmd.glyph` holds its code.
 pub const CMD_GLYPH: u8 = 3u8
 pub const CMD_LAYER_SHIFT: u8 = 4u8
+/// Start of group `group`: instances tagged with it draw into an offscreen
+/// layer until its end, which composites the layer with alpha `color & 255`
+/// onto the layer of group `color_end` (`NO_NODE`: the frame). Group spans
+/// in the buffer may overlap without nesting, so an end names its group.
+pub const CMD_GROUP_BEGIN: u8 = 5u8
+pub const CMD_GROUP_END: u8 = 6u8
 
 /// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
 /// whose shader picks the fill by instance kind, so a text row on its
 /// background stays in one draw. Glass reads the backdrop, so it has its own.
 pub const PIPE_QUAD: u8 = 0u8
 pub const PIPE_GLASS: u8 = 1u8
+/// Group starts and ends: a GPU host switches render targets there.
+pub const PIPE_GROUP: u8 = 2u8
 
 /// The pipeline that draws an instance of `kind`.
 pub fn pipeline_of(kind: u8) -> u8 {
-    if kind == CMD_GLASS_RECT { PIPE_GLASS } else { PIPE_QUAD }
+    if kind == CMD_GLASS_RECT { PIPE_GLASS } else if kind == CMD_GROUP_BEGIN || kind == CMD_GROUP_END { PIPE_GROUP } else { PIPE_QUAD }
 }
 
 /// One rect instance, in painter order and in content coordinates
@@ -34,6 +42,9 @@ pub struct DrawCmd {
     color_end: u32
     /// Unicode code point for `CMD_GLYPH`; 0 for other kinds.
     glyph: u32 = 0u32
+    /// The innermost group whose layer this instance draws into; `NO_NODE`
+    /// draws straight to the frame. For a group's start and end, the group.
+    group: u32 = 4294967295u32
 }
 
 /// A run of consecutive instances that share pipeline state (pipeline +
@@ -61,6 +72,10 @@ struct Drawn {
     ink: u32
     /// Hash of its text; 0 when it draws none.
     text: u64
+    /// A group's composite alpha, 0 to 255; 0 for other nodes.
+    comp: u32
+    /// The group whose layer it draws into (`DrawCmd.group`).
+    group: u32
 }
 
 /// A content-space rect of one layer. Floats, so the huge edges of an
@@ -156,6 +171,24 @@ pub struct DrawList {
     alpha_gen: u64
     encoded: bool
     full_encodes: u64
+    /// Group structure, kept once a group has been seen (empty before).
+    /// Per node: its innermost group ancestor; a group's composite alpha;
+    /// the groups whose last node it is now; and whether its run opened a
+    /// group and how many it closed at its last layout.
+    grp: Vec<u32>
+    comp: Vec<f32>
+    closes_now: Vec<u16>
+    opens: Vec<bool>
+    closes: Vec<u16>
+    /// Per group: its last node now and at the previous structure pass
+    /// (its end sits after that node's run), and whether its composite
+    /// changed: a new alpha, or an end that moved, which moves the whole
+    /// group above or below the nodes between.
+    last: Vec<u32>
+    ends: Vec<u32>
+    faded: Vec<bool>
+    /// The structure pass ran since the layout was last checked against it.
+    restructured: bool
     /// Layouts that moved runs in place instead of a full encode.
     regrows: u64
     patched_nodes: u64
@@ -197,6 +230,15 @@ pub fn DrawList.new() -> DrawList {
         alpha_gen: 0u64
         encoded: false
         full_encodes: 0u64
+        grp: Vec.new<u32>()
+        comp: Vec.new<f32>()
+        closes_now: Vec.new<u16>()
+        opens: Vec.new<bool>()
+        closes: Vec.new<u16>()
+        last: Vec.new<u32>()
+        ends: Vec.new<u32>()
+        faded: Vec.new<bool>()
+        restructured: false
         regrows: 0u64
         patched_nodes: 0u64
         appended_nodes: 0u64
@@ -230,7 +272,7 @@ pub fn DrawList.with_capacity(nodes: u64) -> DrawList {
 
 /// Bytes the draw list holds for its instances, batches and per-node records.
 pub fn DrawList.bytes_used(dl: DrawList) -> u64 {
-    dl.cmds.len() * 36u64 + dl.batches.len() * 12u64 + dl.drawn.len() * 40u64 + dl.first.len() * 23u64
+    dl.cmds.len() * 40u64 + dl.batches.len() * 12u64 + dl.drawn.len() * 44u64 + dl.first.len() * 23u64 + dl.grp.len() * 22u64
 }
 
 /// Forget everything, damage history included: the next update repaints all.
@@ -246,6 +288,14 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.glyph_cap.clear()
     dl.slack.clear()
     dl.roomy.clear()
+    dl.grp.clear()
+    dl.comp.clear()
+    dl.closes_now.clear()
+    dl.last.clear()
+    dl.ends.clear()
+    dl.faded.clear()
+    dl.opens.clear()
+    dl.closes.clear()
     dl.damage.clear()
     dl.encoded = false
 }
@@ -441,18 +491,159 @@ fn clamp01(v: f32) -> f32 {
 /// children's, so the parent's value is ready when a child needs it.
 fn DrawList.inherit_alpha(mut dl: DrawList, t: ovel.core.Tree) {
     dl.alpha.clear()
+    let groups = false
     let i: u64 = 0u64
     while i < t.len() {
         dl.alpha.push(own_alpha(t, i, dl.alpha))
+        groups = groups || (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
         i = i + 1u64
     }
+    if groups || dl.grp.len() > 0u64 { dl.group_structure(t, false) }
 }
 
-/// Node `i`'s opacity times its parent's inherited alpha, 0 when hidden.
-fn own_alpha(t: ovel.core.Tree, i: u64, alpha: Vec<f32>) -> f32 {
+/// Group structure from the alpha pass: each node's innermost group, each
+/// group's composite alpha and last node, and how many groups close after
+/// each node's run. Groups are rare, so none of this runs before the first
+/// one. With `track`, a group whose alpha changed is patched and its
+/// subtree's area damaged: its nodes draw the same, the composite does not.
+fn DrawList.group_structure(mut dl: DrawList, t: ovel.core.Tree, track: bool) {
+    let n = t.len()
+    // Nodes with runs; before the first group, each drew in no group with no alpha.
+    let known = dl.first.len()
+    let missing = if dl.grp.len() < n { n - dl.grp.len() } else { 0u64 }
+    dl.grp.reserve(missing)
+    dl.comp.reserve(missing)
+    dl.closes_now.reserve(missing)
+    dl.last.reserve(missing)
+    dl.ends.reserve(missing)
+    dl.faded.reserve(missing)
+    while dl.grp.len() < n {
+        dl.grp.push(ovel.core.NO_NODE)
+        dl.comp.push(0.0)
+        dl.closes_now.push(0u16)
+        dl.last.push(ovel.core.NO_NODE)
+        dl.ends.push(ovel.core.NO_NODE)
+        dl.faded.push(false)
+    }
+    let fades = false
+    let i: u64 = 0u64
+    while i < n {
+        let p = t.parents[i]
+        let was = dl.grp[i]
+        dl.grp[i] = if p == ovel.core.NO_NODE { p } else if (t.flags[p.to_u64()] & ovel.core.FLAG_GROUP) != 0u8 { p } else { dl.grp[p.to_u64()] }
+        // A node that moved into or out of a group writes its run again:
+        // its instances name the layer they draw into.
+        if track && i < known && was != dl.grp[i] { dl.touched.push(i.to_u32()) }
+        let group = (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
+        let c = if group { raw_alpha(t, i, dl.alpha) } else { 0.0 }
+        dl.faded[i] = track && i < known && c != dl.comp[i]
+        if dl.faded[i] {
+            fades = true
+            dl.touched.push(i.to_u32())
+        }
+        dl.comp[i] = c
+        dl.last[i] = if group { i.to_u32() } else { ovel.core.NO_NODE }
+        dl.closes_now[i] = 0u16
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        let a = dl.grp[i]
+        while a != ovel.core.NO_NODE {
+            dl.last[a.to_u64()] = i.to_u32()
+            a = dl.grp[a.to_u64()]
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        let l = dl.last[i]
+        if l != ovel.core.NO_NODE { dl.closes_now[l.to_u64()] = dl.closes_now[l.to_u64()] + 1u16 }
+        if track && l != dl.ends[i] && l != ovel.core.NO_NODE && dl.ends[i] != ovel.core.NO_NODE {
+            dl.faded[i] = true
+            fades = true
+        }
+        dl.ends[i] = l
+        i = i + 1u64
+    }
+    if fades {
+        i = 0u64
+        while i < n && i < dl.drawn.len() {
+            let a = dl.tag_of(t, i)
+            while a != ovel.core.NO_NODE {
+                if dl.faded[a.to_u64()] {
+                    dl.add_damage(box_in(dl.prev_views, dl.drawn[i]))
+                    dl.add_damage(box_in(dl.views, dl.drawn[i]))
+                    a = ovel.core.NO_NODE
+                } else {
+                    a = dl.grp[a.to_u64()]
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    dl.restructured = true
+}
+
+/// Node `i`'s run opens or closes other groups than it did at its last layout.
+fn DrawList.group_differs(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
+    if dl.closes_now.len() == 0u64 { return false }
+    let opened = i < dl.opens.len() && dl.opens[i]
+    let closed = if i < dl.closes.len() { dl.closes[i] } else { 0u16 }
+    opened != ((t.flags[i] & ovel.core.FLAG_GROUP) != 0u8) || closed != dl.closes_now[i]
+}
+
+/// After a structure pass: some laid-out node opens or closes other groups now.
+fn DrawList.groups_moved(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> bool {
+    if !dl.restructured { return false }
+    dl.restructured = false
+    let i: u64 = 0u64
+    while i < old_n {
+        if dl.group_differs(t, i) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The group node `i`'s instances draw into: itself for a group, else its innermost group.
+fn DrawList.tag_of(dl: DrawList, t: ovel.core.Tree, i: u64) -> u32 {
+    if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 { return i.to_u32() }
+    if i < dl.grp.len() { dl.grp[i] } else { ovel.core.NO_NODE }
+}
+
+fn begin_cmd(i: u64, layer_id: u16, comp: u32, outer: u32) -> DrawCmd {
+    DrawCmd { kind: CMD_GROUP_BEGIN, layer_id, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: comp, color_end: outer, group: i.to_u32() }
+}
+
+fn end_cmd(layer_id: u16, g: u32) -> DrawCmd {
+    DrawCmd { kind: CMD_GROUP_END, layer_id, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, color_end: 0u32, group: g }
+}
+
+/// The group enclosing node `i`, past `i` itself.
+fn DrawList.outer_of(dl: DrawList, i: u64) -> u32 {
+    if i < dl.grp.len() { dl.grp[i] } else { ovel.core.NO_NODE }
+}
+
+/// Node `i`'s alpha before groups: its own opacity (0 when hidden) times
+/// what its parent passes down.
+fn raw_alpha(t: ovel.core.Tree, i: u64, alpha: Vec<f32>) -> f32 {
     let own = if (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8 { clamp01(t.opacity[i]) } else { 0.0 }
     let p = t.parents[i]
     if p == ovel.core.NO_NODE { own } else { own * alpha[p.to_u64()] }
+}
+
+/// The alpha node `i` draws with and passes to its children. A group draws
+/// its subtree at full alpha and fades the result as one layer: it passes
+/// 1 (0 when it shows nothing) and keeps its own alpha for the composite.
+fn own_alpha(t: ovel.core.Tree, i: u64, alpha: Vec<f32>) -> f32 {
+    let raw = raw_alpha(t, i, alpha)
+    if (t.flags[i] & ovel.core.FLAG_GROUP) == 0u8 { return raw }
+    if raw > 0.0 { 1.0 } else { 0.0 }
+}
+
+/// Alpha 0..1 as a byte, rounded like `scale_alpha`.
+fn alpha_u8(a: f32) -> u32 {
+    (clamp01(a) * 255.0 + 0.5).to_u32()
 }
 
 /// A zero-sized instance: it keeps its slot and batch and draws nothing.
@@ -491,6 +682,8 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             color: color
             ink: ink
             text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) } else { 0u64 }
+            comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]) } else { 0u32 }
+            group: dl.tag_of(t, i)
         }
         fill
         text
@@ -505,8 +698,8 @@ fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
     l >= dl.bands.len() || dl.bands[l].touches(t.x[i], t.y[i], t.w[i], t.h[i])
 }
 
-fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn) -> DrawCmd {
-    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink }
+fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
+    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, group }
 }
 
 /// Rebuild the instance buffer from the tree. Hidden, fully transparent and
@@ -521,7 +714,8 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
 
 /// Instances in node `i`'s run.
 fn DrawList.run_len(dl: DrawList, i: u64) -> u64 {
-    (if dl.fill_slot[i] { 1u64 } else { 0u64 }) + dl.glyph_cap[i].to_u64()
+    let groups = if i < dl.opens.len() { (if dl.opens[i] { 1u64 } else { 0u64 }) + dl.closes[i].to_u64() } else { 0u64 }
+    groups + (if dl.fill_slot[i] { 1u64 } else { 0u64 }) + dl.glyph_cap[i].to_u64()
 }
 
 /// `patch_node` result: the node no longer fits its run, so the frame needs
@@ -546,8 +740,12 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         return OUTGROWN
     }
     let k = dl.first[i].to_u64()
+    if i < dl.opens.len() && dl.opens[i] {
+        dl.cmds[k] = begin_cmd(i, lk.rec.layer_id, lk.rec.comp, dl.outer_of(i))
+        k = k + 1u64
+    }
     if dl.fill_slot[i] {
-        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec) } else { empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id) }
+        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec, dl.tag_of(t, i)) } else { empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id) }
         k = k + 1u64
     }
     let j: u64 = 0u64
@@ -570,6 +768,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
 fn DrawList.refresh_alpha(mut dl: DrawList, t: ovel.core.Tree) {
     let missing = if dl.alpha.len() < t.len() { t.len() - dl.alpha.len() } else { 0u64 }
     dl.alpha.reserve(missing)
+    let groups = false
     let i: u64 = 0u64
     while i < t.len() {
         let a = own_alpha(t, i, dl.alpha)
@@ -579,8 +778,10 @@ fn DrawList.refresh_alpha(mut dl: DrawList, t: ovel.core.Tree) {
             dl.alpha[i] = a
             dl.touched.push(i.to_u32())
         }
+        groups = groups || (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
         i = i + 1u64
     }
+    if groups || dl.grp.len() > 0u64 { dl.group_structure(t, true) }
 }
 
 /// Bands for every layer under the current views.
@@ -606,6 +807,15 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
         dl.glyph_cap.push(0u32)
         dl.roomy.push(false)
     }
+    if dl.closes_now.len() > 0u64 {
+        let more = if dl.opens.len() < n { n - dl.opens.len() } else { 0u64 }
+        dl.opens.reserve(more)
+        dl.closes.reserve(more)
+        while dl.opens.len() < n {
+            dl.opens.push(false)
+            dl.closes.push(0u16)
+        }
+    }
     let spare = if dl.slack.len() < n { n - dl.slack.len() } else { 0u64 }
     dl.slack.reserve(spare)
     while dl.slack.len() < n { dl.slack.push(0u32) }
@@ -629,8 +839,10 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let room = dl.has_room(t, i)
     let fill = room && (t.bg[i] & 255u32) != 0u32
     let start = dl.fresh_cmds.len()
+    let opens = (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
+    if opens { dl.fresh_cmds.push(begin_cmd(i, lk.rec.layer_id, lk.rec.comp, dl.outer_of(i))) }
     if lk.fill {
-        dl.fresh_cmds.push(fill_cmd(t, i, lk.rec))
+        dl.fresh_cmds.push(fill_cmd(t, i, lk.rec, dl.tag_of(t, i)))
     } else if fill {
         dl.fresh_cmds.push(empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id))
     }
@@ -650,6 +862,20 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
             pad = pad + 1u32
         }
         cap = dl.scratch.len().to_u32() + dl.slack[i]
+    }
+    // Groups whose last node this is end after its run, innermost first:
+    // they all hold this node, so they are on its chain of groups.
+    let closes = if i < dl.closes_now.len() { dl.closes_now[i] } else { 0u16 }
+    if closes > 0u16 {
+        let a = dl.tag_of(t, i)
+        while a != ovel.core.NO_NODE {
+            if dl.last[a.to_u64()] == i.to_u32() { dl.fresh_cmds.push(end_cmd(lk.rec.layer_id, a)) }
+            a = dl.grp[a.to_u64()]
+        }
+    }
+    if i < dl.opens.len() {
+        dl.opens[i] = opens
+        dl.closes[i] = closes
     }
     dl.fill_slot[i] = fill
     dl.glyph_cap[i] = cap
@@ -682,6 +908,8 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.fill_slot.clear()
     dl.glyph_cap.clear()
     dl.roomy.clear()
+    dl.opens.clear()
+    dl.closes.clear()
     dl.size_nodes(t.len())
     let i: u64 = 0u64
     while i < t.len() {
@@ -691,6 +919,7 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.shape_gen = t.shape_gen
     dl.alpha_gen = t.alpha_gen
     dl.encoded = true
+    dl.restructured = false
     dl.full_encodes = dl.full_encodes + 1u64
 }
 
@@ -739,7 +968,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) {
     let total: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let keep = i < old_n && !dl.fresh[i] && dl.has_room(t, i) == dl.roomy[i]
+        let keep = i < old_n && !dl.fresh[i] && dl.has_room(t, i) == dl.roomy[i] && !dl.group_differs(t, i)
         dl.next_first[i] = total.to_u32()
         if keep {
             total = total + dl.run_len(i)
@@ -814,7 +1043,8 @@ pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     if dl.alpha_gen != t.alpha_gen || dl.alpha.len() < t.len() {
         dl.refresh_alpha(t)
     }
-    let regrow = !dl.bands_cover()
+    // A node added under a group, or a group made or undone, moves group ends.
+    let regrow = !dl.bands_cover() || dl.groups_moved(t, old_n)
     let written: u64 = 0u64
     let k: u64 = 0u64
     while !regrow && k < t.committed.len() + dl.touched.len() {
@@ -852,6 +1082,7 @@ fn DrawList.bands_cover(dl: DrawList) -> bool {
 /// Lines that do not fit are dropped.
 fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     let b = t.text(i.to_u32())
+    let tag = dl.tag_of(t, i)
     ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
     let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
@@ -882,6 +1113,7 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
                         color: ink
                         color_end: ink
                         glyph: ovel.text.decode_at(b, j)
+                        group: tag
                     })
                 }
                 pen = pen + ovel.font.ADVANCE
@@ -941,6 +1173,26 @@ pub struct FrameBuffer {
     width: u32
     height: u32
     pixels: Vec<u32>
+    /// Offscreen layers for open groups, frame-sized and back to back in one
+    /// buffer, made on first use and kept transparent between uses; `busy`
+    /// marks the ones an open group holds. One flat buffer, not a list of
+    /// frame buffers: a mutable borrow of a list element would make every
+    /// pixel write check for a shared buffer.
+    layers: Vec<u32>
+    busy: Vec<bool>
+    /// Groups open while rasterizing, in the order they opened.
+    open: Vec<GroupFrame>
+}
+
+/// An open group while rasterizing: its node, the group it composites
+/// into, its alpha, the area drawn into its layer so far, and the layer.
+@derive(Copy, Eq, Show)
+struct GroupFrame {
+    node: u32
+    outer: u32
+    alpha: u32
+    area: Clip
+    plane: u64
 }
 
 pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer {
@@ -949,6 +1201,9 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         width: width
         height: height
         pixels: Vec.filled<u32>(total, clear_rgba)
+        layers: Vec.new<u32>()
+        busy: Vec.new<bool>()
+        open: Vec.new<GroupFrame>()
     }
 }
 
@@ -972,6 +1227,18 @@ fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     let rg = lerp_u8(dg, sg, alpha)
     let rb = lerp_u8(db, sb, alpha)
     (rr << 24u32) | (rg << 16u32) | (rb << 8u32) | 255u32
+}
+
+/// `src` at `alpha` over a `dst` of alpha `da`, as inside a group's layer:
+/// straight alpha, so the layer composites like one rect.
+fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
+    if da == 0u32 { return (src & 4294967040u32) | alpha }
+    let keep = da * (255u32 - alpha) / 255u32
+    let oa = alpha + keep
+    let r = (((src >> 24u32) & 255u32) * alpha + ((dst >> 24u32) & 255u32) * keep) / oa
+    let g = (((src >> 16u32) & 255u32) * alpha + ((dst >> 16u32) & 255u32) * keep) / oa
+    let b = (((src >> 8u32) & 255u32) * alpha + ((dst >> 8u32) & 255u32) * keep) / oa
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | oa
 }
 
 pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
@@ -1168,18 +1435,63 @@ pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
     total
 }
 
-/// Rasterize, drawing only inside `limit`.
+/// Rasterize, drawing only inside `limit`. An instance inside a group
+/// draws into that group's layer; the group's end composites the layer
+/// with the group's alpha onto its enclosing group's layer (or the frame)
+/// and clears what it drew, so the layer is ready for the next group.
 fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
+    fb.open.clear()
     let b: u64 = 0u64
     while b < dl.batches.len() {
         let batch = dl.batches[b]
-        let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
-        let clip = layer_clip.intersect(limit)
-        let i = batch.first.to_u64()
-        // A batch outside the area costs nothing.
-        let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
-        while i < end {
-            let c = dl.cmds[i]
+        if batch.pipeline == PIPE_GROUP {
+            let i = batch.first.to_u64()
+            while i < batch.first.to_u64() + batch.count.to_u64() {
+                let c = dl.cmds[i]
+                if c.kind == CMD_GROUP_BEGIN { fb.begin_group(c.group, c.color_end, c.color & 255u32) } else { fb.end_group(c.group) }
+                i = i + 1u64
+            }
+        } else if fb.open.len() > 0u64 {
+            raster_grouped(dl, mut fb, batch, limit)
+        } else {
+            // No group open: every instance draws straight to the frame.
+            let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
+            let clip = layer_clip.intersect(limit)
+            let i = batch.first.to_u64()
+            // A batch outside the area costs nothing.
+            let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
+            while i < end {
+                let c = dl.cmds[i]
+                let x = c.x - dx
+                let y = c.y - dy
+                // Most instances of a big batch miss a small damaged area.
+                if y < clip.y1 && y + c.h > clip.y0 && x < clip.x1 && x + c.w > clip.x0 {
+                    if c.kind == CMD_GRADIENT_BAR {
+                        fb.fill_gradient_clipped(x, y, c.w, c.h, c.color, c.color_end, clip)
+                    } else if c.kind == CMD_GLYPH {
+                        fb.draw_glyph(x, y, c.glyph, c.color, clip)
+                    } else {
+                        fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        b = b + 1u64
+    }
+}
+
+/// One batch while groups are open: each instance draws into the layer of
+/// the group it names, or straight to the frame.
+fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
+    let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
+    let clip = layer_clip.intersect(limit)
+    if clip.is_empty() { return }
+    let i = batch.first.to_u64()
+    while i < batch.first.to_u64() + batch.count.to_u64() {
+        let c = dl.cmds[i]
+        let k = fb.frame_of(c.group)
+        if k == 0u64 {
             if c.kind == CMD_GRADIENT_BAR {
                 fb.fill_gradient_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, c.color_end, clip)
             } else if c.kind == CMD_GLYPH {
@@ -1187,9 +1499,125 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
             }
-            i = i + 1u64
+        } else if fb.open[k - 1u64].alpha > 0u32 {
+            let f = fb.open[k - 1u64]
+            let drawn = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }.intersect(clip)
+            fb.layer_draw(f.plane, c, drawn, c.x - dx, c.y - dy)
+            fb.open[k - 1u64] = GroupFrame { area: f.area.union(drawn), ..f }
         }
-        b = b + 1u64
+        i = i + 1u64
+    }
+}
+
+/// Draw instance `c` at screen (`x`, `y`) into layer `plane`, inside `v`
+/// (its rect already cut to the clip). Layer pixels keep their alpha, so
+/// translucent instances blend with straight-alpha "over".
+fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, x: i32, y: i32) {
+    let w = v.intersect(fb.bounds())
+    if w.is_empty() { return }
+    let alpha = c.color & 255u32
+    if c.kind != CMD_GRADIENT_BAR && alpha == 0u32 { return }
+    let stride = fb.width.to_u64()
+    let base = plane * stride * fb.height.to_u64()
+    let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
+    let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
+    let py = w.y0
+    while py < w.y1 {
+        let px = w.x0
+        while px < w.x1 {
+            let idx = base + py.to_u64() * stride + px.to_u64()
+            if c.kind == CMD_GRADIENT_BAR {
+                let t = ((px - x).to_u32() * 255u32) / span
+                let r = lerp_u8((c.color >> 24u32) & 255u32, (c.color_end >> 24u32) & 255u32, t)
+                let g = lerp_u8((c.color >> 16u32) & 255u32, (c.color_end >> 16u32) & 255u32, t)
+                let b = lerp_u8((c.color >> 8u32) & 255u32, (c.color_end >> 8u32) & 255u32, t)
+                fb.layers[idx] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+            } else if c.kind != CMD_GLYPH || ovel.font.lit(bits, px - x, py - y) {
+                let d = fb.layers[idx]
+                fb.layers[idx] = if alpha == 255u32 { c.color } else { blend_over(d, c.color, alpha, d & 255u32) }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
+/// Open group `node`, which composites into group `outer`: instances
+/// tagged with it draw into a free layer.
+fn FrameBuffer.begin_group(mut fb: FrameBuffer, node: u32, outer: u32, alpha: u32) {
+    let p: u64 = 0u64
+    while p < fb.busy.len() && fb.busy[p] { p = p + 1u64 }
+    if p == fb.busy.len() {
+        let size = fb.width.to_u64() * fb.height.to_u64()
+        fb.layers.reserve(size)
+        for _ in 0..size { fb.layers.push(0u32) }
+        fb.busy.push(false)
+    }
+    fb.busy[p] = true
+    fb.open.push(GroupFrame { node, outer, alpha, area: NO_CLIP, plane: p })
+}
+
+/// Close group `node`: composite its layer onto its enclosing group's
+/// layer (or the frame), which grows by the area it drew.
+fn FrameBuffer.end_group(mut fb: FrameBuffer, node: u32) {
+    let k = fb.frame_of(node)
+    if k == 0u64 { return }
+    let f = fb.open[k - 1u64]
+    let rest = fb.open.len() - k
+    fb.open.copy_within(k - 1u64, k, rest)
+    fb.open.truncate(fb.open.len() - 1u64)
+    fb.busy[f.plane] = false
+    if f.area.is_empty() { return }
+    let to = fb.frame_of(f.outer)
+    let into = if to == 0u64 { NO_PLANE } else { fb.open[to - 1u64].plane }
+    fb.composite(f.plane, into, f.area, f.alpha)
+    if to > 0u64 {
+        let o = fb.open[to - 1u64]
+        fb.open[to - 1u64] = GroupFrame { area: o.area.union(f.area), ..o }
+    }
+}
+
+/// No layer: the frame itself.
+const NO_PLANE: u64 = 18446744073709551615u64
+
+/// Position (from 1) of open group `node` in `open`, or 0 for the frame.
+fn FrameBuffer.frame_of(fb: FrameBuffer, node: u32) -> u64 {
+    if node == ovel.core.NO_NODE { return 0u64 }
+    let k = fb.open.len()
+    while k > 0u64 {
+        if fb.open[k - 1u64].node == node { return k }
+        k = k - 1u64
+    }
+    0u64
+}
+
+/// Composite `area` of layer `from` onto layer `into` (`NO_PLANE`: the
+/// frame) at `alpha`, clearing the source pixels as it goes.
+fn FrameBuffer.composite(mut fb: FrameBuffer, from: u64, into: u64, area: Clip, alpha: u32) {
+    let v = area.intersect(fb.bounds())
+    let stride = fb.width.to_u64()
+    let size = stride * fb.height.to_u64()
+    let src_at = from * size
+    let dst_at = if into == NO_PLANE { 0u64 } else { into * size }
+    let py = v.y0
+    while py < v.y1 {
+        let idx = py.to_u64() * stride + v.x0.to_u64()
+        let stop = py.to_u64() * stride + v.x1.to_u64()
+        while idx < stop {
+            let src = fb.layers[src_at + idx]
+            let a = ((src & 255u32) * alpha + 127u32) / 255u32
+            if a > 0u32 {
+                if into == NO_PLANE {
+                    fb.pixels[idx] = blend_rgba(fb.pixels[idx], src, a)
+                } else {
+                    let d = fb.layers[dst_at + idx]
+                    fb.layers[dst_at + idx] = blend_over(d, src, a, d & 255u32)
+                }
+            }
+            fb.layers[src_at + idx] = 0u32
+            idx = idx + 1u64
+        }
+        py = py + 1i32
     }
 }
 
