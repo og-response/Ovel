@@ -221,8 +221,11 @@ struct App {
     marked: u64
 }
 
+/// A label at least one line of the tree's UI font tall: Organza's 14 px
+/// text needs 19 units where the bitmap font needs 11.
 fn add_text(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, s: str, bg: u32, fg: u32) -> u32 {
-    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, h, bg, fg)
+    let line = t.fonts[ovel.core.FONT_UI].box_h(1u64)
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, std.f32.max(h, line), bg, fg)
     t.set_text(id, s)
     id
 }

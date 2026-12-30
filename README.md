@@ -134,8 +134,8 @@ Both showcases at rest, the first page drawn, measured from outside the process 
 |---|---:|---:|
 | CPU | 0 ms | 0 ms |
 | working set | **25.4 MB** | 36.4 MB |
-| private bytes | **13.1 MB** | 16.6 MB |
-| threads | **5** | 7 |
+| private bytes | **13.0 MB** | 16.6 MB |
+| threads | **4** | 7 |
 
 - The scene frame rates and CPU per frame in a window need the window on screen: while it is hidden, Windows holds back its presents, and Ovel draws nothing at all. They are not in this README yet.
 
