@@ -241,3 +241,36 @@ fn gpu_edges() needs { Native } {
     assert bad == 0u64
     host.close()
 }
+
+test "win: the gallery's page matches the CPU, in both fonts" { provide { std.sys.Host } { provide { Native } { gpu_gallery() } } }
+
+/// Most of the kit's components go through the GPU host here, as a user sees them.
+fn gpu_gallery() needs { Native, std.sys.Fs } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let small = ovel.core.Tree.new()
+    let _ = ovel_gallery.build(mut small, theme, 0u16)
+    same_page(mut small, 1.0, theme.bg)
+    let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, move mono)
+    let _ = ovel_gallery.build(mut t, theme, 0u16)
+    same_page(mut t, 2.0, theme.bg)
+}
+
+/// Draw `t`, a page of the gallery at `zoom`, on both sides and compare.
+fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native } {
+    let w = (ovel_gallery.PAGE_W * zoom).to_u32()
+    let h = (ovel_gallery.PAGE_H * zoom).to_u32()
+    let .Some(host) = WinHost.offscreen(w.to_i32(), h.to_i32(), bg, true) else { assert false; return }
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, w, h, bg)
+    assert gpu.len() == cpu.len() && colors(gpu) > 10u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels of the page differ, by up to ${worst}") }
+    assert bad == 0u64
+    host.close()
+}
