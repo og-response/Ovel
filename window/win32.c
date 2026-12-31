@@ -8,10 +8,14 @@
 // copies its frame buffer to the window itself. With no event and no
 // animation neither thread runs.
 
+#define COBJMACROS
+
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <shellapi.h>
+#include <shlobj.h>
 
 #include "events.h"
 
@@ -21,6 +25,7 @@
 #define WM_APP_COPY (WM_APP + 3)
 #define WM_APP_PASTE (WM_APP + 4)
 #define WM_APP_COMMIT (WM_APP + 5)
+#define WM_APP_ASK (WM_APP + 6)
 
 typedef struct {
     HWND hwnd;
@@ -40,7 +45,14 @@ typedef struct {
     WCHAR high;        // a UTF-16 high surrogate waiting for its pair
     uint8_t *paste;    // the clipboard's text between its two calls
     int paste_len;
+    IFileOpenDialog *dialog;  // the one that is open now
+    int quitting;      // the app closed the window under it
 } Host;
+
+// What `ask_file` wants, on its way to the window's thread.
+typedef struct {
+    WCHAR *title, *kinds;
+} Ask;
 
 static Host H;
 // Guards the queue and `open_now`, so `wake` is safe from any thread, also
@@ -60,14 +72,14 @@ static void push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, int32
     ReleaseSRWLockExclusive(&lock);
 }
 
-// Queue text an input method finished.
-static void push_commit(const WCHAR *s, int n) {
+// Queue text an input method finished, or the path of a file.
+static void push_text(const WCHAR *s, int n, void (*queue)(const uint8_t *, int)) {
     int len = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL) : 0;
     uint8_t *utf8 = len > 0 ? malloc((size_t)len) : NULL;
     if (!utf8) return;
     WideCharToMultiByte(CP_UTF8, 0, s, n, (char *)utf8, len, NULL, NULL);
     AcquireSRWLockExclusive(&lock);
-    queue_commit(utf8, len);
+    queue(utf8, len);
     SetEvent(H.signal);
     ReleaseSRWLockExclusive(&lock);
     free(utf8);
@@ -229,6 +241,46 @@ static LRESULT paste_text(HWND hwnd) {
     return r;
 }
 
+static void drop_files(HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    for (UINT i = 0; i < count; i++) {
+        UINT n = DragQueryFileW(drop, i, NULL, 0);
+        WCHAR *path = malloc((n + 1) * sizeof(WCHAR));
+        if (path && DragQueryFileW(drop, i, path, n + 1)) push_text(path, (int)n, queue_file);
+        free(path);
+    }
+    DragFinish(drop);
+}
+
+// Show the system's dialog until the user is done with it. It runs a loop of
+// its own on this thread, so the window goes on hearing the system.
+static void ask_file(HWND hwnd, Ask *ask) {
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d))) {
+        COMDLG_FILTERSPEC spec = {ask->kinds, ask->kinds};
+        if (ask->title && *ask->title) IFileOpenDialog_SetTitle(d, ask->title);
+        if (ask->kinds && *ask->kinds) IFileOpenDialog_SetFileTypes(d, 1, &spec);
+        H.dialog = d;
+        IShellItem *item = NULL;
+        if (SUCCEEDED(IFileOpenDialog_Show(d, hwnd)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &item))) {
+            WCHAR *path = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) push_text(path, lstrlenW(path), queue_file);
+            CoTaskMemFree(path);
+            IShellItem_Release(item);
+        }
+        H.dialog = NULL;
+        IFileOpenDialog_Release(d);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+static void free_ask(Ask *ask) {
+    free(ask->title);
+    free(ask->kinds);
+    free(ask);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
@@ -362,7 +414,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WCHAR *s = bytes > 0 ? malloc((size_t)bytes) : NULL;
                 if (s) {
                     bytes = ImmGetCompositionStringW(ime, GCS_RESULTSTR, s, (DWORD)bytes);
-                    if (bytes > 0) push_commit(s, (int)(bytes / (LONG)sizeof(WCHAR)));
+                    if (bytes > 0) push_text(s, (int)(bytes / (LONG)sizeof(WCHAR)), queue_commit);
                     free(s);
                 }
                 ImmReleaseContext(hwnd, ime);
@@ -416,10 +468,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_PASTE:
         return paste_text(hwnd);
     case WM_APP_COMMIT:
-        push_commit((const WCHAR *)lp, (int)wp);
+        push_text((const WCHAR *)lp, (int)wp, queue_commit);
+        return 0;
+    case WM_DROPFILES:
+        drop_files((HDROP)wp);
+        return 0;
+    case WM_APP_ASK:
+        if (!H.dialog) ask_file(hwnd, (Ask *)lp);
+        free_ask((Ask *)lp);
+        if (H.quitting) DestroyWindow(hwnd);
         return 0;
     case WM_APP_QUIT:
-        DestroyWindow(hwnd);
+        H.quitting = 1;
+        // An open dialog ends first; the window goes when its loop is done.
+        if (H.dialog) IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        else DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -462,6 +525,7 @@ static void make_window(void) {
     // A hidden window is open and gets its pixels, but the desktop leaves it out.
     BOOL cloak = TRUE;
     if (H.flags & OPEN_HIDDEN) DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof cloak);
+    DragAcceptFiles(hwnd, TRUE);
     H.hwnd = hwnd;
 }
 
@@ -636,6 +700,34 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
     H.paste_len = 0;
 }
 
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!H.hwnd || H.dialog) return 0;
+    Ask *ask = calloc(1, sizeof *ask);
+    // "*." before each ending.
+    uint8_t *mask = malloc(kinds_len * 3 + 2);
+    if (!ask || !mask) {
+        free(ask);
+        free(mask);
+        return 0;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < kinds_len; i++) {
+        if (i == 0 || kinds[i - 1] == ';') {
+            mask[n++] = '*';
+            mask[n++] = '.';
+        }
+        mask[n++] = kinds[i];
+    }
+    ask->title = wide_of(title, title_len);
+    ask->kinds = wide_of(mask, n);
+    free(mask);
+    if (PostMessageW(H.hwnd, WM_APP_ASK, 0, (LPARAM)ask)) return 1;
+    free_ask(ask);
+    return 0;
+}
+
 // Wake the app out of `wait`. Any thread may call it, at any time.
 void ovel_window_wake(void) {
     AcquireSRWLockExclusive(&lock);
@@ -729,6 +821,20 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         for (int i = 0; s && i < a; i++) { s[i * 2] = 0x65E5; s[i * 2 + 1] = 0x672C; }
         if (s) SendMessageW(w, WM_APP_COMMIT, (WPARAM)(a * 2), (LPARAM)s);
         free(s);
+        break;
+    }
+    // `a` files dropped at once.
+    case EV_FILE: {
+        static const WCHAR name[] = L"C:\\\x65E5\x672C.pdf";
+        HGLOBAL g = GlobalAlloc(GHND, sizeof(DROPFILES) + ((size_t)a * 32 + 1) * sizeof(WCHAR));
+        DROPFILES *d = g ? GlobalLock(g) : NULL;
+        if (!d) break;
+        d->pFiles = sizeof *d;
+        d->fWide = TRUE;
+        WCHAR *at = (WCHAR *)(d + 1);
+        for (int i = 0; i < a; i++, at += sizeof name / sizeof *name) memcpy(at, name, sizeof name);
+        GlobalUnlock(g);
+        PostMessageW(w, WM_DROPFILES, (WPARAM)g, 0);
         break;
     }
     // `a` is the scale in 1/1000; the window grows with it, as on a real change.

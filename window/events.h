@@ -28,12 +28,15 @@ enum {
     EV_WAKE = 15,
     EV_SCROLL = 16, // x, y, dx, dy (1/1000 of a pixel, right and down), mods
     EV_LOST = 17,   // the pointer went away with a button down, and no EV_UP comes
+    EV_FILE = 18,   // where the path starts in the text buffer, its bytes
 };
 
 enum { WAIT_EVENT = 0, WAIT_TICK = 1, WAIT_POLL = 2 };
 enum { OPEN_HIDDEN = 1, OPEN_INACTIVE = 2 };
 
 #define EVENT_INTS 6
+// The longest path an EV_FILE holds: what `host.blood` has room for.
+#define PATH_BYTES 4096
 #define MOD_SHIFT_BIT 1
 #define MOD_CTRL_BIT 2
 #define MOD_ALT_BIT 4
@@ -49,7 +52,7 @@ enum {
 typedef struct {
     int32_t *ev;      // queued events, EVENT_INTS each
     int n, cap;
-    uint8_t *text;    // UTF-8 of the queued EV_IME events, back to back
+    uint8_t *text;    // UTF-8 of the queued EV_IME and EV_FILE events, back to back
     int text_len, text_cap;
 } Queue;
 
@@ -98,12 +101,20 @@ static void queue_commit(const uint8_t *s, int n) {
     }
 }
 
+// Add a file the user chose. A path too long for an event is left out.
+static void queue_file(const uint8_t *s, int n) {
+    if (n <= 0 || n > PATH_BYTES || !grow((void **)&Q.text, &Q.text_cap, Q.text_len + n, 1)) return;
+    memcpy(Q.text + Q.text_len, s, (size_t)n);
+    queue_push(EV_FILE, Q.text_len, n, 0, 0, 0);
+    Q.text_len += n;
+}
+
 // Move queued events into `out` and their text into `text`; the i32s written.
 static int32_t queue_take(int32_t *out, size_t out_len, uint8_t *text, size_t text_len) {
     int room = (int)(out_len / EVENT_INTS), n = 0, used = 0;
     while (n < Q.n && n < room) {
         int32_t *e = Q.ev + n * EVENT_INTS;
-        if (e[0] == EV_IME) {
+        if (e[0] == EV_IME || e[0] == EV_FILE) {
             if ((size_t)(used + e[2]) > text_len) break;
             memcpy(text + used, Q.text + e[1], (size_t)e[2]);
             e[1] = used;

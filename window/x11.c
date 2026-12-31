@@ -3,7 +3,8 @@
 //
 // X11 has no loop of its own while the user drags an edge, so all of this
 // runs on the app's thread: `wait` sleeps on the connection to the server,
-// and turns what arrives into the queue's events. Only `wake` may come from
+// and turns what arrives into the queue's events. The dialog that asks for a
+// file is another program, whose answer `wait` watches for. Only `wake` may come from
 // another thread; it writes to `wake_fd`, which `wait` watches too.
 
 #define _GNU_SOURCE
@@ -15,13 +16,16 @@
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <langinfo.h>
 #include <locale.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -74,6 +78,10 @@ typedef struct {
     int clip_len;
     uint8_t *paste;            // the clipboard's text between its two calls
     int paste_len;
+    // The program that asks for a file, 0 for none, and what it wrote so far.
+    pid_t asking;
+    int answer_fd, answer_len;
+    uint8_t answer[PATH_BYTES + 1];
 } Host;
 
 static Host H;
@@ -87,11 +95,11 @@ static int64_t now_ns(void) {
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-// Sleep until the server sends something, `wake` is called or `ns` pass; negative is no limit.
+// Sleep until the server sends something, the dialog answers, `wake` is called or `ns` pass; negative is no limit.
 static void sleep_for(int64_t ns) {
-    struct pollfd f[2] = {{ConnectionNumber(H.d), POLLIN, 0}, {wake_fd, POLLIN, 0}};
+    struct pollfd f[3] = {{ConnectionNumber(H.d), POLLIN, 0}, {wake_fd, POLLIN, 0}, {H.asking ? H.answer_fd : -1, POLLIN, 0}};
     struct timespec t = {ns / 1000000000LL, ns % 1000000000LL};
-    ppoll(f, 2, ns < 0 ? NULL : &t, NULL);
+    ppoll(f, 3, ns < 0 ? NULL : &t, NULL);
 }
 
 // Another program's window may go away while we talk to it. By default Xlib
@@ -561,6 +569,73 @@ static void handle(XEvent *e) {
     }
 }
 
+// ---------------------------------------------------------------- files
+
+static void end_dialog(void) {
+    if (!H.asking) return;
+    close(H.answer_fd);
+    waitpid(H.asking, NULL, 0);
+    H.asking = 0;
+}
+
+// Take what the dialog wrote: a path and a line end, or nothing when the
+// user cancelled. It ends when it closes its side.
+static void read_answer(void) {
+    if (!H.asking) return;
+    uint8_t rest[256];
+    ssize_t n;
+    for (;;) {
+        int room = (int)sizeof H.answer - H.answer_len;
+        n = room > 0 ? read(H.answer_fd, H.answer + H.answer_len, (size_t)room) : read(H.answer_fd, rest, sizeof rest);
+        if (n <= 0) break;
+        // Longer than any path that counts: the length alone says so.
+        if (room > 0) H.answer_len += (int)n;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (H.answer_len && H.answer[H.answer_len - 1] == '\n') queue_file(H.answer, H.answer_len - 1);
+    end_dialog();
+}
+
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    int pipes[2];
+    if (!H.win || H.asking || pipe2(pipes, O_CLOEXEC)) return 0;
+    char name[256] = {0}, filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
+    memcpy(name, title, title_len < sizeof name ? title_len : sizeof name - 1);
+    // "*.pdf *.PDF" for each ending.
+    size_t at = 0;
+    while (at < kinds_len) {
+        size_t end = at;
+        while (end < kinds_len && kinds[end] != ';') end++;
+        for (int upper = 0; upper < 2 && strlen(filter) + (end - at) + 4 < sizeof filter; upper++) {
+            char *to = filter + strlen(filter);
+            memcpy(to, "*.", 2);
+            to += 2;
+            for (size_t i = at; i < end; i++) *to++ = (char)(upper && kinds[i] >= 'a' && kinds[i] <= 'z' ? kinds[i] - 32 : kinds[i]);
+            *to = ' ';
+        }
+        at = end + 1;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(pipes[1], STDOUT_FILENO);
+        execlp("zenity", "zenity", "--file-selection", "--title", name, *mask ? filter : (char *)NULL, (char *)NULL);
+        execlp("kdialog", "kdialog", "--title", name, "--getopenfilename", ".", *mask ? mask : (char *)NULL, (char *)NULL);
+        _exit(127);
+    }
+    close(pipes[1]);
+    if (child < 0) {
+        close(pipes[0]);
+        return 0;
+    }
+    fcntl(pipes[0], F_SETFL, O_NONBLOCK);
+    H.asking = child;
+    H.answer_fd = pipes[0];
+    H.answer_len = 0;
+    return 1;
+}
+
 // Turn all that has arrived into events.
 static void pump(void) {
     while (XPending(H.d)) {
@@ -569,6 +644,7 @@ static void pump(void) {
         // An input method keeps the events it needs.
         if (!XFilterEvent(&e, None)) handle(&e);
     }
+    read_answer();
     uint64_t calls;
     if (read(wake_fd, &calls, sizeof calls) == sizeof calls) queue_push(EV_WAKE, 0, 0, 0, 0, 0);
     // An answer to another program must not wait for our next event.
@@ -636,6 +712,8 @@ void ovel_window_min_size(int32_t w, int32_t h) {
 }
 
 void ovel_window_close(void) {
+    if (H.asking) kill(H.asking, SIGTERM);
+    end_dialog();
     if (H.d) {
         if (H.ic) XDestroyIC(H.ic);
         if (H.im) XCloseIM(H.im);
@@ -856,6 +934,10 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         free(s);
         return;
     }
+    // `a` files at once.
+    case EV_FILE:
+        for (int i = 0; i < a; i++) queue_file((const uint8_t *)"/\xE6\x97\xA5\xE6\x9C\xAC.pdf", 11);
+        return;
     case EV_SCALE:
         change_scale(a);
         return;

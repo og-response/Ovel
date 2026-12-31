@@ -14,6 +14,7 @@
 #import <AppKit/AppKit.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <math.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -76,6 +77,7 @@ static CFRunLoopTimerRef timer;
 // Guards these two, so `wake` is safe at any time.
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int open_now, woken;
+static NSOpenPanel *panel;         // the dialog that asks for a file, while it is open
 
 static int64_t now_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
@@ -188,17 +190,31 @@ int32_t ovel_window_wait(int32_t mode, int32_t *out, size_t out_len, uint8_t *te
     return queue_take(out, out_len, text, text_len);
 }
 
+// End AppKit's sleep, so that the pump looks at the queue again.
+static void nudge(void) {
+    @autoreleasepool {
+        NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        [NSApp postEvent:e atStart:NO];
+    }
+}
+
 // Wake the app out of `wait`. Any thread may call it, at any time.
 void ovel_window_wake(void) {
     pthread_mutex_lock(&lock);
     if (open_now && !woken) {
         woken = 1;
-        @autoreleasepool {
-            NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil subtype:0 data1:0 data2:0];
-            [NSApp postEvent:e atStart:NO];
-        }
+        nudge();
     }
     pthread_mutex_unlock(&lock);
+}
+
+static void push_files(NSArray<NSURL *> *urls) {
+    for (NSURL *u in urls) {
+        const char *path = u.fileURL ? u.fileSystemRepresentation : NULL;
+        size_t n = path ? strlen(path) : 0;
+        if (n <= PATH_BYTES) queue_file((const uint8_t *)path, (int)n);
+    }
+    nudge();
 }
 
 // ---------------------------------------------------------------- window's state
@@ -471,6 +487,18 @@ static void lose_pointer(void) {
 
 // The window and the app.
 
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)d { (void)d; return NSDragOperationCopy; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)d {
+    push_files([d.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]);
+    return YES;
+}
+
+// Files opened with the app from the Finder or the Dock.
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    (void)app;
+    push_files(urls);
+}
+
 - (BOOL)windowShouldClose:(NSWindow *)w {
     (void)w;
     queue_push(EV_CLOSE, 0, 0, 0, 0, 0);
@@ -563,6 +591,27 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
     H.paste_len = 0;
 }
 
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!window || panel) return 0;
+    @autoreleasepool {
+        NSMutableArray<UTType *> *types = [NSMutableArray array];
+        for (NSString *k in [string_of(kinds, kinds_len) componentsSeparatedByString:@";"]) {
+            UTType *t = k.length ? [UTType typeWithFilenameExtension:k] : nil;
+            if (t) [types addObject:t];
+        }
+        panel = [NSOpenPanel openPanel];
+        panel.message = string_of(title, title_len);
+        if (types.count) panel.allowedContentTypes = types;
+        [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
+            if (answer == NSModalResponseOK) push_files(panel.URLs);
+            panel = nil;
+        }];
+    }
+    return 1;
+}
+
 // ---------------------------------------------------------------- window
 
 void ovel_window_title(const uint8_t *s, size_t len) {
@@ -613,7 +662,10 @@ static void stay(void) {
 }
 
 void ovel_window_close(void) {
-    @autoreleasepool { [window orderOut:nil]; }
+    @autoreleasepool {
+        [panel cancel:nil];
+        [window orderOut:nil];
+    }
     // AppKit may be inside a drag or a menu, on the pump's stack: let it come
     // out, which for a drag is when the user lets go. It empties its pools on
     // the way, so none of ours may be open.
@@ -688,6 +740,7 @@ static int make_window(int w, int h, uint32_t clear) {
     view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
     view.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
     NSTrackingAreaOptions track = NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect;
+    [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
     [view addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:track owner:view userInfo:nil]];
     made.contentView = view;
     [made makeFirstResponder:view];
@@ -943,6 +996,13 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
             NSString *s = [@"" stringByPaddingToLength:(NSUInteger)a * 2 withString:@"\u65E5\u672C" startingAtIndex:0];
             [view setMarkedText:@"\u65E5" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
             [view insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
+            break;
+        }
+        // `a` files at once.
+        case EV_FILE: {
+            NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+            for (int i = 0; i < a; i++) [urls addObject:[NSURL fileURLWithPath:@"/\u65E5\u672C.pdf"]];
+            push_files(urls);
             break;
         }
         case EV_SCALE:

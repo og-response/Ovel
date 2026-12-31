@@ -39,9 +39,9 @@ fn shows_frame(w: WindowHost) -> bool needs { Native } {
     px == fb.pixels
 }
 
-test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native } { whole_life() } }
+test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native, Waker } { whole_life() } }
 
-fn whole_life() needs { Native } {
+fn whole_life() needs { Native, Waker } {
     let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Ovel tests", .Hidden) else { assert false; return }
     // One window at a time.
     assert WindowHost.open_as(spec(10u32, 10u32), "Second", .Hidden) is .None
@@ -144,6 +144,15 @@ fn whole_life() needs { Native } {
         pieces = pieces + 1u64
     }
     assert pieces == 6u64 && ime.len() == 4200u64 && ime.starts_with("日本日本")
+
+    // Files dropped at once are an event each.
+    Native.fake(EV_FILE, 2i32, 0i32, 0i32)
+    let dropped = collect(mut w, 2u64)
+    assert dropped.len() == 2u64
+    for e in dropped {
+        let .File(path) = e else { assert false; return }
+        assert path.ends_with("日本.pdf")
+    }
 
     // The system's side: focus, theme, close, and a wake.
     Native.fake(EV_FOCUS, 1i32, 0i32, 0i32)

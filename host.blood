@@ -50,6 +50,9 @@ pub enum Event {
     Theme { dark: bool }
     /// The user asked to close the window. It stays open until the app closes it.
     CloseRequest
+    /// The path of a file the user dropped on the window, or chose in the
+    /// dialog of `WindowHost.ask_file`; one event for each file.
+    File(str)
     /// Another thread called `wake`.
     Wake
 }
