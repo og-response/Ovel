@@ -502,6 +502,8 @@ static void make_window(void) {
     wc.hInstance = inst;
     wc.hbrBackground = H.brush;
     wc.lpszClassName = L"OvelWindowHost";
+    // The first icon in the program's file, in the size that each place asks for.
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     if (!RegisterClassExW(&wc)) return;
     H.dpi = (int)GetDpiForSystem();
     RECT r = {0, 0, MulDiv(H.want_w, H.dpi, 96), MulDiv(H.want_h, H.dpi, 96)};
