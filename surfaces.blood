@@ -1391,8 +1391,7 @@ priv fn VirtualGrid.settle(mut g: VirtualGrid, mut t: ovel.core.Tree) {
 priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
     let need = (t.h[g.bar.view.to_u64()] / g.min_h).floor().to_u64() + 2u64
     if need <= g.ring_rows { return }
-    // A longer ring puts rows elsewhere, so every cell leaves first.
-    for k in 0..g.cells.len() { g.drop_cell(mut t, k) }
+    let had = g.cells.len()
     let (inner, theme) = (g.bar.layer, g.theme)
     while g.cells.len() < need * g.cols {
         let cell = t.add_node(g.bar.view, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
@@ -1409,6 +1408,42 @@ priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
         g.told.push(false)
     }
     g.ring_rows = need
+    g.seat(had)
+}
+
+/// Move what the first `had` places hold to where the longer ring wants it, so
+/// a cell that is still in view stays and keeps its picture.
+priv fn VirtualGrid.seat(mut g: VirtualGrid, had: u64) {
+    let k: u64 = 0u64
+    while k < had {
+        if g.bound[k] == NO_BIND {
+            k = k + 1u64
+            continue
+        }
+        let to = (g.bound[k] / g.cols % g.ring_rows) * g.cols + g.bound[k] % g.cols
+        if to == k {
+            k = k + 1u64
+            continue
+        }
+        // What was at `to` comes here and is looked at next.
+        g.swap_places(k, to)
+    }
+}
+
+priv fn VirtualGrid.swap_places(mut g: VirtualGrid, a: u64, b: u64) {
+    let (cell, plate, image, label, bound, told) = (g.cells[a], g.plates[a], g.images[a], g.labels[a], g.bound[a], g.told[a])
+    g.cells[a] = g.cells[b]
+    g.plates[a] = g.plates[b]
+    g.images[a] = g.images[b]
+    g.labels[a] = g.labels[b]
+    g.bound[a] = g.bound[b]
+    g.told[a] = g.told[b]
+    g.cells[b] = cell
+    g.plates[b] = plate
+    g.images[b] = image
+    g.labels[b] = label
+    g.bound[b] = bound
+    g.told[b] = told
 }
 
 /// Empty place `k` of the ring.
@@ -1504,7 +1539,7 @@ pub fn VirtualGrid.set_shape(g: VirtualGrid, mut t: ovel.core.Tree, item: u64, w
     let c = g.cells[k].to_u64()
     let (bw, bh) = (std.num.max(t.w[c] - 2.0 * CELL_PAD, 1.0), std.num.max(t.h[c] - 2.0 * CELL_PAD - line(), 1.0))
     let s = std.num.min(bw / w, bh / h)
-    let (pw, ph) = ((w * s).floor(), (h * s).floor())
+    let (pw, ph) = (std.num.max((w * s).floor(), 1.0), std.num.max((h * s).floor(), 1.0))
     let x = t.x[c] + CELL_PAD + ((bw - pw) * 0.5).floor()
     let y = t.y[c] + CELL_PAD + ((bh - ph) * 0.5).floor()
     let _ = t.set_rect(g.plates[k], x, y, pw, ph)

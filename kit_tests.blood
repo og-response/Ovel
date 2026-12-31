@@ -1355,3 +1355,24 @@ test "icons: a shape fills its square to the edge and not past it, and scales wi
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert red(fb, 8u32, 5u32) == 0u32 && red(fb, 5u32, 8u32) > 60u32
 }
+
+test "surfaces: a grid that grows taller keeps the cells in view, and no picture is thinner than a point" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(512u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 92.0, 300.0, 1u64, 110.0, 100u64)
+    while g.next_event() is .Some(_) {}
+    let kept = g.image_of(1u64)
+    let _ = g.set_rect(mut t, 0.0, 0.0, 92.0, 900.0)
+    let left: u64 = 0u64
+    while true {
+        let .Some(e) = g.next_event() else { break }
+        if e is .Leave { .. } { left = left + 1u64 }
+    }
+    assert kept != ovel.core.NO_NODE && left == 0u64 && g.image_of(1u64) == kept
+    for item in 0..9 {
+        assert g.image_of(item) != ovel.core.NO_NODE
+    }
+    g.set_shape(mut t, 0u64, 1.0, 1000.0)
+    let thin = g.image_of(0u64)
+    assert t.w[thin.to_u64()] >= 1.0
+}
