@@ -5,7 +5,7 @@
 namespace ovel_vs_organza
 
 const NO_PARENT: u32 = ovel.core.NO_NODE
-const PARTS_TIMED: [str; 14] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text", "dock edge", "sidebar", "chat answer", "chat scroll", "dock tab"]
+const PARTS_TIMED: [str; 18] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text", "dock edge", "sidebar", "chat answer", "chat scroll", "dock tab", "code typed", "code scroll", "diff scroll", "1000 lines compared"]
 const PART_WARMUP: u64 = 200u64
 const PART_FRAMES: u64 = 800u64
 /// Copies of one component whose memory is taken.
@@ -48,6 +48,10 @@ struct Parts {
     dock: ovel.dock.Dock
     side: ovel.sidebar.Sidebar
     chat: ovel.chat.Chat
+    editor: ovel.editor.CodeEditor
+    changes: ovel.diff.Diff
+    /// Two texts with every 20th line another one, and with every 19th.
+    texts: [str; 2]
 }
 
 /// Two series of bars, or of bars and a line.
@@ -123,6 +127,26 @@ fn a_chat(mut t: ovel.core.Tree) -> ovel.chat.Chat {
     c
 }
 
+/// A file of 1000 lines, of which every `odd`th one is another.
+fn some_code(odd: u64) -> str {
+    let s = ""
+    for i in 1..1001u64 { s.push(if i % odd == 0u64 { "    let other$i = call($i, \"changed\"); // here\n" } else { "    let value$i = call($i, \"text\"); // a comment\n" }) }
+    s
+}
+
+fn an_editor(mut t: ovel.core.Tree) -> ovel.editor.CodeEditor {
+    let e = ovel.editor.code_editor(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "rust", some_code(2000u64), 0.0, 0.0, 400.0, 300.0)
+    e.show_focus(mut t, e.view)
+    e
+}
+
+/// It hides no lines, as to scroll through them all.
+fn a_diff(mut t: ovel.core.Tree) -> ovel.diff.Diff {
+    let d = ovel.diff.diff(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "rust", some_code(2000u64), some_code(20u64), false, 0.0, 0.0, 400.0, 300.0)
+    d.set_context(mut t, 1000u64)
+    d
+}
+
 /// Frame `n` changes component `k`.
 fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
     if k == 0u64 {
@@ -163,6 +187,15 @@ fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
         let _ = p.chat.tick(mut t, 1.0 / 60.0)
     } else if k == 13u64 {
         p.dock.open(mut t, 1u64 + n % 2u64)
+    } else if k == 14u64 {
+        // Every 20th is a line break, which moves all lines below.
+        p.editor.insert(mut t, if n % 20u64 == 19u64 { "\n" } else { "x" })
+    } else if k == 15u64 {
+        let _ = p.editor.on_wheel(mut t, ovel.input.Wheel { layer: p.editor.layer, view: p.editor.view, dx: 0.0, dy: if n % 400u64 < 200u64 { 8.0 } else { -8.0 } })
+    } else if k == 16u64 {
+        let _ = p.changes.on_wheel(mut t, ovel.input.Wheel { layer: p.changes.sides[0].layer, view: p.changes.view, dx: 0.0, dy: if n % 400u64 < 200u64 { 8.0 } else { -8.0 } })
+    } else if k == 17u64 {
+        p.changes.set(mut t, p.texts[n % 2u64], p.texts[1u64 - n % 2u64])
     } else {
         if n % 20u64 == 0u64 {
             let to = (p.carousel.page + 1u64) % 3u64
@@ -181,7 +214,7 @@ fn part_memory(k: u64) -> u64 needs { std.sys.Fs } {
     let _ = dl.sync(t)
     let before = std.perf.rss_bytes() ?? 0u64
     for _ in 0..COPIES {
-        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else if k == 8u64 { let _ = a_lens(mut t) } else if k == 9u64 || k == 13u64 { let _ = a_dock(mut t) } else if k == 10u64 { let _ = a_sidebar(mut t) } else if k > 10u64 { let _ = a_chat(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
+        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else if k == 8u64 { let _ = a_lens(mut t) } else if k == 9u64 || k == 13u64 { let _ = a_dock(mut t) } else if k == 10u64 { let _ = a_sidebar(mut t) } else if k > 15u64 { let _ = a_diff(mut t) } else if k > 13u64 { let _ = an_editor(mut t) } else if k > 10u64 { let _ = a_chat(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
     }
     let (_, _) = t.commit_frame()
     let _ = dl.sync(t)
@@ -234,12 +267,13 @@ pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails 
         }
         return
     }
-    std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame\n")?
+    std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame  CPU drawing p50 ns\n")?
     for k in 0..PARTS_TIMED.len() {
         // Cards in depth cost a little where a page scrolls, so they have a page of their own.
         let (t, u, v, w) = (part_stage(), part_stage(), part_stage(), part_stage())
-        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u), dock: a_dock(mut w), side: a_sidebar(mut w), chat: a_chat(mut v) }
-        if k < 6u64 { time_part(mut p, mut t, k)? } else if k == 11u64 || k == 12u64 { time_part(mut p, mut v, k)? } else if k > 8u64 { time_part(mut p, mut w, k)? } else { time_part(mut p, mut u, k)? }
+        let (x, y) = (part_stage(), part_stage())
+        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u), dock: a_dock(mut w), side: a_sidebar(mut w), chat: a_chat(mut v), editor: an_editor(mut x), changes: a_diff(mut y), texts: [some_code(20u64), some_code(19u64)] }
+        if k > 15u64 { time_part(mut p, mut y, k)? } else if k > 13u64 { time_part(mut p, mut x, k)? } else if k < 6u64 { time_part(mut p, mut t, k)? } else if k == 11u64 || k == 12u64 { time_part(mut p, mut v, k)? } else if k > 8u64 { time_part(mut p, mut w, k)? } else { time_part(mut p, mut u, k)? }
     }
 }
 
@@ -262,5 +296,18 @@ fn time_part(mut p: Parts, mut t: ovel.core.Tree, k: u64) needs { std.sys.Stdio 
     }
     allocs = std.perf.heap_allocs() - allocs
     ns.sort()
-    std.sys.Stdio.write_out("${PARTS_TIMED[k]}  ${ns[PART_FRAMES / 2u64]}  ${ns[PART_FRAMES * 95u64 / 100u64]}  ${sum / PART_FRAMES}  ${written * 10u64 / PART_FRAMES}e-1  ${allocs * 10u64 / PART_FRAMES}e-1\n")?
+    // The drawing on its own, on the CPU at 1280x800, and not between the frames above: it would empty the caches for them.
+    let fb = ovel.render.FrameBuffer.new(1280u32, 800u32, 255u32)
+    let drawn = Vec.with_capacity<u64>(PART_FRAMES / 4u64)
+    for n in 0..PART_FRAMES / 4u64 + 1u64 {
+        p.step(mut t, k, n)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let t0 = std.perf.now_ns()
+        let _ = ovel.render.repaint(mut dl, mut fb, 255u32)
+        // The first one draws all of the page.
+        if n > 0u64 { drawn.push(std.perf.now_ns() - t0) }
+    }
+    drawn.sort()
+    std.sys.Stdio.write_out("${PARTS_TIMED[k]}  ${ns[PART_FRAMES / 2u64]}  ${ns[PART_FRAMES * 95u64 / 100u64]}  ${sum / PART_FRAMES}  ${written * 10u64 / PART_FRAMES}e-1  ${allocs * 10u64 / PART_FRAMES}e-1  ${drawn[drawn.len() / 2u64]}\n")?
 }

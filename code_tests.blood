@@ -1,0 +1,538 @@
+/// Code: its colors, the text under an editor, the editor, and the diff.
+namespace ovel.code_tests
+
+const NO: u32 = 4294967295u32
+
+/// Each byte of `s` as a letter for its part, line by line.
+fn kinds(lang: str, s: str) -> str {
+    let c = ovel.code.code_text(lang, s)
+    let out = Vec.new<u8>()
+    let names: [u8] = ".ksncN+-"
+    for l in 0..c.line_count() {
+        let (lo, hi) = c.line_range(l)
+        c.read_line(l)
+        let from = out.len()
+        for _ in lo..hi { out.push(46u8) }
+        for p in c.parts { for i in p.from..p.to { out[from + i.to_u64()] = names[p.kind.to_u64()] } }
+        if l + 1u64 < c.line_count() { out.push(124u8) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "code: strings, comments, numbers, words and names get their parts" {
+    assert kinds("rust", "fn f(x: u8) { // go") == "kk.N....kk....ccccc"
+    assert kinds("rust", "let c = 'a'; &'a str") == "kkk.....sss......kkk"
+    assert kinds("js", "a = `one\ntwo` + 'c'; 1.5e3") == "....ssss|ssss...sss..nnnnn"
+    assert kinds("js", "x /* a\n\nb */ y") == "..cccc||cccc.."
+    assert kinds("python", "s = '''a\nb''' # c\na#b") == "....ssss|ssss.ccc|..."
+    assert kinds("rust", "let s = \"a\nlet x = \"b\\\nc\"; 0..9") == "kkk.....ss|kkk.....sss|ss..n..n"
+    assert kinds("sql", "SELECT a -- b") == "kkkkkk...cccc"
+    assert kinds("blood", "pub fn go() -> Vec") == "kkk.kk.NN......NNN"
+    assert kinds("diff", "+a\n-b\n@@ c\n d") == "++|--|NNNN|.."
+    assert kinds("nothing", "let a = \"b\"") == "..........."
+}
+
+/// The text with `[` and `]` around the selection, and `|` for a caret alone.
+fn shown(c: ovel.code.CodeText) -> str {
+    let (lo, hi) = c.selection()
+    if lo == hi { return "${c.slice(0u64, lo)}|${c.slice(lo, c.bytes.len())}" }
+    "${c.slice(0u64, lo)}[${c.slice(lo, hi)}]${c.slice(hi, c.bytes.len())}"
+}
+
+/// A text from what `shown` writes.
+fn from_shown(lang: str, s: str) -> ovel.code.CodeText {
+    let plain = Vec.new<u8>()
+    let (lo, hi) = (0u64, 0u64)
+    let b: [u8] = s
+    for x in b {
+        if x == 124u8 {
+            lo = plain.len()
+            hi = lo
+        } else if x == 60u8 { lo = plain.len() } else if x == 62u8 { hi = plain.len() } else { plain.push(x) }
+    }
+    let c = ovel.code.code_text(lang, std.text.from_utf8_lossy(plain))
+    c.go(lo, false)
+    c.go(hi, true)
+    c
+}
+
+/// What is kept for the lines is what a new reading of the text gives.
+fn is_right(mut c: ovel.code.CodeText) {
+    let d = ovel.code.code_text("js", c.slice(0u64, c.bytes.len()))
+    d.syntax = c.syntax
+    assert c.line_count() == d.line_count()
+    for l in 0..c.line_count() {
+        assert c.line_range(l) == d.line_range(l)
+        c.read_line(l)
+        d.read_line(l)
+        assert c.parts.len() == d.parts.len()
+        for i in 0..c.parts.len() { assert c.parts[i] == d.parts[i] }
+    }
+    assert c.columns >= d.columns
+}
+
+test "code: brackets and quotes come in pairs, and are stepped over" {
+    let c = from_shown("js", "f|")
+    c.type_text("(")
+    assert shown(c) == "f(|)"
+    c.type_text("\"")
+    c.type_text("a")
+    c.type_text("(")
+    assert shown(c) == "f(\"a(|\")"
+    c.type_text("\"")
+    c.type_text(")")
+    assert shown(c) == "f(\"a(\")|"
+    let d = from_shown("js", "<ab> c")
+    d.type_text("[")
+    assert shown(d) == "[[ab]] c"
+    // Before a word, and after one.
+    let e = from_shown("js", "|word")
+    e.type_text("(")
+    assert shown(e) == "(|word"
+    let g = from_shown("js", "don|")
+    g.type_text("'")
+    assert shown(g) == "don'|"
+    let h = from_shown("js", "f(|)")
+    h.backspace()
+    assert shown(h) == "f|"
+}
+
+test "code: a new line is indented, and a closing bracket goes back to its pair" {
+    let c = from_shown("js", "  if (a) {|}")
+    c.new_line()
+    assert shown(c) == "  if (a) {\n      |\n  }"
+    let d = from_shown("js", "  {\n      |")
+    d.type_text("}")
+    assert shown(d) == "  {\n  }|"
+    let e = from_shown("python", "if a:|")
+    e.new_line()
+    assert shown(e) == "if a:\n    |"
+    e.backspace()
+    assert shown(e) == "if a:\n|"
+    is_right(mut c)
+}
+
+test "code: whole lines move, shift, turn to comments and go, each in one step" {
+    let c = from_shown("rust", "a\n<b\n  c>\nd")
+    let was = shown(c)
+    c.shift()
+    assert shown(c) == "a\n    [b\n      c]\nd"
+    c.outdent()
+    assert shown(c) == was
+    c.comment()
+    assert c.slice(0u64, c.bytes.len()) == "a\n// b\n//   c\nd"
+    c.comment()
+    assert shown(c) == was
+    c.move_lines(true)
+    assert shown(c) == "a\nd\n[b\n  c]"
+    c.move_lines(true)
+    c.move_lines(false)
+    c.move_lines(false)
+    assert shown(c) == "[b\n  c]\na\nd"
+    c.delete_lines()
+    assert shown(c) == "a|\nd"
+    for _ in 0..8u64 { assert c.undo() }
+    assert !c.undo() && c.slice(0u64, c.bytes.len()) == "a\nb\n  c\nd"
+    for _ in 0..8u64 { assert c.redo() }
+    assert !c.redo() && shown(c) == "a|\nd"
+    is_right(mut c)
+    let e = from_shown("rust", "a\nb|")
+    e.delete_lines()
+    assert shown(e) == "a|"
+}
+
+test "code: typed letters are one step up to the next word, and unfinished text is none" {
+    let c = from_shown("js", "|")
+    for s in ["o", "n", "e", " ", "t", "w", "o"] { c.type_text(s) }
+    assert c.undo() && shown(c) == "one|" && c.undo() && shown(c) == "|"
+    assert c.redo() && c.redo() && shown(c) == "one two|"
+    c.set_marked("ñu", 0u64, 3u64)
+    assert shown(c) == "one two[ñu]"
+    c.set_marked("n", 1u64, 1u64)
+    assert shown(c) == "one twon|"
+    c.type_text("ñ")
+    assert shown(c) == "one twoñ|" && c.undo() && shown(c) == "one two|"
+}
+
+test "code: the other half of a bracket is found past strings, comments and lines" {
+    let c = from_shown("js", "f|(a, \")\", // )\n  (b))")
+    assert c.pair() == .Some((1u64, 20u64))
+    c.go(21u64, false)
+    assert c.pair() == .Some((20u64, 1u64))
+    c.go(6u64, false)
+    assert c.pair() is .None
+}
+
+test "code: after any edits the lines and their colors are those of a new reading" {
+    let c = ovel.code.code_text("js", "let a = 1;\n/* b\nc */ d\n`e\nf`\n")
+    let seed = 7u64
+    let bits = ["\n", "/*", "*/", "`", "\"", "a\nb\nc", "é", "  x(1)", "\r\n", "'", "\t"]
+    for _ in 0..1500u64 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let r = seed / 64u64
+        let n = c.bytes.len() + 1u64
+        c.go(r % n, false)
+        c.go(std.num.min(r % n + r / 7u64 % 9u64, n - 1u64), true)
+        let k = r / 100u64 % 14u64
+        if k < 11u64 { c.insert(bits[k]) } else if k == 11u64 { let _ = c.undo() } else if k == 12u64 { let _ = c.redo() } else { c.shift() }
+        // Only some of the lines are read in between.
+        if r % 3u64 == 0u64 { c.read_line(r % c.line_count()) }
+        if r % 5u64 == 0u64 { is_right(mut c) }
+        if c.bytes.len() > 400u64 {
+            c.go(0u64, false)
+            c.go(300u64, true)
+            c.insert("")
+        }
+    }
+    while c.undo() {}
+    is_right(mut c)
+    while c.redo() {}
+    is_right(mut c)
+}
+
+// ------------------------------------------------------------------ the editor
+
+fn some_code(n: u64) -> str {
+    let s = ""
+    for i in 0..n { s.push(if i > 0u64 { "\n" } else { "" })
+        s.push("let line$i = call($i); // a comment") }
+    s
+}
+
+fn an_editor(mut t: ovel.core.Tree, code: str) -> ovel.editor.CodeEditor {
+    let e = ovel.editor.code_editor(mut t, NO, 0u16, ovel.visual.Theme.crimson(), "js", code, 10.0, 20.0, 200.0, 100.0)
+    e.show_focus(mut t, e.view)
+    e
+}
+
+/// What the slots show is what the code has there.
+fn is_drawn(mut e: ovel.editor.CodeEditor, t: ovel.core.Tree) {
+    let y = t.layers[e.layer.to_u64()].scroll_y
+    let seen = 0u64
+    for s in e.slots {
+        if s.line == 18446744073709551615u64 {
+            assert !t.shown(s.text)
+            continue
+        }
+        seen = seen + 1u64
+        let (lo, hi) = e.code.line_range(s.line)
+        let row = Vec.new<u8>()
+        ovel.code.draw_line(e.code.bytes[lo..hi], e.code.tab, mut row)
+        assert t.text(s.text) == row[0u64..row.len()] && t.text_str(s.number) == "${s.line + 1u64}"
+        assert t.shown(s.text) && std.f32.abs(t.y[s.selected.to_u64()]) < 1.0e9
+    }
+    let rows = std.num.min(e.code.line_count() - ((y - 3.0) / e.pitch).max(0.0).to_u64(), (100.0 / e.pitch).to_u64())
+    assert seen >= rows
+    assert t.layers[e.numbers.to_u64()].scroll_y == y
+}
+
+test "editor: a long file has nodes only for what is in view, wherever it scrolls" {
+    let t = ovel.core.Tree.new()
+    let e = an_editor(mut t, some_code(20000u64))
+    assert t.len() < 60u64
+    is_drawn(mut e, t)
+    let _ = e.on_key(mut t, e.view, ovel.input.KEY_END, ovel.input.MOD_CTRL)
+    assert e.place().0 == 20000u64
+    is_drawn(mut e, t)
+    let turn = ovel.input.Wheel { layer: e.numbers, view: e.gutter, dx: 0.0, dy: -333.0 }
+    for _ in 0..20u64 {
+        assert e.on_wheel(mut t, turn)
+        is_drawn(mut e, t)
+    }
+    assert t.len() < 60u64
+}
+
+test "editor: a typed letter draws one line anew" {
+    let t = ovel.core.Tree.new()
+    let e = an_editor(mut t, some_code(100u64))
+    let (_, _) = t.commit_frame()
+    assert e.on_text(mut t, e.view, "x")
+    let (_, stats) = t.commit_frame()
+    // The line and the caret.
+    assert stats.nodes_encoded <= 3u64
+    is_drawn(mut e, t)
+    assert e.on_text(mut t, e.view, "/*")
+    is_drawn(mut e, t)
+    // All below is a comment now.
+    assert t.inks(e.slots[3].text)[0].at == 0u32
+    assert e.on_text(mut t, e.view, "*/") && t.inks(e.slots[3].text)[0].color == e.colors.keyword
+}
+
+test "editor: a press, a second and a third, a drag, and the numbers select" {
+    let t = ovel.core.Tree.new()
+    let e = an_editor(mut t, some_code(50u64))
+    let a = e.area.to_u64()
+    let (x, y) = (t.x[a] + 5.0 + 6.0 * 5.0, 20.0 + 3.0 + 1.5 * e.pitch)
+    assert e.on_press(mut t, e.view, x, y, 1u32, false) && e.place() == (2u64, 6u64)
+    assert e.on_press(mut t, e.view, x, y, 2u32, false)
+    let (lo, hi) = e.code.selection()
+    assert e.code.slice(lo, hi) == "line1"
+    e.on_drag(mut t, x + 40.0, y)
+    let (lo, hi) = e.code.selection()
+    assert e.code.slice(lo, hi) == "line1 =" || e.code.slice(lo, hi) == "line1 = call"
+    assert e.on_press(mut t, e.view, 12.0, y, 1u32, false)
+    let (lo, hi) = e.code.selection()
+    assert (lo, hi) == e.code.whole_line(1u64)
+    // Past the lower edge the code moves on by itself.
+    e.on_drag(mut t, 12.0, 400.0)
+    let was = e.place().0
+    for _ in 0..10u64 { assert e.tick(mut t, 0.05) }
+    assert e.place().0 > was || e.place().0 == 50u64
+    e.on_drop()
+    assert !e.tick(mut t, 0.05)
+    is_drawn(mut e, t)
+}
+
+test "editor: the keys copy whole lines, keep the column, and Escape lets Tab leave" {
+    let t = ovel.core.Tree.new()
+    let e = an_editor(mut t, "first line\nab\n\tthird line")
+    let v = e.view
+    assert e.on_key(mut t, v, 99u32, ovel.input.MOD_CTRL) == .Copy("first line\n")
+    let _ = e.on_key(mut t, v, ovel.input.KEY_END, 0u8)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_DOWN, 0u8)
+    assert e.place() == (2u64, 3u64)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_DOWN, 0u8)
+    assert e.place() == (3u64, 11u64)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_HOME, 0u8)
+    assert e.place() == (3u64, 5u64)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_HOME, 0u8)
+    assert e.place() == (3u64, 1u64)
+    assert e.on_key(mut t, v, ovel.input.KEY_TAB, 0u8) == .Done && e.place() == (3u64, 5u64)
+    assert e.on_key(mut t, v, ovel.input.KEY_ESCAPE, 0u8) == .Done && e.on_key(mut t, v, ovel.input.KEY_TAB, 0u8) == .Ignored
+    assert e.on_key(mut t, v, 120u32, ovel.input.MOD_CTRL) == .Cut("    \tthird line")
+    assert e.undo(mut t) && e.code.line_count() == 3u64
+    e.read_only = true
+    assert e.on_text(mut t, v, "x") && e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8) == .Done && e.code.line_count() == 3u64
+    is_drawn(mut e, t)
+}
+
+test "text: a node with inks draws each part in its color, and as one node" {
+    let t = ovel.core.Tree.new()
+    let id = t.add_node(NO, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 100.0, 12.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "ab cd")
+    let dl = ovel.render.DrawList.new()
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    t.set_inks(id, [ovel.core.Ink { at: 1u32, color: 0xFF0000FFu32 }, ovel.core.Ink { at: 4u32, color: 0u32 }])
+    let (_, stats) = t.commit_frame()
+    assert stats.nodes_encoded == 1u64
+    let _ = dl.sync(t)
+    let seen = Vec.new<u32>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_GLYPH && c.w > 0i32 { seen.push(c.color) } }
+    assert seen.len() == 4u64 && seen[0] == 0xFFFFFFFFu32 && seen[1] == 0xFF0000FFu32 && seen[2] == 0xFF0000FFu32 && seen[3] == 0xFFFFFFFFu32
+    t.set_inks(id, [ovel.core.Ink { at: 1u32, color: 0xFF0000FFu32 }, ovel.core.Ink { at: 4u32, color: 0u32 }])
+    let (_, stats) = t.commit_frame()
+    assert stats.nodes_encoded == 0u64
+}
+
+// ------------------------------------------------------------------ the diff
+
+fn lines_from(words: str) -> str {
+    let out = Vec.new<u8>()
+    let b: [u8] = words
+    for x in b { out.push(if x == 32u8 { 10u8 } else { x }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Two lists as one: what only the first has with a minus, and what only the second has with a plus.
+fn joined(before: str, after: str) -> str {
+    let a = ovel.code.code_text("", lines_from(before))
+    let b = ovel.code.code_text("", lines_from(after))
+    let m = ovel.diff.matcher()
+    m.lines(a, b)
+    let out = ""
+    let (x, y) = (0u64, 0u64)
+    for i in 0..m.found.len() + 1u64 {
+        let c = if i < m.found.len() { m.found[i] } else { ovel.diff.Common { before: a.line_count(), after: b.line_count(), len: 0u64 } }
+        for l in x..c.before { out.push("-${line_text(a, l)} ") }
+        for l in y..c.after { out.push("+${line_text(b, l)} ") }
+        for l in c.before..c.before + c.len { out.push("${line_text(a, l)} ") }
+        x = c.before + c.len
+        y = c.after + c.len
+    }
+    out
+}
+
+fn line_text(c: ovel.code.CodeText, l: u64) -> str {
+    let (lo, hi) = c.line_range(l)
+    c.slice(lo, hi)
+}
+
+test "diff: what both have stays, and the rest is removed and added" {
+    assert joined("a b c d", "a x c d e") == "a -b +x c d +e "
+    assert joined("a b", "a b") == "a b "
+    assert joined("a b", "x y") == "-a -b +x +y "
+    // One that moved is removed and added, and what stays is the most.
+    assert joined("f a b c d", "a b c d f") == "-f a b c d +f "
+    // No item is there only once.
+    assert joined("{ } { } x x", "x x { } { }") == "+x +x { } { } -x -x "
+    assert joined("a } } b", "a } b") == "a } -} b "
+    assert joined("one { } two { }", "two { }") == "-one -{ -} two { } "
+    assert joined("one { } two { }", "one { } new { } two { }") == "one { } +new +{ +} two { } "
+}
+
+test "diff: whatever the texts are, the parts are the same in both and in order" {
+    let seed = 7u64
+    let m = ovel.diff.matcher()
+    for round in 0..300u64 {
+        let texts = ["", ""]
+        for s in 0..2u64 {
+            let out = ""
+            for _ in 0..(if s == 0u64 { round % 60u64 } else { round % 37u64 }) {
+                seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+                out.push("${seed / 64u64 % (1u64 + round % 40u64)}x\n")
+            }
+            texts[s] = out
+        }
+        let a = ovel.code.code_text("", texts[0])
+        let b = ovel.code.code_text("", texts[1])
+        m.lines(a, b)
+        let (x, y) = (0u64, 0u64)
+        for i in 0..m.found.len() {
+            let c = m.found[i]
+            assert c.len > 0u64 && c.before >= x && c.after >= y
+            assert i == 0u64 || c.before != x || c.after != y
+            for k in 0..c.len { assert line_text(a, c.before + k) == line_text(b, c.after + k) }
+            x = c.before + c.len
+            y = c.after + c.len
+        }
+        m.lines(a, a)
+        assert m.found.len() == (if texts[0].is_empty() { 0u64 } else { 1u64 })
+    }
+}
+
+/// The words that differ, those of the first line before the bar; "none" without an answer.
+fn changed(a: str, b: str) -> str {
+    let m = ovel.diff.matcher()
+    if !m.words(a, b) { return "none" }
+    let out = ""
+    let x: [u8] = a
+    let y: [u8] = b
+    for s in m.marks_a { out.push("<${std.text.from_utf8_lossy(x[s.from.to_u64()..s.to.to_u64()])}>") }
+    out.push("|")
+    for s in m.marks_b { out.push("<${std.text.from_utf8_lossy(y[s.from.to_u64()..s.to.to_u64()])}>") }
+    out
+}
+
+test "diff: of two lines that are alike the changed words are known" {
+    assert changed("  let a = one(2);", "  let b = one(2, 3);") == "<a>|<b><, 3>"
+    assert changed("say hello world now ok", "say good bye now ok") == "<hello world>|<good bye>"
+    assert changed("é = 1;", "é = 2;") == "<1>|<2>"
+    assert changed("Ok(text)", "Ok(text.trim().to_string())") == "|<.trim().to_string()>"
+    assert changed("    one", "    two") == "none"
+    assert changed("", "") == "|"
+}
+
+/// The rows of a diff as text: numbers, sign and line.
+fn rows_of(d: ovel.diff.Diff, s: u64) -> str {
+    let out = ""
+    for row in d.rows {
+        let (line, second) = d.face(row, s)
+        if row.hidden > 0u32 { out.push("~${row.hidden} ") } else if line == NO { out.push("_ ") } else {
+            let sign = if d.blocks[row.block.to_u64()].same { "" } else if second { "+" } else { "-" }
+            out.push("$sign${line + 1u32} ")
+        }
+    }
+    out
+}
+
+fn numbered_lines(n: u64, odd: u64) -> str {
+    let s = ""
+    for i in 1..n + 1u64 { s.push(if i == odd { "changed();\n" } else { "line($i);\n" }) }
+    s
+}
+
+test "diff: lines far from a change are one row, which opens" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let d = ovel.diff.diff(mut t, NO, 0u16, theme, "rust", numbered_lines(30u64, 0u64), numbered_lines(30u64, 15u64), false, 0.0, 0.0, 300.0, 200.0)
+    assert rows_of(d, 0u64) == "~11 12 13 14 -15 +15 16 17 18 ~12 "
+    assert d.changed_lines() == (1u64, 1u64)
+    assert d.next_change(mut t) && d.head == 4u64 && !d.next_change(mut t) && !d.previous_change(mut t)
+    assert d.selected_text() == "line(15);"
+    // With a fold in it, the selection has the lines behind it.
+    d.select(mut t, 0u64, 8u64, false)
+    d.select(mut t, 0u64, 9u64, true)
+    assert d.selected_text().len() == 13u64 * 10u64 - 1u64
+    assert d.unfold(mut t, 9u64) && d.rows.len() == 21u64 && !d.unfold(mut t, 9u64)
+    // One hidden line would be a row too, so it is shown.
+    d.set(mut t, numbered_lines(9u64, 0u64), numbered_lines(9u64, 5u64))
+    assert rows_of(d, 0u64) == "1 2 3 4 -5 +5 6 7 8 9 " && !d.selected
+    d.set(mut t, "", "a\n")
+    assert rows_of(d, 0u64) == "+1 " && d.changed_lines() == (0u64, 1u64)
+    d.set(mut t, "", "")
+    assert d.rows.is_empty() && d.on_key(mut t, d.view, ovel.input.KEY_DOWN, 0u8) == .Ignored
+    d.set(mut t, "a\r\nb", "a\nb\n")
+    assert d.changed_lines() == (0u64, 0u64)
+}
+
+test "diff: side by side the texts stand next to each other, and scroll as one" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let d = ovel.diff.diff(mut t, NO, 0u16, theme, "rust", "a\nb\nc\n${some_code(5000u64)}", "a\nx\ny\nc\n", true, 0.0, 0.0, 401.0, 100.0)
+    assert t.len() < 400u64
+    let a = d.sides[0].slots[1]
+    let b = d.sides[1].slots[2]
+    assert t.text_str(a.text) == "b" && t.text_str(d.sides[1].slots[1].text) == "x" && !t.shown(d.sides[0].slots[2].text) && t.text_str(b.text) == "y"
+    assert t.text_str(b.number) == "   3 +"
+    let turn = ovel.input.Wheel { layer: d.sides[1].numbers, view: d.sides[1].gutter, dx: 30.0, dy: 500.0 }
+    assert d.on_wheel(mut t, turn)
+    let (l, r) = (t.layers[d.sides[0].layer.to_u64()], t.layers[d.sides[1].layer.to_u64()])
+    assert l.scroll_y == r.scroll_y && l.scroll_x == r.scroll_x && l.scroll_y == t.layers[d.sides[0].numbers.to_u64()].scroll_y
+    assert l.scroll_x > 0.0 && t.layers[d.sides[0].numbers.to_u64()].scroll_x == 0.0
+    let _ = d.on_key(mut t, d.view, ovel.input.KEY_END, 0u8)
+    assert d.selected_text() == "let line4999 = call(4999); // a comment"
+    assert d.on_key(mut t, d.view, 99u32, ovel.input.MOD_CTRL) == .Copy(d.selected_text())
+    let _ = d.on_key(mut t, d.view, ovel.input.KEY_RIGHT, 0u8)
+    assert d.selected_text() == "" && t.len() < 400u64
+}
+
+test "diff: a press selects, a drag goes on past the edge, and a fold opens" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let d = ovel.diff.diff(mut t, NO, 0u16, theme, "rust", numbered_lines(90u64, 0u64), numbered_lines(90u64, 45u64), false, 0.0, 0.0, 300.0, 100.0)
+    assert d.on_press(mut t, d.view, 80.0, 4.0, false) && !d.selected && d.rows.len() > 40u64
+    assert d.on_press(mut t, d.view, 80.0, 4.0 + d.pitch, false) && d.selected_text() == "line(2);"
+    assert d.on_press(mut t, d.view, 80.0, 4.0 + 2.0 * d.pitch, true) && d.selected_text() == "line(2);\nline(3);"
+    d.on_drag(mut t, 80.0, 300.0)
+    let was = d.head
+    for _ in 0..5u64 { assert d.tick(mut t, 0.05) }
+    assert d.head > was
+    d.on_drop()
+    assert !d.tick(mut t, 0.05)
+}
+
+const BLACK: u32 = 0x000000FFu32
+
+test "code: a repaint of the damage is the whole frame, for edits, scrolls, folds and selections" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let e = an_editor(mut t, some_code(60u64))
+    let d = ovel.diff.diff(mut t, NO, 0u16, theme, "js", some_code(60u64), "let line0 = other(0);\n${some_code(55u64)}", true, 10.0, 125.0, 280.0, 90.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(300u32, 220u32, BLACK)
+    let seed = 11u64
+    let keys = [ovel.input.KEY_UP, ovel.input.KEY_DOWN, ovel.input.KEY_END, ovel.input.KEY_HOME, ovel.input.KEY_ENTER, ovel.input.KEY_TAB, ovel.input.KEY_BACKSPACE, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_PAGE_UP, ovel.input.KEY_DELETE]
+    let bits = ["(", "\"", "/*", "*/", "word", "\n\n", "\t"]
+    for step in 0..250u64 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let r = seed / 64u64
+        let mods = [0u8, ovel.input.MOD_SHIFT, ovel.input.MOD_CTRL, ovel.input.MOD_ALT][r / 10u64 % 4u64]
+        let k = step % 5u64
+        if k == 0u64 { let _ = e.on_key(mut t, e.view, keys[r % 10u64], mods) } else if k == 1u64 { let _ = e.on_text(mut t, e.view, bits[r % 7u64]) } else if k == 2u64 {
+            let _ = e.on_wheel(mut t, ovel.input.Wheel { layer: e.layer, view: e.view, dx: (r % 21u64).to_f32() - 10.0, dy: (r / 32u64 % 81u64).to_f32() - 40.0 })
+        } else if k == 3u64 { let _ = d.on_key(mut t, d.view, keys[r % 5u64], mods) } else {
+            let _ = d.on_wheel(mut t, ovel.input.Wheel { layer: d.sides[1].layer, view: d.view, dx: (r % 21u64).to_f32() - 10.0, dy: (r / 32u64 % 81u64).to_f32() - 40.0 })
+        }
+        if r % 17u64 == 0u64 { let _ = e.undo(mut t) }
+        is_drawn(mut e, t)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+        let whole = ovel.render.DrawList.new()
+        let _ = whole.sync(t)
+        let other = ovel.render.FrameBuffer.new(300u32, 220u32, BLACK)
+        let _ = ovel.render.repaint(mut whole, mut other, BLACK)
+        for i in 0..fb.pixels.len() { assert fb.pixels[i] == other.pixels[i] }
+    }
+}

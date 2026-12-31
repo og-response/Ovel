@@ -1,0 +1,655 @@
+/// Ovel Editor — a field for code: colored, with line numbers, and with the
+/// keys that code needs. A long file costs as much to draw as a short one:
+/// only the lines in view have nodes, one for the whole line with its colors,
+/// in a ring that scrolling binds again.
+namespace ovel.editor
+
+const NONE: u32 = ovel.core.NO_NODE
+const NO_LINE: u64 = 18446744073709551615u64
+const MONO: u64 = ovel.core.FONT_MONO
+
+/// The space beside the code and the numbers, and over the first line.
+pub const PAD: f32 = 5.0
+pub const EDGE: f32 = 3.0
+/// The space between two lines.
+const LEADING: f32 = 2.0
+/// How near to a side of the view the caret comes before the code scrolls.
+const MARGIN: f32 = 12.0
+/// Seconds between two steps of the code while a selection is dragged past an edge.
+const STEP_S: f32 = 0.04
+
+@derive(Copy)
+struct Slot {
+    line: u64
+    selected: u32
+    text: u32
+    number: u32
+}
+
+pub struct CodeEditor {
+    /// The box of it all; it takes the focus.
+    view: u32
+    gutter: u32
+    area: u32
+    /// The layers that scroll: the code, and the numbers beside it.
+    layer: u16
+    numbers: u16
+    /// Behind the line of the caret, behind a pair of brackets, and under
+    /// what an input method has not finished.
+    here: u32
+    pair: [u32; 2]
+    mark: u32
+    caret: u32
+    code: ovel.code.CodeText
+    slots: Vec<Slot>
+    colors: ovel.code.CodeColors
+    theme: ovel.visual.Theme
+    /// The height of a line, and the fonts that it was made for.
+    pitch: f32
+    fonts_gen: u64
+    /// How many digits the numbers have room for; 0 without numbers.
+    digits: u64
+    numbered: bool
+    read_only: bool
+    focused: bool
+    /// Escape was pressed: Tab leaves the editor.
+    leaves: bool
+    /// Where Up and Down aim for, kept across shorter lines.
+    goal: f32
+    /// What the last press took: 1 characters, 2 words, 3 lines; and from where to where.
+    unit: u32
+    unit_lo: u64
+    unit_hi: u64
+    /// Where the pointer drags a selection, and the time since the code last moved for it.
+    held: Option<(f32, f32)>
+    held_s: f32
+    row: Vec<u8>
+    inks: Vec<ovel.core.Ink>
+}
+
+/// The height of a line of code, in whole pixels.
+pub fn line_pitch(t: ovel.core.Tree) -> f32 {
+    ((t.fonts[MONO].line_h + LEADING) * t.zoom).ceil() / t.zoom
+}
+
+/// An editor for code in the language named `lang` as after a code fence,
+/// such as `blood`, `rust`, `js` or `python`.
+pub fn code_editor(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, lang: str, code: str, x: f32, y: f32, w: f32, h: f32) -> CodeEditor {
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(view, theme.radius)
+    t.set_focusable(view, true)
+    let gutter = t.add_node(view, ovel.core.KIND_BOX, layer, x, y, 0.0, h, 0u32, theme.text)
+    let numbers = t.add_scroll_layer(gutter)
+    let area = t.add_node(view, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let inner = t.add_scroll_layer(area)
+    let here = t.add_node(area, ovel.core.KIND_BOX, inner, x, y, 0.0, 0.0, tint(theme.text, 0x0Eu32), theme.text)
+    let pair = [NONE, NONE]
+    for i in 0..2u64 { pair[i] = t.add_node(area, ovel.core.KIND_BOX, inner, x, y, 0.0, 0.0, tint(theme.text_muted, 0x50u32), theme.text) }
+    let mark = t.add_node(area, ovel.core.KIND_BOX, inner, x, y, 0.0, 0.0, theme.text_muted, theme.text)
+    let caret = t.add_node(area, ovel.core.KIND_BOX, inner, x, y, 1.0, 0.0, theme.accent, theme.text)
+    for id in [here, pair[0], pair[1], mark, caret] { t.set_visible(id, false) }
+    let e = CodeEditor {
+        view, gutter, area, layer: inner, numbers, here, pair, mark, caret
+        code: ovel.code.code_text(lang, code)
+        slots: Vec.new<Slot>()
+        colors: ovel.code.colors_on(theme)
+        theme
+        pitch: line_pitch(t)
+        fonts_gen: t.fonts_gen
+        digits: 0u64
+        numbered: true
+        read_only: false
+        focused: false
+        leaves: false
+        goal: 0.0
+        unit: 1u32
+        unit_lo: 0u64
+        unit_hi: 0u64
+        held: .None
+        held_s: 0.0
+        row: Vec.new<u8>()
+        inks: Vec.new<ovel.core.Ink>()
+    }
+    e.refresh(mut t, false)
+    e
+}
+
+pub fn tint(color: u32, alpha: u32) -> u32 { (color & 0xFFFFFF00u32) | alpha }
+
+// ------------------------------------------------------------------ what the app asks and says
+
+/// The code as a string (allocates; `code.bytes` has the bytes).
+pub fn CodeEditor.content(e: CodeEditor) -> str { e.code.slice(0u64, e.code.bytes.len()) }
+
+/// Another code, with the caret at its start and nothing to undo.
+pub fn CodeEditor.set_content(mut e: CodeEditor, mut t: ovel.core.Tree, code: str) {
+    e.code.set(code)
+    let ly = t.layers[e.layer.to_u64()]
+    t.scroll_layer(e.layer, -ly.scroll_x, -ly.scroll_y)
+    e.refresh(mut t, false)
+}
+
+/// Put `s` in the place of the selection, as one step that can be undone.
+pub fn CodeEditor.insert(mut e: CodeEditor, mut t: ovel.core.Tree, s: str) {
+    e.code.insert(s)
+    e.after(mut t)
+}
+
+/// Select from byte `anchor` to byte `cursor`, where the caret goes, and scroll there.
+pub fn CodeEditor.select(mut e: CodeEditor, mut t: ovel.core.Tree, anchor: u64, cursor: u64) {
+    e.code.go(anchor, false)
+    e.code.go(cursor, true)
+    e.after(mut t)
+}
+
+/// The caret's line and column, both from 1, as a status bar shows them.
+pub fn CodeEditor.place(e: CodeEditor) -> (u64, u64) {
+    let l = e.code.line_of(e.code.cursor)
+    let (lo, hi) = e.code.line_range(l)
+    (l + 1u64, ovel.code.column_of(e.code.bytes[lo..hi], e.code.cursor - lo, e.code.tab) + 1u64)
+}
+
+/// Whether the lines have numbers.
+pub fn CodeEditor.set_numbers(mut e: CodeEditor, mut t: ovel.core.Tree, on: bool) {
+    e.numbered = on
+    e.refresh(mut t, false)
+}
+
+/// Give the editor another place and size.
+pub fn CodeEditor.resize(mut e: CodeEditor, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if !t.set_rect(e.view, x, y, w, h) { return }
+    e.digits = 0u64
+    e.unbind()
+    e.refresh(mut t, false)
+}
+
+/// Show the caret while the editor has the focus.
+pub fn CodeEditor.show_focus(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32) {
+    let on = focused == e.view
+    if on == e.focused { return }
+    e.focused = on
+    e.leaves = false
+    // Unfinished text goes with the focus: the host ends the composition too.
+    e.code.clear_marked()
+    e.refresh(mut t, false)
+}
+
+// ------------------------------------------------------------------ what is drawn
+
+fn CodeEditor.unbind(mut e: CodeEditor) {
+    for k in 0..e.slots.len() { e.slots[k] = Slot { line: NO_LINE, ..e.slots[k] } }
+}
+
+/// The top of line `l`, in the content.
+fn CodeEditor.top_of(e: CodeEditor, t: ovel.core.Tree, l: u64) -> f32 {
+    t.y[e.view.to_u64()] + EDGE + l.to_f32() * e.pitch
+}
+
+/// How far to the right of the code's left side byte `pos` is.
+fn CodeEditor.x_of(mut e: CodeEditor, t: ovel.core.Tree, pos: u64) -> f32 {
+    let (lo, _) = e.code.line_range(e.code.line_of(pos))
+    ovel.code.draw_line(e.code.bytes[lo..pos], e.code.tab, mut e.row)
+    t.fonts[MONO].x_at(e.row, 0u64, e.row.len())
+}
+
+/// The byte of line `l` whose place is nearest to `x`.
+fn CodeEditor.pos_at(mut e: CodeEditor, t: ovel.core.Tree, l: u64, x: f32) -> u64 {
+    let (lo, hi) = e.code.line_range(l)
+    ovel.code.draw_line(e.code.bytes[lo..hi], e.code.tab, mut e.row)
+    lo + ovel.code.from_drawn(e.code.bytes[lo..hi], t.fonts[MONO].pos_at(e.row, 0u64, e.row.len(), x), e.code.tab)
+}
+
+/// The code changed, or the caret moved sideways.
+fn CodeEditor.after(mut e: CodeEditor, mut t: ovel.core.Tree) {
+    e.refresh(mut t, true)
+    let p = e.code.cursor
+    e.goal = e.x_of(t, p)
+}
+
+/// The numbers have the width that the most lines need, and the code the rest.
+fn CodeEditor.fit(mut e: CodeEditor, mut t: ovel.core.Tree) {
+    if e.fonts_gen != t.fonts_gen {
+        e.fonts_gen = t.fonts_gen
+        e.pitch = line_pitch(t)
+        e.digits = 0u64
+        e.unbind()
+    }
+    let digits = if e.numbered { digits_of(e.code.line_count()) } else { 0u64 }
+    let v = e.view.to_u64()
+    if digits != e.digits || !e.numbered {
+        e.digits = digits
+        let w = if e.numbered { std.f32.min((digits.to_f32() * t.fonts[MONO].advance(48u32) + 2.0 * PAD).ceil(), t.w[v]) } else { 0.0 }
+        let _ = t.set_rect(e.gutter, t.x[v], t.y[v], w, t.h[v])
+        if t.set_rect(e.area, t.x[v] + w, t.y[v], t.w[v] - w, t.h[v]) { e.unbind() }
+    }
+    // Slots for all the lines that the view can show at once.
+    let n = (t.h[v] / e.pitch).to_u64() + 2u64
+    if n > e.slots.len() {
+        e.unbind()
+        while e.slots.len() < n {
+            let selected = t.add_node(e.area, ovel.core.KIND_BOX, e.layer, 0.0, 0.0, 0.0, 0.0, tint(e.theme.accent, 0x60u32), e.theme.text)
+            let text = t.add_node(e.area, ovel.core.KIND_TEXT, e.layer, 0.0, 0.0, 0.0, 0.0, 0u32, e.theme.text)
+            let number = t.add_node(e.gutter, ovel.core.KIND_TEXT, e.numbers, 0.0, 0.0, 0.0, 0.0, 0u32, e.theme.text_muted)
+            t.set_mono(text, true)
+            t.set_mono(number, true)
+            for id in [selected, text, number] { t.set_visible(id, false) }
+            e.slots.push(Slot { line: NO_LINE, selected, text, number })
+        }
+    }
+}
+
+/// Digits of the number `n`, and two at least.
+pub fn digits_of(n: u64) -> u64 {
+    let (d, most) = (2u64, 100u64)
+    while n >= most {
+        d = d + 1u64
+        most = most * 10u64
+    }
+    d
+}
+
+/// Show the code, the caret and the selection as they are now; with `reveal`
+/// scroll until the caret is in view.
+fn CodeEditor.refresh(mut e: CodeEditor, mut t: ovel.core.Tree, reveal: bool) {
+    e.fit(mut t)
+    let (from, to) = e.code.take_changed()
+    for k in 0..e.slots.len() {
+        let s = e.slots[k]
+        if s.line != NO_LINE && s.line >= from && s.line < to { e.slots[k] = Slot { line: NO_LINE, ..s } }
+    }
+    let p = e.code.cursor
+    let l = e.code.line_of(p)
+    let x = e.x_of(t, p)
+    let ly = t.layers[e.layer.to_u64()]
+    let (sx, sy) = (ly.scroll_x, ly.scroll_y)
+    if reveal {
+        let (w, h) = (t.w[e.area.to_u64()], t.h[e.area.to_u64()])
+        let margin = std.f32.min(MARGIN, 0.25 * w)
+        let y = l.to_f32() * e.pitch
+        sx = std.f32.max(std.f32.min(sx, PAD + x - margin), PAD + x + margin - w)
+        sy = std.f32.max(std.f32.min(sy, y), y + e.pitch + 2.0 * EDGE - h)
+    }
+    e.scroll_to(mut t, sx, sy)
+    e.place_caret(mut t, l, x)
+}
+
+/// Scroll to (`x`, `y`), no farther than the code goes.
+fn CodeEditor.scroll_to(mut e: CodeEditor, mut t: ovel.core.Tree, x: f32, y: f32) {
+    let a = e.area.to_u64()
+    let wide = (e.code.columns + 1u64).to_f32() * t.fonts[MONO].advance(48u32) + 2.0 * PAD + MARGIN
+    let high = e.code.line_count().to_f32() * e.pitch + 2.0 * EDGE
+    let nx = (std.f32.clamp(x, 0.0, std.f32.max(wide - t.w[a], 0.0)) * t.zoom).round() / t.zoom
+    let ny = (std.f32.clamp(y, 0.0, std.f32.max(high - t.h[a], 0.0)) * t.zoom).round() / t.zoom
+    let ly = t.layers[e.layer.to_u64()]
+    if nx != ly.scroll_x || ny != ly.scroll_y { t.scroll_layer(e.layer, nx - ly.scroll_x, ny - ly.scroll_y) }
+    let by = ny - t.layers[e.numbers.to_u64()].scroll_y
+    if by != 0.0 { t.scroll_layer(e.numbers, 0.0, by) }
+    e.show(mut t)
+}
+
+/// Give the lines in view slots, and mark what is selected in them.
+fn CodeEditor.show(mut e: CodeEditor, mut t: ovel.core.Tree) {
+    let n = e.slots.len()
+    let count = e.code.line_count()
+    let y = t.layers[e.layer.to_u64()].scroll_y
+    let first = std.num.min((std.f32.max(y - EDGE, 0.0) / e.pitch).to_u64(), count - 1u64)
+    let here = e.code.line_of(e.code.cursor)
+    let (lo, hi) = e.code.selection()
+    let (a, b) = (e.code.line_of(lo), e.code.line_of(hi))
+    let height = t.h[e.area.to_u64()]
+    for k in 0..n {
+        // The one line from `first` on that this slot can have.
+        let l = first + (k + n - first % n) % n
+        let s = e.slots[k]
+        if l >= count || EDGE + l.to_f32() * e.pitch >= y + height {
+            if s.line != NO_LINE { e.slots[k] = Slot { line: NO_LINE, ..s } }
+            for id in [s.selected, s.text, s.number] { t.set_visible(id, false) }
+            continue
+        }
+        if s.line != l {
+            e.slots[k] = Slot { line: l, ..s }
+            e.bind(mut t, s, l)
+        }
+        if e.numbered { t.set_fg(s.number, if l == here { e.theme.text } else { e.theme.text_muted }) }
+        let on = lo != hi && l >= a && l <= b
+        if on {
+            let (_, to) = e.code.line_range(l)
+            let x0 = if l == a { e.x_of(t, lo) } else { 0.0 }
+            // The end of a line is selected as half a letter.
+            let x1 = if l == b { e.x_of(t, hi) } else { e.x_of(t, to) + 0.5 * t.fonts[MONO].advance(48u32) }
+            let _ = t.set_rect(s.selected, t.x[e.area.to_u64()] + PAD + x0, e.top_of(t, l), x1 - x0, e.pitch)
+        }
+        t.set_visible(s.selected, on)
+    }
+}
+
+fn CodeEditor.bind(mut e: CodeEditor, mut t: ovel.core.Tree, s: Slot, l: u64) {
+    let (lo, hi) = e.code.line_range(l)
+    e.code.read_line(l)
+    ovel.code.draw_line(e.code.bytes[lo..hi], e.code.tab, mut e.row)
+    ovel.code.inks_of(e.code.bytes[lo..hi], e.code.parts, e.colors, e.code.tab, mut e.inks)
+    t.set_text_bytes(s.text, e.row)
+    t.set_inks(s.text, e.inks)
+    let y = e.top_of(t, l) + 0.5 * LEADING - t.fonts[MONO].line_top(0u64)
+    let w = t.fonts[MONO].box_w(e.row) + t.fonts[MONO].advance(32u32)
+    let h = t.fonts[MONO].box_h(1u64) + 1.0
+    let _ = t.set_rect(s.text, t.x[e.area.to_u64()] + PAD - t.fonts[MONO].pad, y, w, h)
+    t.set_visible(s.text, true)
+    t.set_visible(s.number, e.numbered)
+    if e.numbered {
+        t.set_text(s.number, "${l + 1u64}")
+        let g = e.gutter.to_u64()
+        let nw = t.fonts[MONO].box_w(t.text(s.number)) + 1.0
+        let _ = t.set_rect(s.number, t.x[g] + t.w[g] - PAD - nw + 1.0 + t.fonts[MONO].pad, y, nw, h)
+    }
+}
+
+/// The caret at `x` in line `l`, the band behind that line, a pair of
+/// brackets, and the line under unfinished text.
+fn CodeEditor.place_caret(mut e: CodeEditor, mut t: ovel.core.Tree, l: u64, x: f32) {
+    let a = e.area.to_u64()
+    let left = t.x[a] + PAD
+    let y = e.top_of(t, l)
+    let _ = t.set_rect(e.caret, left + x - 1.0, y, 1.0, e.pitch)
+    t.set_visible(e.caret, e.focused)
+    let alone = e.code.cursor == e.code.anchor
+    let _ = t.set_rect(e.here, t.x[a], y, std.f32.max(t.w[a], (e.code.columns + 1u64).to_f32() * t.fonts[MONO].advance(48u32) + 2.0 * PAD + MARGIN), e.pitch)
+    t.set_visible(e.here, alone && e.focused)
+    let two: Option<(u64, u64)> = .None
+    if alone && e.focused && e.code.mark_len == 0u64 { two = e.code.pair() }
+    for k in 0..2u64 { t.set_visible(e.pair[k], two is .Some(_)) }
+    if two is .Some(ab) {
+        for k in 0..2u64 {
+            let p = if k == 0u64 { ab.0 } else { ab.1 }
+            let px = e.x_of(t, p)
+            let _ = t.set_rect(e.pair[k], left + px, e.top_of(t, e.code.line_of(p)), t.fonts[MONO].advance(40u32), e.pitch)
+        }
+    }
+    let marked = e.code.mark_len > 0u64
+    t.set_visible(e.mark, marked)
+    if marked {
+        let (p, q) = (e.code.mark_at, e.code.mark_at + e.code.mark_len)
+        let (x0, x1) = (e.x_of(t, p), e.x_of(t, q))
+        let _ = t.set_rect(e.mark, left + x0, y + e.pitch - 1.0, std.f32.max(x1 - x0, 0.0), 1.0)
+    }
+}
+
+/// The caret on the screen, for the host's input method, or `.None` without
+/// the focus: see `TextInput.caret_at`.
+pub fn CodeEditor.caret_at(e: CodeEditor, t: ovel.core.Tree) -> Option<(f32, f32, f32)> {
+    if !e.focused { return .None }
+    let v = t.layer_view(e.layer)
+    let (c, a) = (e.caret.to_u64(), e.area.to_u64())
+    let o = t.layer_view(t.layer_ids[a])
+    let (left, top) = (t.x[a] - o.dx, t.y[a] - o.dy)
+    .Some((std.f32.max(left, std.f32.min(t.x[c] - v.dx, left + t.w[a])), std.f32.max(top, std.f32.min(t.y[c] - v.dy, top + t.h[a] - e.pitch)), e.pitch))
+}
+
+// ------------------------------------------------------------------ input
+
+/// Typed text.
+pub fn CodeEditor.on_text(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != e.view { return false }
+    if e.read_only { return true }
+    e.leaves = false
+    e.code.type_text(s)
+    e.after(mut t)
+    true
+}
+
+/// The clipboard's text, after `.Paste`: brackets in it get no other half.
+pub fn CodeEditor.on_paste(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != e.view { return false }
+    if !e.read_only { e.insert(mut t, s) }
+    true
+}
+
+/// What an input method has not finished: see `TextInput.set_marked`.
+pub fn CodeEditor.set_marked(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32, s: str, lo: u64, hi: u64) -> bool {
+    if focused != e.view { return false }
+    if e.read_only { return true }
+    e.code.set_marked(s, lo, hi)
+    e.after(mut t)
+    true
+}
+
+/// A named key, or a letter with Ctrl or Cmd:
+///
+/// - the keys of `TextInput`, with Home first to the start of the code in
+///   the line; copy and cut without a selection take the whole line;
+/// - Tab and Shift+Tab move the touched lines, as Ctrl+] and Ctrl+[ do;
+///   Ctrl+/ makes them comments or code again, Alt+Up and Alt+Down move
+///   them past their neighbor, Ctrl+Shift+K deletes them;
+/// - Escape drops the selection; with none, the next Tab leaves the editor.
+pub fn CodeEditor.on_key(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != e.view { return .Ignored }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let ctrl = (mods & ovel.input.MOD_CTRL) != 0u8
+    let cmd = (mods & ovel.input.MOD_META) != 0u8
+    let left = e.leaves
+    e.leaves = false
+    if key == ovel.input.KEY_ESCAPE {
+        if e.code.cursor == e.code.anchor { e.leaves = true }
+        let p = e.code.cursor
+        e.code.go(p, false)
+        e.refresh(mut t, false)
+        return .Done
+    }
+    if key == ovel.input.KEY_TAB {
+        if left || ctrl || alt || cmd || e.read_only { return .Ignored }
+        if shift { e.code.outdent() } else { e.code.indent() }
+        e.after(mut t)
+        return .Done
+    }
+    let r = e.shortcut(key, shift, ctrl || cmd, alt)
+    if r.took() {
+        e.after(mut t)
+        return r
+    }
+    let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
+    let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
+    if up || page || key == ovel.input.KEY_DOWN {
+        if alt && !page && !e.read_only {
+            e.code.move_lines(!up)
+            e.after(mut t)
+            return .Done
+        }
+        if ctrl || alt || (page && cmd) { return .Ignored }
+        let l = e.code.line_of(e.code.cursor)
+        let last = e.code.line_count() - 1u64
+        let by = if cmd { last } else if page { std.num.max((t.h[e.area.to_u64()] / e.pitch).to_u64(), 2u64) - 1u64 } else { 1u64 }
+        let to = if up { l - std.num.min(l, by) } else { std.num.min(l + by, last) }
+        // Past the first or last line the caret goes to the code's start or end.
+        let jump = to == l || cmd
+        let goal = e.goal
+        let p = if jump && up { 0u64 } else if jump { e.code.bytes.len() } else { e.pos_at(t, to, goal) }
+        e.code.go(p, shift)
+        if jump { e.after(mut t) } else { e.refresh(mut t, true) }
+        return .Done
+    }
+    let word = (ctrl || alt) && !(ctrl && alt) && !cmd
+    let p = e.code.cursor
+    let (lo, hi) = e.code.selection()
+    let (from, to) = e.code.line_range(e.code.line_of(p))
+    if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
+        if ctrl && alt { return .Ignored }
+        let back = key == ovel.input.KEY_LEFT
+        let n = e.code.bytes.len()
+        let q = if cmd { if back { e.code.home() } else { to } } else if word { if back { ovel.text.word_before(e.code.bytes, p) } else { ovel.text.word_after(e.code.bytes, p) } } else if lo != hi && !shift { if back { lo } else { hi } } else if back { if p > 0u64 { ovel.text.prev_char(e.code.bytes, p) } else { 0u64 } } else if p < n { ovel.text.next_char(e.code.bytes, p) } else { n }
+        e.code.go(q, shift)
+    } else if key == ovel.input.KEY_HOME {
+        let q = if ctrl || cmd { 0u64 } else { e.code.home() }
+        e.code.go(q, shift)
+    } else if key == ovel.input.KEY_END {
+        let q = if ctrl || cmd { e.code.bytes.len() } else { to }
+        e.code.go(q, shift)
+    } else if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        if e.read_only { return .Done }
+        let back = key == ovel.input.KEY_BACKSPACE
+        if (word || cmd) && lo == hi {
+            let q = if cmd { if back { from } else { to } } else if back { ovel.text.word_before(e.code.bytes, p) } else { ovel.text.word_after(e.code.bytes, p) }
+            e.code.go(q, true)
+            e.code.insert("")
+        } else if back {
+            e.code.backspace()
+        } else {
+            e.code.delete_forward()
+        }
+    } else if key == ovel.input.KEY_ENTER && !ctrl && !cmd {
+        if !e.read_only { e.code.new_line() }
+    } else {
+        return .Ignored
+    }
+    e.after(mut t)
+    .Done
+}
+
+fn CodeEditor.shortcut(mut e: CodeEditor, key: u32, shift: bool, ctrl: bool, alt: bool) -> ovel.controls.KeyReply {
+    // Ctrl with Alt is AltGr on many keyboards, and types a letter.
+    if alt { return .Ignored }
+    let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+    let copy = ctrl && (k == 99u32 || (k == ovel.input.KEY_INSERT && !shift))
+    let cut = (ctrl && k == 120u32) || (shift && !ctrl && k == ovel.input.KEY_DELETE)
+    if copy || cut {
+        if e.code.mark_len > 0u64 { return .Done }
+        let (lo, hi) = e.code.selection()
+        if lo == hi {
+            let whole = e.code.whole_line(e.code.line_of(lo))
+            lo = whole.0
+            hi = whole.1
+        }
+        let s = e.code.slice(lo, hi)
+        if s.is_empty() { return .Done }
+        if copy || e.read_only { return .Copy(s) }
+        e.code.go(lo, false)
+        e.code.go(hi, true)
+        e.code.insert("")
+        return .Cut(s)
+    }
+    let write = !e.read_only
+    if (ctrl && k == 118u32) || (shift && !ctrl && k == ovel.input.KEY_INSERT) { return if write { .Paste } else { .Done } }
+    if !ctrl { return .Ignored }
+    if k == 97u32 {
+        let n = e.code.bytes.len()
+        e.code.go(0u64, false)
+        e.code.go(n, true)
+        return .Done
+    }
+    let undo = k == 122u32 && !shift
+    let redo = k == 121u32 || (k == 122u32 && shift)
+    let known = undo || redo || k == 47u32 || k == 93u32 || k == 91u32 || (k == 107u32 && shift)
+    if !known { return .Ignored }
+    if !write { return .Done }
+    if undo { let _ = e.code.undo() } else if redo { let _ = e.code.redo() } else if k == 47u32 { e.code.comment() } else if k == 93u32 { e.code.shift() } else if k == 91u32 { e.code.outdent() } else { e.code.delete_lines() }
+    .Done
+}
+
+/// Take the last step back, such as a cut whose text the clipboard refused.
+pub fn CodeEditor.undo(mut e: CodeEditor, mut t: ovel.core.Tree) -> bool {
+    let did = e.code.undo()
+    e.after(mut t)
+    did
+}
+
+pub fn CodeEditor.redo(mut e: CodeEditor, mut t: ovel.core.Tree) -> bool {
+    let did = e.code.redo()
+    e.after(mut t)
+    did
+}
+
+/// The byte nearest to the screen point (`px`, `py`).
+fn CodeEditor.pos_under(mut e: CodeEditor, t: ovel.core.Tree, px: f32, py: f32) -> u64 {
+    let v = t.layer_view(e.layer)
+    let a = e.area.to_u64()
+    let y = py + v.dy - t.y[a] - EDGE
+    if y < 0.0 { return 0u64 }
+    let l = (y / e.pitch).to_u64()
+    if l >= e.code.line_count() { return e.code.bytes.len() }
+    e.pos_at(t, l, px + v.dx - t.x[a] - PAD)
+}
+
+fn CodeEditor.unit_at(e: CodeEditor, pos: u64) -> (u64, u64) {
+    if e.unit == 1u32 { return (pos, pos) }
+    if e.unit == 2u32 { return ovel.text.word_at(e.code.bytes, pos) }
+    e.code.whole_line(e.code.line_of(pos))
+}
+
+/// The left button went down at screen point (`px`, `py`), and the editor has
+/// the focus. A second press takes the word, a third one the line, and one on
+/// the numbers lines too; with `extend` (Shift) it selects up to there. Then
+/// give `view` the pointer, so that a drag selects: see `TextInput.on_press`.
+pub fn CodeEditor.on_press(mut e: CodeEditor, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, clicks: u32, extend: bool) -> bool {
+    if focused != e.view { return false }
+    e.leaves = false
+    e.code.clear_marked()
+    let o = t.layer_view(t.layer_ids[e.area.to_u64()])
+    let on_numbers = px + o.dx < t.x[e.area.to_u64()]
+    e.unit = if on_numbers { 3u32 } else if extend { 1u32 } else { std.num.min(std.num.max(clicks, 1u32), 3u32) }
+    let pos = e.pos_under(t, px, py)
+    if extend {
+        let a = e.code.anchor
+        e.unit_lo = a
+        e.unit_hi = a
+        e.take(pos)
+    } else {
+        let (lo, hi) = e.unit_at(pos)
+        e.unit_lo = lo
+        e.unit_hi = hi
+        e.code.go(lo, false)
+        e.code.go(hi, true)
+    }
+    // A whole line reaches into the next one, which need not come into view.
+    if e.unit == 3u32 { e.refresh(mut t, false) } else { e.after(mut t) }
+    true
+}
+
+/// Select from what the press took to what is at `pos`, both of them whole.
+fn CodeEditor.take(mut e: CodeEditor, pos: u64) {
+    let (lo, hi) = e.unit_at(pos)
+    let (a, b) = (e.unit_lo, e.unit_hi)
+    if lo < a {
+        e.code.go(b, false)
+        e.code.go(lo, true)
+    } else {
+        e.code.go(a, false)
+        e.code.go(std.num.max(b, hi), true)
+    }
+}
+
+/// The pointer that pressed is at (`px`, `py`) now, in the editor or not.
+/// While it is past an edge, `tick` moves the code on.
+pub fn CodeEditor.on_drag(mut e: CodeEditor, mut t: ovel.core.Tree, px: f32, py: f32) {
+    e.held = .Some((px, py))
+    let pos = e.pos_under(t, px, py)
+    e.take(pos)
+    e.after(mut t)
+}
+
+/// The button came up, or the pointer was lost.
+pub fn CodeEditor.on_drop(mut e: CodeEditor) { e.held = .None }
+
+/// Go on with a selection that is dragged past an edge. False when nothing moves.
+pub fn CodeEditor.tick(mut e: CodeEditor, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let .Some((x, y)) = e.held else { return false }
+    let a = e.area.to_u64()
+    let o = t.layer_view(t.layer_ids[a])
+    let (left, top) = (t.x[a] - o.dx, t.y[a] - o.dy)
+    if x >= left && x <= left + t.w[a] && y >= top && y <= top + t.h[a] { return false }
+    e.held_s = e.held_s + dt_s
+    if e.held_s >= STEP_S {
+        e.held_s = 0.0
+        e.on_drag(mut t, x, y)
+    }
+    true
+}
+
+/// Scroll the code, and leave the caret where it is. Returns whether it
+/// moved: at its end the turn is for `Wheel.outer`.
+pub fn CodeEditor.on_wheel(mut e: CodeEditor, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != e.layer && w.layer != e.numbers { return false }
+    let was = t.layers[e.layer.to_u64()]
+    e.scroll_to(mut t, was.scroll_x + w.dx, was.scroll_y + w.dy)
+    let now = t.layers[e.layer.to_u64()]
+    now.scroll_x != was.scroll_x || now.scroll_y != was.scroll_y
+}

@@ -1,0 +1,964 @@
+/// Ovel Diff — what changed between two texts, line by line, in one column or
+/// side by side. Lines far from any change are folded into one row that opens.
+/// Only the rows in view have nodes.
+namespace ovel.diff
+
+const NONE: u32 = ovel.core.NO_NODE
+const NO_LINE: u32 = 4294967295u32
+const NO_ROW: u64 = 18446744073709551615u64
+const MONO: u64 = ovel.core.FONT_MONO
+const PAD: f32 = ovel.editor.PAD
+const EDGE: f32 = ovel.editor.EDGE
+
+/// The most cells of the table that finds what two lists have in common when
+/// no item stands in each of them only once. Longer ones count as all
+/// different, so that the time for them has a limit.
+const TABLE: u64 = 1048576u64
+/// The longest line, in bytes, of which the words are compared.
+const LONGEST: u64 = 2000u64
+
+// ------------------------------------------------------------------ what two lists have in common
+
+/// `len` items that both lists have, from `before` in the first one and from
+/// `after` in the second one.
+@derive(Copy, Eq, Show)
+pub struct Common {
+    before: u64
+    after: u64
+    len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    from: u32
+    to: u32
+}
+
+/// The items `[x0, x1)` of the first list against `[y0, y1)` of the second
+/// one: still to compare, or known to be the same.
+@derive(Copy)
+struct Task {
+    x0: u64
+    x1: u64
+    y0: u64
+    y1: u64
+    same: bool
+}
+
+/// How often each list has a kind of item, and where.
+@derive(Copy)
+struct Seen {
+    a: u32
+    b: u32
+    at_a: u32
+    at_b: u32
+}
+
+@derive(Copy)
+struct Kind {
+    hash: u64
+    from: u32
+    to: u32
+    second: bool
+}
+
+/// Compares lists, and keeps its memory for the next ones.
+pub struct Matcher {
+    /// What the last comparison found, in order; no two parts touch in both lists.
+    found: Vec<Common>
+    a: Vec<u32>
+    b: Vec<u32>
+    kinds: Vec<Kind>
+    slots: Vec<u32>
+    seen: Vec<Seen>
+    tasks: Vec<Task>
+    pairs: Vec<(u32, u32)>
+    ends: Vec<u32>
+    previous: Vec<u32>
+    left: Vec<u16>
+    words_a: Vec<Span>
+    words_b: Vec<Span>
+    /// The bytes that differ in each of the two lines of `words`.
+    marks_a: Vec<Span>
+    marks_b: Vec<Span>
+}
+
+pub fn matcher() -> Matcher {
+    Matcher {
+        found: Vec.new<Common>(), a: Vec.new<u32>(), b: Vec.new<u32>(), kinds: Vec.new<Kind>(), slots: Vec.new<u32>(), seen: Vec.new<Seen>()
+        tasks: Vec.new<Task>(), pairs: Vec.new<(u32, u32)>(), ends: Vec.new<u32>(), previous: Vec.new<u32>(), left: Vec.new<u16>()
+        words_a: Vec.new<Span>(), words_b: Vec.new<Span>(), marks_a: Vec.new<Span>(), marks_b: Vec.new<Span>()
+    }
+}
+
+fn hash_of(s: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for b in s { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
+    h ^ (h >> 32u64)
+}
+
+/// Forget the kinds of items, and make room for `n` of them.
+fn Matcher.start(mut m: Matcher, n: u64) {
+    m.a.clear()
+    m.b.clear()
+    m.kinds.clear()
+    m.slots.clear()
+    let size = 16u64
+    while size < 2u64 * n { size = size * 2u64 }
+    for _ in 0..size { m.slots.push(0u32) }
+}
+
+/// Give the item `[from, to)` its number: equal items have the same one, as
+/// numbers are fast to compare. `x` and `y` are the bytes of the two lists.
+fn Matcher.add(mut m: Matcher, x: [u8], y: [u8], from: u64, to: u64, second: bool) {
+    let s = if second { y[from..to] } else { x[from..to] }
+    let hash = hash_of(s)
+    let mask = m.slots.len() - 1u64
+    let at = hash & mask
+    while true {
+        let k = m.slots[at]
+        if k == 0u32 {
+            k = m.kinds.len().to_u32()
+            m.kinds.push(Kind { hash, from: from.to_u32(), to: to.to_u32(), second })
+            m.slots[at] = k + 1u32
+            if second { m.b.push(k) } else { m.a.push(k) }
+            return
+        }
+        let kind = m.kinds[(k - 1u32).to_u64()]
+        if kind.hash == hash {
+            let t = if kind.second { y[kind.from.to_u64()..kind.to.to_u64()] } else { x[kind.from.to_u64()..kind.to.to_u64()] }
+            if s == t {
+                if second { m.b.push(k - 1u32) } else { m.a.push(k - 1u32) }
+                return
+            }
+        }
+        at = (at + 1u64) & mask
+    }
+}
+
+fn Matcher.find(mut m: Matcher, before: u64, after: u64, len: u64) {
+    if len == 0u64 { return }
+    let n = m.found.len()
+    if n > 0u64 {
+        let c = m.found[n - 1u64]
+        if c.before + c.len == before && c.after + c.len == after {
+            m.found[n - 1u64] = Common { before: c.before, after: c.after, len: c.len + len }
+            return
+        }
+    }
+    m.found.push(Common { before, after, len })
+}
+
+/// Find what the numbered lists have in common. Items that each list has only
+/// once come first, as those say the most, and then what is between them.
+fn Matcher.compare(mut m: Matcher) {
+    m.found.clear()
+    m.tasks.clear()
+    m.seen.clear()
+    for _ in 0..m.kinds.len() { m.seen.push(Seen { a: 0u32, b: 0u32, at_a: 0u32, at_b: 0u32 }) }
+    m.tasks.push(Task { x0: 0u64, x1: m.a.len(), y0: 0u64, y1: m.b.len(), same: false })
+    while m.tasks.len() > 0u64 {
+        let t = m.tasks[m.tasks.len() - 1u64]
+        m.tasks.truncate(m.tasks.len() - 1u64)
+        if t.same {
+            m.find(t.x0, t.y0, t.x1 - t.x0)
+            continue
+        }
+        let (x0, x1, y0, y1) = (t.x0, t.x1, t.y0, t.y1)
+        while x0 < x1 && y0 < y1 && m.a[x0] == m.b[y0] {
+            x0 = x0 + 1u64
+            y0 = y0 + 1u64
+        }
+        m.find(t.x0, t.y0, x0 - t.x0)
+        while x0 < x1 && y0 < y1 && m.a[x1 - 1u64] == m.b[y1 - 1u64] {
+            x1 = x1 - 1u64
+            y1 = y1 - 1u64
+        }
+        // The last task is the next one, so what comes later is put first.
+        if x1 < t.x1 { m.tasks.push(Task { x0: x1, x1: t.x1, y0: y1, y1: t.y1, same: true }) }
+        if x0 == x1 || y0 == y1 { continue }
+        m.once(x0, x1, y0, y1)
+        if m.pairs.is_empty() {
+            if (x1 - x0) * (y1 - y0) <= TABLE { m.longest(x0, x1, y0, y1) }
+            continue
+        }
+        m.in_order()
+        // `ends` has the pairs that rise, from the last one to the first.
+        let (to_x, to_y) = (x1, y1)
+        for k in m.ends {
+            let (i, j) = m.pairs[k.to_u64()]
+            let (i, j) = (i.to_u64(), j.to_u64())
+            m.tasks.push(Task { x0: i + 1u64, x1: to_x, y0: j + 1u64, y1: to_y, same: false })
+            m.tasks.push(Task { x0: i, x1: i + 1u64, y0: j, y1: j + 1u64, same: true })
+            to_x = i
+            to_y = j
+        }
+        m.tasks.push(Task { x0, x1: to_x, y0, y1: to_y, same: false })
+    }
+}
+
+/// The places of the items that both ranges have exactly once, into `pairs`.
+fn Matcher.once(mut m: Matcher, x0: u64, x1: u64, y0: u64, y1: u64) {
+    for i in x0..x1 {
+        let k = m.a[i].to_u64()
+        m.seen[k] = Seen { a: m.seen[k].a + 1u32, at_a: i.to_u32(), ..m.seen[k] }
+    }
+    for j in y0..y1 {
+        let k = m.b[j].to_u64()
+        m.seen[k] = Seen { b: m.seen[k].b + 1u32, at_b: j.to_u32(), ..m.seen[k] }
+    }
+    m.pairs.clear()
+    for i in x0..x1 {
+        let s = m.seen[m.a[i].to_u64()]
+        if s.a == 1u32 && s.b == 1u32 { m.pairs.push((s.at_a, s.at_b)) }
+    }
+    let none = Seen { a: 0u32, b: 0u32, at_a: 0u32, at_b: 0u32 }
+    for i in x0..x1 { m.seen[m.a[i].to_u64()] = none }
+    for j in y0..y1 { m.seen[m.b[j].to_u64()] = none }
+}
+
+/// Leave in `ends` the most of `pairs` whose second numbers rise as the first
+/// ones do, the last one first.
+fn Matcher.in_order(mut m: Matcher) {
+    // For each length, the pair with the least second number that ends a rising row of that length.
+    m.ends.clear()
+    m.previous.clear()
+    for at in 0..m.pairs.len() {
+        let y = m.pairs[at].1
+        let (lo, hi) = (0u64, m.ends.len())
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            if m.pairs[m.ends[mid].to_u64()].1 < y { lo = mid + 1u64 } else { hi = mid }
+        }
+        m.previous.push(if lo > 0u64 { m.ends[lo - 1u64] } else { NO_LINE })
+        if lo == m.ends.len() { m.ends.push(at.to_u32()) } else { m.ends[lo] = at.to_u32() }
+    }
+    let at = m.ends[m.ends.len() - 1u64]
+    m.ends.clear()
+    while at != NO_LINE {
+        m.ends.push(at)
+        at = m.previous[at.to_u64()]
+    }
+}
+
+/// Find the longest list that both ranges have in common.
+fn Matcher.longest(mut m: Matcher, x0: u64, x1: u64, y0: u64, y1: u64) {
+    let (n, k) = (x1 - x0, y1 - y0)
+    let wide = k + 1u64
+    // How long what is in common is from each place to the ends.
+    m.left.clear()
+    for _ in 0..(n + 1u64) * wide { m.left.push(0u16) }
+    for p in 0..n {
+        let i = n - 1u64 - p
+        for q in 0..k {
+            let j = k - 1u64 - q
+            m.left[i * wide + j] = if m.a[x0 + i] == m.b[y0 + j] { m.left[(i + 1u64) * wide + j + 1u64] + 1u16 } else { std.num.max(m.left[(i + 1u64) * wide + j], m.left[i * wide + j + 1u64]) }
+        }
+    }
+    let (i, j) = (0u64, 0u64)
+    while i < n && j < k {
+        if m.a[x0 + i] == m.b[y0 + j] {
+            m.find(x0 + i, y0 + j, 1u64)
+            i = i + 1u64
+            j = j + 1u64
+        } else if m.left[(i + 1u64) * wide + j] >= m.left[i * wide + j + 1u64] { i = i + 1u64 } else { j = j + 1u64 }
+    }
+}
+
+/// Compare the lines of two texts. The line break at the end starts no line.
+pub fn Matcher.lines(mut m: Matcher, a: ovel.code.CodeText, b: ovel.code.CodeText) {
+    let (n, k) = (lines_of(a), lines_of(b))
+    m.start(n + k)
+    for l in 0..n {
+        let (lo, hi) = a.line_range(l)
+        m.add(a.bytes, b.bytes, lo, hi, false)
+    }
+    for l in 0..k {
+        let (lo, hi) = b.line_range(l)
+        m.add(a.bytes, b.bytes, lo, hi, true)
+    }
+    m.compare()
+}
+
+fn lines_of(c: ovel.code.CodeText) -> u64 {
+    let n = c.line_count()
+    let (lo, hi) = c.line_range(n - 1u64)
+    if lo == hi { n - 1u64 } else { n }
+}
+
+fn class_of(b: u8) -> u32 {
+    if b == 32u8 || b == 9u8 { return 1u32 }
+    if b >= 128u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { 0u32 } else { 2u32 }
+}
+
+/// The words, the runs of spaces and the single signs of `line`.
+fn words_of(line: [u8], mut out: Vec<Span>) {
+    out.clear()
+    let i = 0u64
+    while i < line.len() {
+        let c = class_of(line[i])
+        let j = i + 1u64
+        while c != 2u32 && j < line.len() && class_of(line[j]) == c { j = j + 1u64 }
+        out.push(Span { from: i.to_u32(), to: j.to_u32() })
+        i = j
+    }
+}
+
+/// How many bytes of `words[from..to]` are no spaces.
+fn solid(line: [u8], words: Vec<Span>, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for k in from..to {
+        let w = words[k]
+        if class_of(line[w.from.to_u64()]) != 1u32 { n = n + (w.to - w.from).to_u64() }
+    }
+    n
+}
+
+/// Leave in `marks_a` and `marks_b` the bytes of two lines that differ, by
+/// whole words. False when the lines have too little in common for that to say
+/// something, or are very long.
+pub fn Matcher.words(mut m: Matcher, a: [u8], b: [u8]) -> bool {
+    m.marks_a.clear()
+    m.marks_b.clear()
+    if std.num.max(a.len(), b.len()) > LONGEST { return false }
+    words_of(a, mut m.words_a)
+    words_of(b, mut m.words_b)
+    m.start(m.words_a.len() + m.words_b.len())
+    for k in 0..m.words_a.len() {
+        let w = m.words_a[k]
+        m.add(a, b, w.from.to_u64(), w.to.to_u64(), false)
+    }
+    for k in 0..m.words_b.len() {
+        let w = m.words_b[k]
+        m.add(a, b, w.from.to_u64(), w.to.to_u64(), true)
+    }
+    m.compare()
+    // A space between two changes belongs to them.
+    let (n, kept) = (0u64, 0u64)
+    for k in 0..m.found.len() {
+        let c = m.found[k]
+        let bytes = solid(a, m.words_a, c.before, c.before + c.len)
+        if bytes == 0u64 && (c.before > 0u64 || c.after > 0u64) { continue }
+        kept = kept + bytes
+        m.found[n] = c
+        n = n + 1u64
+    }
+    m.found.truncate(n)
+    // The least share that has to be the same: two fifths.
+    if 5u64 * kept < solid(a, m.words_a, 0u64, m.words_a.len()) + solid(b, m.words_b, 0u64, m.words_b.len()) { return false }
+    let (x, y) = (0u32, 0u32)
+    for c in m.found {
+        push_span(mut m.marks_a, x, m.words_a[c.before].from)
+        push_span(mut m.marks_b, y, m.words_b[c.after].from)
+        x = m.words_a[c.before + c.len - 1u64].to
+        y = m.words_b[c.after + c.len - 1u64].to
+    }
+    push_span(mut m.marks_a, x, a.len().to_u32())
+    push_span(mut m.marks_b, y, b.len().to_u32())
+    true
+}
+
+fn push_span(mut out: Vec<Span>, from: u32, to: u32) {
+    if from < to { out.push(Span { from, to }) }
+}
+
+// ------------------------------------------------------------------ rows
+
+/// Lines of both texts that belong together: the same ones, or those that
+/// took the place of others.
+@derive(Copy, Eq, Show)
+struct Block {
+    a0: u32
+    a1: u32
+    b0: u32
+    b1: u32
+    same: bool
+    open: bool
+}
+
+/// A line of the first text, one of the second one, or both. With `hidden`
+/// it stands for that many lines that are the same, of which these are the first.
+@derive(Copy, Eq, Show)
+struct Row {
+    block: u32
+    a: u32
+    b: u32
+    hidden: u32
+}
+
+@derive(Copy)
+struct Slot {
+    row: u64
+    back: u32
+    marks: [u32; 4]
+    text: u32
+    /// Behind the numbers.
+    beside: u32
+    number: u32
+}
+
+/// One text, or both in one column.
+struct Side {
+    gutter: u32
+    area: u32
+    layer: u16
+    numbers: u16
+    slots: Vec<Slot>
+}
+
+pub struct Diff {
+    /// The box of it all; it takes the focus.
+    view: u32
+    sides: Vec<Side>
+    split: bool
+    before: ovel.code.CodeText
+    after: ovel.code.CodeText
+    blocks: Vec<Block>
+    rows: Vec<Row>
+    /// How many lines that did not change are shown around each change.
+    context: u64
+    m: Matcher
+    colors: ovel.code.CodeColors
+    theme: ovel.visual.Theme
+    pitch: f32
+    fonts_gen: u64
+    /// The selected rows, from `anchor` to `head`, of the text at `side`.
+    selected: bool
+    anchor: u64
+    head: u64
+    side: u64
+    held: Option<(f32, f32)>
+    held_s: f32
+    line: Vec<u8>
+    inks: Vec<ovel.core.Ink>
+}
+
+/// What changed from `before` to `after`, two texts in the language named
+/// `lang` as after a code fence. With `split` they are side by side, and
+/// otherwise in one column with the removed lines above the added ones.
+pub fn diff(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, lang: str, before: str, after: str, split: bool, x: f32, y: f32, w: f32, h: f32) -> Diff {
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(view, theme.radius)
+    t.set_focusable(view, true)
+    let sides = Vec.new<Side>()
+    for _ in 0..(if split { 2u64 } else { 1u64 }) {
+        let gutter = t.add_node(view, ovel.core.KIND_BOX, layer, x, y, 0.0, h, 0u32, theme.text)
+        let area = t.add_node(view, ovel.core.KIND_BOX, layer, x, y, 0.0, h, 0u32, theme.text)
+        let numbers = t.add_scroll_layer(gutter)
+        let inner = t.add_scroll_layer(area)
+        sides.push(Side { gutter, area, layer: inner, numbers, slots: Vec.new<Slot>() })
+    }
+    let d = Diff {
+        view, sides, split
+        before: ovel.code.code_text(lang, before)
+        after: ovel.code.code_text(lang, after)
+        blocks: Vec.new<Block>(), rows: Vec.new<Row>(), context: 3u64, m: matcher()
+        colors: ovel.code.colors_on(theme)
+        theme
+        pitch: ovel.editor.line_pitch(t)
+        fonts_gen: t.fonts_gen
+        selected: false, anchor: 0u64, head: 0u64, side: 0u64
+        held: .None, held_s: 0.0
+        line: Vec.new<u8>()
+        inks: Vec.new<ovel.core.Ink>()
+    }
+    d.plan()
+    d.fit(mut t)
+    d.refresh(mut t)
+    d
+}
+
+/// Compare two other texts.
+pub fn Diff.set(mut d: Diff, mut t: ovel.core.Tree, before: str, after: str) {
+    d.before.set(before)
+    d.after.set(after)
+    d.selected = false
+    d.plan()
+    d.fit(mut t)
+    d.refresh(mut t)
+}
+
+/// How many unchanged lines are shown around each change; a large number shows all.
+pub fn Diff.set_context(mut d: Diff, mut t: ovel.core.Tree, lines: u64) {
+    d.context = std.num.min(lines, 1000000000u64)
+    d.selected = false
+    d.make_rows()
+    d.refresh(mut t)
+}
+
+pub fn Diff.resize(mut d: Diff, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if !t.set_rect(d.view, x, y, w, h) { return }
+    d.fit(mut t)
+    d.refresh(mut t)
+}
+
+/// How many lines were removed, and how many were added. One that changed is both.
+pub fn Diff.changed_lines(d: Diff) -> (u64, u64) {
+    let (a, b) = (0u64, 0u64)
+    for k in d.blocks {
+        if !k.same {
+            a = a + (k.a1 - k.a0).to_u64()
+            b = b + (k.b1 - k.b0).to_u64()
+        }
+    }
+    (a, b)
+}
+
+fn Diff.plan(mut d: Diff) {
+    d.m.lines(d.before, d.after)
+    d.blocks.clear()
+    let (x, y) = (0u64, 0u64)
+    let (n, k) = (lines_of(d.before), lines_of(d.after))
+    for i in 0..d.m.found.len() + 1u64 {
+        let c = if i < d.m.found.len() { d.m.found[i] } else { Common { before: n, after: k, len: 0u64 } }
+        if x != c.before || y != c.after { d.blocks.push(Block { a0: x.to_u32(), a1: c.before.to_u32(), b0: y.to_u32(), b1: c.after.to_u32(), same: false, open: false }) }
+        x = c.before + c.len
+        y = c.after + c.len
+        if c.len > 0u64 { d.blocks.push(Block { a0: c.before.to_u32(), a1: x.to_u32(), b0: c.after.to_u32(), b1: y.to_u32(), same: true, open: false }) }
+    }
+    d.make_rows()
+}
+
+fn Diff.make_rows(mut d: Diff) {
+    d.rows.clear()
+    for i in 0..d.blocks.len() {
+        let k = d.blocks[i]
+        let block = i.to_u32()
+        let (n, o) = (k.a1 - k.a0, k.b1 - k.b0)
+        if !k.same {
+            if d.split {
+                for j in 0..std.num.max(n, o) { d.rows.push(Row { block, a: if j < n { k.a0 + j } else { NO_LINE }, b: if j < o { k.b0 + j } else { NO_LINE }, hidden: 0u32 }) }
+            } else {
+                for a in k.a0..k.a1 { d.rows.push(Row { block, a, b: NO_LINE, hidden: 0u32 }) }
+                for b in k.b0..k.b1 { d.rows.push(Row { block, a: NO_LINE, b, hidden: 0u32 }) }
+            }
+            continue
+        }
+        // No change is above the first lines, or below the last ones.
+        let head = if i == 0u64 { 0u64 } else { d.context }
+        let tail = if i + 1u64 == d.blocks.len() { 0u64 } else { d.context }
+        let hidden = if k.open || head + tail >= n.to_u64() { 0u32 } else { n - (head + tail).to_u32() }
+        // A row that says that one line is hidden takes the place of that line.
+        if hidden == 1u32 { hidden = 0u32 }
+        let j = 0u32
+        while j < n {
+            let fold = hidden > 0u32 && j.to_u64() == head
+            d.rows.push(Row { block, a: k.a0 + j, b: k.b0 + j, hidden: if fold { hidden } else { 0u32 } })
+            j = j + (if fold { hidden } else { 1u32 })
+        }
+    }
+    d.unbind()
+}
+
+/// Which line `row` shows at `side`, and whether it is one of the second text.
+fn Diff.face(d: Diff, row: Row, side: u64) -> (u32, bool) {
+    if d.split { return (if side == 0u64 { row.a } else { row.b }, side == 1u64) }
+    if row.b != NO_LINE { (row.b, true) } else { (row.a, false) }
+}
+
+// ------------------------------------------------------------------ what is drawn
+
+fn Diff.unbind(mut d: Diff) {
+    for s in 0..d.sides.len() { for k in 0..d.sides[s].slots.len() { d.sides[s].slots[k] = Slot { row: NO_ROW, ..d.sides[s].slots[k] } } }
+}
+
+fn Diff.digits(d: Diff) -> u64 { ovel.editor.digits_of(std.num.max(d.before.line_count(), d.after.line_count())) }
+
+/// The numbers have the width that the most lines need, the texts the rest,
+/// and all rows in view a slot.
+fn Diff.fit(mut d: Diff, mut t: ovel.core.Tree) {
+    d.fonts_gen = t.fonts_gen
+    d.pitch = ovel.editor.line_pitch(t)
+    d.unbind()
+    let v = d.view.to_u64()
+    let (vx, vy, vw, vh) = (t.x[v], t.y[v], t.w[v], t.h[v])
+    let n = (vh / d.pitch).to_u64() + 2u64
+    // A number, or one for each text, with a space after it, and the sign.
+    let letters = (d.digits() + 1u64) * (if d.split { 1u64 } else { 2u64 }) + 1u64
+    // One unit between two texts shows what is behind.
+    let half = if d.split { ((vw - 1.0) / 2.0).floor() } else { vw }
+    let gw = std.f32.min((letters.to_f32() * t.fonts[MONO].advance(48u32) + 2.0 * PAD).ceil(), half)
+    for s in 0..d.sides.len() {
+        let x = if s == 0u64 { vx } else { vx + vw - half }
+        let (gutter, area) = (d.sides[s].gutter, d.sides[s].area)
+        let _ = t.set_rect(gutter, x, vy, gw, vh)
+        let _ = t.set_rect(area, x + gw, vy, half - gw, vh)
+        while d.sides[s].slots.len() < n {
+            let (layer, numbers) = (d.sides[s].layer, d.sides[s].numbers)
+            let back = t.add_node(area, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text)
+            let marks = [NONE, NONE, NONE, NONE]
+            for k in 0..4u64 { marks[k] = t.add_node(area, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text) }
+            let text = t.add_node(area, ovel.core.KIND_TEXT, layer, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text)
+            let beside = t.add_node(gutter, ovel.core.KIND_BOX, numbers, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text)
+            let number = t.add_node(gutter, ovel.core.KIND_TEXT, numbers, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text_muted)
+            t.set_mono(text, true)
+            t.set_mono(number, true)
+            let slot = Slot { row: NO_ROW, back, marks, text, beside, number }
+            hide(mut t, slot)
+            d.sides[s].slots.push(slot)
+        }
+    }
+}
+
+fn hide(mut t: ovel.core.Tree, s: Slot) {
+    for id in [s.back, s.text, s.beside, s.number, s.marks[0], s.marks[1], s.marks[2], s.marks[3]] { t.set_visible(id, false) }
+}
+
+fn Diff.refresh(mut d: Diff, mut t: ovel.core.Tree) {
+    if d.fonts_gen != t.fonts_gen { d.fit(mut t) }
+    let ly = t.layers[d.sides[0].layer.to_u64()]
+    d.scroll_to(mut t, ly.scroll_x, ly.scroll_y)
+}
+
+/// The width of the widest line, and of its place at the least.
+fn Diff.wide(d: Diff, t: ovel.core.Tree) -> f32 {
+    let columns = std.num.min(std.num.max(d.before.columns, d.after.columns), ovel.code.SHOWN)
+    std.f32.max((columns + 1u64).to_f32() * t.fonts[MONO].advance(48u32) + 2.0 * PAD, t.w[d.sides[0].area.to_u64()])
+}
+
+/// Scroll both texts to (`x`, `y`), no farther than they go.
+fn Diff.scroll_to(mut d: Diff, mut t: ovel.core.Tree, x: f32, y: f32) {
+    let a = d.sides[0].area.to_u64()
+    let high = d.rows.len().to_f32() * d.pitch + 2.0 * EDGE
+    let nx = (std.f32.clamp(x, 0.0, d.wide(t) - t.w[a]) * t.zoom).round() / t.zoom
+    let ny = (std.f32.clamp(y, 0.0, std.f32.max(high - t.h[a], 0.0)) * t.zoom).round() / t.zoom
+    for s in 0..d.sides.len() {
+        for (id, to) in [(d.sides[s].layer, nx), (d.sides[s].numbers, 0.0)] {
+            let ly = t.layers[id.to_u64()]
+            if to != ly.scroll_x || ny != ly.scroll_y { t.scroll_layer(id, to - ly.scroll_x, ny - ly.scroll_y) }
+        }
+        d.show(mut t, s)
+    }
+}
+
+fn Diff.show(mut d: Diff, mut t: ovel.core.Tree, s: u64) {
+    let y = t.layers[d.sides[s].layer.to_u64()].scroll_y
+    let first = (std.f32.max(y - EDGE, 0.0) / d.pitch).to_u64()
+    let bottom = y + t.h[d.view.to_u64()]
+    let n = d.sides[s].slots.len()
+    for k in 0..n {
+        let r = first + (k + n - first % n) % n
+        let slot = d.sides[s].slots[k]
+        if r >= d.rows.len() || EDGE + r.to_f32() * d.pitch >= bottom {
+            if slot.row != NO_ROW { d.sides[s].slots[k] = Slot { row: NO_ROW, ..slot } }
+            hide(mut t, slot)
+            continue
+        }
+        if slot.row != r {
+            d.sides[s].slots[k] = Slot { row: r, ..slot }
+            d.bind(mut t, slot, s, r)
+        }
+        let color = d.back_of(s, r)
+        for id in [slot.back, slot.beside] {
+            t.set_bg(id, color)
+            t.set_visible(id, color & 255u32 != 0u32)
+        }
+    }
+}
+
+/// The color behind a row.
+fn Diff.back_of(d: Diff, s: u64, r: u64) -> u32 {
+    let row = d.rows[r]
+    let (line, second) = d.face(row, s)
+    let color = if row.hidden > 0u32 { ovel.editor.tint(d.theme.text, 0x12u32) } else if d.blocks[row.block.to_u64()].same { 0u32 } else if line == NO_LINE { ovel.editor.tint(d.theme.text, 0x09u32) } else { ovel.editor.tint(if second { d.colors.added } else { d.colors.removed }, 0x24u32) }
+    let on = d.selected && r >= std.num.min(d.anchor, d.head) && r <= std.num.max(d.anchor, d.head) && (!d.split || s == d.side)
+    if !on { return color }
+    // Not the accent: on many themes it is as red as a removed line.
+    if color & 255u32 == 0u32 { ovel.editor.tint(d.theme.text, 0x30u32) } else { ovel.render.lerp_rgba(ovel.editor.tint(color, 0x60u32), ovel.editor.tint(d.theme.text, 0x40u32), 100u32) }
+}
+
+fn Diff.bind(mut d: Diff, mut t: ovel.core.Tree, slot: Slot, s: u64, r: u64) {
+    let row = d.rows[r]
+    let (line, second) = d.face(row, s)
+    let same = d.blocks[row.block.to_u64()].same
+    let (a, g) = (d.sides[s].area.to_u64(), d.sides[s].gutter.to_u64())
+    let y = t.y[a] + EDGE + r.to_f32() * d.pitch
+    let _ = t.set_rect(slot.back, t.x[a], y, d.wide(t), d.pitch)
+    let _ = t.set_rect(slot.beside, t.x[g], y, t.w[g], d.pitch)
+    for id in slot.marks { t.set_visible(id, false) }
+    t.set_visible(slot.text, line != NO_LINE)
+    t.set_visible(slot.number, line != NO_LINE && row.hidden == 0u32)
+    if line == NO_LINE { return }
+    let (pad, h) = (t.fonts[MONO].pad, t.fonts[MONO].box_h(1u64) + 1.0)
+    let ty = y + 0.5 * (d.pitch - t.fonts[MONO].line_h) - t.fonts[MONO].line_top(0u64)
+    let left = t.x[a] + PAD
+    if row.hidden > 0u32 {
+        t.set_text(slot.text, if s == 0u64 { "... ${row.hidden} unchanged lines" } else { "" })
+        d.inks.clear()
+        t.set_inks(slot.text, d.inks)
+        t.set_fg(slot.text, d.theme.text_muted)
+    } else {
+        let l = line.to_u64()
+        if second { draw_into(mut d.after, l, d.colors, mut d.line, mut d.inks) } else { draw_into(mut d.before, l, d.colors, mut d.line, mut d.inks) }
+        t.set_text_bytes(slot.text, d.line)
+        t.set_inks(slot.text, d.inks)
+        t.set_fg(slot.text, d.theme.text)
+        if !same { d.mark(mut t, slot, row, line, second, left, y) }
+        d.write_number(row, s, second, same)
+        t.set_text_bytes(slot.number, d.line)
+        let ink = if same { d.theme.text_muted } else if second { d.colors.added } else { d.colors.removed }
+        t.set_fg(slot.number, ink)
+        let nw = t.fonts[MONO].box_w(t.text(slot.number)) + 1.0
+        let _ = t.set_rect(slot.number, t.x[g] + t.w[g] - PAD - nw + 1.0 + pad, ty, nw, h)
+    }
+    let w = t.fonts[MONO].box_w(t.text(slot.text)) + t.fonts[MONO].advance(32u32)
+    let _ = t.set_rect(slot.text, left - pad, ty, w, h)
+}
+
+/// Leave line `l` of `c` in `line` as it is drawn, and its colors in `inks`.
+fn draw_into(mut c: ovel.code.CodeText, l: u64, colors: ovel.code.CodeColors, mut line: Vec<u8>, mut inks: Vec<ovel.core.Ink>) {
+    c.read_line(l)
+    let (lo, hi) = c.line_range(l)
+    ovel.code.draw_line(c.bytes[lo..hi], c.tab, mut line)
+    ovel.code.inks_of(c.bytes[lo..hi], c.parts, colors, c.tab, mut inks)
+}
+
+/// Mark the words that differ from the line of the other text in this place.
+fn Diff.mark(mut d: Diff, mut t: ovel.core.Tree, slot: Slot, row: Row, line: u32, second: bool, left: f32, y: f32) {
+    let k = d.blocks[row.block.to_u64()]
+    let at = line - (if second { k.b0 } else { k.a0 })
+    if at >= (if second { k.a1 - k.a0 } else { k.b1 - k.b0 }) { return }
+    let (a0, a1) = d.before.line_range((k.a0 + at).to_u64())
+    let (b0, b1) = d.after.line_range((k.b0 + at).to_u64())
+    if !d.m.words(d.before.bytes[a0..a1], d.after.bytes[b0..b1]) { return }
+    let n = if second { d.m.marks_b.len() } else { d.m.marks_a.len() }
+    let color = ovel.editor.tint(if second { d.colors.added } else { d.colors.removed }, 0x50u32)
+    for i in 0..std.num.min(n, 4u64) {
+        let m = if second { d.m.marks_b[i] } else { d.m.marks_a[i] }
+        // More than there are boxes for: the last one goes to the end of them all.
+        let last = if i == 3u64 { if second { d.m.marks_b[n - 1u64] } else { d.m.marks_a[n - 1u64] } } else { m }
+        let (from, to) = if second { (d.after.drawn(b0, b1, m.from), d.after.drawn(b0, b1, last.to)) } else { (d.before.drawn(a0, a1, m.from), d.before.drawn(a0, a1, last.to)) }
+        let (x0, x1) = (t.fonts[MONO].x_at(d.line, 0u64, std.num.min(from, d.line.len())), t.fonts[MONO].x_at(d.line, 0u64, std.num.min(to, d.line.len())))
+        t.set_bg(slot.marks[i], color)
+        t.set_radius(slot.marks[i], 2.0)
+        let _ = t.set_rect(slot.marks[i], left + x0, y, x1 - x0, d.pitch)
+        t.set_visible(slot.marks[i], true)
+    }
+}
+
+/// The lines from `a` to `b`, with the line breaks between them.
+fn ovel.code.CodeText.lines_text(c: ovel.code.CodeText, a: u32, b: u32) -> str { c.slice(c.line_range(a.to_u64()).0, c.line_range(b.to_u64()).1) }
+
+fn ovel.code.CodeText.drawn(c: ovel.code.CodeText, lo: u64, hi: u64, at: u32) -> u64 { ovel.code.to_drawn(c.bytes[lo..hi], at.to_u64(), c.tab) }
+
+/// Leave the numbers and the sign of a row in `line`.
+fn Diff.write_number(mut d: Diff, row: Row, s: u64, second: bool, same: bool) {
+    let wide = d.digits()
+    d.line.clear()
+    let lines = [row.a, row.b]
+    for k in 0..2u64 {
+        if d.split && k != s { continue }
+        let start = d.line.len()
+        for _ in 0..wide + 1u64 { d.line.push(32u8) }
+        // The digits from the last one to the first, and nothing without a line.
+        let n = if lines[k] == NO_LINE { 0u32 } else { lines[k] + 1u32 }
+        let at = start + wide
+        while n > 0u32 {
+            at = at - 1u64
+            d.line[at] = 48u8 + (n % 10u32).to_u8()
+            n = n / 10u32
+        }
+    }
+    d.line.push(if same { 32u8 } else if second { 43u8 } else { 45u8 })
+}
+
+// ------------------------------------------------------------------ the selection
+
+/// The selected lines, with a line break between them. Those that are folded
+/// within the selection are a part of it.
+pub fn Diff.selected_text(d: Diff) -> str {
+    let out = ""
+    if !d.selected { return out }
+    let some = false
+    for r in std.num.min(d.anchor, d.head)..std.num.max(d.anchor, d.head) + 1u64 {
+        let row = d.rows[r]
+        let (line, second) = d.face(row, d.side)
+        if line == NO_LINE { continue }
+        let last = line + std.num.max(row.hidden, 1u32) - 1u32
+        if some { out.push("\n") }
+        out.push(if second { d.after.lines_text(line, last) } else { d.before.lines_text(line, last) })
+        some = true
+    }
+    out
+}
+
+/// Select `row`, or with `extend` up to it, and scroll there.
+pub fn Diff.select(mut d: Diff, mut t: ovel.core.Tree, side: u64, row: u64, extend: bool) {
+    if d.rows.is_empty() { return }
+    let r = std.num.min(row, d.rows.len() - 1u64)
+    if !extend || !d.selected || side != d.side { d.anchor = r }
+    d.selected = true
+    d.head = r
+    d.side = if d.split { std.num.min(side, 1u64) } else { 0u64 }
+    d.reveal(mut t, r)
+}
+
+fn Diff.reveal(mut d: Diff, mut t: ovel.core.Tree, r: u64) {
+    let ly = t.layers[d.sides[0].layer.to_u64()]
+    let y = r.to_f32() * d.pitch
+    d.scroll_to(mut t, ly.scroll_x, std.f32.max(std.f32.min(ly.scroll_y, y), y + d.pitch + 2.0 * EDGE - t.h[d.view.to_u64()]))
+}
+
+/// Show the lines that `row` stands for. Returns whether it stands for some.
+pub fn Diff.unfold(mut d: Diff, mut t: ovel.core.Tree, row: u64) -> bool {
+    if row >= d.rows.len() || d.rows[row].hidden == 0u32 { return false }
+    let b = d.rows[row].block.to_u64()
+    d.blocks[b] = Block { open: true, ..d.blocks[b] }
+    d.make_rows()
+    // The rows below have other numbers now.
+    d.anchor = row
+    d.head = row
+    d.refresh(mut t)
+    true
+}
+
+/// Select the first line of the next change after the selection, or of the
+/// one before it, and scroll there. Returns whether there is one.
+pub fn Diff.next_change(mut d: Diff, mut t: ovel.core.Tree) -> bool { d.go_to_change(mut t, true) }
+
+pub fn Diff.previous_change(mut d: Diff, mut t: ovel.core.Tree) -> bool { d.go_to_change(mut t, false) }
+
+fn Diff.starts_change(d: Diff, r: u64) -> bool {
+    let b = d.rows[r].block
+    !d.blocks[b.to_u64()].same && (r == 0u64 || d.rows[r - 1u64].block != b)
+}
+
+fn Diff.go_to_change(mut d: Diff, mut t: ovel.core.Tree, forward: bool) -> bool {
+    let n = d.rows.len()
+    let r = NO_ROW
+    if forward {
+        r = if d.selected { d.head + 1u64 } else { 0u64 }
+        while r < n && !d.starts_change(r) { r = r + 1u64 }
+        if r >= n { return false }
+    } else {
+        let at = if d.selected { d.head } else { n }
+        while at > 0u64 && r == NO_ROW {
+            at = at - 1u64
+            if d.starts_change(at) { r = at }
+        }
+        if r == NO_ROW { return false }
+    }
+    // As much of it as there is room for, and its start at least.
+    let end = r
+    while end + 1u64 < n && d.rows[end + 1u64].block == d.rows[r].block { end = end + 1u64 }
+    d.reveal(mut t, end)
+    let side = if d.selected { d.side } else { 1u64 }
+    d.select(mut t, side, r, false)
+    true
+}
+
+// ------------------------------------------------------------------ input
+
+/// Up, Down, Page Up, Page Down, Home and End move the selection, with Shift
+/// they extend it; Left and Right go to the other text; Enter and Space unfold;
+/// Alt+Down and Alt+Up go to the next change and the one before; Ctrl+C or
+/// Cmd+C copies, and Ctrl+A or Cmd+A selects all.
+pub fn Diff.on_key(mut d: Diff, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != d.view || d.rows.is_empty() { return .Ignored }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
+    let last = d.rows.len() - 1u64
+    if ctrl {
+        if alt || shift { return .Ignored }
+        if key == 99u32 || key == 67u32 { return if d.selected { .Copy(d.selected_text()) } else { .Done } }
+        if key != 97u32 && key != 65u32 { return .Ignored }
+        d.selected = true
+        d.anchor = 0u64
+        d.head = last
+        d.refresh(mut t)
+        return .Done
+    }
+    let (up, down) = (key == ovel.input.KEY_UP, key == ovel.input.KEY_DOWN)
+    if alt {
+        if shift || !(up || down) { return .Ignored }
+        let _ = d.go_to_change(mut t, down)
+        return .Done
+    }
+    let page = std.num.max((t.h[d.view.to_u64()] / d.pitch).to_u64(), 2u64) - 1u64
+    let at = d.head
+    let to = 0u64
+    if up || key == ovel.input.KEY_PAGE_UP {
+        to = if d.selected { at - std.num.min(at, if up { 1u64 } else { page }) } else { last }
+    } else if down || key == ovel.input.KEY_PAGE_DOWN {
+        to = if d.selected { at + (if down { 1u64 } else { page }) } else { 0u64 }
+    } else if key == ovel.input.KEY_HOME {
+        to = 0u64
+    } else if key == ovel.input.KEY_END {
+        to = last
+    } else if (key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT) && d.split && d.selected {
+        d.side = if key == ovel.input.KEY_RIGHT { 1u64 } else { 0u64 }
+        d.refresh(mut t)
+        return .Done
+    } else if (key == ovel.input.KEY_ENTER || key == 32u32) && d.selected {
+        return if d.unfold(mut t, at) { .Done } else { .Ignored }
+    } else if key == ovel.input.KEY_ESCAPE && d.selected {
+        d.selected = false
+        d.refresh(mut t)
+        return .Done
+    } else {
+        return .Ignored
+    }
+    let side = d.side
+    d.select(mut t, side, to, shift)
+    .Done
+}
+
+/// The row at the screen's `y`, and the side at `x`.
+fn Diff.row_under(d: Diff, t: ovel.core.Tree, x: f32, y: f32) -> (u64, u64) {
+    let v = d.view.to_u64()
+    let o = t.layer_view(t.layer_ids[v])
+    let side = if d.split && x + o.dx >= t.x[d.sides[1].gutter.to_u64()] { 1u64 } else { 0u64 }
+    let at = (y + t.layer_view(d.sides[0].layer).dy - t.y[v] - EDGE) / d.pitch
+    (if at < 0.0 { 0u64 } else { at.to_u64() }, side)
+}
+
+/// The left button went down at screen point (`px`, `py`), and the diff has
+/// the focus: it selects a row, with `extend` (Shift) all up to there, and
+/// opens one that hides others. Then give `view` the pointer for a drag.
+pub fn Diff.on_press(mut d: Diff, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, extend: bool) -> bool {
+    if focused != d.view { return false }
+    let (r, side) = d.row_under(t, px, py)
+    if r >= d.rows.len() || d.unfold(mut t, r) { return true }
+    d.select(mut t, side, r, extend)
+    true
+}
+
+/// The pointer that pressed is at (`px`, `py`) now. While it is past an edge,
+/// `tick` moves the rows on.
+pub fn Diff.on_drag(mut d: Diff, mut t: ovel.core.Tree, px: f32, py: f32) {
+    if !d.selected { return }
+    d.held = .Some((px, py))
+    let (r, _) = d.row_under(t, px, py)
+    let side = d.side
+    d.select(mut t, side, r, true)
+}
+
+/// The button came up, or the pointer was lost.
+pub fn Diff.on_drop(mut d: Diff) { d.held = .None }
+
+/// Go on with a selection that is dragged past an edge. False when nothing moves.
+pub fn Diff.tick(mut d: Diff, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let .Some((x, y)) = d.held else { return false }
+    let v = d.view.to_u64()
+    let top = t.y[v] - t.layer_view(t.layer_ids[v]).dy
+    if y >= top && y <= top + t.h[v] { return false }
+    d.held_s = d.held_s + dt_s
+    if d.held_s >= 0.04 {
+        d.held_s = 0.0
+        d.on_drag(mut t, x, y)
+    }
+    true
+}
+
+/// Scroll the rows, both texts together. Returns whether they moved: at their
+/// end the turn is for `Wheel.outer`.
+pub fn Diff.on_wheel(mut d: Diff, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    let mine = false
+    for s in d.sides { if w.layer == s.layer || w.layer == s.numbers { mine = true } }
+    if !mine { return false }
+    let was = t.layers[d.sides[0].layer.to_u64()]
+    d.scroll_to(mut t, was.scroll_x + w.dx, was.scroll_y + w.dy)
+    let now = t.layers[d.sides[0].layer.to_u64()]
+    now.scroll_x != was.scroll_x || now.scroll_y != was.scroll_y
+}

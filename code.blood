@@ -1,0 +1,1103 @@
+/// Ovel Code — what an editor and a diff for code stand on: the parts that
+/// get a color, and a text with its lines, its selection and its history. It
+/// knows strings, comments, numbers and words, not the grammar of a language,
+/// so it also works on code that is not finished yet.
+namespace ovel.code
+
+// ------------------------------------------------------------------ colors
+
+/// What a part of code is.
+pub const KEYWORD: u8 = 1u8
+pub const STRING: u8 = 2u8
+pub const NUMBER: u8 = 3u8
+pub const COMMENT: u8 = 4u8
+/// A name that is called, or that starts with a capital letter.
+pub const NAME: u8 = 5u8
+/// A line that a diff adds, or removes.
+pub const ADDED: u8 = 6u8
+pub const REMOVED: u8 = 7u8
+
+/// Bytes `[from, to)` of a line.
+@derive(Copy, Eq, Show)
+pub struct Part {
+    from: u32
+    to: u32
+    kind: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct CodeColors {
+    keyword: u32
+    string: u32
+    number: u32
+    comment: u32
+    name: u32
+    added: u32
+    removed: u32
+}
+
+/// The colors for code on `theme`, dark or light as its surface is.
+pub fn colors_on(theme: ovel.visual.Theme) -> CodeColors {
+    let s = theme.surface
+    if (s >> 24u32) + ((s >> 16u32) & 255u32) + ((s >> 8u32) & 255u32) < 384u32 {
+        CodeColors { keyword: 0xC4A7F5FF, string: 0x9AD6A5FF, number: 0xF0B77AFF, comment: 0x8291A7FF, name: 0x8AB8F8FF, added: 0x86D99AFF, removed: 0xF59A9AFF }
+    } else {
+        CodeColors { keyword: 0x9333EAFF, string: 0x15803DFF, number: 0xB45309FF, comment: 0x64748BFF, name: 0x1D4ED8FF, added: 0x15803DFF, removed: 0xB91C1CFF }
+    }
+}
+
+/// The color of a part; 0, the text's own, for none.
+pub fn CodeColors.of(c: CodeColors, kind: u8) -> u32 {
+    if kind == KEYWORD { c.keyword } else if kind == STRING { c.string } else if kind == NUMBER { c.number } else if kind == COMMENT { c.comment } else if kind == NAME { c.name } else if kind == ADDED { c.added } else if kind == REMOVED { c.removed } else { 0u32 }
+}
+
+// ------------------------------------------------------------------ languages
+
+const C_LIKE: [str; 84] = [
+    "abstract", "as", "async", "await", "bool", "boolean", "break", "case", "catch", "char", "class", "const",
+    "continue", "default", "defer", "delete", "do", "double", "else", "enum", "export", "extends", "extension",
+    "false", "final", "finally", "float", "for", "from", "fun", "func", "function", "go", "guard", "if",
+    "implements", "import", "in", "instanceof", "int", "interface", "internal", "is", "let", "long", "namespace",
+    "new", "nil", "null", "object", "of", "override", "package", "private", "protected", "protocol", "public",
+    "range", "readonly", "return", "self", "static", "string", "struct", "super", "switch", "this", "throw",
+    "throws", "true", "try", "type", "typeof", "undefined", "unsigned", "using", "val", "var", "virtual", "void",
+    "when", "where", "while", "yield",
+]
+const RUST: [str; 53] = [
+    "Self", "as", "async", "await", "bool", "break", "char", "const", "continue", "crate", "dyn", "else", "enum",
+    "extern", "f32", "f64", "false", "fn", "for", "i16", "i32", "i64", "i8", "if", "impl", "in", "isize", "let",
+    "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "static", "str", "struct", "super",
+    "trait", "true", "type", "u16", "u32", "u64", "u8", "unsafe", "use", "usize", "where", "while",
+]
+const SCRIPT: [str; 55] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "begin", "break", "case", "class", "continue",
+    "def", "del", "do", "done", "elif", "else", "end", "esac", "except", "export", "false", "fi", "finally", "for",
+    "from", "function", "global", "if", "import", "in", "is", "lambda", "local", "module", "nil", "nonlocal", "not",
+    "null", "or", "pass", "raise", "require", "return", "self", "then", "true", "try", "unless", "until", "while",
+    "with", "yield",
+]
+const SQL: [str; 60] = [
+    "add", "all", "alter", "and", "as", "asc", "begin", "between", "by", "case", "commit", "constraint", "create",
+    "default", "delete", "desc", "distinct", "drop", "else", "end", "exists", "foreign", "from", "full", "group",
+    "having", "if", "in", "index", "inner", "insert", "into", "is", "join", "key", "left", "like", "limit", "not",
+    "null", "on", "or", "order", "outer", "primary", "references", "returning", "right", "select", "set", "table",
+    "then", "union", "unique", "update", "values", "view", "when", "where", "with",
+]
+const BLOOD: [str; 48] = [
+    "as", "assert", "bool", "break", "catch", "const", "continue", "derive", "else", "enum", "f32", "f64", "fails",
+    "false", "fn", "for", "i16", "i32", "i64", "i8", "if", "in", "is", "let", "loop", "match", "move", "mut",
+    "namespace", "needs", "priv", "provide", "pub", "requires", "return", "self", "str", "struct", "test", "trait",
+    "true", "try", "u16", "u32", "u64", "u8", "use", "while",
+]
+
+const NO_WORDS: u8 = 0u8
+const DIFF: u8 = 1u8
+const BLOOD_WORDS: u8 = 2u8
+const RUST_WORDS: u8 = 3u8
+const C_WORDS: u8 = 4u8
+const SCRIPT_WORDS: u8 = 5u8
+const SQL_WORDS: u8 = 6u8
+
+const SLASH: u8 = 47u8
+const HASH: u8 = 35u8
+const DASH: u8 = 45u8
+const QUOTE: u8 = 39u8
+const DOUBLE: u8 = 34u8
+const TICK: u8 = 96u8
+const BACKSLASH: u8 = 92u8
+
+/// How a language writes comments, and its words.
+@derive(Copy, Eq, Show)
+pub struct Syntax {
+    words: u8
+    /// `/`, `#` or `-`: what starts a comment up to the line's end; twice but for `#`.
+    sign: u8
+    /// Whether `/*` starts a comment that `*/` ends.
+    block: bool
+    /// Whether `'` starts a string. In Rust it also starts a lifetime.
+    single: bool
+}
+
+fn one_of(lang: str, names: [str]) -> bool {
+    for s in names { if s == lang { return true } }
+    false
+}
+
+/// The syntax of the language named `lang` as after a code fence, such as
+/// `rust`, `js` or `diff`. One it does not know stays in one color.
+pub fn syntax(lang: str) -> Syntax {
+    if one_of(lang, ["diff", "patch"]) { return Syntax { words: DIFF, sign: 0u8, block: false, single: false } }
+    if lang == "blood" { return Syntax { words: BLOOD_WORDS, sign: SLASH, block: false, single: false } }
+    if one_of(lang, ["rust", "rs"]) { return Syntax { words: RUST_WORDS, sign: SLASH, block: true, single: false } }
+    if one_of(lang, ["js", "jsx", "ts", "tsx", "javascript", "typescript", "c", "cpp", "c++", "h", "cs", "csharp", "java", "kotlin", "kt", "swift", "go", "dart", "php", "scala", "json", "jsonc", "css", "scss"]) { return Syntax { words: C_WORDS, sign: SLASH, block: true, single: true } }
+    if one_of(lang, ["python", "py", "ruby", "rb", "sh", "bash", "zsh", "shell", "console", "yaml", "yml", "toml", "ini", "dockerfile", "makefile", "r", "elixir", "fish"]) { return Syntax { words: SCRIPT_WORDS, sign: HASH, block: false, single: true } }
+    if lang == "sql" { return Syntax { words: SQL_WORDS, sign: DASH, block: true, single: true } }
+    if one_of(lang, ["lua", "haskell", "hs"]) { return Syntax { words: SCRIPT_WORDS, sign: DASH, block: false, single: true } }
+    Syntax { words: NO_WORDS, sign: 0u8, block: false, single: false }
+}
+
+/// What starts a comment up to the line's end; empty when nothing does.
+fn Syntax.comment_sign(s: Syntax) -> str {
+    if s.sign == SLASH { "//" } else if s.sign == HASH { "#" } else if s.sign == DASH { "--" } else { "" }
+}
+
+fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// A letter, a digit or `_`. What is not ASCII counts as a letter.
+fn is_word(c: u8) -> bool {
+    is_digit(c) || (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || c == 95u8 || c >= 128u8
+}
+
+fn is_space(c: u8) -> bool { c == 32u8 || c == 9u8 }
+
+fn has_word(list: [str], w: [u8], any_case: bool) -> bool {
+    let first = if any_case { w[0] | 32u8 } else { w[0] }
+    for s in list {
+        let b: [u8] = s
+        if b[0] != first || b.len() != w.len() { continue }
+        let i = 1u64
+        while i < b.len() && (b[i] == w[i] || (any_case && b[i] == (w[i] | 32u8))) { i = i + 1u64 }
+        if i == b.len() { return true }
+    }
+    false
+}
+
+fn Syntax.is_keyword(s: Syntax, w: [u8]) -> bool {
+    if w.len() < 2u64 || w.len() > 11u64 { return false }
+    if s.words == BLOOD_WORDS { has_word(BLOOD, w, false) } else if s.words == RUST_WORDS { has_word(RUST, w, false) } else if s.words == C_WORDS { has_word(C_LIKE, w, false) } else if s.words == SQL_WORDS { has_word(SQL, w, true) } else { has_word(SCRIPT, w, false) }
+}
+
+// What the code before a line leaves open for it: nothing, a comment, a
+// string that ends with its quote, or one that ends with three of it.
+const CLOSED: u8 = 0u8
+const IN_COMMENT: u8 = 1u8
+const IN_THREE: u8 = 128u8
+
+/// Past the first `a` followed by `b` from byte `from` on, or `.None`.
+fn past_pair(line: [u8], from: u64, a: u8, b: u8) -> Option<u64> {
+    let i = from
+    while i + 1u64 < line.len() {
+        if line[i] == a && line[i + 1u64] == b { return .Some(i + 2u64) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Past the three `quote`s that end a string, and what is left open.
+fn past_three(line: [u8], from: u64, quote: u8) -> (u64, u8) {
+    let i = from
+    while i + 2u64 < line.len() {
+        if line[i] == quote && line[i + 1u64] == quote && line[i + 2u64] == quote { return (i + 3u64, CLOSED) }
+        i = i + 1u64
+    }
+    (line.len(), IN_THREE | quote)
+}
+
+/// Past the `quote` that ends a string, and what is left open. One that is
+/// not closed ends at its line, so a stray quote does not color the code
+/// below it. After a backslash at the line's end it goes on in the next one.
+fn past_quote(line: [u8], from: u64, quote: u8) -> (u64, u8) {
+    let i = from
+    while i < line.len() {
+        if line[i] == BACKSLASH {
+            if i + 1u64 == line.len() { return (line.len(), quote) }
+            i = i + 1u64
+        } else if line[i] == quote {
+            return (i + 1u64, CLOSED)
+        }
+        i = i + 1u64
+    }
+    (line.len(), if quote == TICK { quote } else { CLOSED })
+}
+
+/// Add the parts of `line`, which has no line break and starts inside of
+/// `open`, to `out`. Returns what it leaves open for the next line.
+fn Syntax.line(s: Syntax, line: [u8], open: u8, mut out: Vec<Part>) -> u8 {
+    let n = line.len()
+    if s.words == NO_WORDS || (n == 0u64 && open != IN_COMMENT && (open & IN_THREE) == 0u8 && open != TICK) { return CLOSED }
+    if s.words == DIFF {
+        let kind = if line[0] == 43u8 { ADDED } else if line[0] == DASH { REMOVED } else if line[0] == 64u8 { NAME } else { 0u8 }
+        if kind != 0u8 { out.push(Part { from: 0u32, to: n.to_u32(), kind }) }
+        return CLOSED
+    }
+    let (at, left) = (0u64, CLOSED)
+    if open == IN_COMMENT {
+        if past_pair(line, 0u64, 42u8, SLASH) is .Some(end) { at = end } else {
+            at = n
+            left = open
+        }
+    } else if (open & IN_THREE) != 0u8 {
+        let (end, more) = past_three(line, 0u64, open ^ IN_THREE)
+        at = end
+        left = more
+    } else if open != CLOSED {
+        let (end, more) = past_quote(line, 0u64, open)
+        at = end
+        left = more
+    }
+    if at > 0u64 { out.push(Part { from: 0u32, to: at.to_u32(), kind: if open == IN_COMMENT { COMMENT } else { STRING } }) }
+    while at < n {
+        let c = line[at]
+        let next = if at + 1u64 < n { line[at + 1u64] } else { 0u8 }
+        let (end, kind) = (at + 1u64, 0u8)
+        // In a shell, `#` inside a word is not a comment.
+        if c == s.sign && (if c == HASH { at == 0u64 || is_space(line[at - 1u64]) } else { next == c }) {
+            end = n
+            kind = COMMENT
+        } else if s.block && c == SLASH && next == 42u8 {
+            kind = COMMENT
+            if past_pair(line, at + 2u64, 42u8, SLASH) is .Some(e) { end = e } else {
+                end = n
+                left = IN_COMMENT
+            }
+        } else if c == DOUBLE || c == TICK || (c == QUOTE && (s.single || next == BACKSLASH || is_char(line, at))) {
+            let (e, more) = if next == c && at + 2u64 < n && line[at + 2u64] == c { past_three(line, at + 3u64, c) } else { past_quote(line, at + 1u64, c) }
+            end = e
+            left = more
+            kind = STRING
+        } else if is_digit(c) {
+            // Two dots are a range, not a part of the number.
+            while end < n && (is_word(line[end]) || (line[end] == 46u8 && end + 1u64 < n && is_digit(line[end + 1u64]))) { end = end + 1u64 }
+            kind = NUMBER
+        } else if is_word(c) {
+            while end < n && is_word(line[end]) { end = end + 1u64 }
+            let called = end < n && (line[end] == 40u8 || (line[end] == 33u8 && end + 1u64 < n && line[end + 1u64] == 40u8))
+            kind = if s.is_keyword(line[at..end]) { KEYWORD } else if called || (c >= 65u8 && c <= 90u8) { NAME } else { 0u8 }
+        }
+        if kind != 0u8 { out.push(Part { from: at.to_u32(), to: end.to_u32(), kind }) }
+        at = end
+    }
+    left
+}
+
+/// Whether the quote at `at` starts a character, and not a lifetime of Rust.
+fn is_char(line: [u8], at: u64) -> bool {
+    if at + 1u64 >= line.len() { return false }
+    let e = ovel.text.next_char(line, at + 1u64)
+    e < line.len() && line[e] == QUOTE
+}
+
+// ------------------------------------------------------------------ the text
+
+/// What a step in the history is, so that typed letters join to one.
+const TYPED: u8 = 0u8
+const DELETED: u8 = 1u8
+const OTHER: u8 = 2u8
+
+/// History limits: past either one the oldest quarter of the steps goes.
+const MAX_OPS: u64 = 4096u64
+const MAX_LOG: u64 = 1048576u64
+/// How many lines the search for the other bracket of a pair looks at.
+const PAIR_LINES: u64 = 1000u64
+const ALL: u64 = 18446744073709551615u64
+
+/// `del` bytes at `at` gave way to `ins` ones. The log has both runs from
+/// `log_at` on, the removed one first.
+@derive(Copy)
+struct Op {
+    at: u32
+    del: u32
+    ins: u32
+    log_at: u32
+    /// The selection before and after.
+    cursor: u32
+    anchor: u32
+    to_cursor: u32
+    to_anchor: u32
+    kind: u8
+    /// It belongs to the step of the one before.
+    joined: bool
+}
+
+/// Code as one run of bytes, with the start of each line: a line takes 5
+/// bytes next to its text. `cursor` and `anchor` are bytes of it.
+pub struct CodeText {
+    bytes: Vec<u8>
+    starts: Vec<u32>
+    /// What each line starts in; those from `known` on are out of date.
+    open: Vec<u8>
+    known: u64
+    syntax: Syntax
+    /// How many columns a tab is wide, and a step to the right.
+    tab: u64
+    /// Whether the Tab key types a tab, and not spaces.
+    tabs: bool
+    cursor: u64
+    anchor: u64
+    ops: Vec<Op>
+    log: Vec<u8>
+    done: u64
+    /// Whether the next change can join the last step.
+    joins: bool
+    /// What an input method has not finished: in the text, not in the history.
+    mark_at: u64
+    mark_len: u64
+    /// The columns of the widest line there was.
+    columns: u64
+    /// Lines that changed since `take_changed`, up to before the second one.
+    changed: (u64, u64)
+    parts: Vec<Part>
+}
+
+pub fn code_text(lang: str, s: str) -> CodeText {
+    let c = CodeText {
+        bytes: Vec.new<u8>(), starts: Vec.new<u32>(), open: Vec.new<u8>(), known: 1u64, syntax: syntax(lang), tab: 4u64, tabs: false
+        cursor: 0u64, anchor: 0u64, ops: Vec.new<Op>(), log: Vec.new<u8>(), done: 0u64, joins: false, mark_at: 0u64, mark_len: 0u64
+        columns: 0u64, changed: (0u64, ALL), parts: Vec.new<Part>()
+    }
+    c.set(s)
+    c
+}
+
+/// Another text, with the caret at its start and no history.
+pub fn CodeText.set(mut c: CodeText, s: [u8]) {
+    let lines = 1u64
+    for b in s { if b == 10u8 { lines = lines + 1u64 } }
+    c.bytes = Vec.with_capacity<u8>(s.len())
+    c.starts = Vec.with_capacity<u32>(lines)
+    c.open = Vec.with_capacity<u8>(lines)
+    c.starts.push(0u32)
+    c.open.push(CLOSED)
+    clean_into(s, mut c.bytes)
+    for i in 0..c.bytes.len() {
+        if c.bytes[i] == 10u8 {
+            c.starts.push((i + 1u64).to_u32())
+            c.open.push(CLOSED)
+        }
+    }
+    c.known = 1u64
+    c.cursor = 0u64
+    c.anchor = 0u64
+    c.ops.clear()
+    c.log.clear()
+    c.done = 0u64
+    c.joins = false
+    c.mark_len = 0u64
+    c.columns = 0u64
+    for l in 0..c.starts.len() { c.measure(l) }
+    c.changed = (0u64, ALL)
+}
+
+/// Lines end with one byte 10, whichever way they did in `s`.
+fn clean_into(s: [u8], mut out: Vec<u8>) {
+    for i in 0..s.len() {
+        if s[i] != 13u8 { out.push(s[i]) } else if i + 1u64 == s.len() || s[i + 1u64] != 10u8 { out.push(10u8) }
+    }
+}
+
+fn CodeText.measure(mut c: CodeText, l: u64) {
+    let (lo, hi) = c.line_range(l)
+    // Only a line with as many bytes can be wider, but for tabs.
+    if (hi - lo) * c.tab <= c.columns { return }
+    c.columns = std.num.max(c.columns, column_of(c.bytes[lo..hi], hi - lo, c.tab))
+}
+
+/// The column of byte `at` of `line`: a character is one, a tab goes to the next stop.
+pub fn column_of(line: [u8], at: u64, tab: u64) -> u64 {
+    let column = 0u64
+    for i in 0..at {
+        if line[i] == 9u8 { column = column + tab - column % tab } else if ovel.text.starts_char(line[i]) { column = column + 1u64 }
+    }
+    column
+}
+
+pub fn CodeText.line_count(c: CodeText) -> u64 { c.starts.len() }
+
+/// Where line `l` starts, and where it ends before its line break.
+pub fn CodeText.line_range(c: CodeText, l: u64) -> (u64, u64) {
+    (c.starts[l].to_u64(), if l + 1u64 < c.starts.len() { c.starts[l + 1u64].to_u64() - 1u64 } else { c.bytes.len() })
+}
+
+/// The line that byte `pos` is on.
+pub fn CodeText.line_of(c: CodeText, pos: u64) -> u64 {
+    let (lo, hi) = (0u64, c.starts.len())
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if c.starts[mid].to_u64() <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The selection, its start first.
+pub fn CodeText.selection(c: CodeText) -> (u64, u64) {
+    (std.num.min(c.cursor, c.anchor), std.num.max(c.cursor, c.anchor))
+}
+
+/// The bytes `[lo, hi)` as a string.
+pub fn CodeText.slice(c: CodeText, lo: u64, hi: u64) -> str { std.text.from_utf8_lossy(c.bytes[lo..hi]) }
+
+/// What line `l` starts in.
+fn CodeText.open_at(mut c: CodeText, l: u64) -> u8 {
+    while c.known <= l {
+        let k = c.known
+        let (lo, hi) = c.line_range(k - 1u64)
+        c.parts.clear()
+        let left = c.syntax.line(c.bytes[lo..hi], c.open[k - 1u64], mut c.parts)
+        c.open[k] = left
+        c.known = k + 1u64
+    }
+    c.open[l]
+}
+
+/// Leave the parts of line `l` in `parts`.
+pub fn CodeText.read_line(mut c: CodeText, l: u64) {
+    let open = c.open_at(l)
+    let (lo, hi) = c.line_range(l)
+    c.parts.clear()
+    let _ = c.syntax.line(c.bytes[lo..hi], open, mut c.parts)
+}
+
+/// The lines that changed since the last call, up to before the second one.
+pub fn CodeText.take_changed(mut c: CodeText) -> (u64, u64) {
+    let was = c.changed
+    c.changed = (ALL, 0u64)
+    was
+}
+
+/// Put `s` in the place of the `del` bytes at `at`, and nothing in the history.
+fn CodeText.splice(mut c: CodeText, at: u64, del: u64, s: [u8]) {
+    let first = c.line_of(at)
+    let (gone, new) = (c.line_of(at + del) - first, 0u64)
+    for b in s { if b == 10u8 { new = new + 1u64 } }
+    let ins = s.len()
+    make_room(mut c.bytes, at, del, ins, 0u8)
+    for i in 0..ins { c.bytes[at + i] = s[i] }
+    make_room(mut c.starts, first + 1u64, gone, new, 0u32)
+    make_room(mut c.open, first + 1u64, gone, new, CLOSED)
+    let l = first + 1u64
+    for i in 0..ins {
+        if s[i] == 10u8 {
+            c.starts[l] = (at + i + 1u64).to_u32()
+            l = l + 1u64
+        }
+    }
+    if ins != del {
+        let by = ins.to_u32().wrapping_sub(del.to_u32())
+        for k in l..c.starts.len() { c.starts[k] = c.starts[k].wrapping_add(by) }
+    }
+    for k in first..l { c.measure(k) }
+    // The changed lines are read again, and what is below them stays as it
+    // is when they end in the same way as before.
+    let (below, had) = (l, c.known)
+    let to = if gone == new { below } else { ALL }
+    if had > first + 1u64 {
+        c.known = first + 1u64
+        if below < c.starts.len() {
+            if had > first + gone + 1u64 {
+                let was = c.open[below]
+                if c.open_at(below) == was { c.known = had + new - gone } else { to = ALL }
+            } else {
+                to = ALL
+            }
+        }
+    }
+    let (lo, hi) = c.changed
+    // A line below that was to be drawn anew may have another number now.
+    c.changed = (std.num.min(lo, first), if gone != new || (hi > 0u64 && hi == ALL) { ALL } else { std.num.max(hi, to) })
+}
+
+/// Make the `del` items at `at` a run of `ins`, for the caller to write.
+fn make_room<T: std.Copy>(mut v: Vec<T>, at: u64, del: u64, ins: u64, empty: T) {
+    let tail = v.len() - at - del
+    if ins > del {
+        for _ in 0..ins - del { v.push(empty.clone()) }
+        v.copy_within(at + ins, at + del, tail)
+    } else if ins < del {
+        v.copy_within(at + ins, at + del, tail)
+        v.truncate(v.len() - (del - ins))
+    }
+}
+
+/// Bytes `[lo, hi)` become `s`, as a step or as a part of the last one. The
+/// caret goes to its end; `land` puts it elsewhere.
+fn CodeText.edit(mut c: CodeText, kind: u8, lo: u64, hi: u64, s: [u8]) {
+    // A new step drops those that were undone.
+    if c.done < c.ops.len() {
+        c.log.truncate(c.ops[c.done].log_at.to_u64())
+        c.ops.truncate(c.done)
+    }
+    let log_at = c.log.len()
+    for i in lo..hi { c.log.push(c.bytes[i]) }
+    for b in s { c.log.push(b) }
+    let n = c.ops.len()
+    let joined = c.joins && n > 0u64 && c.ops[n - 1u64].kind == kind
+    let end = lo + s.len()
+    c.ops.push(Op { at: lo.to_u32(), del: (hi - lo).to_u32(), ins: s.len().to_u32(), log_at: log_at.to_u32(), cursor: c.cursor.to_u32(), anchor: c.anchor.to_u32(), to_cursor: end.to_u32(), to_anchor: end.to_u32(), kind, joined })
+    c.done = n + 1u64
+    c.joins = kind != OTHER
+    c.splice(lo, hi - lo, s)
+    c.cursor = end
+    c.anchor = end
+    c.trim()
+}
+
+fn CodeText.trim(mut c: CodeText) {
+    if c.ops.len() <= MAX_OPS && c.log.len() <= MAX_LOG { return }
+    let n = c.ops.len()
+    let drop = std.num.max(n / 4u64, 1u64)
+    while drop < n && (c.ops[drop].joined || c.log.len() - c.ops[drop].log_at.to_u64() > MAX_LOG) { drop = drop + 1u64 }
+    // The last step stays, however long it is.
+    while drop > 0u64 && (drop == n || c.ops[drop].joined) { drop = drop - 1u64 }
+    if drop == 0u64 { return }
+    let cut = c.ops[drop].log_at
+    for k in drop..n {
+        let o = c.ops[k]
+        c.ops[k - drop] = Op { log_at: o.log_at - cut, ..o }
+    }
+    c.ops.truncate(n - drop)
+    c.log.copy_within(0u64, cut.to_u64(), c.log.len() - cut.to_u64())
+    c.log.truncate(c.log.len() - cut.to_u64())
+    c.done = n - drop
+}
+
+/// The step is done, with this selection after it.
+fn CodeText.land(mut c: CodeText, anchor: u64, cursor: u64) {
+    c.anchor = anchor
+    c.cursor = cursor
+    if c.done > 0u64 {
+        let o = c.ops[c.done - 1u64]
+        c.ops[c.done - 1u64] = Op { to_cursor: cursor.to_u32(), to_anchor: anchor.to_u32(), ..o }
+    }
+}
+
+fn CodeText.logged(c: CodeText, from: u64, n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in from..from + n { out.push(c.log[i]) }
+    out
+}
+
+/// Take the last step back. False when there is none.
+pub fn CodeText.undo(mut c: CodeText) -> bool {
+    c.clear_marked()
+    c.joins = false
+    if c.done == 0u64 { return false }
+    loop {
+        c.done = c.done - 1u64
+        let o = c.ops[c.done]
+        let s = c.logged(o.log_at.to_u64(), o.del.to_u64())
+        c.splice(o.at.to_u64(), o.ins.to_u64(), s)
+        c.cursor = o.cursor.to_u64()
+        c.anchor = o.anchor.to_u64()
+        if !o.joined { return true }
+    }
+}
+
+/// Make the last undone step again.
+pub fn CodeText.redo(mut c: CodeText) -> bool {
+    c.clear_marked()
+    c.joins = false
+    if c.done == c.ops.len() { return false }
+    loop {
+        let o = c.ops[c.done]
+        c.done = c.done + 1u64
+        let s = c.logged((o.log_at + o.del).to_u64(), o.ins.to_u64())
+        c.splice(o.at.to_u64(), o.del.to_u64(), s)
+        c.cursor = o.to_cursor.to_u64()
+        c.anchor = o.to_anchor.to_u64()
+        if c.done == c.ops.len() || !c.ops[c.done].joined { return true }
+    }
+}
+
+// ------------------------------------------------------------------ what an input method has not finished
+
+pub fn CodeText.clear_marked(mut c: CodeText) {
+    if c.mark_len == 0u64 { return }
+    let (at, n) = (c.mark_at, c.mark_len)
+    c.mark_len = 0u64
+    c.splice(at, n, "")
+    c.cursor = at
+    c.anchor = at
+}
+
+/// Show `s`, which an input method has not finished, in place of what this
+/// showed before. `[lo, hi)` is what it selects in it.
+pub fn CodeText.set_marked(mut c: CodeText, s: [u8], lo: u64, hi: u64) {
+    c.clear_marked()
+    if s.len() == 0u64 { return }
+    let (from, to) = c.selection()
+    c.joins = false
+    if from != to { c.edit(OTHER, from, to, "") }
+    let at = c.cursor
+    c.splice(at, 0u64, s)
+    c.mark_at = at
+    c.mark_len = s.len()
+    c.anchor = at + std.num.min(std.num.min(lo, hi), s.len())
+    c.cursor = at + std.num.min(hi, s.len())
+}
+
+// ------------------------------------------------------------------ the caret
+
+/// Put the caret at byte `pos`, or at the start of the character there; with
+/// `extend` the other end of the selection stays.
+pub fn CodeText.go(mut c: CodeText, pos: u64, extend: bool) {
+    let p = if c.mark_len == 0u64 || pos <= c.mark_at { pos } else if pos >= c.mark_at + c.mark_len { pos - c.mark_len } else { c.mark_at }
+    c.clear_marked()
+    p = std.num.min(p, c.bytes.len())
+    while p > 0u64 && p < c.bytes.len() && !ovel.text.starts_char(c.bytes[p]) { p = p - 1u64 }
+    c.cursor = p
+    if !extend { c.anchor = p }
+    c.joins = false
+}
+
+/// The white space that line `l` starts with ends here.
+fn CodeText.indent_end(c: CodeText, l: u64) -> u64 {
+    let (lo, hi) = c.line_range(l)
+    while lo < hi && is_space(c.bytes[lo]) { lo = lo + 1u64 }
+    lo
+}
+
+/// Home: first to the start of the code in the line, from there to that of the line.
+fn CodeText.home(c: CodeText) -> u64 {
+    let l = c.line_of(c.cursor)
+    let e = c.indent_end(l)
+    if c.cursor == e { c.line_range(l).0 } else { e }
+}
+
+/// Line `l` with its line break.
+pub fn CodeText.whole_line(c: CodeText, l: u64) -> (u64, u64) {
+    let (lo, hi) = c.line_range(l)
+    (lo, std.num.min(hi + 1u64, c.bytes.len()))
+}
+
+// ------------------------------------------------------------------ typing
+
+fn closer(open: u8) -> u8 {
+    if open == 40u8 { 41u8 } else if open == 91u8 { 93u8 } else if open == 123u8 { 125u8 } else { 0u8 }
+}
+
+fn opener(close: u8) -> u8 {
+    if close == 41u8 { 40u8 } else if close == 93u8 { 91u8 } else if close == 125u8 { 123u8 } else { 0u8 }
+}
+
+/// Put `s` in the place of the selection, as one step.
+pub fn CodeText.insert(mut c: CodeText, s: [u8]) {
+    c.clear_marked()
+    c.joins = false
+    let clean = Vec.with_capacity<u8>(s.len())
+    clean_into(s, mut clean)
+    let (lo, hi) = c.selection()
+    if lo != hi || clean.len() > 0u64 { c.edit(OTHER, lo, hi, clean) }
+}
+
+/// Type `s`. A bracket or a quote gets its other half, takes the selection
+/// between the two, or steps over the half that is there already.
+pub fn CodeText.type_text(mut c: CodeText, s: [u8]) {
+    c.clear_marked()
+    if s.len() == 0u64 { return }
+    let (lo, hi) = c.selection()
+    if ovel.text.next_char(s, 0u64) != s.len() || s[0] == 13u8 || s[0] == 10u8 {
+        c.insert(s)
+        return
+    }
+    let k = s[0]
+    let quote = k == DOUBLE || k == TICK || (k == QUOTE && c.syntax.single)
+    let other = if quote { k } else { closer(k) }
+    if lo != hi {
+        if other == 0u8 {
+            c.edit(TYPED, lo, hi, s)
+            return
+        }
+        let both = Vec.with_capacity<u8>(hi - lo + 2u64)
+        both.push(k)
+        for i in lo..hi { both.push(c.bytes[i]) }
+        both.push(other)
+        c.joins = false
+        let back = c.cursor < c.anchor
+        c.edit(OTHER, lo, hi, both)
+        c.land(if back { hi + 1u64 } else { lo + 1u64 }, if back { lo + 1u64 } else { hi + 1u64 })
+        return
+    }
+    let l = c.line_of(lo)
+    let (from, to) = c.line_range(l)
+    let before = if lo > from { c.bytes[lo - 1u64] } else { 0u8 }
+    let after = if lo < to { c.bytes[lo] } else { 0u8 }
+    let open = opener(k)
+    if after == k && (quote || open != 0u8) {
+        let (ones, others) = (0u64, 0u64)
+        if !quote { c.read_line(l) }
+        for i in from..to {
+            if !quote && c.is_quiet((i - from).to_u32()) { continue }
+            if c.bytes[i] == k { ones = ones + 1u64 } else if c.bytes[i] == open { others = others + 1u64 }
+        }
+        if if quote { ones % 2u64 == 0u64 } else { others <= ones } {
+            c.go(lo + 1u64, false)
+            return
+        }
+    }
+    // Before a word the user means the bracket alone, and after one a quote is an apostrophe.
+    let room = after == 0u8 || is_space(after) || opener(after) != 0u8 || after == 44u8 || after == 59u8 || after == 58u8
+    if other != 0u8 && room && !(quote && (is_word(before) || before == k)) && !c.in_words(lo) {
+        c.edit(TYPED, lo, lo, [k, other])
+        c.land(lo + 1u64, lo + 1u64)
+        return
+    }
+    // A closing bracket alone in its line goes back to where its pair stands.
+    if open != 0u8 && c.indent_end(l) >= lo {
+        c.edit(TYPED, lo, lo, s)
+        if c.pair_of(lo) is .Some(p) {
+            let m = c.line_of(p)
+            let (a, b) = (c.line_range(m).0, c.indent_end(m))
+            if m < l && c.bytes[a..b] != c.bytes[from..lo] {
+                let wanted = Vec.with_capacity<u8>(b - a)
+                for i in a..b { wanted.push(c.bytes[i]) }
+                c.edit(TYPED, from, lo, wanted)
+                c.land(from + b - a + 1u64, from + b - a + 1u64)
+            }
+        }
+        return
+    }
+    // A new word is a new step.
+    if is_space(k) && before != 0u8 && !is_space(before) { c.joins = false }
+    c.edit(TYPED, lo, lo, s)
+}
+
+/// Whether byte `pos` is in a comment or in a string.
+fn CodeText.in_words(mut c: CodeText, pos: u64) -> bool {
+    let l = c.line_of(pos)
+    let (lo, hi) = c.line_range(l)
+    c.read_line(l)
+    let at = (pos - lo).to_u32()
+    for p in c.parts {
+        if p.from < at && (at < p.to || (p.kind == COMMENT && p.to.to_u64() == hi - lo && at == p.to)) && (p.kind == COMMENT || p.kind == STRING) { return true }
+    }
+    false
+}
+
+/// A step to the right, from `column` on.
+fn CodeText.push_step(c: CodeText, column: u64, mut out: Vec<u8>) {
+    if c.tabs { out.push(9u8) } else { for _ in 0..c.tab - column % c.tab { out.push(32u8) } }
+}
+
+/// Start a line that is as far to the right as this one, and further after an open bracket.
+pub fn CodeText.new_line(mut c: CodeText) {
+    c.clear_marked()
+    let (lo, hi) = c.selection()
+    let l = c.line_of(lo)
+    let from = c.line_range(l).0
+    let e = std.num.min(c.indent_end(l), lo)
+    let last = lo
+    while last > from && is_space(c.bytes[last - 1u64]) { last = last - 1u64 }
+    let b = if last > from { c.bytes[last - 1u64] } else { 0u8 }
+    let deeper = closer(b) != 0u8 || (b == 58u8 && c.syntax.sign == HASH)
+    let s = Vec.new<u8>()
+    s.push(10u8)
+    for i in from..e { s.push(c.bytes[i]) }
+    if deeper { c.push_step(0u64, mut s) }
+    let caret = lo + s.len()
+    // Between two brackets the closing one gets a line of its own.
+    let next = hi
+    while next < c.bytes.len() && is_space(c.bytes[next]) { next = next + 1u64 }
+    if deeper && next < c.bytes.len() && closer(b) != 0u8 && c.bytes[next] == closer(b) {
+        s.push(10u8)
+        for i in from..e { s.push(c.bytes[i]) }
+        hi = next
+    }
+    c.joins = false
+    c.edit(OTHER, lo, hi, s)
+    c.land(caret, caret)
+}
+
+/// Delete the selection, or what lies between the caret and `to`.
+fn CodeText.delete_to(mut c: CodeText, to: u64) {
+    let (lo, hi) = c.selection()
+    let kind = if lo == hi { DELETED } else { OTHER }
+    if lo == hi {
+        lo = std.num.min(c.cursor, to)
+        hi = std.num.max(c.cursor, to)
+        // Backspace between two halves that stand side by side takes both.
+        if to + 1u64 == c.cursor && hi < c.bytes.len() {
+            let (a, b) = (c.bytes[lo], c.bytes[hi])
+            if (closer(a) != 0u8 && closer(a) == b) || (a == b && (a == DOUBLE || a == TICK || a == QUOTE)) { hi = hi + 1u64 }
+        }
+    }
+    if lo == hi { return }
+    c.edit(kind, lo, hi, "")
+}
+
+/// Backspace: a character, or in the space a line starts with a step to the left.
+pub fn CodeText.backspace(mut c: CodeText) {
+    c.clear_marked()
+    let p = c.cursor
+    if p == 0u64 {
+        c.delete_to(0u64)
+        return
+    }
+    let from = c.line_range(c.line_of(p)).0
+    let spaces = true
+    for i in from..p { if c.bytes[i] != 32u8 { spaces = false } }
+    c.delete_to(if spaces && p > from { from + (p - from - 1u64) / c.tab * c.tab } else { ovel.text.prev_char(c.bytes, p) })
+}
+
+pub fn CodeText.delete_forward(mut c: CodeText) {
+    c.clear_marked()
+    let p = c.cursor
+    c.delete_to(if p < c.bytes.len() { ovel.text.next_char(c.bytes, p) } else { p })
+}
+
+// ------------------------------------------------------------------ whole lines
+
+/// The lines that the selection touches, up to before the second one. A line
+/// that it only reaches the start of does not count.
+fn CodeText.touched(c: CodeText) -> (u64, u64) {
+    let (lo, hi) = c.selection()
+    let (a, b) = (c.line_of(lo), c.line_of(hi))
+    (a, if b > a && c.line_range(b).0 == hi { b } else { b + 1u64 })
+}
+
+/// At the start of each touched line that is not empty, take `cut(line)`
+/// bytes away at `at`, or put `s` there. One step for all lines.
+fn CodeText.at_starts(mut c: CodeText, how: u8, column: u64, s: [u8]) {
+    let (a, b) = c.touched()
+    let (from, to) = (c.line_range(a).0, c.line_range(b - 1u64).1)
+    let new = Vec.with_capacity<u8>(to - from + (b - a) * s.len())
+    let (anchor, cursor) = (c.anchor, c.cursor)
+    let (new_anchor, new_cursor) = (anchor, cursor)
+    for l in a..b {
+        let (lo, hi) = c.line_range(l)
+        let (at, gone, put) = (lo, 0u64, false)
+        if how == PUT {
+            put = c.indent_end(l) < hi || (column == 0u64 && hi > lo && s[0] <= 32u8)
+            at = if put { lo + column } else { lo }
+        } else if how == STEP_BACK {
+            if hi > lo && c.bytes[lo] == 9u8 { gone = 1u64 } else { while gone < c.tab && lo + gone < hi && c.bytes[lo + gone] == 32u8 { gone = gone + 1u64 } }
+        } else if c.indent_end(l) < hi {
+            at = c.indent_end(l)
+            gone = s.len()
+            if at + gone < hi && c.bytes[at + gone] == 32u8 { gone = gone + 1u64 }
+        }
+        let start = new.len()
+        for i in lo..at { new.push(c.bytes[i]) }
+        if put { for x in s { new.push(x) } }
+        for i in at + gone..hi { new.push(c.bytes[i]) }
+        if l + 1u64 < b { new.push(10u8) }
+        // An end of the selection stays with its letter.
+        for which in 0..2u64 {
+            let p = if which == 0u64 { anchor } else { cursor }
+            if p < lo || p > hi { continue }
+            let q = if p < at { p - lo } else if p < at + gone { at - lo } else { p - lo - gone + (if put { s.len() } else { 0u64 }) }
+            if which == 0u64 { new_anchor = from + start + q } else { new_cursor = from + start + q }
+        }
+    }
+    if new.len() == to - from && c.bytes[from..to] == new[0u64..new.len()] { return }
+    // An end past these lines moves with the text.
+    if anchor > to { new_anchor = anchor + new.len() - (to - from) }
+    if cursor > to { new_cursor = cursor + new.len() - (to - from) }
+    c.joins = false
+    c.edit(OTHER, from, to, new)
+    c.land(new_anchor, new_cursor)
+}
+
+const PUT: u8 = 0u8
+const STEP_BACK: u8 = 1u8
+const UNCOMMENT: u8 = 2u8
+
+/// Tab: a step to the right, for all touched lines when there are several.
+pub fn CodeText.indent(mut c: CodeText) {
+    c.clear_marked()
+    let (lo, hi) = c.selection()
+    let l = c.line_of(lo)
+    if l != c.line_of(hi) {
+        c.shift()
+        return
+    }
+    let from = c.line_range(l).0
+    let s = Vec.new<u8>()
+    c.push_step(column_of(c.bytes[from..lo], lo - from, c.tab), mut s)
+    c.joins = false
+    c.edit(OTHER, lo, hi, s)
+}
+
+/// Move the touched lines a step to the right.
+pub fn CodeText.shift(mut c: CodeText) {
+    c.clear_marked()
+    let s = Vec.new<u8>()
+    c.push_step(0u64, mut s)
+    c.at_starts(PUT, 0u64, s)
+}
+
+/// Move the touched lines a step to the left.
+pub fn CodeText.outdent(mut c: CodeText) {
+    c.clear_marked()
+    c.at_starts(STEP_BACK, 0u64, "")
+}
+
+/// Make the touched lines comments, or code again when all of them are comments.
+pub fn CodeText.comment(mut c: CodeText) {
+    c.clear_marked()
+    let sign = c.syntax.comment_sign()
+    let b: [u8] = sign
+    if b.len() == 0u64 { return }
+    let (first, last) = c.touched()
+    let (all, least, any) = (true, ALL, false)
+    for l in first..last {
+        let (lo, hi) = c.line_range(l)
+        let e = c.indent_end(l)
+        if e == hi { continue }
+        any = true
+        least = std.num.min(least, e - lo)
+        if e + b.len() > hi || c.bytes[e..e + b.len()] != b { all = false }
+    }
+    if !any { return }
+    if all { c.at_starts(UNCOMMENT, 0u64, b) } else { c.at_starts(PUT, least, "$sign ") }
+}
+
+/// Move the touched lines past the one above or below them.
+pub fn CodeText.move_lines(mut c: CodeText, down: bool) {
+    c.clear_marked()
+    let (a, b) = c.touched()
+    if (down && b >= c.starts.len()) || (!down && a == 0u64) { return }
+    let (from, to) = if down { (c.line_range(a).0, c.line_range(b).1) } else { (c.line_range(a - 1u64).0, c.line_range(b - 1u64).1) }
+    // The one line that goes to the other side.
+    let (lo, hi) = c.line_range(if down { b } else { a - 1u64 })
+    let (x, y) = (c.line_range(a).0, c.line_range(b - 1u64).1)
+    let new = Vec.with_capacity<u8>(to - from)
+    if down {
+        for i in lo..hi { new.push(c.bytes[i]) }
+        new.push(10u8)
+    }
+    for i in x..y { new.push(c.bytes[i]) }
+    if !down {
+        new.push(10u8)
+        for i in lo..hi { new.push(c.bytes[i]) }
+    }
+    let by = hi - lo + 1u64
+    let (anchor, cursor) = if down { (c.anchor + by, c.cursor + by) } else { (c.anchor - by, c.cursor - by) }
+    c.joins = false
+    c.edit(OTHER, from, to, new)
+    c.land(std.num.min(anchor, c.bytes.len()), std.num.min(cursor, c.bytes.len()))
+}
+
+/// Delete the touched lines.
+pub fn CodeText.delete_lines(mut c: CodeText) {
+    c.clear_marked()
+    let (a, b) = c.touched()
+    let (lo, hi) = (c.line_range(a).0, c.whole_line(b - 1u64).1)
+    let column = c.cursor - c.line_range(c.line_of(c.cursor)).0
+    // The last line takes the line break before it along.
+    if b == c.starts.len() && a > 0u64 { lo = lo - 1u64 }
+    if lo == hi { return }
+    c.joins = false
+    c.edit(OTHER, lo, hi, "")
+    let (from, to) = c.line_range(std.num.min(a, c.starts.len() - 1u64))
+    c.go(std.num.min(from + column, to), false)
+    c.land(c.cursor, c.cursor)
+}
+
+// ------------------------------------------------------------------ pairs
+
+/// The bracket beside the caret and its other half.
+pub fn CodeText.pair(mut c: CodeText) -> Option<(u64, u64)> {
+    let p = c.cursor
+    for k in 0..2u64 {
+        if k == 0u64 && p == 0u64 { continue }
+        let at = if k == 0u64 { p - 1u64 } else { p }
+        if at >= c.bytes.len() || (closer(c.bytes[at]) == 0u8 && opener(c.bytes[at]) == 0u8) { continue }
+        if c.pair_of(at) is .Some(q) { return .Some((at, q)) }
+    }
+    .None
+}
+
+/// Whether byte `i` of the line in `parts` is in a string or a comment.
+fn CodeText.is_quiet(c: CodeText, i: u32) -> bool {
+    for p in c.parts {
+        if p.from > i { return false }
+        if i < p.to { return p.kind == STRING || p.kind == COMMENT }
+    }
+    false
+}
+
+/// The other half of the bracket at byte `at`. Those in strings and comments do not count.
+fn CodeText.pair_of(mut c: CodeText, at: u64) -> Option<u64> {
+    let k = c.bytes[at]
+    let down = closer(k) != 0u8
+    let other = if down { closer(k) } else { opener(k) }
+    let here = c.line_of(at)
+    let depth = 0u64
+    for away in 0..PAIR_LINES {
+        if (down && here + away >= c.starts.len()) || (!down && away > here) { return .None }
+        let l = if down { here + away } else { here - away }
+        let (lo, hi) = c.line_range(l)
+        let (from, to) = if away > 0u64 { (lo, hi) } else if down { (at, hi) } else { (lo, at + 1u64) }
+        // Most lines have none of the two.
+        let any = false
+        for i in from..to { if c.bytes[i] == k || c.bytes[i] == other { any = true } }
+        if !any { continue }
+        c.read_line(l)
+        if away == 0u64 && c.is_quiet((at - lo).to_u32()) { return .None }
+        for j in from..to {
+            let i = if down { j } else { to - 1u64 - (j - from) }
+            if (c.bytes[i] != k && c.bytes[i] != other) || c.is_quiet((i - lo).to_u32()) { continue }
+            depth = if c.bytes[i] == k { depth + 1u64 } else { depth - 1u64 }
+            if depth == 0u64 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+// ------------------------------------------------------------------ a line as it is drawn
+
+/// How much of a line is drawn. A longer one is most often not written by hand.
+pub const SHOWN: u64 = 10000u64
+
+/// `line` with spaces up to the next stop in the place of each tab.
+pub fn draw_line(line: [u8], tab: u64, mut out: Vec<u8>) {
+    out.clear()
+    let column = 0u64
+    for i in 0..line.len() {
+        let b = line[i]
+        let first = ovel.text.starts_char(b)
+        if first && out.len() >= SHOWN { return }
+        if b == 9u8 {
+            let to = column + tab - column % tab
+            while column < to {
+                out.push(32u8)
+                column = column + 1u64
+            }
+        } else {
+            out.push(b)
+            if first { column = column + 1u64 }
+        }
+    }
+}
+
+/// The byte of the drawn line at which byte `at` of `line` is.
+pub fn to_drawn(line: [u8], at: u64, tab: u64) -> u64 {
+    let (out, column) = (0u64, 0u64)
+    for i in 0..at {
+        if line[i] == 9u8 {
+            let wide = tab - column % tab
+            out = out + wide
+            column = column + wide
+        } else {
+            out = out + 1u64
+            if ovel.text.starts_char(line[i]) { column = column + 1u64 }
+        }
+    }
+    std.num.min(out, SHOWN)
+}
+
+/// The byte of `line` at which byte `at` of the drawn line is; the nearer end of a tab.
+pub fn from_drawn(line: [u8], at: u64, tab: u64) -> u64 {
+    let (out, column) = (0u64, 0u64)
+    for i in 0..line.len() {
+        let wide = if line[i] == 9u8 { tab - column % tab } else { 1u64 }
+        if at < out + wide { return if at - out > wide / 2u64 { i + 1u64 } else { i } }
+        out = out + wide
+        if line[i] == 9u8 { column = column + wide } else if ovel.text.starts_char(line[i]) { column = column + 1u64 }
+    }
+    line.len()
+}
+
+/// The inks for the parts of `line`, at the bytes of the drawn line.
+pub fn inks_of(line: [u8], parts: Vec<Part>, colors: CodeColors, tab: u64, mut out: Vec<ovel.core.Ink>) {
+    out.clear()
+    let tabs = false
+    for b in line { if b == 9u8 { tabs = true } }
+    for p in parts {
+        let (from, to) = if tabs { (to_drawn(line, p.from.to_u64(), tab).to_u32(), to_drawn(line, p.to.to_u64(), tab).to_u32()) } else { (p.from, p.to) }
+        let n = out.len()
+        let ink = ovel.core.Ink { at: from, color: colors.of(p.kind) }
+        if n > 0u64 && out[n - 1u64].at == from { out[n - 1u64] = ink } else { out.push(ink) }
+        out.push(ovel.core.Ink { at: to, color: 0u32 })
+    }
+}

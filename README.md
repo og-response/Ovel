@@ -38,8 +38,11 @@ It combines:
 - **Dock (`dock.blood`)**: panels in places side by side or under each other. A tab that is dragged goes among other tabs, to a side of a place or along an edge of the dock; a gap that is dragged moves an edge; the keys do all of that too. Each panel's content is in a layer of its own, so moving a panel writes none of it. `Dock.layout` is a text to save, and `set_layout` reads it back.
 - **Sidebar (`sidebar.blood`)**: the places of an app with icons, counts and titled parts, a mark that glides to the chosen one, and a narrow form with the icons alone.
 - **Chat (`chat.blood`)**: messages that stay at the newest one, or where the user reads, with a button that counts what came since. An answer can grow word by word, older messages can come in above, and dots move while someone writes. Only the messages in view have nodes.
+- **Code editor (`editor.blood`)**: colored code with line numbers. It indents a new line, closes brackets and quotes, marks a pair of brackets, and moves, indents, comments and deletes whole lines; undo takes back a step at a time. A line is one text node with colors in it (`Tree.set_inks`), and only the lines in view have nodes, so a file of 20,000 lines draws as fast as one of 50. `on_key` answers with a `KeyReply`, as `text_input` does; after Escape the next Tab leaves the editor.
+- **Diff (`diff.blood`)**: what changed between two texts, in one column or side by side. Of two lines that are alike the words that differ stand out, and lines far from any change are folded into a row that opens. Alt+Down and Alt+Up go from change to change; lines can be selected and copied.
+- **Code text (`code.blood`)**: what both stand on: a text with its lines, selection and history, and the colors for strings, comments, numbers and words of Blood, Rust, Python, SQL, Lua, shell and the languages that look like C. After an edit only the lines whose colors can change are read again.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
-- **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each of the 68 components, and it pins this repository by commit.
+- **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
 
 ## Quick start
 
@@ -62,7 +65,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws four pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws five pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -174,10 +177,23 @@ What it does not show:
 | the chosen place of a sidebar of 12 | **0.5** | 1.0 | **21** | 69 |
 | a word more in an answer, in a chat of 200 | **4.9** | 66.9 | **59** | 2,388 |
 | a chat of 200 that scrolls | **0.5** | 2.8 | **59** | 2,388 |
+| a letter typed in a file of 1000 lines | **3.8** | 28.0 | **73** | 372 |
+| a file of 1000 lines that scrolls | **2.8** | 26.8 | **73** | 372 |
+| a diff of 1000 lines that scrolls | **3.6** | 28.4 | **106** | 785 |
+| two other texts of 1000 lines, compared | **425** | 736 | **106** | 785 |
 
-- Ovel allocates nothing in these frames, but for one in ten of a chat's answer; Organza makes 1 to 93 allocations a frame.
+Drawing is not in the table above, and is no measure of a video card: this container has none. Ovel draws what changed on the CPU, and Organza goes through Vulkan in software (lavapipe) and waits for it. At 1280x800 pixels, median µs:
+
+| The drawing alone | Ovel, CPU | Organza, Vulkan in software |
+|---|---:|---:|
+| a letter typed in a file of 1000 lines | **51** | 420 |
+| a file of 1000 lines that scrolls | **1,074** | 2,073 |
+| a diff of 1000 lines that scrolls | **1,204** | 2,343 |
+| two other texts of 1000 lines, compared | **196** | 2,357 |
+
+- Ovel allocates nothing in these frames, but for one in ten of a chat's answer, one for a typed letter and 6 to compare two texts; Organza makes 1 to 126 allocations a frame, and 3,095 to compare.
 - A chat that scrolls takes Ovel 15.7 µs at the 95th percentile, when a message comes into view and gets its nodes, and Organza 3.0; the means are 3.1 and 2.9. Organza keeps the nodes of all messages, which is also where its memory goes.
-- The dock, the sidebar and the chat are measured against Organza at commit `389bc4a`.
+- The dock, the sidebar, the chat, the editor and the diff are measured against Organza at commit `389bc4a`.
 - Memory is the growth of the process for a copy, the instances with it. The layer that a posed card is drawn into, on the GPU, is not in it.
 - Organza's cards in depth were not in its main branch yet: those two rows are measured at commit `ebc70c2` of its pull request 46.
 - Without a video card, a frame of the 7 cards takes Ovel 8 ms at 1280x800 pixels (`--cards-cpu`): only what no nearer card hides is laid down.
