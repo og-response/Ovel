@@ -1,0 +1,142 @@
+/// Letters of any size, and the titles made of them.
+namespace ovel.effects_tests
+
+const NO: u32 = 4294967295u32
+const BLACK: u32 = 0x000000FFu32
+const WHITE: u32 = 0xFFFFFFFFu32
+
+fn inter() -> ovel.font.Font needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/Inter-Regular.ttf", mut data) catch { _ => { assert false; return ovel.font.Font.bitmap() } }
+    ovel.font.Font.from_ttf(data.into_vec(), 13.0) ?? ovel.font.Font.bitmap()
+}
+
+fn page() -> ovel.core.Tree needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(), inter())
+    t
+}
+
+fn draw(mut t: ovel.core.Tree, w: u32, h: u32) -> ovel.render.FrameBuffer {
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, BLACK)
+    ovel.render.rasterize(dl, mut fb)
+    fb
+}
+
+/// The box of what is not black, and the sum of its green.
+fn ink(fb: ovel.render.FrameBuffer) -> (u32, u32, u32, u32, u64) {
+    let (x0, y0, x1, y1) = (fb.width, fb.height, 0u32, 0u32)
+    let sum: u64 = 0u64
+    for y in 0u32..fb.height {
+        for x in 0u32..fb.width {
+            let p = fb.pixel_at(x, y)
+            if p == BLACK { continue }
+            x0 = std.num.min(x0, x)
+            y0 = std.num.min(y0, y)
+            x1 = std.num.max(x1, x + 1u32)
+            y1 = std.num.max(y1, y + 1u32)
+            sum = sum + ((p >> 16u32) & 255u32).to_u64()
+        }
+    }
+    (x0, y0, x1, y1, sum)
+}
+
+test "letters: at rest a letter is its mask, and it grows with its size" { provide { std.sys.Host } { letter_sizes() } }
+
+fn letter_sizes() needs { std.sys.Fs } {
+    let t = page()
+    let b: [u8] = "H"
+    let id = t.add_letter(NO, 0u16, b, 10.0, 40.0, 3.0, WHITE)
+    let (x0, y0, x1, y1, sum) = ink(draw(mut t, 160u32, 120u32))
+    // It stands on its line, and is about three times 13 px less what is over an H.
+    assert y1 == 80u32 && y1 - y0 >= 27u32 && y1 - y0 <= 30u32 && x0 >= 20u32
+    // Every size between covers as much as it should.
+    for size in [1.5f32, 2.2, 3.7, 4.1] {
+        t.set_letter(id, 10.0, 40.0, size)
+        let (a0, b0, a1, b1, now) = ink(draw(mut t, 160u32, 120u32))
+        let _ = (a0, a1)
+        let share = now.to_f32() / sum.to_f32()
+        let want = size * size / 9.0
+        assert std.f32.abs(share - want) < 0.05 * want + 0.01
+        assert std.f32.abs((b1 - b0).to_f32() - (y1 - y0).to_f32() * size / 3.0) < 2.1
+    }
+    let _ = x1
+    t.set_letter(id, 10.0, 40.0, 0.0)
+    assert ink(draw(mut t, 160u32, 120u32)).4 == 0u64
+}
+
+test "letters: a repaint of the damage is the whole frame, in both fonts and in a group" { provide { std.sys.Host } { letter_damage() } }
+
+fn letter_damage() needs { std.sys.Fs } {
+    for bitmap in [false, true] {
+        let t = if bitmap { ovel.core.Tree.new() } else { page() }
+        let theme = ovel.visual.Theme.crimson()
+        let group = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 150.0, 60.0, 0x203040FFu32, WHITE)
+        t.set_group(group, true)
+        t.set_opacity(group, 0.7)
+        let l = ovel.effects.lens_text(mut t, group, 0u16, theme, "Point жq", 20.0, 15.0, 2.5)
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(300u32, 120u32, BLACK)
+        for n in 0..12u64 {
+            if n == 1u64 { l.on_move(t, 40.0, 25.0) }
+            if n == 6u64 { l.on_move(t, 70.0, 28.0) }
+            if n == 9u64 { l.on_move(t, 70.0, 2.0) }
+            let _ = l.tick(mut t, 0.05)
+            let (_, _) = t.commit_frame()
+            let _ = dl.sync(t)
+            let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+            assert ovel.render.diff_pixels(fb, draw(mut t, 300u32, 120u32)) == 0u64
+        }
+    }
+}
+
+test "effects: letters grow to the pointer, make room, and lie down when it leaves" { provide { std.sys.Host } { lens_grows() } }
+
+fn lens_grows() needs { std.sys.Fs } {
+    let t = page()
+    let theme = ovel.visual.Theme.crimson()
+    let l = ovel.effects.lens_text(mut t, NO, 0u16, theme, "wwwwwwwwwwww", 20.0, 20.0, 2.0)
+    let still = draw(mut t, 600u32, 140u32)
+    let mid = l.text.all[6]
+    l.on_move(t, mid.x + 0.5 * mid.w, l.text.top + 0.5 * l.text.line)
+    while l.tick(mut t, 0.02) {}
+    let id = mid.id.to_u64()
+    assert t.h[id] > 2.7 && t.h[l.text.all[0].id.to_u64()] == 2.0
+    assert t.fg[id] != theme.text
+    // No letter runs into the next one.
+    for k in 1..l.text.all.len() {
+        let (a, b) = (l.text.all[k - 1u64], l.text.all[k])
+        let end = t.x[a.id.to_u64()] + a.w * t.h[a.id.to_u64()] / 2.0
+        assert t.x[b.id.to_u64()] > end - 0.12 * a.w
+    }
+    l.on_move(t, 0.0, 0.0)
+    while l.tick(mut t, 0.02) {}
+    assert ovel.render.diff_pixels(still, draw(mut t, 600u32, 140u32)) == 0u64
+    let (_, _) = t.commit_frame()
+    assert !l.tick(mut t, 0.02) && !t.has_changes()
+}
+
+test "effects: a revealed text ends as the plain letters" { provide { std.sys.Host } { reveal_ends() } }
+
+fn reveal_ends() needs { std.sys.Fs } {
+    for how in [ovel.effects.Reveal.Rise, ovel.effects.Reveal.Pop] {
+        let t = page()
+        let theme = ovel.visual.Theme.crimson()
+        let r = ovel.effects.reveal_text(mut t, NO, 0u16, theme, "Good day", how, 10.0, 10.0, 2.0)
+        assert ink(draw(mut t, 300u32, 100u32)).4 == 0u64
+        assert r.tick(mut t, 0.2)
+        let part = ink(draw(mut t, 300u32, 100u32)).4
+        while r.tick(mut t, 0.05) {}
+        let all = draw(mut t, 300u32, 100u32)
+        assert part > 0u64 && part < ink(all).4 && !r.tick(mut t, 0.05)
+        let plain = page()
+        let _ = ovel.effects.letters(mut plain, NO, 0u16, "Good day", 10.0, 10.0, 2.0, theme.text)
+        assert ovel.render.diff_pixels(all, draw(mut plain, 300u32, 100u32)) == 0u64
+        r.play()
+        assert r.tick(mut t, 0.01)
+    }
+}

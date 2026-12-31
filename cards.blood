@@ -1,0 +1,421 @@
+/// Ovel Cards — cards in depth: one that leans to the pointer, one with two
+/// sides, and many of which one is in front, in a row, on a ring or in a
+/// pile. While they move, only their poses change: no text is laid out and
+/// no instance is written again.
+namespace ovel.cards
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// The corners of every card, in units.
+pub const CARD_RADIUS: f32 = 8.0
+
+/// A spring that swings `bounce` past its end and takes about `response` seconds.
+pub fn spring(at: f32, response: f32, bounce: f32) -> ovel.visual.Spring {
+    let pace = 6.2831855 / response
+    ovel.visual.Spring.new(at, pace * pace, 2.0 * (1.0 - bounce) * pace)
+}
+
+/// Step `s` by `dt_s` in small parts, so a late frame does not throw it off.
+/// False once it rests, on its target.
+pub fn step(mut s: ovel.visual.Spring, dt_s: f32, eps: f32) -> bool {
+    if s.value == s.target && s.velocity == 0.0 { return false }
+    let left = std.f32.min(dt_s, 0.1)
+    while left > 0.0 {
+        let _ = s.step(std.f32.min(left, 0.004))
+        left = left - 0.004
+    }
+    if s.is_settled(eps) || (std.f32.abs(s.target - s.value) <= eps && std.f32.abs(s.velocity) <= 20.0 * eps) {
+        s.value = s.target
+        s.velocity = 0.0
+        return false
+    }
+    true
+}
+
+/// `id` is `top` or inside it.
+pub fn is_in(t: ovel.core.Tree, id: u32, top: u32) -> bool {
+    let i = id
+    while i != NO_NODE {
+        if i == top { return true }
+        i = t.parents[i.to_u64()]
+    }
+    false
+}
+
+/// The card's face: a rounded box, from `from` at the left to `to` at the right.
+fn face(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, from: u32, to: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, from, theme.text)
+    t.set_radius(id, CARD_RADIUS)
+    if to != from { t.set_gradient(id, from, to) }
+    id
+}
+
+// ------------------------------------------------------------------ tilt card
+
+/// How far the card leans at its edges, in degrees.
+const LEAN: f32 = 13.0
+const SHADE: f32 = 12.0
+
+/// A card that leans to the pointer, comes a little nearer and catches the
+/// light. Put what is on it under `node`.
+pub struct TiltCard {
+    node: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// Where it leans, from -1 to 1 both ways, and how far it is lifted.
+    across: ovel.visual.Spring
+    down: ovel.visual.Spring
+    lift: ovel.visual.Spring
+}
+
+pub fn tilt_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, from: u32, to: u32) -> TiltCard {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let shadow = t.add_node(node, ovel.core.KIND_BOX, layer, x - 0.5 * SHADE, y, w + SHADE, h + SHADE, 0x00000060u32, theme.text)
+    t.set_soft(shadow, 1.5 * SHADE)
+    let _ = face(mut t, node, layer, theme, x, y, w, h, from, to)
+    let c = TiltCard { node, x, y, w, h, across: spring(0.0, 0.42, 0.22), down: spring(0.0, 0.42, 0.22), lift: spring(0.0, 0.42, 0.22) }
+    c.stand(mut t)
+    c
+}
+
+/// The pointer is at (`x`, `y`) on the screen. What it finds is the flat
+/// card, so the card does not tremble at its edges. True when it is on it.
+pub fn TiltCard.on_move(mut c: TiltCard, t: ovel.core.Tree, x: f32, y: f32) -> bool {
+    let v = t.layer_view(t.layer_ids[c.node.to_u64()])
+    let u = (x + v.dx - c.x) / c.w
+    let w = (y + v.dy - c.y) / c.h
+    let on = u >= 0.0 && u < 1.0 && w >= 0.0 && w < 1.0 && x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1
+    c.across.set_target(if on { 2.0 * u - 1.0 } else { 0.0 })
+    c.down.set_target(if on { 2.0 * w - 1.0 } else { 0.0 })
+    c.lift.set_target(if on { 1.0 } else { 0.0 })
+    on
+}
+
+pub fn TiltCard.tick(mut c: TiltCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = step(mut c.across, dt_s, 0.001)
+    let b = step(mut c.down, dt_s, 0.001)
+    let d = step(mut c.lift, dt_s, 0.001)
+    c.stand(mut t)
+    a || b || d
+}
+
+fn TiltCard.stand(c: TiltCard, mut t: ovel.core.Tree) {
+    let (u, v, up) = (c.across.value, c.down.value, c.lift.value)
+    t.set_pose(c.node, ovel.depth.Pose {
+        turn_x: -v * LEAN
+        turn_y: u * LEAN
+        z: up * 0.1 * c.w
+        eye: 2.7 * c.w
+        room: 1.5 * SHADE
+        light: std.f32.clamp(0.34 * up, 0.0, 1.0)
+        light_x: 0.5 + 0.5 * u
+        light_y: 0.5 + 0.5 * v
+    })
+}
+
+// ------------------------------------------------------------------ flip card
+
+/// A card with a front and a back, which turns over at a press, Enter or
+/// Space. Put what is on its sides under `front` and `back`. The side that
+/// is away is hidden, so nothing on it is pressed or reached by Tab.
+pub struct FlipCard {
+    node: u32
+    front: u32
+    back: u32
+    w: f32
+    /// The back is up, or on its way there.
+    turned: bool
+    /// Degrees.
+    turn: ovel.visual.Spring
+}
+
+/// `faces` are the colors of the front and the back.
+pub fn flip_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, faces: (u32, u32)) -> FlipCard {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let front = face(mut t, node, layer, theme, x, y, w, h, faces.0, faces.0)
+    let back = face(mut t, node, layer, theme, x, y, w, h, faces.1, faces.1)
+    let c = FlipCard { node, front, back, w, turned: false, turn: spring(0.0, 0.62, 0.24) }
+    c.stand(mut t)
+    c
+}
+
+/// Turn the back up, or the front.
+pub fn FlipCard.set(mut c: FlipCard, turned: bool) {
+    c.turned = turned
+    c.turn.set_target(if turned { 180.0 } else { 0.0 })
+}
+
+pub fn FlipCard.tick(mut c: FlipCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = step(mut c.turn, dt_s, 0.05)
+    c.stand(mut t)
+    moves
+}
+
+fn FlipCard.stand(c: FlipCard, mut t: ovel.core.Tree) {
+    let turn = c.turn.value
+    // The back is the front turned by half a turn, so it is not mirrored.
+    let is_back = turn > 90.0 && turn < 270.0
+    t.set_visible(c.front, !is_back)
+    t.set_visible(c.back, is_back)
+    // In the middle of a turn it comes nearer, or it would seem to go through the page.
+    let lift = std.f32.max((turn * 0.017453293).sin(), 0.0)
+    t.set_pose(c.node, ovel.depth.Pose { turn_y: if is_back { turn - 180.0 } else { turn }, z: 0.3 * c.w * lift, eye: 3.5 * c.w })
+}
+
+/// A press on anything of the card that takes no focus of its own turns it.
+pub fn FlipCard.on_click(mut c: FlipCard, t: ovel.core.Tree, node: u32) -> bool {
+    let i = node
+    while i != NO_NODE && i != c.node {
+        if t.can_focus(i) { return false }
+        i = t.parents[i.to_u64()]
+    }
+    if i == NO_NODE { return false }
+    c.set(!c.turned)
+    true
+}
+
+pub fn FlipCard.on_key(mut c: FlipCard, focused: u32, key: u32) -> bool {
+    if focused != c.node || (key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE) { return false }
+    c.set(!c.turned)
+    true
+}
+
+// ------------------------------------------------------------------ many cards
+
+/// In a row. The cards beside the one in front lean away from it.
+pub const FLOW: u8 = 0u8
+/// On a ring, seen from a little above.
+pub const RING: u8 = 1u8
+/// One on another. The one on top goes under the others.
+pub const PILE: u8 = 2u8
+
+/// The part of the way to the next card a drag has to go for it to come.
+const ENOUGH: f32 = 0.2
+/// How far each card of a pile looks out over the one on it, in its
+/// heights, and how many are seen.
+const LOOK_OUT: f32 = 0.045
+const SEEN: f32 = 4.0
+
+/// Cards in depth, of which one is in front. Make it, then for each card
+/// call `add` and put what is on it under the node that gives, before the
+/// next `add`: cards change their order only when each is built in one go.
+pub struct Cards {
+    /// The stage. It takes the focus, and clips a row and a ring; what is
+    /// thrown off a pile goes over what is beside it.
+    view: u32
+    layer: u16
+    shape: u8
+    /// The top left corner of every card, before its pose, and its size.
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    cards: Vec<u32>
+    veil: u32
+    /// The card in front, once they rest.
+    chosen: u64
+    /// Where they are: 1.5 is between the second and the third card. On a
+    /// ring and a pile it goes on past the last one.
+    at: ovel.visual.Spring
+}
+
+/// A stage of `stage_w` x `stage_h` at (`x`, `y`) for cards of `w` x `h`, in its middle.
+pub fn cards(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, shape: u8, x: f32, y: f32, stage_w: f32, stage_h: f32, w: f32, h: f32) -> Cards {
+    let kind = if shape == PILE { ovel.core.KIND_BOX } else { ovel.core.KIND_SCROLL }
+    let view = t.add_node(parent, kind, layer, x, y, stage_w, stage_h, 0u32, theme.text)
+    t.set_focusable(view, true)
+    let inner = if shape == PILE { layer } else { t.add_scroll_layer(view) }
+    Cards {
+        view
+        layer: inner
+        shape
+        x: (x + 0.5 * (stage_w - w)).round()
+        y: (y + 0.5 * (stage_h - h)).round()
+        w
+        h
+        cards: Vec.with_capacity<u32>(8u64)
+        veil: theme.bg & 0xFFFFFF00u32
+        chosen: 0u64
+        at: spring(0.0, 0.52, 0.16)
+    }
+}
+
+/// One more card, in a color from `from` at its left to `to` at its right.
+/// Its top left corner is at (`x`, `y`) of the `Cards`, for what is put on it.
+pub fn Cards.add(mut c: Cards, mut t: ovel.core.Tree, theme: ovel.visual.Theme, from: u32, to: u32) -> u32 {
+    let id = face(mut t, c.view, c.layer, theme, c.x, c.y, c.w, c.h, from, to)
+    c.cards.push(id)
+    c.stand(mut t)
+    id
+}
+
+fn Cards.goes_round(c: Cards) -> bool {
+    c.shape != FLOW
+}
+
+/// `v` by whole rounds of `n`, from 0 to below `n`.
+fn rounds(v: f32, n: f32) -> f32 {
+    let r = v - (v / n).floor() * n
+    if r >= n { 0.0 } else { r }
+}
+
+/// Bring card `i` to the front, on a ring or a pile the shorter way.
+pub fn Cards.go_to(mut c: Cards, i: u64) {
+    if c.cards.len() == 0u64 { return }
+    c.chosen = std.num.min(i, c.cards.len() - 1u64)
+    let n = c.cards.len().to_f32()
+    let way = c.chosen.to_f32() - c.at.value
+    if c.goes_round() { way = rounds(way + 0.5 * n, n) - 0.5 * n }
+    c.at.set_target(c.at.value + way)
+}
+
+pub fn Cards.tick(mut c: Cards, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = step(mut c.at, dt_s, 0.002)
+    if !moves && c.at.value == c.at.target && c.goes_round() && c.cards.len() > 0u64 {
+        // The turns do not add up, and a rest is on a whole card.
+        c.at.value = rounds(c.at.value, c.cards.len().to_f32())
+        c.at.target = c.at.value
+    }
+    c.stand(mut t)
+    moves
+}
+
+fn Cards.stand(c: Cards, mut t: ovel.core.Tree) {
+    for i in 0..c.cards.len() {
+        let (pose, alpha) = c.place(i)
+        t.set_pose(c.cards[i], pose)
+        t.set_opacity(c.cards[i], alpha)
+    }
+}
+
+/// How card `i` stands, and its opacity.
+fn Cards.place(c: Cards, i: u64) -> (ovel.depth.Pose, f32) {
+    let n = c.cards.len().to_f32()
+    let offset = i.to_f32() - c.at.value
+    if c.shape == FLOW { return c.in_row(offset) }
+    if c.shape == RING { c.on_ring(offset, n) } else { c.on_pile(i, rounds(offset, n), n) }
+}
+
+/// The page's color over a card, `much` of it.
+fn Cards.veiled(c: Cards, much: f32) -> u32 {
+    c.veil | (std.f32.clamp(much, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+fn Cards.in_row(c: Cards, offset: f32) -> (ovel.depth.Pose, f32) {
+    let away = std.f32.abs(offset)
+    let side = std.f32.clamp(offset, -1.0, 1.0)
+    let near = std.f32.abs(side)
+    // The nearest ones leave room for the one in front. The others follow closely.
+    let pose = ovel.depth.Pose {
+        turn_y: -58.0 * side
+        dx: side * c.w * 0.66 + (offset - side) * c.w * 0.3
+        z: -0.55 * c.w * near
+        eye: 5.0 * c.w
+        order: -away
+        veil: c.veiled(std.f32.min(0.18 * near + 0.12 * (away - near), 0.8))
+    }
+    (pose, std.f32.clamp(6.0 - away, 0.0, 1.0))
+}
+
+fn Cards.on_ring(c: Cards, offset: f32, n: f32) -> (ovel.depth.Pose, f32) {
+    let turn = rounds(offset * 360.0 / n, 360.0)
+    let a = turn * 0.017453293
+    // The cards touch neither each other nor, when they are few, the middle.
+    let half = 3.1415927 / std.f32.max(n, 3.0)
+    let radius = std.f32.max(c.w * 0.7 * half.cos() / half.sin(), c.w * 0.8)
+    let behind = 1.0 - a.cos()
+    // Seen from above, what is behind stands higher.
+    let pose = ovel.depth.Pose {
+        turn_y: turn
+        dx: radius * a.sin()
+        dy: -0.1 * radius * behind
+        z: -radius * behind
+        eye: 5.0 * c.w
+        order: -behind
+        veil: c.veiled(0.36 * behind)
+    }
+    (pose, 1.0)
+}
+
+/// A card with `depth` others on it. Past the last one it is on its way from
+/// the top to the bottom.
+fn Cards.on_pile(c: Cards, i: u64, depth: f32, n: f32) -> (ovel.depth.Pose, f32) {
+    // A pile put down by hand: no card lies as the one above it.
+    let crooked = [0.0f32, 2.6, -2.1, 1.2, -3.0, 1.8, -1.0][i % 7u64]
+    let last = n - 1.0
+    // How much of the way to the bottom is left, and how far beside the pile the card is.
+    let left = std.f32.max(depth - last, 0.0)
+    let out = (left * 3.1415927).sin()
+    let under = if left > 0.0 { last * (1.0 - left) } else { depth }
+    let seen = std.f32.min(under, SEEN)
+    let pose = ovel.depth.Pose {
+        turn_y: 38.0 * out
+        turn_z: crooked * std.f32.min(under, 1.0) - 9.0 * out
+        dx: -0.95 * c.w * out
+        dy: (0.5 * SEEN - seen) * c.h * LOOK_OUT - 0.04 * c.h * out
+        z: -0.16 * c.w * seen
+        eye: 5.0 * c.w
+        // It stays on top until it is beside the pile, and then goes under it.
+        order: if left > 0.5 { 1.0 } else { -depth }
+        veil: c.veiled(std.f32.min(0.13 * under, 0.6))
+    }
+    (pose, std.f32.clamp(SEEN + 0.5 - under, 0.0, 1.0))
+}
+
+/// The pointer holds the cards and is `dx` right of where it took them.
+pub fn Cards.drag(mut c: Cards, mut t: ovel.core.Tree, dx: f32) {
+    let step = c.w * (if c.shape == FLOW { 0.5f32 } else if c.shape == RING { 0.9 } else { 0.8 })
+    let at = c.chosen.to_f32() - dx / step
+    if !c.goes_round() && c.cards.len() > 0u64 {
+        // Past an end they follow the pointer less.
+        let inside = std.f32.clamp(at, 0.0, (c.cards.len() - 1u64).to_f32())
+        at = inside + 0.3 * (at - inside)
+    }
+    c.at.value = at
+    c.at.target = at
+    c.at.velocity = 0.0
+    c.stand(mut t)
+}
+
+/// The pointer let go: on to the card that was brought far enough.
+pub fn Cards.drop(mut c: Cards) {
+    if c.cards.len() == 0u64 { return }
+    let gone = c.at.value - c.chosen.to_f32()
+    let to = c.chosen.to_f32() + (if gone > 0.0 { (gone - ENOUGH).ceil() } else { (gone + ENOUGH).floor() })
+    let n = c.cards.len().to_f32()
+    c.go_to(if c.goes_round() { rounds(to, n).to_u64() } else { std.f32.clamp(to, 0.0, n - 1.0).to_u64() })
+}
+
+/// A press on a card brings it to the front. False for one that is there
+/// already, whose press is the app's.
+pub fn Cards.on_click(mut c: Cards, t: ovel.core.Tree, node: u32) -> bool {
+    for i in 0..c.cards.len() {
+        if is_in(t, node, c.cards[i]) {
+            if i == c.chosen { return false }
+            c.go_to(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Left, Right, Home and End choose a card while the cards have the focus.
+pub fn Cards.on_key(mut c: Cards, focused: u32, key: u32) -> bool {
+    let n = c.cards.len()
+    if focused != c.view || n == 0u64 { return false }
+    let to = if key == ovel.input.KEY_LEFT {
+        if c.chosen > 0u64 { c.chosen - 1u64 } else if c.goes_round() { n - 1u64 } else { 0u64 }
+    } else if key == ovel.input.KEY_RIGHT {
+        if c.chosen + 1u64 < n { c.chosen + 1u64 } else if c.goes_round() { 0u64 } else { n - 1u64 }
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        n - 1u64
+    } else {
+        return false
+    }
+    c.go_to(to)
+    true
+}

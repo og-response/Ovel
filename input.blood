@@ -66,7 +66,7 @@ pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
 /// point outside a scroll view's clip never hits its scrolled-away children.
 /// Edges are half-open, so two touching nodes never both claim a pixel.
 /// A node with a hidden ancestor is hidden too. A soft node, a shadow, and
-/// a line are only paint and never hit.
+/// a line are only paint and never hit. A posed card is hit where it is seen.
 pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
     hit_under(t, px, py, NO_NODE)
 }
@@ -74,20 +74,49 @@ pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
 /// `hit_test` that looks through `skip` and everything inside it.
 pub fn hit_under(t: ovel.core.Tree, px: f32, py: f32, skip: u32) -> u32 {
     let i = t.len()
+    // The posed card hit so far. Its neighbours may still be nearer to the eye.
+    let best = NO_NODE
+    let card = NO_NODE
     while i > 0u64 {
         i = i - 1u64
-        let v = t.layer_view(t.layer_ids[i])
-        if px < v.x0 || px >= v.x1 || py < v.y0 || py >= v.y1 {
-            continue
+        let root = t.posed_root(i.to_u32())
+        if card != NO_NODE {
+            if root == NO_NODE || t.parents[root.to_u64()] != t.parents[card.to_u64()] { return best }
+            if root == card || order_of(t, root) <= order_of(t, card) { continue }
         }
-        let x0 = t.x[i] - v.dx
-        let y0 = t.y[i] - v.dy
-        let inside = px >= x0 && px < x0 + t.w[i] && py >= y0 && py < y0 + t.h[i]
-        if inside && t.radius[i] >= 0.0 && t.kinds[i] < ovel.core.KIND_LINE && t.shown(i.to_u32()) && (skip == NO_NODE || !within(t, i.to_u32(), skip)) {
-            return i.to_u32()
-        }
+        if !hits(t, i, root, px, py) || !t.shown(i.to_u32()) { continue }
+        if skip != NO_NODE && within(t, i.to_u32(), skip) { continue }
+        if root == NO_NODE { return i.to_u32() }
+        best = i.to_u32()
+        card = root
     }
-    NO_NODE
+    best
+}
+
+fn order_of(t: ovel.core.Tree, card: u32) -> f32 {
+    let .Some(p) = t.pose_of(card) else { return 0.0 }
+    p.order
+}
+
+/// The point is on node `i`, which stands in the posed node `root`, if in any.
+fn hits(t: ovel.core.Tree, i: u64, root: u32, px: f32, py: f32) -> bool {
+    if t.radius[i] < 0.0 || t.kinds[i] >= ovel.core.KIND_LINE { return false }
+    if root == NO_NODE { return in_view(t.layer_view(t.layer_ids[i]), px, py) && in_rect(t, i, px, py) }
+    // A card is cut where its layer is, however it stands.
+    if !in_view(t.layer_view(t.layer_ids[root.to_u64()]), px, py) { return false }
+    let .Some((x, y)) = t.unposed(i.to_u32(), px, py) else { return false }
+    in_view(t.layer_view(t.layer_ids[i]), x, y) && in_rect(t, i, x, y)
+}
+
+fn in_view(v: ovel.core.LayerView, x: f32, y: f32) -> bool {
+    x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1
+}
+
+fn in_rect(t: ovel.core.Tree, i: u64, x: f32, y: f32) -> bool {
+    let v = t.layer_view(t.layer_ids[i])
+    let x0 = t.x[i] - v.dx
+    let y0 = t.y[i] - v.dy
+    x >= x0 && x < x0 + t.w[i] && y >= y0 && y < y0 + t.h[i]
 }
 
 @derive(Copy, Eq, Show)

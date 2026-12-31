@@ -1,0 +1,154 @@
+/// The gallery's third page: cards in depth, and titles that move.
+namespace ovel_gallery
+
+/// What of the page reacts to input or moves.
+pub struct Deep {
+    flow: ovel.cards.Cards
+    ring: ovel.cards.Cards
+    pile: ovel.cards.Cards
+    tilt: ovel.cards.TiltCard
+    flip: ovel.cards.FlipCard
+    lens: ovel.effects.LensText
+    hello: ovel.effects.RevealText
+}
+
+/// The names and colors of the cards.
+const CLOTHS: [(str, u32, u32); 9] = [
+    ("Coral", 0xF2555AFFu32, 0xF5A524FFu32),
+    ("Harbour", 0x1B6CA8FFu32, 0x38BDF8FFu32),
+    ("Moss", 0x2F6B3CFFu32, 0x8FC267FFu32),
+    ("Night", 0x312E81FFu32, 0x7C3AEDFFu32),
+    ("Honey", 0xB45309FFu32, 0xFBBF24FFu32),
+    ("Beet", 0x831843FFu32, 0xDB2777FFu32),
+    ("Slate", 0x334155FFu32, 0x64748BFFu32),
+    ("Lagoon", 0x0F766EFFu32, 0x2DD4BFFFu32),
+    ("Ember", 0x7F1D1DFFu32, 0xF97316FFu32),
+]
+
+/// `n` cards with threads across them and their names.
+fn fill_cards(mut t: ovel.core.Tree, theme: ovel.visual.Theme, mut c: ovel.cards.Cards, n: u64) {
+    for i in 0..n {
+        let (name, from, to) = CLOTHS[i % CLOTHS.len()]
+        let id = c.add(mut t, theme, from, to)
+        for k in 0..5u64 {
+            let line = t.add_node(id, ovel.core.KIND_LINE, c.layer, 0.0, 0.0, 0.0, 0.0, 0xFFFFFF30u32, theme.text)
+            let y = c.y + 12.0 + k.to_f32() * 9.0
+            let lean = 4.0 * (i % 5u64).to_f32() - 8.0
+            t.set_line(line, c.x + 8.0, y + lean, c.x + c.w - 8.0, y - lean, 2.0)
+        }
+        let text = ovel.widgets.label(mut t, id, c.layer, theme, name, c.x + 7.0, c.y + c.h - 18.0).node_id
+        t.set_fg(text, 0xFFFFFFFFu32)
+    }
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Deep {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit in depth", 16.0, top + 8.0, theme.accent, theme.warn)
+    heading(mut t, theme, layer, "Card flow", 16.0, top + 26.0)
+    let flow = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.FLOW, 16.0, top + 40.0, 608.0, 140.0, 100.0, 124.0)
+    fill_cards(mut t, theme, mut flow, 9u64)
+    flow.go_to(4u64)
+    heading(mut t, theme, layer, "Card ring", 16.0, top + 190.0)
+    let ring = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.RING, 16.0, top + 204.0, 280.0, 134.0, 66.0, 88.0)
+    fill_cards(mut t, theme, mut ring, 8u64)
+    heading(mut t, theme, layer, "Card pile", 316.0, top + 190.0)
+    let pile = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.PILE, 316.0, top + 204.0, 140.0, 140.0, 80.0, 100.0)
+    fill_cards(mut t, theme, mut pile, 6u64)
+
+    heading(mut t, theme, layer, "Tilt card", 472.0, top + 190.0)
+    let (x, y) = (472.0f32, top + 210.0)
+    let tilt = ovel.cards.tilt_card(mut t, NONE, layer, theme, x, y, 150.0, 78.0, 0x3451E0FFu32, 0x6D4BD8FFu32)
+    let on_tilt = [("Weaving mill", 8.0f32), ("One day at the loom", 42.0), ("14 January, 10:00", 58.0)]
+    for (s, dy) in on_tilt {
+        let id = ovel.widgets.label(mut t, tilt.node, layer, theme, s, x + 10.0, y + dy).node_id
+        t.set_fg(id, if dy == 42.0 { 0xFFFFFFFFu32 } else { 0xFFFFFFB0u32 })
+    }
+    heading(mut t, theme, layer, "Flip card", 472.0, top + 304.0)
+    let fy = top + 324.0
+    let flip = ovel.cards.flip_card(mut t, NONE, layer, theme, x, fy, 150.0, 62.0, (0xF5B02EFFu32, 0x3451E0FFu32))
+    let sides = [(flip.front, "la trame", "Press to turn", 0x241800FFu32), (flip.back, "the weft", "noun, feminine", 0xFFFFFFFFu32)]
+    for (side, word, hint, ink) in sides {
+        let a = ovel.widgets.label(mut t, side, layer, theme, word, x + 10.0, fy + 28.0).node_id
+        let b = ovel.widgets.label(mut t, side, layer, theme, hint, x + 10.0, fy + 44.0).node_id
+        t.set_fg(a, ink)
+        t.set_fg(b, (ink & 0xFFFFFF00u32) | 170u32)
+    }
+    heading(mut t, theme, layer, "Lens text", 16.0, top + 344.0)
+    let lens = ovel.effects.lens_text(mut t, NONE, layer, theme, "Point at me", 20.0, top + 364.0, 3.0)
+    heading(mut t, theme, layer, "Reveal text", 240.0, top + 344.0)
+    let hello = ovel.effects.reveal_text(mut t, NONE, layer, theme, "Good morning", ovel.effects.Reveal.Pop, 240.0, top + 364.0, 3.0)
+    let p = Deep { flow, ring, pile, tilt, flip, lens, hello }
+    while p.tick(mut t, 0.05) {}
+    p
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Deep.pose(mut p: Deep, mut t: ovel.core.Tree) {
+    let v = t.layer_view(t.layer_ids[p.tilt.node.to_u64()])
+    let _ = p.tilt.on_move(t, p.tilt.x - v.dx + 0.8 * p.tilt.w, p.tilt.y - v.dy + 0.2 * p.tilt.h)
+    p.lens.on_move(t, 20.0 + 0.45 * p.lens.text.w - v.dx, p.lens.text.top + 0.5 * p.lens.text.line - v.dy)
+    while p.tick(mut t, 0.05) {}
+    p.hello.play()
+    let _ = p.hello.tick(mut t, 0.4)
+    p.flow.drag(mut t, -14.0)
+    p.ring.drag(mut t, -20.0)
+    p.pile.drag(mut t, -26.0)
+    p.flip.set(true)
+    let _ = p.flip.tick(mut t, 0.1)
+}
+
+/// Move what moves by `dt_s`. False when nothing does.
+pub fn Deep.tick(mut p: Deep, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = p.flow.tick(mut t, dt_s)
+    let b = p.ring.tick(mut t, dt_s)
+    let c = p.pile.tick(mut t, dt_s)
+    let d = p.tilt.tick(mut t, dt_s)
+    let e = p.flip.tick(mut t, dt_s)
+    let f = p.lens.tick(mut t, dt_s)
+    let g = p.hello.tick(mut t, dt_s)
+    a || b || c || d || e || f || g
+}
+
+pub fn Deep.on_move(mut p: Deep, t: ovel.core.Tree, x: f32, y: f32) {
+    let _ = p.tilt.on_move(t, x, y)
+    p.lens.on_move(t, x, y)
+    if p.hello.is_under(t, x, y) { p.hello.play() }
+}
+
+/// The stage that holds the pointer from this press on, if it is on one.
+pub fn Deep.on_press(p: Deep, t: ovel.core.Tree, hit: u32) -> Option<(u32, f32)> {
+    for view in [p.flow.view, p.ring.view, p.pile.view] {
+        if ovel.cards.is_in(t, hit, view) { return .Some((view, 4.0)) }
+    }
+    .None
+}
+
+/// False when the drag is of no card here.
+pub fn Deep.on_drag(mut p: Deep, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    let dx = d.x - d.x0
+    if d.node == p.flow.view {
+        p.flow.drag(mut t, dx)
+    } else if d.node == p.ring.view {
+        p.ring.drag(mut t, dx)
+    } else if d.node == p.pile.view {
+        p.pile.drag(mut t, dx)
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn Deep.on_drop(mut p: Deep, node: u32) {
+    if node == p.flow.view { p.flow.drop() }
+    if node == p.ring.view { p.ring.drop() }
+    if node == p.pile.view { p.pile.drop() }
+}
+
+pub fn Deep.on_click(mut p: Deep, t: ovel.core.Tree, n: u32) -> bool {
+    p.flow.on_click(t, n) || p.ring.on_click(t, n) || p.pile.on_click(t, n) || p.flip.on_click(t, n)
+}
+
+pub fn Deep.on_key(mut p: Deep, focused: u32, key: u32) -> bool {
+    p.flow.on_key(focused, key) || p.ring.on_key(focused, key) || p.pile.on_key(focused, key) || p.flip.on_key(focused, key)
+}

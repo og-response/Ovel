@@ -61,6 +61,12 @@ const OPEN_WARP: i32 = 4i32
 const OP_DRAW: i32 = 1i32
 const OP_BEGIN: i32 = 2i32
 const OP_COMPOSITE: i32 = 3i32
+/// Draw inside this rect from now on; an empty one goes back to the damage.
+const OP_SCOPE: i32 = 4i32
+/// Lay a posed node's layer down as the eye sees it.
+const OP_TURN: i32 = 5i32
+/// Skip the next so many numbers when this rect is not in the damage.
+const OP_NEAR: i32 = 6i32
 /// Group layers the GPU keeps open at once, as in `ovel_win.c`; each takes
 /// a frame-sized texture. A group past them draws into its outer group's
 /// layer, each child at the group's alpha, so its overlapping children show
@@ -335,33 +341,43 @@ fn WinHost.program(mut h: WinHost) {
     h.over_plane.clear()
     h.over_alpha.clear()
     // The run being gathered: its first instance, layer and alpha; -2 starts a new one.
-    let start: u64 = 0u64
     let plane: i32 = -2i32
     let alpha: i32 = 255i32
-    let k: u64 = 0u64
-    while k < n {
-        let c = h.dl.cmds[k]
-        if c.kind == ovel.render.CMD_GROUP_BEGIN || c.kind == ovel.render.CMD_GROUP_END {
-            h.draw_run(start, k, plane, alpha)
-            start = k + 1u64
-            plane = -2i32
-            if c.kind == ovel.render.CMD_GROUP_BEGIN {
-                h.open_group(c.group, (c.color & 255u32).to_i32(), c.color_end)
-            } else {
-                h.close_group(c.group)
-            }
-        } else {
-            let (to, a) = h.target(c.group)
-            if to != plane || a != alpha {
-                h.draw_run(start, k, plane, alpha)
-                start = k
-                plane = to
-                alpha = a
-            }
+    for part in 0..h.dl.stretches() {
+        let s = h.dl.stretch(part)
+        let start: u64 = s.lo.to_u64()
+        let near = h.prog.len()
+        if s.turn != ovel.render.NO_TURN {
+            let d = h.dl.turned[s.turn.to_u64()].dest
+            for x in [OP_NEAR, d.x0, d.y0, d.x1, d.y1, 0i32] { h.prog.push(x) }
         }
-        k = k + 1u64
+        plane = -2i32
+        let k: u64 = start
+        while k < s.hi.to_u64() {
+            let c = h.dl.cmds[k]
+            if c.kind == ovel.render.CMD_GROUP_BEGIN || c.kind == ovel.render.CMD_GROUP_END {
+                h.draw_run(start, k, plane, alpha)
+                start = k + 1u64
+                plane = -2i32
+                if c.kind == ovel.render.CMD_GROUP_BEGIN {
+                    h.open_group(c.group, (c.color & 255u32).to_i32(), c.color_end)
+                } else {
+                    h.close_group(c.group)
+                }
+            } else {
+                let (to, a) = h.target(c.group)
+                if to != plane || a != alpha {
+                    h.draw_run(start, k, plane, alpha)
+                    start = k
+                    plane = to
+                    alpha = a
+                }
+            }
+            k = k + 1u64
+        }
+        h.draw_run(start, s.hi.to_u64(), plane, alpha)
+        if s.turn != ovel.render.NO_TURN { h.prog[near + 5u64] = (h.prog.len() - near - 6u64).to_i32() }
     }
-    h.draw_run(start, n, plane, alpha)
 }
 
 fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, plane: i32, alpha: i32) {
@@ -403,7 +419,46 @@ fn WinHost.open_group(mut h: WinHost, g: u32, alpha: i32, outer: u32) {
     h.plane_group[pi] = g
     h.plane_alpha[pi] = alpha
     h.plane_outer[pi] = outer
+    let turn = h.dl.turn_of(g)
+    if turn != ovel.render.NO_TURN {
+        let c = h.dl.turned[turn.to_u64()].source
+        // One pixel off the screen for an empty rect, which would mean the damage.
+        if c.is_empty() { c = ovel.render.Clip { x0: -1i32, y0: -1i32, x1: 0i32, y1: 0i32 } }
+        for x in [OP_SCOPE, c.x0, c.y0, c.x1, c.y1] { h.prog.push(x) }
+    }
     for x in [OP_BEGIN, p] { h.prog.push(x) }
+}
+
+/// The rect that group `g` and what is in it draw in, as an `OP_SCOPE`: that
+/// of the posed node around it, or the damage.
+fn WinHost.scope_of(mut h: WinHost, g: u32) {
+    let a = g
+    while a != NO_NODE {
+        let turn = h.dl.turn_of(a)
+        if turn != ovel.render.NO_TURN {
+            let c = h.dl.turned[turn.to_u64()].source
+            for x in [OP_SCOPE, c.x0, c.y0, c.x1, c.y1] { h.prog.push(x) }
+            return
+        }
+        a = h.dl.grp[a.to_u64()]
+    }
+    for x in [OP_SCOPE, 0i32, 0i32, 0i32, 0i32] { h.prog.push(x) }
+}
+
+fn channel(c: u32, shift: u32) -> f32 {
+    ((c >> shift) & 255u32).to_f32() / 255.0
+}
+
+/// Close posed node `e`: its layer `p` goes to target `to`.
+fn WinHost.turn(mut h: WinHost, e: ovel.render.Turned, p: i32, to: i32, alpha: i32) {
+    for x in [OP_TURN, p, to, alpha, e.dest.x0, e.dest.y0, e.dest.x1, e.dest.y1] { h.prog.push(x) }
+    let (m, s, v) = (e.back, e.source, e.veil)
+    for x in [
+        m.xx, m.xy, m.xt, e.light, m.yx, m.yy, m.yt, e.light_x, m.wx, m.wy, m.wt, e.light_y,
+        s.x0.to_f32(), s.y0.to_f32(), s.x1.to_f32(), s.y1.to_f32(),
+        channel(v, 24u32), channel(v, 16u32), channel(v, 8u32), channel(v, 0u32),
+        e.cx, e.cy, e.light_r, if e.fine { 1.0f32 } else { 0.0f32 },
+    ] { h.prog.push(std.f32.to_bits(x).cast_signed()) }
 }
 
 fn WinHost.close_group(mut h: WinHost, g: u32) {
@@ -414,7 +469,14 @@ fn WinHost.close_group(mut h: WinHost, g: u32) {
             // draws its children at its own.
             let (to, a) = h.target(h.plane_outer[p])
             let alpha = mul_alpha(a, h.plane_alpha[p])
-            if alpha > 0i32 {
+            let turn = h.dl.turn_of(g)
+            if turn != ovel.render.NO_TURN {
+                h.scope_of(h.plane_outer[p])
+                if alpha > 0i32 {
+                    let e = h.dl.turned[turn.to_u64()]
+                    if !e.dest.is_empty() { h.turn(e, p.to_i32(), to, alpha) }
+                }
+            } else if alpha > 0i32 {
                 for x in [OP_COMPOSITE, p.to_i32(), to, alpha] { h.prog.push(x) }
             }
             h.plane_group[p] = NO_NODE
