@@ -1,0 +1,308 @@
+/// The order in which nodes are painted: `Tree.paint_after`, and the views
+/// that get more rows under what already lies over them.
+namespace ovel.order_tests
+
+const NO: u32 = 4294967295u32
+const BLACK: u32 = 0x000000FFu32
+const PINK: u32 = 0xFF00AAFFu32
+
+/// Sync and repaint what changed, and check it against a fresh frame.
+fn step(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) {
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+    assert ovel.render.diff_pixels(fb, fresh(t, fb.width, fb.height)) == 0u64
+}
+
+fn fresh(t: ovel.core.Tree, w: u32, h: u32) -> ovel.render.FrameBuffer {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, BLACK)
+    ovel.render.rasterize(dl, mut fb)
+    fb
+}
+
+/// A popup over the lower half of a view of 160 x 60 units that gets 200 high.
+fn popup(mut t: ovel.core.Tree) -> u32 {
+    t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 40.0, 100.0, 150.0, PINK, PINK)
+}
+
+/// All of the popup is seen and takes the pointer, in the frame that follows
+/// the changes and in a new one, and the view shows `rows` under it.
+fn on_top(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer, top: u32) {
+    step(mut t, mut dl, mut fb)
+    for y in 40u32..190u32 { for x in 20u32..120u32 { assert fb.pixel_at(x, y) == PINK } }
+    for y in 4..18u64 { assert ovel.input.hit_test(t, 70.0, 10.0 * y.to_f32() + 2.0) == top }
+}
+
+/// Some pixel right of the popup, below where the view ended, has a row's text or fill.
+fn has_rows(fb: ovel.render.FrameBuffer, x0: u32, x1: u32) -> bool {
+    let first = fb.pixel_at(x0, 100u32)
+    for y in 100u32..190u32 { for x in x0..x1 { if fb.pixel_at(x, y) != first { return true } } }
+    false
+}
+
+test "order: a tree, a grid and a list that get taller put their rows under a popup" {
+    let theme = ovel.visual.Theme.crimson()
+    let names = Vec.new<str>()
+    let depths = Vec.new<u8>()
+    for i in 0..60u64 {
+        names.push("a rather long entry number ${i}")
+        depths.push(0u8)
+    }
+    for what in 0..3u64 {
+        let t = ovel.core.Tree.new()
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(160u32, 200u32, BLACK)
+        if what == 0u64 {
+            let tv = ovel.surfaces.tree_view(mut t, NO, 0u16, theme, names, depths, 0.0, 0.0, 160.0, 60.0, ovel.surfaces.TreeSpec {})
+            let top = popup(mut t)
+            on_top(mut t, mut dl, mut fb, top)
+            tv.set_rect(mut t, 0.0, 0.0, 160.0, 200.0)
+            on_top(mut t, mut dl, mut fb, top)
+            // Once more from there, and with what is added after it on top.
+            tv.set_rect(mut t, 0.0, 0.0, 160.0, 260.0)
+            on_top(mut t, mut dl, mut fb, top)
+            let last = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 30.0, 50.0, 10.0, 10.0, theme.accent, 0u32)
+            step(mut t, mut dl, mut fb)
+            assert fb.pixel_at(35u32, 55u32) == theme.accent && ovel.input.hit_test(t, 35.0, 55.0) == last
+        } else if what == 1u64 {
+            let g = ovel.surfaces.virtual_grid(mut t, NO, 0u16, theme, 0.0, 0.0, 160.0, 60.0, 3u64, 30.0, 300u64)
+            let top = popup(mut t)
+            on_top(mut t, mut dl, mut fb, top)
+            // The ring has other places after a scroll and a first growth.
+            let _ = g.scroll_by(mut t, 70.0)
+            g.set_rect(mut t, 0.0, 0.0, 160.0, 130.0)
+            on_top(mut t, mut dl, mut fb, top)
+            g.set_rect(mut t, 0.0, 0.0, 160.0, 200.0)
+            on_top(mut t, mut dl, mut fb, top)
+        } else {
+            let l = ovel.list.virtual_list(mut t, NO, 0u16, theme, ovel.layout.Rect { x: 0.0, y: 0.0, w: 160.0, h: 60.0 }, ovel.list.ListSpec {}, names)
+            let top = popup(mut t)
+            on_top(mut t, mut dl, mut fb, top)
+            l.resize(mut t, 160.0, 200.0, names)
+            on_top(mut t, mut dl, mut fb, top)
+        }
+        assert has_rows(fb, 121u32, 155u32)
+    }
+}
+
+test "order: a chat, an editor and a diff that get taller put their lines under a popup" {
+    let theme = ovel.visual.Theme.crimson()
+    let code = ""
+    for i in 0..60u64 { code = "${code}let a_name_that_is_long_enough = ${i}\n" }
+    for what in 0..3u64 {
+        let t = ovel.core.Tree.new()
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(160u32, 200u32, BLACK)
+        if what == 0u64 {
+            let c = ovel.chat.chat(mut t, NO, 0u16, theme, 0.0, 0.0, 160.0, 60.0)
+            for i in 0..40u64 { c.push(mut t, ovel.chat.Message { author: if i % 2u64 == 0u64 { "" } else { "Ann" }, text: "a message that is long enough ${i}", time: "10:32" }) }
+            let _ = c.tick(mut t, 5.0)
+            let (top, pill) = (popup(mut t), c.pill)
+            on_top(mut t, mut dl, mut fb, top)
+            c.resize(mut t, 0.0, 0.0, 160.0, 200.0)
+            on_top(mut t, mut dl, mut fb, top)
+            // The button is the same one, and still over the messages.
+            assert c.pill == pill
+            for s in c.slots { assert t.place_of(s.time) < t.place_of(pill) && t.place_of(s.time) < t.place_of(top) }
+        } else if what == 1u64 {
+            let e = ovel.editor.code_editor(mut t, NO, 0u16, theme, "blood", code, 0.0, 0.0, 160.0, 60.0)
+            let top = popup(mut t)
+            on_top(mut t, mut dl, mut fb, top)
+            e.resize(mut t, 0.0, 0.0, 160.0, 200.0)
+            on_top(mut t, mut dl, mut fb, top)
+            assert has_rows(fb, 121u32, 155u32)
+        } else {
+            let d = ovel.diff.diff(mut t, NO, 0u16, theme, "blood", code, "${code}one more", true, 0.0, 0.0, 160.0, 60.0)
+            let top = popup(mut t)
+            on_top(mut t, mut dl, mut fb, top)
+            d.resize(mut t, 0.0, 0.0, 160.0, 200.0)
+            on_top(mut t, mut dl, mut fb, top)
+        }
+    }
+}
+
+test "order: steps, attached files and letters that come later lie under a popup" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.new()
+    let s = ovel.assistant.thinking_steps(mut t, NO, 0u16, theme, "Thinking", 0.0, 0.0, 160.0)
+    s.push(mut t, "first")
+    let p = ovel.assistant.prompt_box(mut t, NO, 0u16, theme, "Ask", 0.0, 190.0, 160.0)
+    let d = ovel.living.decode_text(mut t, NO, 0u16, theme, 20.0, 100.0, 1.0, 1u64)
+    let m = ovel.living.morph_text(mut t, NO, 0u16, theme, "a", 20.0, 120.0, 1.0, 1u64)
+    let top = popup(mut t).to_u64()
+    s.push(mut t, "second")
+    let _ = p.attach(mut t, ovel.icons.FILE, "one.txt", "1 KB")
+    let _ = p.attach(mut t, ovel.icons.FILE, "two.txt", "2 KB")
+    d.set(mut t, "decoded")
+    m.set(mut t, "morphed")
+    let place = t.place_of(top.to_u32())
+    assert place == t.len() - 1u64 && t.len() > top + 30u64
+    // Each lies over the box it is in.
+    for f in p.files { assert t.place_of(f.node) > t.place_of(p.node) && t.place_of(f.close) < t.place_of(d.ids[0]) }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 200u32, BLACK)
+    step(mut t, mut dl, mut fb)
+}
+
+/// What a node is, to build it again in another order.
+@derive(Copy)
+struct Made {
+    parent: u32
+    kind: u8
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    color: u32
+    opacity: f32
+    shown: bool
+    group: bool
+    /// What is in it has a layer of its own, moved by this much.
+    scroll: f32
+    turn: f32
+    near: f32
+}
+
+struct Dice { seed: u64 }
+
+/// A number under `n`.
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.seed = d.seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    (d.seed >> 33u64) % n
+}
+
+fn made(mut d: Dice, parent: u32) -> Made {
+    let k = d.roll(12u64)
+    Made {
+        parent
+        kind: if k < 2u64 { ovel.core.KIND_TEXT } else if k == 2u64 { ovel.core.KIND_GLASS } else { ovel.core.KIND_BOX }
+        x: d.roll(70u64).to_f32()
+        y: d.roll(50u64).to_f32()
+        w: 12.0 + d.roll(50u64).to_f32()
+        h: 10.0 + d.roll(40u64).to_f32()
+        color: (d.roll(16777216u64).to_u32() << 8u32) | (if d.roll(3u64) == 0u64 { 0x90u32 } else { 0xFFu32 })
+        opacity: if k == 3u64 || k == 4u64 { 0.6 } else { 1.0 }
+        shown: d.roll(12u64) != 0u64
+        group: k == 3u64 || k == 5u64
+        scroll: if k == 6u64 || k == 7u64 { 4.0 } else { 0.0 }
+        turn: if k == 8u64 || k == 9u64 { 30.0 } else { 0.0 }
+        near: d.roll(5u64).to_f32()
+    }
+}
+
+/// Add node `m` to `t` under `parent`, in the layer of what is in that one.
+fn build(mut t: ovel.core.Tree, mut layers: Vec<u16>, m: Made, parent: u32, name: u64) {
+    let layer = if parent == NO { 0u16 } else { layers[parent.to_u64()] }
+    let id = t.add_node(parent, m.kind, layer, m.x, m.y, m.w, m.h, if m.kind == ovel.core.KIND_TEXT { 0u32 } else { m.color }, m.color)
+    if m.kind == ovel.core.KIND_TEXT { t.set_text(id, "n${name}") }
+    if m.kind == ovel.core.KIND_GLASS { t.set_blur(id, 8.0) }
+    t.set_opacity(id, m.opacity)
+    t.set_visible(id, m.shown)
+    if m.group { t.set_group(id, true) }
+    if m.turn != 0.0 { t.set_pose(id, ovel.depth.Pose { turn_y: m.turn, eye: 200.0, order: m.near }) }
+    if m.scroll != 0.0 {
+        let own = t.add_scroll_layer(id)
+        t.scroll_layer(own, 0.0, m.scroll)
+        layers.push(own)
+    } else {
+        layers.push(layer)
+    }
+}
+
+/// The frame and the pointer are those of a tree whose nodes were added in
+/// the order they are painted here.
+fn same_as_built(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer, all: [Made], mut d: Dice) {
+    step(mut t, mut dl, mut fb)
+    let u = ovel.core.Tree.new()
+    let layers = Vec.new<u16>()
+    for k in 0..t.len() {
+        let i = t.painted(k)
+        assert t.place_of(i.to_u32()) == k
+        let up = all[i].parent
+        if up != NO { assert t.place_of(up) < k }
+        build(mut u, mut layers, all[i], if up == NO { NO } else { t.place_of(up).to_u32() }, i)
+    }
+    let (_, _) = u.commit_frame()
+    assert ovel.render.diff_pixels(fb, fresh(u, fb.width, fb.height)) == 0u64
+    for _ in 0..12u64 {
+        let (x, y) = (d.roll(120u64).to_f32() + 0.5, d.roll(90u64).to_f32() + 0.5)
+        let (a, b) = (ovel.input.hit_test(t, x, y), ovel.input.hit_test(u, x, y))
+        assert (if a == NO { NO } else { t.place_of(a).to_u32() }) == b
+    }
+}
+
+/// Node `i`, or what is painted last in the posed node that it is in.
+fn below(t: ovel.core.Tree, i: u64) -> u32 {
+    let root = t.posed_root(i.to_u32())
+    let last = i.to_u32()
+    if root == NO { return last }
+    for k in 0..t.len() { if t.posed_root(t.painted(k).to_u32()) == root { last = t.painted(k).to_u32() } }
+    last
+}
+
+test "order: nodes painted after another one look as if they were added there" {
+    for seed in 0..60u64 {
+        let d = Dice { seed: seed * 7919u64 + 1u64 }
+        let t = ovel.core.Tree.new()
+        let (all, layers) = (Vec.new<Made>(), Vec.new<u16>())
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(120u32, 90u32, BLACK)
+        for round in 0..6u64 {
+            let from = t.len()
+            let more = if round == 0u64 { 10u64 } else { 1u64 + d.roll(4u64) }
+            while more > 0u64 {
+                let n = t.len()
+                let up = if n == 0u64 || d.roll(3u64) == 0u64 { NO } else { d.roll(n).to_u32() }
+                // All that is in a posed node is made with it.
+                if up != NO && t.posed_root(up) != NO { continue }
+                let m = made(mut d, up)
+                all.push(m)
+                build(mut t, mut layers, m, up, n)
+                for _ in 0..(if m.turn != 0.0 { 2u64 } else { 0u64 }) {
+                    let held = Made { turn: 0.0, ..made(mut d, n.to_u32()) }
+                    all.push(held)
+                    build(mut t, mut layers, held, n.to_u32(), t.len())
+                }
+                more = more - 1u64
+            }
+            if round > 0u64 && d.roll(5u64) != 0u64 {
+                // Now and then they were on the screen already.
+                if d.roll(4u64) == 0u64 { same_as_built(mut t, mut dl, mut fb, all, mut d) }
+                t.paint_after(from.to_u32(), below(t, d.roll(from)))
+            }
+            // Something else changes in the same frame.
+            let i = d.roll(t.len())
+            let m = Made { x: d.roll(70u64).to_f32(), opacity: if all[i].opacity < 1.0 { 0.3 } else { 1.0 }, shown: d.roll(4u64) != 0u64, ..all[i] }
+            all[i] = m
+            let id = i.to_u32()
+            t.move_to(id, m.x, m.y)
+            t.set_opacity(id, m.opacity)
+            t.set_visible(id, m.shown)
+            same_as_built(mut t, mut dl, mut fb, all, mut d)
+        }
+    }
+}
+
+test "order: rows that go under a popup write little, and one added on top of all writes itself" {
+    let t = ovel.core.Tree.new()
+    let rows = Vec.new<u32>()
+    for i in 0..50u64 { rows.push(t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 3.0 * i.to_f32(), 100.0, 3.0, 0x20304000u32 + 0x100u32 * i.to_u32() + 0xFFu32, 0u32)) }
+    let top = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 20.0, 30.0, 200.0, PINK, 0u32)
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let full = dl.full_encodes
+    // Right where it belongs: the tree keeps the order of the ids.
+    let next = t.add_node(top, ovel.core.KIND_BOX, 0u16, 20.0, 20.0, 5.0, 5.0, BLACK, 0u32)
+    t.paint_after(next, top)
+    // No node was added since.
+    t.paint_after(t.len().to_u32(), rows[0])
+    assert t.order.len() == 0u64 && dl.sync(t) == 1u64
+    let row = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 150.0, 100.0, 3.0, 0x506070FFu32, 0u32)
+    t.paint_after(row, rows[49])
+    // The row, and the two that lie over it now.
+    assert dl.sync(t) == 3u64 && dl.full_encodes == full
+    let last = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 5.0, 5.0, PINK, 0u32)
+    assert dl.sync(t) == 1u64 && t.painted(t.len() - 1u64) == last.to_u64() && dl.full_encodes == full
+}

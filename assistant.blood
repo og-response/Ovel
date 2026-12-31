@@ -159,6 +159,7 @@ pub fn PromptBox.attach(mut p: PromptBox, mut t: ovel.core.Tree, icon: u32, name
     let i: u64 = 0u64
     while i < p.files.len() && p.files[i].key != 0u64 { i = i + 1u64 }
     if i == p.files.len() {
+        let from = t.len().to_u32()
         let node = t.add_node(p.node, ovel.core.KIND_BOX, p.layer, p.x, p.bottom, CHIP_W, CHIP_H, p.theme.surface_alt, p.theme.text)
         t.set_radius(node, 6.0)
         t.set_edge(node, p.theme.border)
@@ -170,6 +171,9 @@ pub fn PromptBox.attach(mut p: PromptBox, mut t: ovel.core.Tree, icon: u32, name
         t.set_fg(small, p.theme.text_muted)
         let close = ovel.display.smooth_icon(mut t, node, p.layer, ovel.icons.CLOSE, p.x, p.bottom, 8.0, p.theme.text_muted)
         t.set_focusable(close, true)
+        // Over the lights, which come last in the box as it is made.
+        let lines = p.lights[1].lines
+        t.paint_after(from, if i > 0u64 { p.files[i - 1u64].close } else { lines[lines.len() - 1u64] })
         p.files.push(Attached { key: 0u64, node, tile, icon: sign, name: words, note: small, close })
     }
     let f = p.files[i]
@@ -439,12 +443,14 @@ pub fn ThinkingSteps.push(mut s: ThinkingSteps, mut t: ovel.core.Tree, words: st
     let (left, room) = (s.x + 4.0 + MARK + BESIDE, s.w - 8.0 - MARK - BESIDE)
     let h = ovel.widgets.text_height(t, ovel.widgets.wrapped_lines(t, words, room))
     if n == s.steps.len() {
+        let from = t.len().to_u32()
         let text = t.add_node(s.view, ovel.core.KIND_TEXT, s.layer, left, y, room, h, 0u32, s.theme.text_muted)
         let note = t.add_node(s.view, ovel.core.KIND_TEXT, s.layer, left, y, room, h, 0u32, s.theme.text_muted)
         let disc = t.add_node(s.view, ovel.core.KIND_BOX, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
         let short = t.add_node(s.view, ovel.core.KIND_LINE, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
         let long = t.add_node(s.view, ovel.core.KIND_LINE, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
         let way = t.add_node(s.view, ovel.core.KIND_BOX, s.layer, s.x + 3.5 + 0.5 * MARK, y, 1.0, 0.0, s.theme.border, s.theme.text)
+        t.paint_after(from, if n > 0u64 { s.steps[n - 1u64].way } else { s.spinner })
         s.steps.push(Step { words: text, note, disc, short, long, way, y, h, age: 0.0, done: -1.0 })
     }
     s.steps[n] = Step { y, h, age: 0.0, done: -1.0, ..s.steps[n] }

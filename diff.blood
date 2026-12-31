@@ -583,6 +583,7 @@ fn Diff.fit(mut d: Diff, mut t: ovel.core.Tree) {
         let (gutter, area) = (d.sides[s].gutter, d.sides[s].area)
         let _ = t.set_rect(gutter, x, vy, gw, vh)
         let _ = t.set_rect(area, x + gw, vy, half - gw, vh)
+        let (from, had) = (t.len().to_u32(), d.sides[s].slots.len())
         while d.sides[s].slots.len() < n {
             let (layer, numbers) = (d.sides[s].layer, d.sides[s].numbers)
             let back = t.add_node(area, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, d.theme.text)
@@ -597,6 +598,7 @@ fn Diff.fit(mut d: Diff, mut t: ovel.core.Tree) {
             hide(mut t, slot)
             d.sides[s].slots.push(slot)
         }
+        if had > 0u64 { t.paint_after(from, d.sides[s].slots[had - 1u64].number) }
     }
 }
 

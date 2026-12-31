@@ -296,7 +296,9 @@ pub fn decode_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
 }
 
 fn DecodeText.reserve(mut d: DecodeText, mut t: ovel.core.Tree, n: u64) {
+    let (from, had) = (t.len().to_u32(), d.ids.len())
     while d.ids.len() < n { d.ids.push(t.add_letter(d.parent, d.layer, "a", d.x, d.base, d.size, 0u32)) }
+    if had > 0u64 && n > had { t.paint_after(from, d.ids[had - 1u64]) }
 }
 
 /// Show another text: the letters that stay the same do not change.
@@ -401,7 +403,9 @@ pub fn morph_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
 }
 
 fn MorphText.more(mut m: MorphText, mut t: ovel.core.Tree) {
-    m.glyphs.push(Glyph { id: t.add_letter(m.parent, m.layer, "a", m.x, m.base, m.size, 0u32), from: m.x, to: m.x, w: 0.0, way: 3u8 })
+    let id = t.add_letter(m.parent, m.layer, "a", m.x, m.base, m.size, 0u32)
+    if m.glyphs.len() > 0u64 { t.paint_after(id, m.glyphs[m.glyphs.len() - 1u64].id) }
+    m.glyphs.push(Glyph { id, from: m.x, to: m.x, w: 0.0, way: 3u8 })
 }
 
 fn codes(s: [u8], places: [Place]) -> Vec<u32> {

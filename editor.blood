@@ -226,6 +226,7 @@ fn CodeEditor.fit(mut e: CodeEditor, mut t: ovel.core.Tree) {
     let n = (t.h[v] / e.pitch).to_u64() + 2u64
     if n > e.slots.len() {
         e.unbind()
+        let (from, had) = (t.len().to_u32(), e.slots.len())
         while e.slots.len() < n {
             let selected = t.add_node(e.area, ovel.core.KIND_BOX, e.layer, 0.0, 0.0, 0.0, 0.0, tint(e.theme.accent, 0x60u32), e.theme.text)
             let text = t.add_node(e.area, ovel.core.KIND_TEXT, e.layer, 0.0, 0.0, 0.0, 0.0, 0u32, e.theme.text)
@@ -235,6 +236,7 @@ fn CodeEditor.fit(mut e: CodeEditor, mut t: ovel.core.Tree) {
             for id in [selected, text, number] { t.set_visible(id, false) }
             e.slots.push(Slot { line: NO_LINE, selected, text, number })
         }
+        if had > 0u64 { t.paint_after(from, e.slots[had - 1u64].number) }
     }
 }
 

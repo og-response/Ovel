@@ -1028,6 +1028,8 @@ priv fn TreeView.grow(mut tv: TreeView, mut t: ovel.core.Tree) {
     if need <= tv.rows.len() { return }
     for k in 0..tv.bound.len() { tv.bound[k] = NO_BIND }
     let (layer, inner, theme) = (tv.layer, tv.bar.layer, tv.theme)
+    let from = t.len().to_u32()
+    let last = if tv.labels.len() > 0u64 { tv.labels[tv.labels.len() - 1u64] } else { tv.mark }
     while tv.rows.len() < need {
         let row = t.add_node(tv.bar.view, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, ROW_H, 0u32, theme.text)
         t.set_visible(row, false)
@@ -1037,6 +1039,7 @@ priv fn TreeView.grow(mut tv: TreeView, mut t: ovel.core.Tree) {
         tv.rows.push(row)
         tv.bound.push(NO_BIND)
     }
+    t.paint_after(from, last)
 }
 
 /// Fill the rows that came into view.
@@ -1461,6 +1464,10 @@ priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
     if need <= g.ring_rows { return }
     let had = g.cells.len()
     let (inner, theme) = (g.bar.layer, g.theme)
+    let from = t.len().to_u32()
+    // The ring changes places: the cell made last has the highest id.
+    let last = g.tint
+    for id in g.labels { last = std.num.max(last, id) }
     while g.cells.len() < need * g.cols {
         let cell = t.add_node(g.bar.view, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
         t.set_radius(cell, theme.radius)
@@ -1475,6 +1482,7 @@ priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
         g.bound.push(NO_BIND)
         g.told.push(false)
     }
+    t.paint_after(from, last)
     g.ring_rows = need
     g.seat(had)
 }
