@@ -53,6 +53,9 @@ pub enum Event {
     Focus(bool)
     /// The system's theme changed: dark, or light.
     Theme { dark: bool }
+    /// The window is maximized now, or is not any more. `WindowHost` sends it,
+    /// on Windows.
+    Maximized(bool)
     /// The user asked to close the window. It stays open until the app closes it.
     CloseRequest
     /// The path of a file the user dropped on the window, or chose in the

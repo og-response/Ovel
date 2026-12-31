@@ -1076,6 +1076,28 @@ static void fake_key(int32_t key, int down) {
     }
 }
 
+// A window without the system's title bar is not made on this system: it keeps
+// the bar, `ovel_window_frameless` says so, and these do nothing.
+int32_t ovel_window_frameless(void) {
+    return 0;
+}
+
+void ovel_window_frame_areas(const int32_t *areas, size_t len) {
+    (void)areas;
+    (void)len;
+}
+
+void ovel_window_command(int32_t command) {
+    (void)command;
+}
+
+int32_t ovel_window_probe(int32_t what, int32_t a, int32_t b) {
+    (void)what;
+    (void)a;
+    (void)b;
+    return 0;
+}
+
 // For tests: give the window what AppKit gives it for an event of `kind`, so
 // a test goes through the same code as the user's hand.
 void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {

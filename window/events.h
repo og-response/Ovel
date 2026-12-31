@@ -33,10 +33,14 @@ enum {
     EV_MARKED = 18,
     EV_FILE = 19,   // where the path starts in the text buffer, its bytes
     EV_SAVE = 20,   // a path to save to, as EV_FILE
+    EV_MAXIMIZED = 21,  // 1 maximized, 0 not any more
 };
 
 enum { WAIT_EVENT = 0, WAIT_TICK = 1, WAIT_POLL = 2 };
-enum { OPEN_HIDDEN = 1, OPEN_INACTIVE = 2 };
+enum { OPEN_HIDDEN = 1, OPEN_INACTIVE = 2, OPEN_FRAMELESS = 4 };
+// What an area of a frameless window is.
+enum { PART_DRAG = 0, PART_CLIENT = 1, PART_MINIMIZE = 2, PART_MAXIMIZE = 3, PART_CLOSE = 4 };
+enum { COMMAND_MINIMIZE = 1, COMMAND_TOGGLE_MAXIMIZE = 2, COMMAND_RESTORE = 3 };
 
 #define EVENT_INTS 6
 // The app's text buffer is at least this long.
