@@ -1,5 +1,5 @@
 /// Pictures for the gallery, worked out rather than stored: mountains in low
-/// sun, and a red cloth. Each is drawn once, and is then an image like any other.
+/// sun, and folded cloth. Each is drawn once, and is then an image like any other.
 namespace ovel_gallery
 
 /// Where a view of the mountains stands, and the colors of its light.
@@ -148,16 +148,21 @@ fn develop(light: [(f32, f32, f32)], w: u32, raw: bool) -> Vec<u32> {
     out
 }
 
-/// Folds of red cloth.
-fn cloth(side: u32) -> Vec<u32> {
+/// The dark, own and bright colors of cloths.
+const RED: (u32, u32, u32) = (0x1E0709FFu32, 0xB02A33FFu32, 0xFFC9B0FFu32)
+const NIGHT: (u32, u32, u32) = (0x0B0C16FFu32, 0x34395FFFu32, 0xB4B9DCFFu32)
+const MOSS: (u32, u32, u32) = (0x10190FFFu32, 0x4F6E44FFu32, 0xD0DDB4FFu32)
+
+/// Folds of cloth in three colors.
+fn cloth(side: u32, colors: (u32, u32, u32)) -> Vec<u32> {
     let out = Vec.with_capacity<u32>((side * side).to_u64())
     for y in 0u32..side {
         for x in 0u32..side {
             let (u, v) = ((x.to_f32() + 0.5) / side.to_f32(), (y.to_f32() + 0.5) / side.to_f32())
             let bend = (3.1 * v + 1.7 * u + 0.8 * (4.0 * v - 2.0 * u).sin()).sin()
             let fold = 0.5 + 0.5 * (7.5 * (u + 0.3 * bend) + 2.6 * v).sin()
-            let c = blend(unit(0x1E0709FFu32), unit(0xB02A33FFu32), fold)
-            c = blend(c, unit(0xFFC9B0FFu32), 0.55 * std.f32.pow(fold, 9.0))
+            let c = blend(unit(colors.0), unit(colors.1), fold)
+            c = blend(c, unit(colors.2), 0.55 * std.f32.pow(fold, 9.0))
             out.push(((255.0 * c.0 + 0.5).to_u32() << 24u32) | ((255.0 * c.1 + 0.5).to_u32() << 16u32) | ((255.0 * c.2 + 0.5).to_u32() << 8u32) | 255u32)
         }
     }

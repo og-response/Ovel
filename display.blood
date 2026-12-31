@@ -88,7 +88,7 @@ pub struct Avatar {
 }
 
 pub fn avatar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, initials: str, x: f32, y: f32, size: f32, color: u32) -> Avatar {
-    let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, if color == theme.accent { theme.accent_ink() } else { theme.text })
+    let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, theme.ink_on(color))
     t.set_radius(tile, 100.0)
     t.set_focusable(tile, false)
     t.set_text(tile, initials)
@@ -120,19 +120,19 @@ pub struct Callout {
 }
 
 pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, tone: u8, title: str, body: str, x: f32, y: f32, w: f32) -> Callout {
-    let text_w = w - 20.0
+    let text_w = w - 29.0
     let lines = ovel.widgets.wrapped_lines(t, body, text_w)
     let body_h = ovel.widgets.text_height(t, lines)
-    let h = 6.0 + ovel.font.box_height(1u64) + body_h + 4.0
+    let h = 6.0 + ovel.font.box_height(1u64) + body_h + 6.0
     let color = tone_color(theme, tone)
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
-    t.set_radius(box_id, theme.radius)
-    // The bar stays clear of the box's rounded corners.
-    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x, y + theme.radius, 2.0, h - 2.0 * theme.radius, color, theme.text)
-    t.set_radius(bar, theme.radius)
-    let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 5.0, y + 4.0, color)
-    let tl = ovel.widgets.label(mut t, box_id, layer, theme, title, x + 16.0, y + 4.0)
-    let bd = t.add_node(box_id, ovel.core.KIND_TEXT, layer, x + 16.0, y + 4.0 + ovel.font.box_height(1u64), text_w, body_h, 0u32, theme.text_muted)
+    t.set_radius(box_id, theme.radius + 1.0)
+    t.set_edge(box_id, theme.border)
+    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x + 5.0, y + 6.0, 2.0, h - 12.0, color, theme.text)
+    t.set_radius(bar, 100.0)
+    let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 11.0, y + 5.0, color)
+    let tl = ovel.widgets.label_in(mut t, box_id, layer, theme, ovel.core.FONT_STRONG, title, x + 23.0, y + 5.0)
+    let bd = t.add_node(box_id, ovel.core.KIND_TEXT, layer, x + 23.0, y + 5.0 + ovel.font.box_height(1u64), text_w, body_h, 0u32, theme.text_muted)
     t.set_text(bd, body)
     Callout { box_id, bar, icon_id, title: tl.node_id, body: bd, tone }
 }
@@ -350,14 +350,17 @@ pub struct Chip {
     removed: bool
 }
 
+/// Room between the text and the round ends.
+const CHIP_PAD: f32 = 4.0
+
 pub fn chip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, removable: bool) -> Chip {
     let tw = ovel.widgets.text_width(t, text)
-    let w = tw + (if removable { ICON_W } else { 0.0 })
+    let w = tw + 2.0 * CHIP_PAD + (if removable { ICON_W - 1.0 } else { 0.0 })
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ICON_H, theme.surface_alt, theme.text)
     t.set_radius(box_id, 100.0)
     t.set_focusable(box_id, true)
-    let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x, y)
-    let close = if removable { icon(mut t, box_id, layer, ovel.icons.CLOSE, x + tw - 2.0, y, theme.text_muted) } else { NO_NODE }
+    let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x + CHIP_PAD, y)
+    let close = if removable { icon(mut t, box_id, layer, ovel.icons.CLOSE, x + CHIP_PAD + tw - 0.5, y, theme.text_muted) } else { NO_NODE }
     Chip { box_id, label: lb.node_id, close, removed: false }
 }
 

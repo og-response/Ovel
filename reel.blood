@@ -58,10 +58,9 @@ pub struct WheelPicker {
 }
 
 pub fn wheel_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, chosen: u64) -> WheelPicker requires chosen < options.len() {
-    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 0.5, y - 0.5, DRUM_W + 1.0, DRUM_H + 1.0, theme.border, theme.text)
-    t.set_radius(edge, theme.radius + 4.5)
     let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, DRUM_W, DRUM_H, theme.surface, theme.text)
     t.set_radius(view, theme.radius + 4.0)
+    t.set_edge(view, theme.border)
     t.set_focusable(view, true)
     let band = t.add_node(view, ovel.core.KIND_BOX, layer, x + 3.0, y + 0.5 * (DRUM_H - ROW), DRUM_W - 6.0, ROW, theme.surface_alt, theme.text)
     t.set_radius(band, theme.radius + 1.0)

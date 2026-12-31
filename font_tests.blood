@@ -971,7 +971,8 @@ fn ttf_icon_cut() needs { std.sys.Fs } {
     let _ = dl.sync(t)
     let icons: u64 = 0u64
     for c in dl.cmds {
-        if c.kind == ovel.render.CMD_GLYPH && c.w > 0i32 {
+        // Larger than a letter's mask, and square.
+        if c.kind == ovel.render.CMD_ATLAS && c.w == 14i32 && c.h == 14i32 {
             icons = icons + 1u64
             // Only the icon of the button it fits in, inside that button.
             assert c.x >= 120i32 && c.y >= 40i32 && c.x + c.w <= 360i32 && c.y + c.h <= 68i32

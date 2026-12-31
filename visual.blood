@@ -103,6 +103,17 @@ pub fn Theme.porcelain() -> Theme {
     }
 }
 
+/// How light a color is, in tenths of a step of 255.
+fn lightness(c: u32) -> u32 { 3u32 * (c >> 24u32) + 6u32 * ((c >> 16u32) & 255u32) + ((c >> 8u32) & 255u32) }
+
+/// The theme's text or its ground, whichever is farther from `fill` in lightness.
+pub fn Theme.ink_on(t: Theme, fill: u32) -> u32 {
+    if fill == t.accent { return t.accent_ink() }
+    let (at, text, ground) = (lightness(fill), lightness(t.text), lightness(t.bg))
+    let to_text = std.num.max(at, text) - std.num.min(at, text)
+    if std.num.max(at, ground) - std.num.min(at, ground) > to_text { t.bg } else { t.text }
+}
+
 /// The ink that reads on the accent.
 pub fn Theme.accent_ink(t: Theme) -> u32 {
     if t.on_accent == 0u32 { t.text } else { t.on_accent }
@@ -110,12 +121,15 @@ pub fn Theme.accent_ink(t: Theme) -> u32 {
 
 /// The fill of the highlighted row of a list, under text in `text`.
 pub fn Theme.hot(t: Theme) -> u32 {
-    if t.on_accent == 0u32 { t.accent } else { ovel.render.lerp_rgba(t.surface, t.accent, 56u32) }
+    ovel.render.lerp_rgba(t.surface, t.accent, 56u32)
 }
 
 /// The color whose light tint marks a selected row or cell.
 pub fn Theme.tinting(t: Theme) -> u32 {
-    if t.on_accent == 0u32 { t.accent } else { t.accent_2 }
+    if t.on_accent == 0u32 { return t.accent }
+    // An accent without a color of its own marks with the text's.
+    let (r, g, b) = (t.accent >> 24u32, (t.accent >> 16u32) & 255u32, (t.accent >> 8u32) & 255u32)
+    if std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b)) < 24u32 { t.text } else { t.accent_2 }
 }
 
 /// Deep blue surfaces with one warm accent, round corners and soft shadows.

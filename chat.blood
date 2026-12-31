@@ -384,7 +384,7 @@ fn first_letters(name: [u8]) -> [u8] {
 
 /// Each author has a color of their own.
 fn face_color(name: [u8]) -> u32 {
-    let all = [0xF5B02EFFu32, 0x5CC8A1FFu32, 0x7FB4FFFFu32, 0xE58FC1FFu32, 0xB7A1FFFFu32, 0xF29070FFu32]
+    let all = [0xD9B36CFFu32, 0x7DB8A0FFu32, 0x8FB0D9FFu32, 0xCC96B4FFu32, 0xA9A3D6FFu32, 0xD4977FFFu32]
     all[ovel.text.hash_bytes(name) % all.len()]
 }
 

@@ -25,8 +25,8 @@ const SWATCH: f32 = 5.0
 
 /// Colors of the first series, for a dark and for a light theme. Neighbours
 /// stay apart for people who see fewer colors too.
-const DARK: [u32; 8] = [0x4A8DF8FFu32, 0xEA6D1FFFu32, 0x12A594FFu32, 0xC79310FFu32, 0xD052E0FFu32, 0x6F9F1CFFu32, 0x9D7BF5FFu32, 0xEF5F5FFFu32]
-const LIGHT: [u32; 8] = [0x2563EBFFu32, 0xE8590CFFu32, 0x0D9488FFu32, 0xC08304FFu32, 0xC026D3FFu32, 0x4D7C0FFFu32, 0x7C3AEDFFu32, 0xDC2626FFu32]
+const DARK: [u32; 8] = [0x7EA6DCFFu32, 0xD18A54FFu32, 0x4FA594FFu32, 0xC9AE5CFFu32, 0xB886C6FFu32, 0x7F9F55FFu32, 0x9C93E0FFu32, 0xD0707AFFu32]
+const LIGHT: [u32; 8] = [0x3C6CABFFu32, 0xBF6A30FFu32, 0x2C7D70FFu32, 0xA17C1CFFu32, 0x8F4AA3FFu32, 0x5B7830FFu32, 0x5D52B5FFu32, 0xB43F4CFFu32]
 
 /// The color of series or share `i`; past the eighth they share a grey.
 pub fn series_color(theme: ovel.visual.Theme, i: u64) -> u32 {

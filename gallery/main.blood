@@ -14,8 +14,12 @@ fn label(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x:
 }
 
 fn heading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32) {
-    let id = label(mut t, theme, layer, s, x, y)
-    t.set_fg(id, theme.text_muted)
+    let _ = ovel.widgets.label_in(mut t, NONE, layer, theme, ovel.core.FONT_STRONG, s, x - t.fonts[t.face(ovel.core.FONT_STRONG)].pad, y)
+}
+
+/// The title of a page, the second node of it.
+fn page_title(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, top: f32) {
+    let _ = ovel.widgets.label_in(mut t, NONE, layer, theme, ovel.core.FONT_TITLE, s, 15.0, top + 5.0)
 }
 
 fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32, bg: u32) -> u32 {
@@ -23,6 +27,7 @@ fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x
     let b = ovel.widgets.button(mut t, NONE, layer, theme, s, w, 15.0)
     t.move_to(b.node_id, x, y)
     t.set_bg(b.node_id, bg)
+    t.set_fg(b.node_id, theme.ink_on(bg))
     b.node_id
 }
 
@@ -45,16 +50,13 @@ pub struct Controls {
 /// Build the page into `layer` of `t`, in kit units from (0, 0) to (PAGE_W, PAGE_H).
 pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Controls {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, 0.0, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let title = label(mut t, theme, layer, "Ovel kit", 16.0, 8.0)
-    let _ = title
+    page_title(mut t, theme, layer, "Ovel kit", 0.0)
     // Column one: actions and choices.
     let x = 16.0
     heading(mut t, theme, layer, "Buttons", x, 26.0)
     let save = button(mut t, theme, layer, "Save", x, 40.0, theme.accent)
     let new = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
-    t.set_fg(new, theme.text)
     let delete = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
-    t.set_fg(delete, theme.text)
     let star = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
     let gear = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
     heading(mut t, theme, layer, "Choices", x, 62.0)
@@ -69,7 +71,7 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     heading(mut t, theme, layer, "Values", x, 168.0)
     let level = ovel.controls.slider(mut t, NONE, layer, theme, x, 184.0, 180.0, 0.4)
     let _ = ovel.controls.progress_bar(mut t, NONE, layer, theme, x, 200.0, 180.0, 0.65)
-    let _ = ovel.display.meter(mut t, NONE, layer, theme, x, 212.0, 180.0, 10u64, 0.6, 0.7, 0.9)
+    let _ = ovel.display.meter(mut t, NONE, layer, theme, x, 212.0, 180.0, 10u64, 0.6, 0.3, 0.5)
     let _ = ovel.pickers.number_field(mut t, NONE, layer, theme, x, 232.0, 80.0, 8080i64, 1024i64, 65535i64, 10i64)
     let _ = ovel.display.spinner(mut t, NONE, layer, theme, x + 92.0, 234.0)
     heading(mut t, theme, layer, "Keys and tags", x, 256.0)
@@ -77,8 +79,8 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     let _ = ovel.display.key_cap(mut t, NONE, layer, theme, "K", x + 32.0, 270.0)
     let _ = label(mut t, theme, layer, "command palette", x + 52.0, 271.0)
     let _ = ovel.display.chip(mut t, NONE, layer, theme, "render", x, 290.0, true)
-    let _ = ovel.display.chip(mut t, NONE, layer, theme, "text", x + 56.0, 290.0, true)
-    let _ = ovel.widgets.badge(mut t, NONE, layer, theme, "beta", x + 104.0, 290.0)
+    let _ = ovel.display.chip(mut t, NONE, layer, theme, "text", x + 64.0, 290.0, true)
+    let _ = ovel.widgets.badge(mut t, NONE, layer, theme, "beta", x + 116.0, 290.0)
     let _ = ovel.display.avatar(mut t, NONE, layer, theme, "OG", x, 312.0, 24.0, theme.accent)
     let _ = ovel.display.avatar(mut t, NONE, layer, theme, "AK", x + 30.0, 312.0, 24.0, theme.ok)
     let _ = ovel.display.skeleton(mut t, NONE, layer, theme, x, 344.0, 180.0)
@@ -148,7 +150,7 @@ pub fn Fonts.wear(move f: Fonts, mut t: ovel.core.Tree) {
 
 /// The theme of page `page`.
 fn theme_of(page: u32) -> ovel.visual.Theme {
-    if page == 10u32 { ovel.visual.Theme.daylight() } else if page >= 8u32 { ovel.visual.Theme.graphite() } else { ovel.visual.Theme.indigo() }
+    if page == 10u32 { ovel.visual.Theme.porcelain() } else { ovel.visual.Theme.graphite() }
 }
 
 /// Draw page `page` of 9, or 10 for the seventh in the light theme, at `zoom` with `fonts`.
@@ -173,10 +175,10 @@ pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.C
         let p = build_reading(mut t, theme, 0u16, 0.0)
         p.pose(mut t, mut dl.images)
     } else if page == 2u32 {
-        let p = build_lively(mut t, theme, 0u16, 0.0)
+        let p = build_lively(mut t, mut dl.images, theme, 0u16, 0.0)
         p.pose(mut t)
     } else if page == 3u32 {
-        let p = build_deep(mut t, theme, 0u16, 0.0)
+        let p = build_deep(mut t, mut dl.images, theme, 0u16, 0.0)
         p.pose(mut t)
     } else if page == 4u32 {
         let p = build_desk(mut t, theme, 0u16, 0.0)

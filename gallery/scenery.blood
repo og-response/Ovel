@@ -10,7 +10,7 @@ pub struct Scenery {
 
 pub fn build_scenery(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Scenery {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit in motion", 16.0, top + 8.0, theme.accent, theme.warn)
+    page_title(mut t, theme, layer, "Ovel kit in motion", top)
     let p = Scenery { list: Vec.new<ovel.backdrop.Backdrop>() }
     for kind in 0u8..ovel.backdrop.KINDS {
         let (col, row) = ((kind % 4u8).to_f32(), (kind / 4u8).to_f32())

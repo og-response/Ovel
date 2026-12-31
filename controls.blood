@@ -12,7 +12,9 @@ namespace ovel.controls
 
 const NO_NODE: u32 = ovel.core.NO_NODE
 const BOX: f32 = 12.0
-const MARK_INSET: f32 = 3.0
+const DOT_INSET: f32 = 4.0
+/// Room between the edge of a field and its text.
+const FIELD_PAD: f32 = 4.0
 const GAP: f32 = 6.0
 const TRACK_W: f32 = 26.0
 const TRACK_H: f32 = 14.0
@@ -57,21 +59,24 @@ pub struct Checkbox {
     mark: u32
     label: u32
     checked: bool
+    on_bg: u32
+    off_bg: u32
 }
 
 pub fn checkbox(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, checked: bool) -> Checkbox {
-    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, BOX, BOX, theme.surface_alt, theme.text)
-    t.set_radius(box_id, std.f32.min(theme.radius, 2.0))
+    let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, BOX, BOX, if checked { theme.accent } else { theme.surface_alt }, theme.text)
+    t.set_radius(box_id, std.f32.min(theme.radius, 3.0))
+    t.set_edge(box_id, theme.border)
     t.set_focusable(box_id, true)
-    let mark = t.add_node(box_id, ovel.core.KIND_BOX, layer, x + MARK_INSET, y + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
-    t.set_radius(mark, std.f32.min(theme.radius, 1.0))
+    let mark = ovel.display.icon(mut t, box_id, layer, ovel.icons.CHECK, x + 0.5 * (BOX - ovel.display.ICON_W), y + 0.5 * (BOX - ovel.display.ICON_H), theme.accent_ink())
     t.set_visible(mark, checked)
     let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x + BOX + GAP, y)
-    Checkbox { box_id, mark, label: lb.node_id, checked }
+    Checkbox { box_id, mark, label: lb.node_id, checked, on_bg: theme.accent, off_bg: theme.surface_alt }
 }
 
 pub fn Checkbox.set(mut c: Checkbox, mut t: ovel.core.Tree, on: bool) {
     c.checked = on
+    t.set_bg(c.box_id, if on { c.on_bg } else { c.off_bg })
     t.set_visible(c.mark, on)
 }
 
@@ -164,6 +169,8 @@ pub struct RadioGroup {
     marks: Vec<u32>
     labels: Vec<u32>
     selected: u64
+    on_bg: u32
+    off_bg: u32
 }
 
 pub fn radio_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, selected: u64) -> RadioGroup {
@@ -173,13 +180,16 @@ pub fn radio_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
         marks: Vec.with_capacity<u32>(n)
         labels: Vec.with_capacity<u32>(n)
         selected
+        on_bg: theme.accent
+        off_bg: theme.surface_alt
     }
     for i in 0..n {
         let oy = y + i.to_f32() * RADIO_PITCH
-        let dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, oy, BOX, BOX, theme.surface_alt, theme.text)
+        let dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, oy, BOX, BOX, if i == selected { theme.accent } else { theme.surface_alt }, theme.text)
         t.set_radius(dot, 100.0)
+        t.set_edge(dot, theme.border)
         t.set_focusable(dot, true)
-        let mark = t.add_node(dot, ovel.core.KIND_BOX, layer, x + MARK_INSET, oy + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
+        let mark = t.add_node(dot, ovel.core.KIND_BOX, layer, x + DOT_INSET, oy + DOT_INSET, BOX - 2.0 * DOT_INSET, BOX - 2.0 * DOT_INSET, theme.accent_ink(), theme.text)
         t.set_radius(mark, 100.0)
         t.set_visible(mark, i == selected)
         let lb = ovel.widgets.label(mut t, dot, layer, theme, options[i], x + BOX + GAP, oy)
@@ -193,8 +203,12 @@ pub fn radio_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
 /// Choose option `i`; an index past the end changes nothing.
 pub fn RadioGroup.select(mut g: RadioGroup, mut t: ovel.core.Tree, i: u64) {
     if i >= g.dots.len() { return }
-    if g.selected < g.marks.len() { t.set_visible(g.marks[g.selected], false) }
+    if g.selected < g.marks.len() {
+        t.set_visible(g.marks[g.selected], false)
+        t.set_bg(g.dots[g.selected], g.off_bg)
+    }
     t.set_visible(g.marks[i], true)
+    t.set_bg(g.dots[i], g.on_bg)
     g.selected = i
 }
 
@@ -546,6 +560,7 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let lh = t.fonts[ovel.core.FONT_UI].line_h
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
     t.set_radius(box_id, theme.radius)
+    t.set_edge(box_id, theme.border)
     t.set_focusable(box_id, true)
     let inner = t.add_scroll_layer(box_id)
     let sel = (theme.accent & 0xFFFFFF00u32) | 0x60u32
@@ -658,17 +673,18 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     t.set_fg(ti.text_id, if empty { ti.muted } else { ti.ink })
     let b = ti.box_id.to_u64()
     let i = ti.text_id.to_u64()
+    let (left, room) = (t.x[b] + FIELD_PAD, t.w[b] - 2.0 * FIELD_PAD)
     // One line grows sideways to fit its text; several wrap at the box.
     let fi = t.font_of(i)
     let tw = if ti.rows == 1u64 {
         let shown = if empty { t.fonts[fi].box_w(ti.placeholder) } else { t.fonts[fi].box_w(ti.ed.text) }
-        std.num.max(t.w[b], shown + t.fonts[fi].advance(32u32))
+        std.num.max(room, shown + t.fonts[fi].advance(32u32))
     } else {
-        t.w[b]
+        room
     }
     t.fonts[fi].wrap_into(ti.ed.text, t.fonts[fi].inner_w(tw), mut ti.lines)
     let th = std.num.max(t.h[b] - 1.0, 2.0 * t.fonts[fi].pad + ti.line_count().to_f32() * t.fonts[fi].line_h)
-    let _ = t.set_rect(ti.text_id, t.x[b], t.y[b] + 1.0, tw, th)
+    let _ = t.set_rect(ti.text_id, left, t.y[b] + 1.0, tw, th)
 
     let li = ti.line_of(ti.ed.cursor)
     let (cx, cy) = ti.cell(t, li, ti.ed.cursor)
@@ -689,9 +705,9 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     let ly = t.layers[ti.layer.to_u64()]
     let ch = t.h[ti.caret.to_u64()]
     let nx = ly.scroll_x
-    if cx - 1.0 < t.x[b] + nx { nx = cx - 1.0 - t.x[b] }
-    if cx + 2.0 > t.x[b] + t.w[b] + nx { nx = cx + 2.0 - t.x[b] - t.w[b] }
-    nx = std.num.max(0.0, std.num.min(nx, t.x[i] + tw - t.x[b] - t.w[b]))
+    if cx - 1.0 < left + nx { nx = cx - 1.0 - left }
+    if cx + 2.0 > left + room + nx { nx = cx + 2.0 - left - room }
+    nx = std.num.max(0.0, std.num.min(nx, tw - room))
     let ny = ly.scroll_y
     if cy - 2.0 < t.y[b] + ny { ny = cy - 2.0 - t.y[b] }
     if cy + ch + 1.0 > t.y[b] + t.h[b] + ny { ny = cy + ch + 1.0 - t.y[b] - t.h[b] }
