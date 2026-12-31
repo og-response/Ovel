@@ -126,6 +126,9 @@ pub struct Tree {
     /// Bumped when an opacity or visibility changes, which reaches the whole subtree.
     alpha_gen: u64
     layers: Vec<Layer>
+    /// The nodes with a pose, in id order, and their poses.
+    posed: Vec<u32>
+    poses: Vec<ovel.depth.Pose>
     frame_gen: u64
     encoded_count: u64
     skipped_noop: u64
@@ -184,6 +187,8 @@ pub fn Tree.new() -> Tree {
         shape_gen: 0u64
         alpha_gen: 0u64
         layers: move layers
+        posed: Vec.new<u32>()
+        poses: Vec.new<ovel.depth.Pose>()
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -221,6 +226,8 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         shape_gen: 0u64
         alpha_gen: 0u64
         layers: move layers
+        posed: Vec.new<u32>()
+        poses: Vec.new<ovel.depth.Pose>()
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -662,6 +669,72 @@ pub fn Tree.set_group(mut t: Tree, id: u32, on: bool) {
     t.flags[i] = if on { f | FLAG_GROUP } else { f & (255u8 ^ FLAG_GROUP) }
     t.alpha_gen = t.alpha_gen + 1u64
     mark_dirty(mut t, id)
+}
+
+/// Stand the node and its subtree in depth as `pose` says. That makes it a
+/// group. Its flat rect, as `set_rect` puts it, has to be in the window: what
+/// is outside is not drawn, wherever the pose moves it. A new pose costs no
+/// instance, so a card can turn at every frame.
+pub fn Tree.set_pose(mut t: Tree, id: u32, pose: ovel.depth.Pose) requires id.to_u64() < t.kinds.len() && pose.scale > 0.0 && pose.room >= 0.0 {
+    let k = t.pose_slot(id)
+    if k == t.posed.len() || t.posed[k] != id {
+        t.posed.insert(k, id) ?? ()
+        t.poses.insert(k, pose) ?? ()
+        t.set_group(id, true)
+        mark_dirty(mut t, id)
+        return
+    }
+    if t.poses[k] == pose {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.poses[k] = pose
+    mark_dirty(mut t, id)
+}
+
+/// Where `id` is in `posed`, or would be.
+fn Tree.pose_slot(t: Tree, id: u32) -> u64 {
+    let (lo, hi) = (0u64, t.posed.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if t.posed[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// The node's pose, if it was given one.
+pub fn Tree.pose_of(t: Tree, id: u32) -> Option<ovel.depth.Pose> {
+    let k = t.pose_slot(id)
+    if k < t.posed.len() && t.posed[k] == id { .Some(t.poses[k]) } else { .None }
+}
+
+/// The outermost posed node that holds node `id`, or is it; `NO_NODE` for none.
+pub fn Tree.posed_root(t: Tree, id: u32) -> u32 {
+    let root = NO_NODE
+    if t.posed.len() == 0u64 { return root }
+    let i = id
+    while i != NO_NODE {
+        let k = t.pose_slot(i)
+        if k < t.posed.len() && t.posed[k] == i { root = i }
+        i = t.parents[i.to_u64()]
+    }
+    root
+}
+
+/// The point of node `id`'s flat page that is seen at (`x`, `y`) on the
+/// screen, through its pose and those of its parents. `.None` when they
+/// turn it so that no point of it is seen there.
+pub fn Tree.unposed(t: Tree, id: u32, x: f32, y: f32) -> Option<(f32, f32)> {
+    if id == NO_NODE { return .Some((x, y)) }
+    let i = id.to_u64()
+    let .Some((px, py)) = t.unposed(t.parents[i], x, y) else { return .None }
+    let .Some(pose) = t.pose_of(id) else { return .Some((px, py)) }
+    let .Some(back) = pose.warp(1.0).back() else { return .None }
+    let v = t.layer_view(t.layer_ids[i])
+    let cx = t.x[i] + 0.5 * t.w[i] - v.dx
+    let cy = t.y[i] + 0.5 * t.h[i] - v.dy
+    let .Some((u, w)) = back.at(px - cx, py - cy) else { return .None }
+    .Some((u + cx, w + cy))
 }
 
 pub fn Tree.is_group(t: Tree, id: u32) -> bool {

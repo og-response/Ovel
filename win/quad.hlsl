@@ -7,6 +7,13 @@ cbuffer Frame : register(b0) {
     float2 target_size;  // pixels
     float group_alpha;   // 0..1: the composite pass's, or a draw's
     uint layer_count;    // layers with a view
+    // The posed node that ps_turned lays down, as `Turned` in render.blood.
+    // To the flat pixel, from its middle: a row each for x, y and what they
+    // are divided by. In w the light's strength and its place, from the middle.
+    float4 back[3];
+    float4 source;       // the flat pixels: x0, y0, x1, y1
+    float4 veil;         // rgb and how much of it, 0..1
+    float4 middle;       // the middle's x, y; 1 / light radius squared; 1 for four samples
 };
 
 // Per layer: (dx, dy, 0, 0), then its clip (x0, y0, x1, y1), in whole
@@ -124,7 +131,9 @@ float4 ps_quad(QuadOut i) : SV_Target {
         uint4 a = bytes_of(i.data.x);
         uint4 b = bytes_of(i.data.y);
         uint3 rgb = (a.rgb * (255 - t) + b.rgb * t) / 255;
-        c = float4(float3(rgb) / 255.0, 1);
+        uint cov = i.data.z != 0 ? shape_cover(local, i.rect.z, i.rect.w, i.data.z) : 255;
+        if (cov == 0) discard;
+        c = float4(float3(rgb) / 255.0, cov / 255.0);
     } else if (kind == CMD_GLYPH) {
         // A 5x7 bitmap glyph, each of its pixels a cell x cell square; its
         // 35 bits come in glyph (low 32) and color_end (high 3).
@@ -162,4 +171,47 @@ float4 vs_full(uint vid : SV_VertexID) : SV_Position {
 
 float4 ps_composite(float4 pos : SV_Position) : SV_Target {
     return layer.Load(int3(int2(pos.xy), 0)) * group_alpha;
+}
+
+float4 texel(int2 p) {
+    if (p.x < source.x || p.y < source.y || p.x >= source.z || p.y >= source.w) return float4(0, 0, 0, 0);
+    return layer.Load(int3(p, 0));
+}
+
+// The flat pixel, from the middle, that is seen at p; z is above 0 in front of the eye.
+float3 flat_at(float2 p) {
+    float3 q = float3(p, 1);
+    return float3(dot(back[0].xyz, q), dot(back[1].xyz, q), dot(back[2].xyz, q));
+}
+
+float4 sample_at(float2 p) {
+    float3 f = flat_at(p);
+    if (f.z <= 0) return float4(0, 0, 0, 0);
+    float2 s = clamp(f.xy / f.z, -1e6, 1e6) + middle.xy - 0.5;
+    float2 at = floor(s);
+    float2 k = s - at;
+    int2 t = int2(at);
+    return lerp(lerp(texel(t), texel(t + int2(1, 0)), k.x), lerp(texel(t + int2(0, 1)), texel(t + int2(1, 1)), k.x), k.y);
+}
+
+// The composite pass of a posed node, scissored to where it is seen: its
+// layer as the eye sees it, with its light and its veil. The same steps as
+// composite_turned in render.blood.
+float4 ps_turned(float4 pos : SV_Position) : SV_Target {
+    float2 p = pos.xy - middle.xy;
+    float4 c;
+    if (middle.w > 0) {
+        c = 0.25 * (sample_at(p + float2(-0.125, -0.375)) + sample_at(p + float2(0.375, -0.125))
+            + sample_at(p + float2(0.125, 0.375)) + sample_at(p + float2(-0.375, 0.125)));
+    } else {
+        c = sample_at(p);
+    }
+    if (back[0].w > 0) {
+        float3 f = flat_at(p);
+        float2 d = f.xy / f.z - float2(back[1].w, back[2].w);
+        float near = max(1 - dot(d, d) * middle.z, 0);
+        c.rgb += (c.a - c.rgb) * (back[0].w * near * near * c.a * c.a);
+    }
+    c.rgb += (veil.rgb * c.a - c.rgb) * veil.a;
+    return c * group_alpha;
 }

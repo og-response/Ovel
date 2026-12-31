@@ -39,7 +39,9 @@ enum {
 #define WM_OCCLUSION (WM_APP + 1)
 
 // Draw program ops.
-enum { OP_DRAW = 1, OP_BEGIN = 2, OP_COMPOSITE = 3 };
+enum { OP_DRAW = 1, OP_BEGIN = 2, OP_COMPOSITE = 3, OP_SCOPE = 4, OP_TURN = 5, OP_NEAR = 6 };
+// The floats of ps_turned's constants, in an OP_TURN as their bits.
+#define TURN_FLOATS 24
 
 // Open flags.
 enum { OPEN_ACTIVATE = 1, OPEN_OFFSCREEN = 2, OPEN_WARP = 4 };
@@ -71,12 +73,13 @@ typedef struct {
     int full;            // the next draw redraws the whole target
     int dpi;
     ID3D11VertexShader *vs_quad, *vs_full;
-    ID3D11PixelShader *ps_quad, *ps_composite;
+    ID3D11PixelShader *ps_quad, *ps_composite, *ps_turned;
     ID3D11InputLayout *layout;
     ID3D11Buffer *frame_cb, *views, *inst;
     ID3D11ShaderResourceView *views_srv;
     uint32_t inst_cap, views_cap, layers;
     float alpha;  // what the frame constants hold now
+    float turn[TURN_FLOATS];
     ID3D11Texture2D *atlas;
     ID3D11ShaderResourceView *atlas_srv;
     uint32_t atlas_w, atlas_h;
@@ -316,23 +319,24 @@ static Plane *plane(int i) {
     return p;
 }
 
+// The length of the op at prog[i], or 0 when it is unknown or cut off.
+static size_t op_len(const int32_t *prog, size_t prog_len, size_t i) {
+    static const size_t lens[] = {0, 5, 2, 4, 5, 8 + TURN_FLOATS, 6};
+    int32_t op = prog[i];
+    size_t n = op >= OP_DRAW && op <= OP_NEAR ? lens[op] : 0;
+    return n <= prog_len - i ? n : 0;
+}
+
 // Every layer the program names exists, made now if new. 0, or -1 when one
 // cannot be made: drawing without it would lose the group.
 static int make_planes(const int32_t *prog, size_t prog_len) {
-    for (size_t i = 0; i < prog_len;) {
+    size_t n;
+    for (size_t i = 0; i < prog_len && (n = op_len(prog, prog_len, i)) > 0; i += n) {
         int32_t op = prog[i];
-        if (op == OP_DRAW && i + 4 < prog_len) {
-            if (prog[i + 3] >= 0 && !plane(prog[i + 3])) return -1;
-            i += 5;
-        } else if (op == OP_BEGIN && i + 1 < prog_len) {
-            if (!plane(prog[i + 1])) return -1;
-            i += 2;
-        } else if (op == OP_COMPOSITE && i + 3 < prog_len) {
-            if (!plane(prog[i + 1]) || (prog[i + 2] >= 0 && !plane(prog[i + 2]))) return -1;
-            i += 4;
-        } else {
-            break;
-        }
+        if (op == OP_DRAW && prog[i + 3] >= 0 && !plane(prog[i + 3])) return -1;
+        if (op == OP_BEGIN && !plane(prog[i + 1])) return -1;
+        if ((op == OP_COMPOSITE || op == OP_TURN) &&
+            (!plane(prog[i + 1]) || (prog[i + 2] >= 0 && !plane(prog[i + 2])))) return -1;
     }
     return 0;
 }
@@ -353,7 +357,8 @@ static int make_target_view(void) {
 // The frame constants: target size, the alpha draws and composites take,
 // and how many layers have views.
 static void update_frame_cb(float alpha) {
-    struct { float w, h, alpha; uint32_t layers; } f = {(float)H.w, (float)H.h, alpha, H.layers};
+    struct { float w, h, alpha; uint32_t layers; float turn[TURN_FLOATS]; } f = {(float)H.w, (float)H.h, alpha, H.layers, {0}};
+    memcpy(f.turn, H.turn, sizeof f.turn);
     ID3D11DeviceContext_UpdateSubresource(H.ctx, (ID3D11Resource *)H.frame_cb, 0, NULL, &f, 0, 0);
     H.alpha = alpha;
 }
@@ -363,6 +368,7 @@ static int make_pipeline(void) {
     if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_quad, sizeof g_ps_quad, NULL, &H.ps_quad))) return -31;
     if (FAILED(ID3D11Device_CreateVertexShader(H.dev, g_vs_full, sizeof g_vs_full, NULL, &H.vs_full))) return -32;
     if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_composite, sizeof g_ps_composite, NULL, &H.ps_composite))) return -33;
+    if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_turned, sizeof g_ps_turned, NULL, &H.ps_turned))) return -39;
     D3D11_INPUT_ELEMENT_DESC el[2] = {
         {"RECT", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"DATA", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
@@ -371,7 +377,7 @@ static int make_pipeline(void) {
     D3D11_BUFFER_DESC b = {0};
     b.Usage = D3D11_USAGE_DEFAULT;
     b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    b.ByteWidth = 16;
+    b.ByteWidth = 16 + sizeof H.turn;
     if (FAILED(ID3D11Device_CreateBuffer(H.dev, &b, NULL, &H.frame_cb))) return -35;
     D3D11_BLEND_DESC bd = {0};
     bd.RenderTarget[0].BlendEnable = TRUE;
@@ -518,6 +524,7 @@ static void release_gpu(void) {
     RELEASE(H.blend);
     RELEASE(H.layout);
     RELEASE(H.ps_composite);
+    RELEASE(H.ps_turned);
     RELEASE(H.vs_full);
     RELEASE(H.ps_quad);
     RELEASE(H.vs_quad);
@@ -807,6 +814,17 @@ static void quad_state(void) {
     ID3D11DeviceContext_PSSetShaderResources(H.ctx, 0, 2, srvs);
 }
 
+static int is_empty(D3D11_RECT r) {
+    return r.left >= r.right || r.top >= r.bottom;
+}
+
+static D3D11_RECT cut(D3D11_RECT a, D3D11_RECT b) {
+    D3D11_RECT r = {a.left > b.left ? a.left : b.left, a.top > b.top ? a.top : b.top,
+                    a.right < b.right ? a.right : b.right, a.bottom < b.bottom ? a.bottom : b.bottom};
+    if (is_empty(r)) r = (D3D11_RECT){0, 0, 0, 0};
+    return r;
+}
+
 static ID3D11RenderTargetView *target_of(int32_t t) {
     if (t < 0) return H.rtv;
     Plane *p = plane(t);
@@ -861,9 +879,11 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
         ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &r);
         quad_state();
         int32_t bound = -2;
-        for (size_t i = 0; i < prog_len;) {
+        D3D11_RECT scope = r;  // what is drawn into now
+        size_t len;
+        for (size_t i = 0; i < prog_len && (len = op_len(prog, prog_len, i)) > 0; i += len) {
             int32_t op = prog[i];
-            if (op == OP_DRAW && i + 4 < prog_len) {
+            if (op == OP_DRAW) {
                 int32_t first = prog[i + 1], count = prog[i + 2], t = prog[i + 3];
                 float alpha = prog[i + 4] / 255.0f;
                 if (t != bound) {
@@ -873,30 +893,39 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
                 }
                 if (alpha != H.alpha) update_frame_cb(alpha);
                 if (count > 0) ID3D11DeviceContext_DrawInstanced(H.ctx, 4, (UINT)count, 0, (UINT)first);
-                i += 5;
-            } else if (op == OP_BEGIN && i + 1 < prog_len) {
+            } else if (op == OP_BEGIN) {
                 Plane *p = plane(prog[i + 1]);
-                if (p) ID3D11DeviceContext1_ClearView(H.ctx1, (ID3D11View *)p->rtv, none, &r, 1);
-                i += 2;
-            } else if (op == OP_COMPOSITE && i + 3 < prog_len) {
+                if (p && !is_empty(scope)) ID3D11DeviceContext1_ClearView(H.ctx1, (ID3D11View *)p->rtv, none, &scope, 1);
+            } else if (op == OP_SCOPE) {
+                // A posed node fills its whole flat rect, whatever is damaged.
+                D3D11_RECT all = {0, 0, H.w, H.h}, to = {prog[i + 1], prog[i + 2], prog[i + 3], prog[i + 4]};
+                scope = is_empty(to) ? r : cut(to, all);
+                ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &scope);
+            } else if (op == OP_NEAR) {
+                D3D11_RECT to = {prog[i + 1], prog[i + 2], prog[i + 3], prog[i + 4]};
+                if (is_empty(cut(to, r)) && prog[i + 5] > 0) len += (size_t)prog[i + 5];
+            } else {
                 Plane *from = plane(prog[i + 1]);
                 ID3D11RenderTargetView *into = target_of(prog[i + 2]);
-                if (from && into) {
-                    ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 1, &into, NULL);
-                    update_frame_cb(prog[i + 3] / 255.0f);
-                    ID3D11DeviceContext_VSSetShader(H.ctx, H.vs_full, NULL, 0);
-                    ID3D11DeviceContext_PSSetShader(H.ctx, H.ps_composite, NULL, 0);
-                    ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &from->srv);
-                    ID3D11DeviceContext_Draw(H.ctx, 3, 0);
-                    ID3D11ShaderResourceView *nul = NULL;
-                    ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &nul);
-                    update_frame_cb(1);
-                    quad_state();
-                    bound = prog[i + 2];
+                if (!from || !into) continue;
+                ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 1, &into, NULL);
+                if (op == OP_TURN) {
+                    D3D11_RECT to = {prog[i + 4], prog[i + 5], prog[i + 6], prog[i + 7]};
+                    to = cut(to, scope);
+                    ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &to);
+                    memcpy(H.turn, prog + i + 8, sizeof H.turn);
                 }
-                i += 4;
-            } else {
-                break;
+                update_frame_cb(prog[i + 3] / 255.0f);
+                ID3D11DeviceContext_VSSetShader(H.ctx, H.vs_full, NULL, 0);
+                ID3D11DeviceContext_PSSetShader(H.ctx, op == OP_TURN ? H.ps_turned : H.ps_composite, NULL, 0);
+                ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &from->srv);
+                ID3D11DeviceContext_Draw(H.ctx, 3, 0);
+                ID3D11ShaderResourceView *nul = NULL;
+                ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &nul);
+                update_frame_cb(1);
+                quad_state();
+                if (op == OP_TURN) ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &scope);
+                bound = prog[i + 2];
             }
         }
     }

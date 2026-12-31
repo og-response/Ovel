@@ -1,0 +1,251 @@
+/// Nodes in depth: how they are drawn, hit and ordered, and the cards.
+namespace ovel.depth_tests
+
+const NO: u32 = 4294967295u32
+const BLACK: u32 = 0x000000FFu32
+const RED: u32 = 0xFF0000FFu32
+const GREEN: u32 = 0x00FF00FFu32
+const BLUE: u32 = 0x0000FFFFu32
+
+fn draw(mut t: ovel.core.Tree, w: u32, h: u32) -> ovel.render.FrameBuffer {
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, BLACK)
+    ovel.render.rasterize(dl, mut fb)
+    fb
+}
+
+/// Sync and repaint what changed, and check it against a fresh frame.
+fn step(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
+    let (_, _) = t.commit_frame()
+    let written = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+    let all = draw(mut t, fb.width, fb.height)
+    assert ovel.render.diff_pixels(fb, all) == 0u64
+    written
+}
+
+fn block(mut t: ovel.core.Tree, parent: u32, x: f32, y: f32, w: f32, h: f32, color: u32) -> u32 {
+    t.add_node(parent, ovel.core.KIND_BOX, 0u16, x, y, w, h, color, RED)
+}
+
+fn near(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.01
+}
+
+test "depth: a point goes through a pose and back" {
+    let p = ovel.depth.Pose { turn_x: 20.0, turn_y: -35.0, turn_z: 12.0, scale: 1.3, dx: 14.0, dy: -6.0, z: -80.0, eye: 500.0 }
+    let m = p.warp(2.0)
+    let .Some(back) = m.back() else { assert false; return }
+    for (x, y) in [(0.0f32, 0.0f32), (40.0, 25.0), (-60.0, 10.0)] {
+        let .Some((u, v)) = m.at(x, y) else { assert false; return }
+        let .Some((a, b)) = back.at(u, v) else { assert false; return }
+        assert near(a, x) && near(b, y)
+    }
+    assert ovel.depth.Pose { turn_y: 89.0 }.shows_front()
+    assert !ovel.depth.Pose { turn_y: 91.0 }.shows_front()
+    assert ovel.depth.Pose { turn_y: 90.0, eye: 0.0 }.warp(1.0).back() is .None
+}
+
+test "depth: a flat pose draws the same pixels as a group, with text, rounded corners and a scroll" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let view = ovel.widgets.scroll_view(mut t, NO, 0u16, theme, 100.0, 60.0)
+    let card = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 10.0, 20.0, 70.0, 50.0, 0x3050A0FFu32, RED)
+    t.set_radius(card, 9.0)
+    let g = t.add_node(card, ovel.core.KIND_BOX, view.layer_id, 40.0, 30.0, 35.0, 30.0, RED, RED)
+    t.set_gradient(g, RED, BLUE)
+    t.set_radius(g, 6.0)
+    let s = t.add_node(card, ovel.core.KIND_TEXT, view.layer_id, 14.0, 24.0, 60.0, 11.0, 0u32, 0xF0F0F0FFu32)
+    t.set_text(s, "Flat")
+    t.scroll_layer(view.layer_id, 0.0, 7.0)
+    t.set_group(card, true)
+    let flat = draw(mut t, 100u32, 60u32)
+    t.set_pose(card, ovel.depth.Pose {})
+    assert ovel.render.diff_pixels(flat, draw(mut t, 100u32, 60u32)) == 0u64
+    // The gradient's corner is cut.
+    assert flat.pixel_at(40u32, 23u32) == 0x3050A0FFu32
+}
+
+test "depth: a turned card is smaller on the side that goes away, and shows its back mirrored" {
+    let t = ovel.core.Tree.new()
+    let card = block(mut t, NO, 30.0, 30.0, 60.0, 60.0, RED)
+    let _ = block(mut t, card, 30.0, 30.0, 20.0, 60.0, GREEN)
+    t.set_pose(card, ovel.depth.Pose { turn_y: 50.0, eye: 150.0 })
+    let fb = draw(mut t, 120u32, 120u32)
+    let left: u64 = 0u64
+    let right: u64 = 0u64
+    for y in 0u32..120u32 {
+        if fb.pixel_at(44u32, y) != BLACK { left = left + 1u64 }
+        if fb.pixel_at(74u32, y) != BLACK { right = right + 1u64 }
+    }
+    assert left > 60u64 && right < 60u64 && right > 30u64
+    assert fb.pixel_at(44u32, 60u32) == GREEN && fb.pixel_at(74u32, 60u32) == RED
+    t.set_pose(card, ovel.depth.Pose { turn_y: 180.0 })
+    let back = draw(mut t, 120u32, 120u32)
+    assert back.pixel_at(80u32, 60u32) == GREEN && back.pixel_at(40u32, 60u32) == RED
+}
+
+test "depth: cards are drawn by their order, and a press finds the one that is seen" {
+    let t = ovel.core.Tree.new()
+    let stage = block(mut t, NO, 0.0, 0.0, 100.0, 60.0, 0x202020FFu32)
+    let a = block(mut t, stage, 20.0, 10.0, 40.0, 40.0, RED)
+    let on_a = t.add_node(a, ovel.core.KIND_BUTTON, 0u16, 40.0, 20.0, 10.0, 10.0, GREEN, RED)
+    let b = block(mut t, stage, 20.0, 10.0, 40.0, 40.0, BLUE)
+    let over = block(mut t, stage, 0.0, 50.0, 100.0, 10.0, GREEN)
+    let near_a = ovel.depth.Pose { order: 2.0 }
+    let far_b = ovel.depth.Pose { dx: 20.0, order: 1.0 }
+    t.set_pose(a, near_a)
+    t.set_pose(b, far_b)
+    let fb = draw(mut t, 100u32, 60u32)
+    assert fb.pixel_at(50u32, 15u32) == RED && fb.pixel_at(70u32, 30u32) == BLUE && fb.pixel_at(45u32, 25u32) == GREEN
+    assert ovel.input.hit_test(t, 50.0, 15.0) == a && ovel.input.hit_test(t, 70.0, 30.0) == b
+    assert ovel.input.hit_test(t, 45.0, 25.0) == on_a && ovel.input.hit_test(t, 30.0, 55.0) == over
+    assert ovel.input.hit_test(t, 5.0, 5.0) == stage
+    // They change places, and not one instance is written.
+    let dl = ovel.render.DrawList.new()
+    let screen = ovel.render.FrameBuffer.new(100u32, 60u32, BLACK)
+    let _ = step(mut t, mut dl, mut screen)
+    dl.clear_uploads()
+    t.set_pose(b, ovel.depth.Pose { order: 3.0, ..far_b })
+    assert step(mut t, mut dl, mut screen) == 0u64 && dl.uploads.len() == 0u64
+    assert screen.pixel_at(50u32, 15u32) == BLUE
+    assert ovel.input.hit_test(t, 45.0, 25.0) == b && ovel.input.hit_test(t, 30.0, 25.0) == a
+}
+
+test "depth: a repaint of the damage is the whole frame, for moves, words, fades, scrolls and cards in cards" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let view = ovel.widgets.scroll_view(mut t, NO, 0u16, theme, 160.0, 120.0)
+    let l = view.layer_id
+    let group = t.add_node(view.node_id, ovel.core.KIND_BOX, l, 5.0, 5.0, 150.0, 130.0, 0x203040FFu32, RED)
+    t.set_group(group, true)
+    t.set_opacity(group, 0.8)
+    let card = t.add_node(group, ovel.core.KIND_BOX, l, 30.0, 30.0, 80.0, 60.0, 0x8040C0FFu32, RED)
+    t.set_radius(card, 8.0)
+    let word = t.add_node(card, ovel.core.KIND_TEXT, l, 36.0, 36.0, 60.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(word, "one")
+    let inner = t.add_node(card, ovel.core.KIND_BOX, l, 60.0, 50.0, 40.0, 30.0, GREEN, RED)
+    let last = t.add_node(group, ovel.core.KIND_BOX, l, 20.0, 100.0, 90.0, 12.0, 0xFFFF0080u32, RED)
+    let _ = last
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BLACK)
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_pose(card, ovel.depth.Pose { turn_y: 30.0, eye: 300.0, light: 0.4, light_x: 0.2, room: 6.0 })
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_pose(inner, ovel.depth.Pose { turn_x: 40.0, turn_z: 10.0, dx: 9.0, eye: 200.0, veil: 0x10101080u32 })
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_text(word, "two words")
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_bg(inner, BLUE)
+    let _ = step(mut t, mut dl, mut fb)
+    t.scroll_layer(l, 3.0, 11.0)
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_opacity(card, 0.5)
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_pose(card, ovel.depth.Pose { turn_y: -70.0, z: 40.0, dx: 20.0, eye: 260.0 })
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_visible(inner, false)
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_visible(group, false)
+    let _ = step(mut t, mut dl, mut fb)
+    t.set_visible(group, true)
+    let first = t.add_node(group, ovel.core.KIND_BOX, l, 40.0, 60.0, 30.0, 40.0, RED, RED)
+    t.set_pose(first, ovel.depth.Pose { turn_y: 20.0, order: -4.0 })
+    let _ = step(mut t, mut dl, mut fb)
+    // Nothing moved: nothing is damaged.
+    t.set_pose(first, ovel.depth.Pose { turn_y: 20.0, order: -4.0 })
+    assert !t.has_changes()
+}
+
+test "cards: the tilt card leans to the pointer and lies down when it leaves" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.cards.tilt_card(mut t, NO, 0u16, theme, 20.0, 20.0, 100.0, 60.0, RED, BLUE)
+    assert !c.tick(mut t, 0.02)
+    assert c.on_move(t, 118.0, 50.0)
+    while c.tick(mut t, 0.02) {}
+    let .Some(p) = t.pose_of(c.node) else { assert false; return }
+    // The edge at the pointer goes away, and the light is there.
+    assert p.turn_y > 12.0 && std.f32.abs(p.turn_x) < 0.1 && p.z > 0.0 && p.light > 0.3 && p.light_x > 0.95
+    assert !c.on_move(t, 10.0, 50.0)
+    while c.tick(mut t, 0.02) {}
+    let .Some(q) = t.pose_of(c.node) else { assert false; return }
+    assert q.turn_y == 0.0 && q.z == 0.0 && q.light == 0.0
+    let (_, _) = t.commit_frame()
+    assert !c.tick(mut t, 0.02) && !t.has_changes()
+}
+
+test "cards: the flip card shows the side that is up, and only that is there" {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.cards.flip_card(mut t, NO, 0u16, theme, 10.0, 10.0, 80.0, 50.0, (RED, BLUE))
+    let word = ovel.widgets.label(mut t, c.back, 0u16, theme, "back", 14.0, 20.0).node_id
+    let more = t.add_node(c.back, ovel.core.KIND_BUTTON, 0u16, 60.0, 40.0, 20.0, 12.0, GREEN, RED)
+    assert !t.shown(word) && t.can_focus(c.node) && !t.can_focus(more)
+    assert c.on_key(c.node, ovel.input.KEY_ENTER) && c.turned
+    while c.tick(mut t, 0.02) {}
+    assert t.shown(word) && !t.shown(c.front)
+    // Its back is not mirrored.
+    assert draw(mut t, 100u32, 70u32).pixel_at(70u32, 45u32) == GREEN
+    assert ovel.input.hit_test(t, 70.0, 45.0) == more
+    // A press on a button of the card is the button's.
+    assert !c.on_click(t, more) && c.on_click(t, word) && !c.turned
+    while c.tick(mut t, 0.02) {}
+    assert t.shown(c.front) && !t.shown(word)
+}
+
+fn stage(mut t: ovel.core.Tree, shape: u8, n: u64) -> ovel.cards.Cards {
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.cards.cards(mut t, NO, 0u16, theme, shape, 0.0, 0.0, 200.0, 80.0, 40.0, 50.0)
+    for _ in 0..n { let _ = c.add(mut t, theme, RED, RED) }
+    c
+}
+
+fn rest(mut c: ovel.cards.Cards, mut t: ovel.core.Tree) {
+    while c.tick(mut t, 0.02) {}
+}
+
+test "cards: a press, a key and a drag bring a card to the front" {
+    for shape in [ovel.cards.FLOW, ovel.cards.RING, ovel.cards.PILE] {
+        let t = ovel.core.Tree.new()
+        let c = stage(mut t, shape, 5u64)
+        assert ovel.input.hit_test(t, 100.0, 40.0) == c.cards[0]
+        assert !c.on_click(t, c.cards[0]) && c.on_click(t, c.cards[2])
+        rest(mut c, mut t)
+        assert c.chosen == 2u64 && ovel.input.hit_test(t, 100.0, 40.0) == c.cards[2]
+        assert c.on_key(c.view, ovel.input.KEY_RIGHT) && !c.on_key(NO, ovel.input.KEY_RIGHT)
+        rest(mut c, mut t)
+        assert c.chosen == 3u64 && ovel.input.hit_test(t, 100.0, 40.0) == c.cards[3]
+        // To the left by less than a fifth of the way: it goes back. Further: the next one.
+        c.drag(mut t, -3.0)
+        c.drop()
+        assert c.chosen == 3u64
+        c.drag(mut t, -14.0)
+        c.drop()
+        rest(mut c, mut t)
+        assert c.chosen == 4u64 && ovel.input.hit_test(t, 100.0, 40.0) == c.cards[4]
+        // Past the last one: round to the first, but a row ends.
+        assert c.on_key(c.view, ovel.input.KEY_RIGHT)
+        rest(mut c, mut t)
+        assert c.chosen == (if shape == ovel.cards.FLOW { 4u64 } else { 0u64 })
+        assert c.at.value == c.chosen.to_f32()
+    }
+}
+
+test "cards: a row that moves writes no instance" {
+    let t = ovel.core.Tree.new()
+    let c = stage(mut t, ovel.cards.FLOW, 5u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 80u32, BLACK)
+    let _ = step(mut t, mut dl, mut fb)
+    dl.clear_uploads()
+    c.go_to(3u64)
+    let frames: u64 = 0u64
+    while c.tick(mut t, 0.03) {
+        assert step(mut t, mut dl, mut fb) == 0u64
+        frames = frames + 1u64
+    }
+    assert frames > 5u64 && dl.uploads.len() == 0u64
+}

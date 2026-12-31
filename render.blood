@@ -246,6 +246,47 @@ pub struct DrawList {
     retry_due: bool
     /// A layer view moved in the last `update_views`.
     views_moved: bool
+    /// The posed nodes as the last sync saw them, in id order.
+    turned: Vec<Turned>
+    /// The buffer in the order it is painted. Empty when that is its own order.
+    plan: Vec<Stretch>
+}
+
+/// No entry of `DrawList.turned`.
+pub const NO_TURN: u32 = 4294967295u32
+
+/// A posed node in pixels.
+@derive(Copy, Eq, Show)
+pub struct Turned {
+    node: u32
+    /// The entry of the posed node around it, or `NO_TURN`.
+    outer: u32
+    /// The middle of its flat rect on the screen.
+    cx: f32
+    cy: f32
+    /// From a pixel to the flat pixel it shows, both measured from the middle.
+    back: ovel.depth.Warp
+    /// The pixels its flat layer has, and those it is seen at.
+    source: Clip
+    dest: Clip
+    /// Half of its rect or more is lost in the turn: each pixel then takes
+    /// four samples, so thin strokes do not flicker.
+    fine: bool
+    order: f32
+    /// The light's strength, its middle from the rect's, and 1 over its radius squared.
+    light: f32
+    light_x: f32
+    light_y: f32
+    light_r: f32
+    veil: u32
+}
+
+/// Instances `[lo, hi)`. `turn` is the posed node they are all in, or `NO_TURN`.
+@derive(Copy, Eq, Show)
+pub struct Stretch {
+    lo: u32
+    hi: u32
+    turn: u32
 }
 
 /// Syncs between two starts over of a full atlas: soon enough that text
@@ -310,6 +351,8 @@ pub fn DrawList.new() -> DrawList {
         changed_now: false
         retry_due: false
         views_moved: false
+        turned: Vec.new<Turned>()
+        plan: Vec.new<Stretch>()
     }
 }
 
@@ -705,18 +748,216 @@ fn box_in(views: Vec<ovel.core.LayerView>, r: Drawn) -> Clip {
     b.intersect(clip)
 }
 
+/// The damage of a node that looked like `r` under `views`: its box, or for
+/// one in a posed node all that is seen of the outermost.
+fn DrawList.seen_box(dl: DrawList, views: Vec<ovel.core.LayerView>, r: Drawn) -> Clip {
+    if dl.turned.len() > 0u64 && r.on {
+        let g = r.group
+        while g != ovel.core.NO_NODE {
+            let k = dl.turn_of(g)
+            if k != NO_TURN { return dl.turned[dl.outermost(k)].dest }
+            g = if g.to_u64() < dl.grp.len() { dl.grp[g.to_u64()] } else { ovel.core.NO_NODE }
+        }
+    }
+    box_in(views, r)
+}
+
+/// Node `g`'s entry in `turned`, or `NO_TURN`.
+pub fn DrawList.turn_of(dl: DrawList, g: u32) -> u32 {
+    let (lo, hi) = (0u64, dl.turned.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if dl.turned[mid].node < g { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < dl.turned.len() && dl.turned[lo].node == g { lo.to_u32() } else { NO_TURN }
+}
+
+fn DrawList.outermost(dl: DrawList, turn: u32) -> u64 {
+    let k = turn.to_u64()
+    while dl.turned[k].outer != NO_TURN { k = dl.turned[k].outer.to_u64() }
+    k
+}
+
+/// Work out where every posed node is seen under the current views, and
+/// damage what changed. This runs before the nodes are compared, so their
+/// damage uses the new places.
+fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
+    let k: u64 = 0u64
+    while k < t.posed.len() {
+        let now = dl.turned_now(t, k)
+        if k < dl.turned.len() && dl.turned[k].node == now.node {
+            let was = dl.turned[k]
+            if was != now {
+                let before = dl.turned[dl.outermost(k.to_u32())].dest
+                dl.turned[k] = now
+                dl.add_damage(before)
+                let after = dl.turned[dl.outermost(k.to_u32())].dest
+                dl.add_damage(after)
+            }
+        } else {
+            // It lay flat until now.
+            dl.turned.insert(k, now) ?? ()
+            dl.add_damage(now.source)
+            let after = dl.turned[dl.outermost(k.to_u32())].dest
+            dl.add_damage(after)
+            // The entries after it are one further now.
+            let j = k + 1u64
+            while j < dl.turned.len() {
+                let e = dl.turned[j]
+                if e.outer != NO_TURN && e.outer.to_u64() >= k { dl.turned[j] = Turned { outer: e.outer + 1u32, ..e } }
+                j = j + 1u64
+            }
+        }
+        k = k + 1u64
+    }
+    // Entries of another tree.
+    dl.turned.truncate(t.posed.len())
+}
+
+/// Entry `k` of the tree's posed nodes, whose outer ones are in `turned` already.
+fn DrawList.turned_now(dl: DrawList, t: ovel.core.Tree, k: u64) -> Turned {
+    let node = t.posed[k]
+    let i = node.to_u64()
+    let pose = t.poses[k]
+    let outer = NO_TURN
+    let p = t.parents[i]
+    while p != ovel.core.NO_NODE && outer == NO_TURN {
+        let j: u64 = 0u64
+        while j < k {
+            if t.posed[j] == p { outer = j.to_u32() }
+            j = j + 1u64
+        }
+        p = t.parents[p.to_u64()]
+    }
+    let (dx, dy, clip) = view_pixels(dl.views[t.layer_ids[i].to_u64()])
+    let (x, y, w, h) = px_rect(t, i)
+    let room = (pose.room * t.zoom).ceil().to_i32()
+    let source = Clip { x0: x - dx - room, y0: y - dy - room, x1: x - dx + w + room, y1: y - dy + h + room }.intersect(clip)
+    let cx = (x - dx).to_f32() + 0.5 * w.to_f32()
+    let cy = (y - dy).to_f32() + 0.5 * h.to_f32()
+    let to = pose.warp(t.zoom)
+    let half = 0.5 * std.f32.max(w.to_f32(), h.to_f32())
+    let flat = Turned {
+        node, outer, cx, cy
+        back: to
+        source
+        dest: NO_CLIP
+        fine: shrinks(to)
+        order: pose.order
+        light: clamp01(pose.light)
+        light_x: (pose.light_x - 0.5) * w.to_f32()
+        light_y: (pose.light_y - 0.5) * h.to_f32()
+        light_r: 1.0 / std.f32.max(2.6 * half * half, 1.0)
+        veil: pose.veil
+    }
+    // Seen from its edge, there is nothing to see.
+    let .Some(back) = to.back() else { return flat }
+    Turned { back, dest: seen_at(to, source, cx, cy).intersect(clip), ..flat }
+}
+
+/// The plane loses a fifth of its size or more on one axis.
+fn shrinks(m: ovel.depth.Warp) -> bool {
+    let least = 0.8 * std.f32.abs(m.wt)
+    m.xx * m.xx + m.yx * m.yx < least * least || m.xy * m.xy + m.yy * m.yy < least * least
+}
+
+/// The pixels at which `source` is seen through `m`, about the middle (`cx`, `cy`).
+fn seen_at(m: ovel.depth.Warp, source: Clip, cx: f32, cy: f32) -> Clip {
+    if source.is_empty() { return NO_CLIP }
+    let (x0, y0) = (1000000.0f32, 1000000.0f32)
+    let (x1, y1) = (-1000000.0f32, -1000000.0f32)
+    for (x, y) in [(source.x0, source.y0), (source.x1, source.y0), (source.x0, source.y1), (source.x1, source.y1)] {
+        // A corner behind the eye: the box has no end on that side.
+        let .Some((u, v)) = m.at(x.to_f32() - cx, y.to_f32() - cy) else { return Clip { x0: -1000000i32, y0: -1000000i32, x1: 1000000i32, y1: 1000000i32 } }
+        x0 = std.f32.min(x0, u)
+        y0 = std.f32.min(y0, v)
+        x1 = std.f32.max(x1, u)
+        y1 = std.f32.max(y1, v)
+    }
+    // The half pixel that a sample at the edge reaches.
+    Clip { x0: pixel(x0 + cx - 0.5), y0: pixel(y0 + cy - 0.5), x1: pixel(x1 + cx + 1.49), y1: pixel(y1 + cy + 1.49) }
+}
+
+/// The whole pixel at `v`, kept where whole numbers are safe.
+fn pixel(v: f32) -> i32 {
+    std.f32.clamp(v, -1000000.0, 1000000.0).floor().to_i32()
+}
+
+/// Put the buffer in painter's order: posed nodes that follow each other
+/// under one parent go from the furthest to the nearest. The instances stay
+/// where they are, so cards that change places write nothing.
+fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
+    dl.plan.clear()
+    if dl.turned.len() == 0u64 { return }
+    let end = dl.cmds.len().to_u32()
+    let at: u32 = 0u32
+    // Where the row of cards being gathered starts in `plan`, and its parent.
+    let row: u64 = 0u64
+    let parent = NO_TURN
+    let k: u64 = 0u64
+    while k < dl.turned.len() {
+        let g = dl.turned[k].node.to_u64()
+        if dl.turned[k].outer == NO_TURN && g < dl.opens.len() && dl.opens[g] {
+            let lo = dl.first[g]
+            let hi = dl.group_end(g)
+            // Groups that do not end before the next one starts keep their places.
+            if lo >= at && hi > lo {
+                if lo > at || t.parents[g] != parent || dl.plan.len() == 0u64 {
+                    if lo > at { dl.plan.push(Stretch { lo: at, hi: lo, turn: NO_TURN }) }
+                    row = dl.plan.len()
+                    parent = t.parents[g]
+                }
+                dl.plan.push(Stretch { lo, hi, turn: k.to_u32() })
+                let j = dl.plan.len() - 1u64
+                while j > row && dl.turned[dl.plan[j - 1u64].turn.to_u64()].order > dl.turned[k].order {
+                    let before = dl.plan[j - 1u64]
+                    dl.plan[j] = before
+                    j = j - 1u64
+                }
+                dl.plan[j] = Stretch { lo, hi, turn: k.to_u32() }
+                at = hi
+            }
+        }
+        k = k + 1u64
+    }
+    if at < end { dl.plan.push(Stretch { lo: at, hi: end, turn: NO_TURN }) }
+}
+
+/// Past the instance that closes group `g`.
+fn DrawList.group_end(dl: DrawList, g: u64) -> u32 {
+    let l = dl.last[g]
+    if l == ovel.core.NO_NODE { return 0u32 }
+    let i = l.to_u64()
+    let hi = dl.first[i].to_u64() + dl.run_len(i)
+    while hi > dl.first[g].to_u64() {
+        let c = dl.cmds[hi - 1u64]
+        if c.kind == CMD_GROUP_END && c.group == g.to_u32() { return hi.to_u32() }
+        hi = hi - 1u64
+    }
+    0u32
+}
+
+/// Stretch `k` of the frame in painter's order; `stretches` says how many there are.
+pub fn DrawList.stretch(dl: DrawList, k: u64) -> Stretch {
+    if dl.plan.len() == 0u64 { Stretch { lo: 0u32, hi: dl.cmds.len().to_u32(), turn: NO_TURN } } else { dl.plan[k] }
+}
+
+pub fn DrawList.stretches(dl: DrawList) -> u64 {
+    std.num.max(dl.plan.len(), 1u64)
+}
+
 /// Compare node `i` with how it looked at the last encode. If it changed,
 /// damage where it was (under the previous views) and where it is now.
 fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
     if i >= dl.drawn.len() {
         dl.drawn.push(rec)
-        dl.add_damage(box_in(dl.views, rec))
+        dl.add_damage(dl.seen_box(dl.views, rec))
         return
     }
     let old = dl.drawn[i]
     if old == rec { return }
-    dl.add_damage(box_in(dl.prev_views, old))
-    dl.add_damage(box_in(dl.views, rec))
+    dl.add_damage(dl.seen_box(dl.prev_views, old))
+    dl.add_damage(dl.seen_box(dl.views, rec))
     dl.drawn[i] = rec
 }
 
@@ -830,8 +1071,8 @@ fn DrawList.group_structure(mut dl: DrawList, t: ovel.core.Tree, track: bool) {
             let a = dl.tag_of(t, i)
             while a != ovel.core.NO_NODE {
                 if dl.faded[a.to_u64()] {
-                    dl.add_damage(box_in(dl.prev_views, dl.drawn[i]))
-                    dl.add_damage(box_in(dl.views, dl.drawn[i]))
+                    dl.add_damage(dl.seen_box(dl.prev_views, dl.drawn[i]))
+                    dl.add_damage(dl.seen_box(dl.views, dl.drawn[i]))
                     a = ovel.core.NO_NODE
                 } else {
                     a = dl.grp[a.to_u64()]
@@ -973,11 +1214,10 @@ pub const SHAPE_RADIUS_SHIFT: u32 = 16u32
 pub const SHAPE_MAX: i32 = 255i32
 
 /// Node `i`'s shape for a fill `w` x `h` pixels: its radius, at most half
-/// the shorter side, or its soft edge, in whole pixels. Glass and gradients
-/// stay square.
+/// the shorter side, or its soft edge, in whole pixels. Glass stays square.
 fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let v = t.radius[i]
-    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS || t.is_gradient(i) { return 0u32 }
+    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
@@ -1021,9 +1261,11 @@ fn soft_ramp(d: i32, soft: i32) -> u32 {
 /// what changed on screen is damaged.
 pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.update_views(t)
+    dl.update_turned(t)
     dl.check_atlas(t)
     dl.encode_all(t)
     let _ = dl.relayout_if_atlas_cleared(t)
+    dl.make_plan(t)
 }
 
 /// Before a layout: start the atlas over when the fonts changed, or when a
@@ -1087,7 +1329,7 @@ fn DrawList.check_fonts(mut dl: DrawList, t: ovel.core.Tree) {
     dl.atlas_gen = dl.atlas.gen
     let k: u64 = 0u64
     while k < dl.drawn.len() {
-        dl.add_damage(box_in(dl.prev_views, dl.drawn[k]))
+        dl.add_damage(dl.seen_box(dl.prev_views, dl.drawn[k]))
         k = k + 1u64
     }
     dl.drawn.clear()
@@ -1447,7 +1689,14 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
 /// leaves the band, `regrow` moves the runs in place instead. Returns the
 /// instances written.
 pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
+    let written = dl.sync_nodes(t)
+    dl.make_plan(t)
+    written
+}
+
+fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.update_views(t)
+    dl.update_turned(t)
     dl.check_atlas(t)
     if !dl.encoded {
         dl.encode_all(t)
@@ -1795,6 +2044,11 @@ struct GroupFrame {
     alpha: u32
     area: Clip
     plane: u64
+    /// Where it may draw, and its entry in `DrawList.turned`, or `NO_TURN`.
+    /// A posed group fills its flat rect, which can be outside the area being
+    /// painted; so do the groups in it.
+    limit: Clip
+    turn: u32
 }
 
 pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer {
@@ -2027,6 +2281,33 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
     }
 }
 
+/// A gradient instance, cut to its rounded or soft shape if it has one.
+fn FrameBuffer.draw_gradient(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
+    if c.glyph == 0u32 {
+        fb.fill_gradient_clipped(x, y, c.w, c.h, c.color, c.color_end, clip)
+        return
+    }
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    let span = std.num.max(c.w - 1i32, 1i32).to_u32()
+    for py in v.y0..v.y1 {
+        for px in v.x0..v.x1 {
+            let a = shape_cover(px - x, py - y, c.w, c.h, c.glyph)
+            if a == 0u32 { continue }
+            let idx = py.to_u64() * fb.width.to_u64() + px.to_u64()
+            let ink = mix_opaque(c.color, c.color_end, ((px - x).to_u32() * 255u32) / span)
+            fb.pixels[idx] = if a == 255u32 { ink } else { blend_rgba(fb.pixels[idx], ink, a) }
+        }
+    }
+}
+
+/// `t` of 255 from color `a` to color `b`, opaque.
+fn mix_opaque(a: u32, b: u32, t: u32) -> u32 {
+    let r = lerp_u8((a >> 24u32) & 255u32, (b >> 24u32) & 255u32, t)
+    let g = lerp_u8((a >> 16u32) & 255u32, (b >> 16u32) & 255u32, t)
+    let l = lerp_u8((a >> 8u32) & 255u32, (b >> 8u32) & 255u32, t)
+    (r << 24u32) | (g << 16u32) | (l << 8u32) | 255u32
+}
+
 /// A rect instance with rounded corners or a soft edge, at screen (`x`, `y`).
 pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
     let alpha = c.color & 255u32
@@ -2164,48 +2445,63 @@ pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
 fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
     fb.open.clear()
     let b: u64 = 0u64
-    while b < dl.batches.len() {
-        let batch = dl.batches[b]
-        if batch.pipeline == PIPE_GROUP {
-            let i = batch.first.to_u64()
-            while i < batch.first.to_u64() + batch.count.to_u64() {
-                let c = dl.cmds[i]
-                if c.kind == CMD_GROUP_BEGIN { fb.begin_group(c.group, c.color_end, c.color & 255u32) } else { fb.end_group(c.group) }
-                i = i + 1u64
-            }
-        } else if fb.open.len() > 0u64 {
-            raster_grouped(dl, mut fb, batch, limit)
-        } else {
-            // No group open: every instance draws straight to the frame.
-            let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
-            let clip = layer_clip.intersect(limit)
-            let i = batch.first.to_u64()
-            // A batch outside the area costs nothing.
-            let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
-            while i < end {
-                let c = dl.cmds[i]
-                let x = c.x - dx
-                let y = c.y - dy
-                // Most instances of a big batch miss a small damaged area.
-                if y < clip.y1 && y + c.h > clip.y0 && x < clip.x1 && x + c.w > clip.x0 {
-                    if c.kind == CMD_GRADIENT_BAR {
-                        fb.fill_gradient_clipped(x, y, c.w, c.h, c.color, c.color_end, clip)
-                    } else if c.kind == CMD_GLYPH {
-                        fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
-                    } else if c.kind == CMD_ATLAS {
-                        fb.draw_mask(x, y, c, dl.atlas, clip)
-                    } else if c.kind == CMD_LINE {
-                        fb.draw_line(x, y, c, clip)
-                    } else if c.kind == CMD_RECT && c.glyph != 0u32 {
-                        fb.fill_shape(x, y, c, clip)
-                    } else {
-                        fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
-                    }
-                }
-                i = i + 1u64
-            }
+    for k in 0..dl.stretches() {
+        let s = dl.stretch(k)
+        // A posed card that is not seen here.
+        if s.turn != NO_TURN && dl.turned[s.turn.to_u64()].dest.intersect(limit).is_empty() { continue }
+        // The batches lie in the buffer's order, and the stretches may go back.
+        if b >= dl.batches.len() || dl.batches[b].first > s.lo { b = 0u64 }
+        while b < dl.batches.len() && dl.batches[b].first + dl.batches[b].count <= s.lo { b = b + 1u64 }
+        while b < dl.batches.len() && dl.batches[b].first < s.hi {
+            let whole = dl.batches[b]
+            let lo = std.num.max(whole.first, s.lo)
+            let hi = std.num.min(whole.first + whole.count, s.hi)
+            raster_batch(dl, mut fb, Batch { first: lo, count: hi - lo, ..whole }, limit)
+            if whole.first + whole.count > s.hi { break }
+            b = b + 1u64
         }
-        b = b + 1u64
+    }
+}
+
+fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
+    if batch.pipeline == PIPE_GROUP {
+        let i = batch.first.to_u64()
+        while i < batch.first.to_u64() + batch.count.to_u64() {
+            let c = dl.cmds[i]
+            if c.kind == CMD_GROUP_BEGIN { fb.begin_group(dl, c, limit) } else { fb.end_group(dl, c.group, limit) }
+            i = i + 1u64
+        }
+    } else if fb.open.len() > 0u64 {
+        raster_grouped(dl, mut fb, batch, limit)
+    } else {
+        // No group open: every instance draws straight to the frame.
+        let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
+        let clip = layer_clip.intersect(limit)
+        let i = batch.first.to_u64()
+        // A batch outside the area costs nothing.
+        let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
+        while i < end {
+            let c = dl.cmds[i]
+            let x = c.x - dx
+            let y = c.y - dy
+            // Most instances of a big batch miss a small damaged area.
+            if y < clip.y1 && y + c.h > clip.y0 && x < clip.x1 && x + c.w > clip.x0 {
+                if c.kind == CMD_GRADIENT_BAR {
+                    fb.draw_gradient(x, y, c, clip)
+                } else if c.kind == CMD_GLYPH {
+                    fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
+                } else if c.kind == CMD_ATLAS {
+                    fb.draw_mask(x, y, c, dl.atlas, clip)
+                } else if c.kind == CMD_LINE {
+                    fb.draw_line(x, y, c, clip)
+                } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+                    fb.fill_shape(x, y, c, clip)
+                } else {
+                    fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
+                }
+            }
+            i = i + 1u64
+        }
     }
 }
 
@@ -2213,15 +2509,14 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
 /// the group it names, or straight to the frame.
 fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
     let (dx, dy, layer_clip) = layer_pixels(dl, batch.layer_id, fb)
-    let clip = layer_clip.intersect(limit)
-    if clip.is_empty() { return }
     let i = batch.first.to_u64()
     while i < batch.first.to_u64() + batch.count.to_u64() {
         let c = dl.cmds[i]
         let k = fb.frame_of(c.group)
+        let clip = layer_clip.intersect(if k == 0u64 { limit } else { fb.open[k - 1u64].limit })
         if k == 0u64 {
             if c.kind == CMD_GRADIENT_BAR {
-                fb.fill_gradient_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, c.color_end, clip)
+                fb.draw_gradient(c.x - dx, c.y - dy, c, clip)
             } else if c.kind == CMD_GLYPH {
                 fb.draw_glyph_cell(c.x - dx, c.y - dy, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
             } else if c.kind == CMD_ATLAS {
@@ -2267,7 +2562,14 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let r = lerp_u8((c.color >> 24u32) & 255u32, (c.color_end >> 24u32) & 255u32, t)
                 let g = lerp_u8((c.color >> 16u32) & 255u32, (c.color_end >> 16u32) & 255u32, t)
                 let b = lerp_u8((c.color >> 8u32) & 255u32, (c.color_end >> 8u32) & 255u32, t)
-                fb.layers[idx] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+                let mixed = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+                let a = if c.glyph == 0u32 { 255u32 } else { shape_cover(px - x, py - y, c.w, c.h, c.glyph) }
+                if a == 255u32 {
+                    fb.layers[idx] = mixed
+                } else if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = blend_over(d, mixed, a, d & 255u32)
+                }
             } else if c.kind == CMD_LINE {
                 let a = (alpha * line.cover(px - x, py - y) + 127u32) / 255u32
                 if a > 0u32 {
@@ -2297,9 +2599,9 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     }
 }
 
-/// Open group `node`, which composites into group `outer`: instances
-/// tagged with it draw into a free layer.
-fn FrameBuffer.begin_group(mut fb: FrameBuffer, node: u32, outer: u32, alpha: u32) {
+/// Open the group of `c`, which composites into group `c.color_end`:
+/// instances tagged with it draw into a free layer.
+fn FrameBuffer.begin_group(mut fb: FrameBuffer, dl: DrawList, c: DrawCmd, limit: Clip) {
     let p: u64 = 0u64
     while p < fb.busy.len() && fb.busy[p] { p = p + 1u64 }
     if p == fb.busy.len() {
@@ -2309,12 +2611,20 @@ fn FrameBuffer.begin_group(mut fb: FrameBuffer, node: u32, outer: u32, alpha: u3
         fb.busy.push(false)
     }
     fb.busy[p] = true
-    fb.open.push(GroupFrame { node, outer, alpha, area: NO_CLIP, plane: p })
+    let turn = dl.turn_of(c.group)
+    let within = if turn == NO_TURN { fb.limit_of(c.color_end, limit) } else { dl.turned[turn.to_u64()].source }
+    fb.open.push(GroupFrame { node: c.group, outer: c.color_end, alpha: c.color & 255u32, area: NO_CLIP, plane: p, limit: within, turn })
+}
+
+/// Where group `g` may draw; `limit` for the frame.
+fn FrameBuffer.limit_of(fb: FrameBuffer, g: u32, limit: Clip) -> Clip {
+    let k = fb.frame_of(g)
+    if k == 0u64 { limit } else { fb.open[k - 1u64].limit }
 }
 
 /// Close group `node`: composite its layer onto its enclosing group's
 /// layer (or the frame), which grows by the area it drew.
-fn FrameBuffer.end_group(mut fb: FrameBuffer, node: u32) {
+fn FrameBuffer.end_group(mut fb: FrameBuffer, dl: DrawList, node: u32, limit: Clip) {
     let k = fb.frame_of(node)
     if k == 0u64 { return }
     let f = fb.open[k - 1u64]
@@ -2325,11 +2635,164 @@ fn FrameBuffer.end_group(mut fb: FrameBuffer, node: u32) {
     if f.area.is_empty() { return }
     let to = fb.frame_of(f.outer)
     let into = if to == 0u64 { NO_PLANE } else { fb.open[to - 1u64].plane }
-    fb.composite(f.plane, into, f.area, f.alpha)
+    let drawn = if f.turn == NO_TURN {
+        fb.composite(f.plane, into, f.area, f.alpha)
+        f.area
+    } else {
+        let e = dl.turned[f.turn.to_u64()]
+        let seen = e.dest.intersect(fb.limit_of(f.outer, limit)).intersect(fb.bounds())
+        fb.composite_turned(f.plane, into, e, seen, f.alpha)
+        fb.wipe(f.plane, f.area)
+        seen
+    }
     if to > 0u64 {
         let o = fb.open[to - 1u64]
-        fb.open[to - 1u64] = GroupFrame { area: o.area.union(f.area), ..o }
+        fb.open[to - 1u64] = GroupFrame { area: o.area.union(drawn), ..o }
     }
+}
+
+/// Make `area` of layer `plane` transparent again.
+fn FrameBuffer.wipe(mut fb: FrameBuffer, plane: u64, area: Clip) {
+    let v = area.intersect(fb.bounds())
+    let stride = fb.width.to_u64()
+    let base = plane * stride * fb.height.to_u64()
+    for py in v.y0..v.y1 {
+        let row = base + py.to_u64() * stride
+        for i in (row + v.x0.to_u64())..(row + v.x1.to_u64()) { fb.layers[i] = 0u32 }
+    }
+}
+
+/// A color whose channels are times its alpha, 0..255 each.
+@derive(Copy)
+struct Mix {
+    r: f32
+    g: f32
+    b: f32
+    a: f32
+}
+
+fn mix_of(c: u32) -> Mix {
+    let a = (c & 255u32).to_f32()
+    let k = a / 255.0
+    Mix { r: ((c >> 24u32) & 255u32).to_f32() * k, g: ((c >> 16u32) & 255u32).to_f32() * k, b: ((c >> 8u32) & 255u32).to_f32() * k, a }
+}
+
+/// Where a pixel of a card that shrinks takes its four samples, from its middle.
+const FINE: [(f32, f32); 4] = [(-0.125, -0.375), (0.375, -0.125), (0.125, 0.375), (-0.375, 0.125)]
+
+/// Lay layer `from`, which holds posed node `e` flat, on layer `into`
+/// (`NO_PLANE`: the frame) as the eye sees it, inside `v`. `ps_turned` in
+/// quad.hlsl does the same.
+fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Turned, v: Clip, alpha: u32) {
+    let source = e.source.intersect(fb.bounds())
+    if v.is_empty() || source.is_empty() || alpha == 0u32 { return }
+    let stride = fb.width.to_u64()
+    let size = stride * fb.height.to_u64()
+    let base = from * size
+    let m = e.back
+    let share = alpha.to_f32() / 255.0
+    let (vr, vg, vb) = (((e.veil >> 24u32) & 255u32).to_f32() / 255.0, ((e.veil >> 16u32) & 255u32).to_f32() / 255.0, ((e.veil >> 8u32) & 255u32).to_f32() / 255.0)
+    let veil = (e.veil & 255u32).to_f32() / 255.0
+    let taps: u64 = if e.fine { 4u64 } else { 1u64 }
+    let (left, top) = (source.x0.to_f32() - 0.5, source.y0.to_f32() - 0.5)
+    let (right, low) = (source.x1.to_f32() - 0.5, source.y1.to_f32() - 0.5)
+    for py in v.y0..v.y1 {
+        for px in v.x0..v.x1 {
+            let (r, g, b, a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            for k in 0..taps {
+                let (ox, oy) = if e.fine { FINE[k] } else { (0.0f32, 0.0f32) }
+                let x = px.to_f32() + 0.5 + ox - e.cx
+                let y = py.to_f32() + 0.5 + oy - e.cy
+                let w = m.wx * x + m.wy * y + m.wt
+                if w <= 0.0 { continue }
+                let sx = (m.xx * x + m.xy * y + m.xt) / w + e.cx - 0.5
+                let sy = (m.yx * x + m.yy * y + m.yt) / w + e.cy - 0.5
+                // The next pixel past the edge is empty, and the edge fades to it.
+                if sx <= left - 0.5 || sy <= top - 0.5 || sx >= right + 0.5 || sy >= low + 0.5 { continue }
+                let (x0, y0) = (sx.floor(), sy.floor())
+                let s = fb.sample(base, source, x0.to_i32(), y0.to_i32(), sx - x0, sy - y0)
+                r = r + s.r
+                g = g + s.g
+                b = b + s.b
+                a = a + s.a
+            }
+            if a <= 0.0 { continue }
+            if e.fine {
+                r = 0.25 * r
+                g = 0.25 * g
+                b = 0.25 * b
+                a = 0.25 * a
+            }
+            if e.light > 0.0 {
+                let x = px.to_f32() + 0.5 - e.cx
+                let y = py.to_f32() + 0.5 - e.cy
+                let w = m.wx * x + m.wy * y + m.wt
+                let dx = (m.xx * x + m.xy * y + m.xt) / w - e.light_x
+                let dy = (m.yx * x + m.yy * y + m.yt) / w - e.light_y
+                let near = std.f32.max(1.0 - (dx * dx + dy * dy) * e.light_r, 0.0)
+                // A shadow is thin, so the light passes through it.
+                let solid = a / 255.0
+                let k = e.light * near * near * solid * solid
+                r = r + (a - r) * k
+                g = g + (a - g) * k
+                b = b + (a - b) * k
+            }
+            if veil > 0.0 {
+                r = r + (vr * a - r) * veil
+                g = g + (vg * a - g) * veil
+                b = b + (vb * a - b) * veil
+            }
+            let idx = py.to_u64() * stride + px.to_u64()
+            let out = Mix { r: r * share, g: g * share, b: b * share, a: a * share }
+            if into == NO_PLANE {
+                fb.pixels[idx] = lay_on(fb.pixels[idx], out)
+            } else {
+                let d = fb.layers[into * size + idx]
+                let ia = (out.a + 0.5).to_u32()
+                if ia > 0u32 {
+                    let c = (byte(out.r * 255.0 / out.a) << 24u32) | (byte(out.g * 255.0 / out.a) << 16u32) | (byte(out.b * 255.0 / out.a) << 8u32)
+                    fb.layers[into * size + idx] = blend_over(d, c, ia, d & 255u32)
+                }
+            }
+        }
+    }
+}
+
+fn byte(v: f32) -> u32 {
+    (std.f32.clamp(v, 0.0, 255.0) + 0.5).to_u32()
+}
+
+/// `s` over the opaque pixel `d`.
+fn lay_on(d: u32, s: Mix) -> u32 {
+    let keep = 1.0 - s.a / 255.0
+    let r = byte(((d >> 24u32) & 255u32).to_f32() * keep + s.r)
+    let g = byte(((d >> 16u32) & 255u32).to_f32() * keep + s.g)
+    let b = byte(((d >> 8u32) & 255u32).to_f32() * keep + s.b)
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+}
+
+/// The four pixels of the layer at `base` from (`x`, `y`) on, mixed at
+/// (`fx`, `fy`) between them. Pixels outside `source` are empty.
+fn FrameBuffer.sample(fb: FrameBuffer, base: u64, source: Clip, x: i32, y: i32, fx: f32, fy: f32) -> Mix {
+    let a = fb.texel(base, source, x, y)
+    let b = fb.texel(base, source, x + 1i32, y)
+    let c = fb.texel(base, source, x, y + 1i32)
+    let d = fb.texel(base, source, x + 1i32, y + 1i32)
+    // Most of a card is one color.
+    if a == b && a == c && a == d { return mix_of(a) }
+    let (p, q, r, s) = (mix_of(a), mix_of(b), mix_of(c), mix_of(d))
+    let (wa, wb, wc, wd) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy)
+    Mix {
+        r: p.r * wa + q.r * wb + r.r * wc + s.r * wd
+        g: p.g * wa + q.g * wb + r.g * wc + s.g * wd
+        b: p.b * wa + q.b * wb + r.b * wc + s.b * wd
+        a: p.a * wa + q.a * wb + r.a * wc + s.a * wd
+    }
+}
+
+fn FrameBuffer.texel(fb: FrameBuffer, base: u64, source: Clip, x: i32, y: i32) -> u32 {
+    if x < source.x0 || y < source.y0 || x >= source.x1 || y >= source.y1 { return 0u32 }
+    fb.layers[base + y.to_u64() * fb.width.to_u64() + x.to_u64()]
 }
 
 /// No layer: the frame itself.

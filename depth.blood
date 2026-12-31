@@ -1,0 +1,117 @@
+/// Ovel Depth — boxes turned out of the page: leaned, set back, and seen by
+/// an eye in front of it. A posed node and all in it are drawn flat into a
+/// layer, and the layer is laid on the page as the eye sees it. So a card
+/// that only moves in depth writes no instance: its pose goes to the GPU as
+/// a few numbers, and its texts are not laid out again.
+namespace ovel.depth
+
+/// How a node stands, about the middle of its rect. Lengths are in units.
+@derive(Copy, Eq, Show)
+pub struct Pose {
+    /// Degrees about the level axis: above 0 the top edge goes away.
+    turn_x: f32 = 0.0
+    /// Degrees about the upright axis: above 0 the right edge goes away.
+    turn_y: f32 = 0.0
+    /// Degrees in the page, clockwise. It comes before the other turns.
+    turn_z: f32 = 0.0
+    scale: f32 = 1.0
+    /// How far it is moved in the page, and `z` towards the eye.
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    z: f32 = 0.0
+    /// How far the eye is from the page: a near one sees more depth.
+    eye: f32 = 1000.0
+    /// Posed nodes added one after another under one parent are drawn from
+    /// the lowest to the highest order, whatever their place in the tree.
+    order: f32 = 0.0
+    /// Units around the node's rect that belong to it too, for its shadow.
+    /// What is further out is cut off.
+    room: f32 = 0.0
+    /// A spot of light from 0 to 1, and where it is: (0, 0) is the top left
+    /// corner of the node and (1, 1) the bottom right one.
+    light: f32 = 0.0
+    light_x: f32 = 0.5
+    light_y: f32 = 0.5
+    /// A color laid over the node; its alpha says how much of it.
+    veil: u32 = 0u32
+}
+
+/// A flat plane as the eye sees it, both sides measured from the node's
+/// middle: `x' = (xx x + xy y + xt) / (wx x + wy y + wt)`, and `y'` alike.
+@derive(Copy, Eq, Show)
+pub struct Warp {
+    xx: f32
+    xy: f32
+    xt: f32
+    yx: f32
+    yy: f32
+    yt: f32
+    wx: f32
+    wy: f32
+    wt: f32
+}
+
+/// Where pose `p` puts the plane, at `zoom` pixels a unit.
+pub fn Pose.warp(p: Pose, zoom: f32) -> Warp {
+    let (ax, ay, az) = (radians(p.turn_x), radians(p.turn_y), radians(p.turn_z))
+    let (sx, cx) = (ax.sin(), ax.cos())
+    let (sy, cy) = (ay.sin(), ay.cos())
+    let (c, s) = (az.cos() * p.scale, az.sin() * p.scale)
+    let per = if p.eye > 0.0 { 1.0 / (p.eye * zoom) } else { 0.0 }
+    // A point (u, v) goes to (u cy, v cx + u sy sx), and v sx - u sy cx nearer.
+    Warp {
+        xx: c * cy
+        xy: -s * cy
+        xt: p.dx * zoom
+        yx: s * cx + c * sy * sx
+        yy: c * cx - s * sy * sx
+        yt: p.dy * zoom
+        wx: -(s * sx - c * sy * cx) * per
+        wy: -(c * sx + s * sy * cx) * per
+        wt: 1.0 - p.z * zoom * per
+    }
+}
+
+fn radians(degrees: f32) -> f32 {
+    degrees * 0.017453293
+}
+
+/// Above 0 when the front is seen, below 0 for the back, and 0 for a plane
+/// seen from its edge.
+fn Warp.det(m: Warp) -> f32 {
+    m.xx * (m.yy * m.wt - m.yt * m.wy) + m.xy * (m.yt * m.wx - m.yx * m.wt) + m.xt * (m.yx * m.wy - m.yy * m.wx)
+}
+
+/// The way back, so a pixel finds what it shows: `wt` is then above 0 for
+/// points in front of the eye. `.None` for a plane seen from its edge.
+pub fn Warp.back(m: Warp) -> Option<Warp> {
+    let a = m.yy * m.wt - m.yt * m.wy
+    let d = m.yt * m.wx - m.yx * m.wt
+    let g = m.yx * m.wy - m.yy * m.wx
+    let det = m.det()
+    if std.f32.abs(det) < 0.001 { return .None }
+    .Some(Warp {
+        xx: a / det
+        xy: (m.xt * m.wy - m.xy * m.wt) / det
+        xt: (m.xy * m.yt - m.xt * m.yy) / det
+        yx: d / det
+        yy: (m.xx * m.wt - m.xt * m.wx) / det
+        yt: (m.xt * m.yx - m.xx * m.yt) / det
+        wx: g / det
+        wy: (m.xy * m.wx - m.xx * m.wy) / det
+        wt: (m.xx * m.yy - m.xy * m.yx) / det
+    })
+}
+
+/// Where the plane's point (`x`, `y`) is seen; `.None` when it is not in front of the eye.
+pub fn Warp.at(m: Warp, x: f32, y: f32) -> Option<(f32, f32)> {
+    let w = m.wx * x + m.wy * y + m.wt
+    if w < 0.001 { return .None }
+    .Some(((m.xx * x + m.xy * y + m.xt) / w, (m.yx * x + m.yy * y + m.yt) / w))
+}
+
+/// Whether the eye sees the front of a node in this pose: at half a turn it
+/// sees the back, which shows the node mirrored.
+pub fn Pose.shows_front(p: Pose) -> bool {
+    p.warp(1.0).det() > 0.0
+}
