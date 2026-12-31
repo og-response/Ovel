@@ -680,6 +680,7 @@ pub fn Table.on_drag(mut tb: Table, mut t: ovel.core.Tree, node: u32, px: f32) -
 /// Make column `col` `w` units wide, at least `COL_MIN`; the columns to its
 /// right move with its edge, and the header and the rows widen or narrow.
 pub fn Table.set_width(mut tb: Table, mut t: ovel.core.Tree, col: u64, w: f32) {
+    if col >= tb.cols { return }
     let nw = std.f32.max(w, COL_MIN)
     let d = nw - tb.widths[col]
     if d == 0.0 { return }
