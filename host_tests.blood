@@ -184,3 +184,21 @@ fn scaled_text() needs { std.sys.Fs } {
     assert h.fb.pixels == base
     let _ = label
 }
+
+test "host: a list wheeled by more than a row a frame shows every row in view" {
+    let theme = ovel.visual.Theme.obsidian()
+    let h = host(120u32, 90u32)
+    let rows: Vec<str> = []
+    for i in 0..400u64 { rows.push("Row ${i}") }
+    let rect = ovel.layout.Rect { x: 0.0, y: 0.0, w: 120.0, h: 90.0 }
+    let l = ovel.list.virtual_list(mut h.tree, ovel.core.NO_NODE, 0u16, theme, rect, ovel.list.ListSpec {}, rows)
+    let _ = h.step_frame(0.016)
+    for by in [25.0f32, 70.0f32, -40.0f32] {
+        for _ in 0..40u64 {
+            l.scroll_by(mut h.tree, by, rows)
+            let _ = h.step_frame(0.016)
+            // A row bound past the encoded band comes into it later, unchanged.
+            assert h.fb.pixels == fresh(h).pixels
+        }
+    }
+}

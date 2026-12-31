@@ -171,6 +171,52 @@ fn gpu_shapes() needs { Native, std.sys.Env } {
     host.close()
 }
 
+test "win: SVG paths match the CPU: a fill, curved strokes and a resized shape, in a scrolled layer too" { provide { Native } { gpu_svg() } }
+
+/// SVG path data `d` in a view `vw` by `vh`, fitted to a box `w` by `h`.
+fn svg(d: str, vw: f32, vh: f32, w: f32, h: f32, stroke: f32) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    p.svg(d, vw, vh, w, h, stroke)
+    p
+}
+
+fn gpu_svg() needs { Native } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let theme = ovel.visual.Theme.crimson()
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 80.0, 50.0, 0x202030FFu32, 0xFFFFFFFFu32)
+    let star = t.add_node(root, ovel.core.KIND_PATH, 0u16, 4.0, 4.0, 30.0, 30.0, 0u32, 0xF5A524FFu32)
+    t.set_path(star, svg("M12 2 L15 9 L22 9.5 L16.5 14 L18.5 21 L12 17 L5.5 21 L7.5 14 L2 9.5 L9 9 Z", 24.0, 24.0, 30.0, 30.0, 0.0))
+    let ring = t.add_node(root, ovel.core.KIND_PATH, 0u16, 40.0, 4.0, 20.0, 20.0, 0u32, 0x3050A0FFu32)
+    t.set_path(ring, svg("M10 2 A8 8 0 1 1 9.99 2 M6 10 L9 13 L14 7", 20.0, 20.0, 20.0, 20.0, 2.5))
+    let view = ovel.widgets.scroll_view(mut t, root, 0u16, theme, 30.0, 20.0)
+    t.move_to(view.node_id, 46.0, 28.0)
+    let arrow = t.add_node(view.node_id, ovel.core.KIND_PATH, view.layer_id, 47.0, 30.0, 16.0, 30.0, 0u32, 0xFFFFFFFFu32)
+    t.set_path(arrow, svg("M8 2 V28 M2 22 Q8 26 8 28 Q8 26 14 22", 16.0, 30.0, 16.0, 30.0, 2.0))
+    t.scroll_layer(view.layer_id, 0.0, 6.0)
+    let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
+    assert host.frame(mut t)
+    let gpu = host.read()
+    let cpu = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    assert gpu.len() == cpu.len() && colors(gpu) > 20u64
+    let (bad, worst) = diff(gpu, cpu, 2u32)
+    if bad != 0u64 { let _ = dbg("${bad} pixels differ, by up to ${worst}") }
+    assert bad == 0u64
+    // A new ink, a new shape and a new size draw from damage rects only, and still match.
+    t.set_fg(star, 0xE0404080u32)
+    t.set_path(ring, svg("M4 4 H16 V16 H4 Z", 20.0, 20.0, 20.0, 20.0, 0.0))
+    let _ = t.set_rect(arrow, 47.0, 30.0, 10.0, 20.0)
+    t.set_path(arrow, svg("M8 2 V28 M2 22 Q8 26 8 28 Q8 26 14 22", 16.0, 30.0, 10.0, 20.0, 2.0))
+    assert host.frame(mut t)
+    let gpu2 = host.read()
+    let cpu2 = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
+    let (bad2, worst2) = diff(gpu2, cpu2, 2u32)
+    if bad2 != 0u64 { let _ = dbg("after a change, ${bad2} pixels differ, by up to ${worst2}") }
+    assert bad2 == 0u64 && gpu2 != gpu
+    host.close()
+}
+
 fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
     for dir in ["../fonts/", "fonts/"] {
         let data = std.bytes.Bytes.new()
