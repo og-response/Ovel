@@ -8,6 +8,7 @@ struct App {
     lively: Lively
     deep: Deep
     desk: Desk
+    source: Source
     /// The scroll view that holds the page and fills the window.
     view: ovel.widgets.WidgetHandle
     ring: ovel.controls.FocusRing
@@ -29,8 +30,9 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let lively = build_lively(mut window.host.tree, theme, view.layer_id, PAGE_H)
     let deep = build_deep(mut window.host.tree, theme, view.layer_id, 2.0 * PAGE_H)
     let desk = build_desk(mut window.host.tree, theme, view.layer_id, 3.0 * PAGE_H)
+    let source = build_source(mut window.host.tree, theme, view.layer_id, 4.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
-    let app = App { window, page, lively, deep, desk, view, ring, last_ns: 0u64 }
+    let app = App { window, page, lively, deep, desk, source, view, ring, last_ns: 0u64 }
     app.frame()
     loop {
         for e in app.window.poll(true) {
@@ -52,6 +54,7 @@ priv fn App.tick(mut a: App) {
     let moves = a.lively.tick(mut a.window.host.tree, dt)
     if a.deep.tick(mut a.window.host.tree, dt) { moves = true }
     if a.desk.tick(mut a.window.host.tree, dt) { moves = true }
+    if a.source.tick(mut a.window.host.tree, dt) { moves = true }
     a.last_ns = if moves { now } else { 0u64 }
     a.window.host.ticking = moves
 }
@@ -63,6 +66,7 @@ priv fn App.frame(mut a: App) needs { ovel_window.Native } {
     if caret is .None { caret = a.page.notes.caret_at(a.window.host.tree) }
     if caret is .None { caret = a.lively.picker.field.caret_at(a.window.host.tree) }
     if caret is .None { caret = a.desk.field.caret_at(a.window.host.tree) }
+    if caret is .None { caret = a.source.editor.caret_at(a.window.host.tree) }
     a.window.set_text_caret(caret)
     let _ = a.window.frame()
 }
@@ -92,6 +96,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             let _ = a.window.host.input.pointer_lost(a.window.host.tree)
             a.lively.slides.drop(mut a.window.host.tree)
             a.desk.dock.cancel(mut a.window.host.tree)
+            a.source.on_drop()
             for view in [a.deep.flow.view, a.deep.ring.view, a.deep.pile.view] { a.deep.on_drop(view) }
         }
         .PointerDown { x, y, button, mods, time } => {
@@ -100,10 +105,12 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             }
         }
         .PointerUp { x, y, button, .. } => {
+            a.source.on_drop()
             match a.window.host.input.pointer_up(a.window.host.tree, x, y, button) {
                 .Click(n) => { if button is .Left { a.click(n) } }
                 .Drop(d) => {
                     a.drag(d)
+                    a.source.on_drop()
                     a.lively.on_drop(mut a.window.host.tree, d)
                     a.deep.on_drop(d.node)
                     a.desk.on_drop(mut a.window.host.tree, d)
@@ -121,6 +128,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
                 || a.page.notes.set_marked(mut a.window.host.tree, focused, text, lo, hi)
                 || a.lively.picker.field.set_marked(mut a.window.host.tree, focused, text, lo, hi)
                 || a.desk.field.set_marked(mut a.window.host.tree, focused, text, lo, hi)
+                || a.source.editor.set_marked(mut a.window.host.tree, focused, text, lo, hi)
         }
         .Resize { width, height } => {
             let _ = a.window.host.tree.set_rect(a.view.node_id, 0.0, 0.0, width, height)
@@ -133,6 +141,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
     a.page.notes.show_focus(mut a.window.host.tree, focused)
     a.lively.show_focus(mut a.window.host.tree, focused)
     a.desk.field.show_focus(mut a.window.host.tree, focused)
+    a.source.show_focus(mut a.window.host.tree, focused)
     a.ring.follow(mut a.window.host.tree, focused)
 }
 
@@ -146,7 +155,7 @@ priv fn App.scroll(mut a: App, dx: f32, dy: f32) {
     let (w, h) = a.window.host.size()
     let (x, y) = a.scrolled()
     let to_x = std.num.max(0.0, std.num.min(x + dx, PAGE_W - w))
-    let to_y = std.num.max(0.0, std.num.min(y + dy, 4.0 * PAGE_H - h))
+    let to_y = std.num.max(0.0, std.num.min(y + dy, 5.0 * PAGE_H - h))
     if to_x != x || to_y != y { a.window.host.tree.scroll_layer(a.view.layer_id, to_x - x, to_y - y) }
 }
 
@@ -157,7 +166,7 @@ priv fn App.cursor(a: App) -> ovel.host.CursorShape {
     let held = a.window.host.input.captor
     if a.desk.dock.grip_at(if held == NONE { id } else { held }) is .Some(across) { return if across { .ResizeEW } else { .ResizeNS } }
     while id != NONE && !t.can_focus(id) { id = t.parents[id.to_u64()] }
-    if id == NONE { .Default } else if id == a.page.name.box_id || id == a.page.notes.box_id || id == a.lively.picker.field.box_id || id == a.desk.field.box_id { .Text } else { .Pointer }
+    if id == NONE { .Default } else if id == a.page.name.box_id || id == a.page.notes.box_id || id == a.lively.picker.field.box_id || id == a.desk.field.box_id || id == a.source.editor.view { .Text } else { .Pointer }
 }
 
 priv fn App.press(mut a: App, hit: u32, x: f32, y: f32, mods: u8) {
@@ -170,6 +179,8 @@ priv fn App.press(mut a: App, hit: u32, x: f32, y: f32, mods: u8) {
         a.page.name.box_id
     } else if a.page.notes.on_press(mut a.window.host.tree, focused, x, y, clicks, extend) {
         a.page.notes.box_id
+    } else if a.source.on_press(mut a.window.host.tree, focused, x, y, clicks, extend) is .Some(h) {
+        h.0
     } else {
         if a.lively.on_press(mut a.window.host.tree, hit, focused, x, y, clicks, extend) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.deep.on_press(a.window.host.tree, hit) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
@@ -188,7 +199,7 @@ priv fn App.drag(mut a: App, d: ovel.input.Drag) {
     } else if d.node == a.page.notes.box_id {
         a.page.notes.on_drag(mut a.window.host.tree, d.x, d.y)
     } else {
-        if !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
+        if !a.source.on_drag(mut a.window.host.tree, d) && !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
     }
 }
 
@@ -196,7 +207,7 @@ priv fn App.drag(mut a: App, d: ovel.input.Drag) {
 priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
     let w = ovel.input.wheel(a.window.host.tree, x, y, dx, dy)
     while w is .Some(k) {
-        if a.page.name.on_wheel(mut a.window.host.tree, k) || a.page.notes.on_wheel(mut a.window.host.tree, k) || a.desk.on_wheel(mut a.window.host.tree, k) { return }
+        if a.page.name.on_wheel(mut a.window.host.tree, k) || a.page.notes.on_wheel(mut a.window.host.tree, k) || a.desk.on_wheel(mut a.window.host.tree, k) || a.source.on_wheel(mut a.window.host.tree, k) { return }
         w = k.outer(a.window.host.tree)
     }
     a.scroll(dx, dy)
@@ -215,7 +226,9 @@ priv fn App.click(mut a: App, n: u32) {
 }
 
 priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
+    // An editor for code has a use for Tab, and Escape before it leaves the editor.
     if key == ovel.input.KEY_TAB {
+        if a.source.on_key(mut a.window.host.tree, a.window.host.input.focused, key, mods).took() { return }
         let _ = a.window.host.input.tab_focus(a.window.host.tree, (mods & ovel.input.MOD_SHIFT) != 0u8)
         return
     }
@@ -229,6 +242,7 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
     if !r.took() { r = a.page.notes.on_key(mut a.window.host.tree, focused, key, mods) }
     if !r.took() { r = a.lively.on_key(mut a.window.host.tree, mut a.window.host.input, key, mods) }
     if !r.took() { r = a.desk.on_key(mut a.window.host.tree, mut a.window.host.input, key, mods) }
+    if !r.took() { r = a.source.on_key(mut a.window.host.tree, focused, key, mods) }
     match r {
         .Copy(s) => { let _ = a.window.set_clipboard(s) }
         .Cut(s) => {
@@ -238,9 +252,10 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
                 let _ = a.page.notes.box_id == focused && a.page.notes.undo(mut a.window.host.tree)
                 let _ = a.lively.picker.field.box_id == focused && a.lively.picker.field.undo(mut a.window.host.tree)
                 let _ = a.desk.field.box_id == focused && a.desk.field.undo(mut a.window.host.tree)
+                let _ = a.source.editor.view == focused && a.source.editor.undo(mut a.window.host.tree)
             }
         }
-        .Paste => { if a.window.clipboard() is .Some(s) { a.type_text(s) } }
+        .Paste => { if a.window.clipboard() is .Some(s) { if !a.source.editor.on_paste(mut a.window.host.tree, focused, s) { a.type_text(s) } } }
         _ => {}
     }
     let _ = r.took()
@@ -256,5 +271,5 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
 
 priv fn App.type_text(mut a: App, s: str) {
     let focused = a.window.host.input.focused
-    let _ = a.page.name.on_text(mut a.window.host.tree, focused, s) || a.page.notes.on_text(mut a.window.host.tree, focused, s) || a.lively.on_text(mut a.window.host.tree, focused, s) || a.desk.field.on_text(mut a.window.host.tree, focused, s)
+    let _ = a.page.name.on_text(mut a.window.host.tree, focused, s) || a.page.notes.on_text(mut a.window.host.tree, focused, s) || a.lively.on_text(mut a.window.host.tree, focused, s) || a.desk.field.on_text(mut a.window.host.tree, focused, s) || a.source.editor.on_text(mut a.window.host.tree, focused, s)
 }

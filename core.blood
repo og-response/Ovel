@@ -93,6 +93,20 @@ pub struct TextSpan {
     cap: u32
 }
 
+/// From byte `at` of a text on its letters have `color`, up to the next ink;
+/// 0 is the node's own text color. See `Tree.set_inks`.
+@derive(Copy, Eq, Show)
+pub struct Ink {
+    at: u32
+    color: u32
+}
+
+/// The inks of one text node, and a hash of them.
+struct InkRuns {
+    runs: Vec<Ink>
+    hash: u64
+}
+
 /// Abandoned arena bytes that trigger a compaction, once they also exceed the live ones.
 const TEXT_COMPACT_MIN: u64 = 4096u64
 
@@ -133,6 +147,11 @@ pub struct Tree {
     /// The nodes with a pose, in id order, and their poses.
     posed: Vec<u32>
     poses: Vec<ovel.depth.Pose>
+    /// The nodes whose text has more than one color, in id order, and the colors.
+    inked: Vec<u32>
+    inks: Vec<InkRuns>
+    /// Stays empty: the inks of a text with one color.
+    no_inks: Vec<Ink>
     /// Bumped when a pose, or the rect of a posed node, changes.
     pose_gen: u64
     frame_gen: u64
@@ -195,6 +214,9 @@ pub fn Tree.new() -> Tree {
         layers: move layers
         posed: Vec.new<u32>()
         poses: Vec.new<ovel.depth.Pose>()
+        inked: Vec.new<u32>()
+        inks: Vec.new<InkRuns>()
+        no_inks: Vec.new<Ink>()
         pose_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
@@ -235,6 +257,9 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         layers: move layers
         posed: Vec.new<u32>()
         poses: Vec.new<ovel.depth.Pose>()
+        inked: Vec.new<u32>()
+        inks: Vec.new<InkRuns>()
+        no_inks: Vec.new<Ink>()
         pose_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
@@ -571,6 +596,65 @@ pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
         }
     }
     mark_dirty(mut t, id)
+}
+
+/// Color parts of node `id`'s text, as code is colored: each ink holds from
+/// its byte on, and `runs` is in the order of the text. An empty list gives
+/// the node one color again. The text of a node with inks is still one node.
+pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
+    let k = t.ink_slot(id)
+    let has = k < t.inked.len() && t.inked[k] == id
+    if !has {
+        if runs.len() == 0u64 { return }
+        t.inked.insert(k, id) ?? ()
+        t.inks.insert(k, InkRuns { runs: Vec.new<Ink>(), hash: 0u64 }) ?? ()
+    }
+    let n = runs.len()
+    let same = n == t.inks[k].runs.len()
+    let i = 0u64
+    while same && i < n {
+        same = t.inks[k].runs[i] == runs[i]
+        i = i + 1u64
+    }
+    if same {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    t.inks[k].runs.clear()
+    let hash = 0u64
+    for r in runs {
+        t.inks[k].runs.push(r)
+        hash = (hash ^ (r.at.to_u64() << 32u64 | r.color.to_u64())).wrapping_mul(1099511628211u64)
+    }
+    t.inks[k].hash = hash
+    mark_dirty(mut t, id)
+}
+
+/// Where `id` is in `inked`, or would be.
+fn Tree.ink_slot(t: Tree, id: u32) -> u64 {
+    let (lo, hi) = (0u64, t.inked.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if t.inked[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// The place of node `id` in `inks`, or `.None` when its text has one color.
+fn Tree.inks_of(t: Tree, id: u32) -> Option<u64> {
+    if t.inked.len() == 0u64 { return .None }
+    let k = t.ink_slot(id)
+    if k < t.inked.len() && t.inked[k] == id && t.inks[k].runs.len() > 0u64 { .Some(k) } else { .None }
+}
+
+/// A hash of the inks of node `id`'s text; 0 when it has one color.
+fn Tree.ink_hash(t: Tree, id: u32) -> u64 {
+    if t.inks_of(id) is .Some(k) { t.inks[k].hash } else { 0u64 }
+}
+
+/// The inks of node `id`'s text; empty when it has one color.
+pub fn Tree.inks(t: Tree, id: u32) -> [Ink] {
+    if t.inks_of(id) is .Some(k) { t.inks[k].runs[0u64..t.inks[k].runs.len()] } else { t.no_inks[0u64..0u64] }
 }
 
 /// Copy every live span, room included, into the spare arena, then copy it

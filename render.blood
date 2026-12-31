@@ -1194,7 +1194,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: end
-            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) } else { 0u64 }
+            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) } else { 0u64 }
             tx: if text { t.x[i] } else { 0.0 }
             ty: if text { t.y[i] } else { 0.0 }
             tw: if text { t.w[i] } else { 0.0 }
@@ -1996,6 +1996,9 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     // Icons are bitmap cells, centered on the line's ink box.
     let cell = std.f32.max(t.zoom.floor(), 1.0).to_i32()
     let icon_dy = ((f.ink_px - (ovel.font.GLYPH_H * cell).to_f32()) * 0.5).round().to_i32()
+    // The color changes on the way through a text with inks.
+    let runs = t.inks(i.to_u32())
+    let (now, next_ink) = (ink, 0u64)
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2008,6 +2011,10 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
         let j = lo
         while j < hi {
             if ovel.text.starts_char(b[j]) {
+                while next_ink < runs.len() && runs[next_ink].at.to_u64() <= j {
+                    now = if runs[next_ink].color == 0u32 { ink } else { scale_alpha(runs[next_ink].color, dl.alpha[i]) }
+                    next_ink = next_ink + 1u64
+                }
                 let c = ovel.text.decode_at(b, j)
                 pen = pen + f.kern_px(prev, c)
                 if ovel.font.is_icon(c) {
@@ -2025,8 +2032,8 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                             y: iy
                             w: iw
                             h: ih
-                            color: ink
-                            color_end: ink
+                            color: now
+                            color_end: now
                             glyph: c
                             group: tag
                         })
@@ -2052,8 +2059,8 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                             y: cy0
                             w: cx1 - cx0
                             h: cy1 - cy0
-                            color: ink
-                            color_end: ink
+                            color: now
+                            color_end: now
                             glyph: ((slot.x + (cx0 - gx).cast_unsigned()) << 16u32) | (slot.y + (cy0 - gy).cast_unsigned())
                             group: tag
                         })
@@ -2093,6 +2100,9 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
     let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
     let block_h = (shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)).to_f32()
     let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
+    // The color changes on the way through a text with inks.
+    let runs = t.inks(i.to_u32())
+    let (now, next_ink) = (ink, 0u64)
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2105,6 +2115,10 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
         while j < hi {
             let ch = b[j]
             if ovel.text.starts_char(ch) {
+                while next_ink < runs.len() && runs[next_ink].at.to_u64() <= j {
+                    now = if runs[next_ink].color == 0u32 { ink } else { scale_alpha(runs[next_ink].color, dl.alpha[i]) }
+                    next_ink = next_ink + 1u64
+                }
                 if ch != 32u8 {
                     dl.scratch.push(DrawCmd {
                         kind: CMD_GLYPH
@@ -2113,8 +2127,8 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                         y: gy
                         w: ovel.font.GLYPH_W * cell
                         h: ovel.font.GLYPH_H * cell
-                        color: ink
-                        color_end: ink
+                        color: now
+                        color_end: now
                         glyph: ovel.text.decode_at(b, j)
                         group: tag
                     })

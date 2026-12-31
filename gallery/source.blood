@@ -1,0 +1,82 @@
+/// The gallery's fifth page: an editor for code, and what changed in some.
+namespace ovel_gallery
+
+const SOURCE: str = "/// Weave the frame: only what changed.\npub fn weave(mut w: Loom, t: Tree) -> u64 {\n    let threads = 0u64\n    for id in t.dirty {\n        let row = t.rows[id]\n        if row.hidden { continue }\n        // A row keeps its place in the cloth.\n        w.shuttle.pass(row, 0xE11D48)\n        threads = threads + 1u64\n    }\n    w.beam.turn(threads)\n    log(\"woven: \", threads)\n    threads\n}\n\n@derive(Copy, Eq)\nstruct Row {\n    warp: u32\n    weft: u32\n    hidden: bool\n}\n\n/// The loom has one shuttle,\n/// and it never stops.\npub struct Loom {\n    shuttle: Shuttle\n    beam: Beam\n    speed: f32\n}\n\ntest \"an idle loom weaves nothing\" {\n    let w = Loom.new(1.5)\n    assert w.weave(Tree.new()) == 0u64\n}\n"
+const OLD: str = "use std::fs;\nuse std::io;\n\n/// Reads the pattern at `path`.\npub fn pattern(path: &str) -> io::Result<Pattern> {\n    let text = fs::read_to_string(path)?;\n    let rows = text.lines().map(row).collect();\n    Ok(Pattern { rows, repeat: 1 })\n}\n\nfn row(line: &str) -> Row {\n    let mut row = Row::default();\n    for sign in line.chars() {\n        row.push(sign == '#');\n    }\n    row\n}\n\npub struct Pattern {\n    rows: Vec<Row>,\n    repeat: u32,\n}\n"
+const NEW: str = "use std::fs;\nuse std::io;\n\n/// Reads the pattern at `path`, `repeat` times.\npub fn pattern(path: &str, repeat: u32) -> io::Result<Pattern> {\n    let text = fs::read_to_string(path)?;\n    let rows = text.lines().map(row).collect();\n    Ok(Pattern { rows, repeat })\n}\n\nfn row(line: &str) -> Row {\n    line.chars().map(|sign| sign == '#').collect()\n}\n\npub struct Pattern {\n    rows: Vec<Row>,\n    repeat: u32,\n    selvage: bool,\n}\n"
+
+pub struct Source {
+    editor: ovel.editor.CodeEditor
+    changes: ovel.diff.Diff
+    both: ovel.diff.Diff
+    /// Says where the caret is.
+    place: u32
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_source(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Source {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit for code", 16.0, top + 8.0, theme.accent, theme.warn)
+    heading(mut t, theme, layer, "Editor", 16.0, top + 26.0)
+    let place = label(mut t, theme, layer, "Line 1, column 1", 200.0, top + 26.0)
+    t.set_fg(place, theme.text_muted)
+    let _ = t.set_rect(place, 200.0, top + 26.0, 116.0, t.h[place.to_u64()])
+    let editor = ovel.editor.code_editor(mut t, NONE, layer, theme, "blood", SOURCE, 16.0, top + 40.0, 300.0, 206.0)
+    heading(mut t, theme, layer, "What changed", 324.0, top + 26.0)
+    let changes = ovel.diff.diff(mut t, NONE, layer, theme, "rust", OLD, NEW, false, 324.0, top + 40.0, 300.0, 206.0)
+    changes.set_context(mut t, 1u64)
+    heading(mut t, theme, layer, "Side by side", 16.0, top + 252.0)
+    let both = ovel.diff.diff(mut t, NONE, layer, theme, "rust", OLD, NEW, true, 16.0, top + 266.0, PAGE_W - 32.0, 122.0)
+    Source { editor, changes, both, place }
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Source.pose(mut p: Source, mut t: ovel.core.Tree) {
+    p.editor.show_focus(mut t, p.editor.view)
+    p.editor.select(mut t, 142u64, 142u64)
+    let _ = p.both.next_change(mut t)
+    p.say(mut t)
+}
+
+fn Source.say(mut p: Source, mut t: ovel.core.Tree) {
+    let (line, column) = p.editor.place()
+    t.set_text(p.place, "Line $line, column $column")
+}
+
+pub fn Source.show_focus(mut p: Source, mut t: ovel.core.Tree, focused: u32) {
+    p.editor.show_focus(mut t, focused)
+    p.say(mut t)
+}
+
+pub fn Source.tick(mut p: Source, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    p.editor.tick(mut t, dt_s) || p.changes.tick(mut t, dt_s) || p.both.tick(mut t, dt_s)
+}
+
+/// The node that holds the pointer from this press on, if one does.
+pub fn Source.on_press(mut p: Source, mut t: ovel.core.Tree, focused: u32, x: f32, y: f32, clicks: u32, extend: bool) -> Option<(u32, f32)> {
+    if p.editor.on_press(mut t, focused, x, y, clicks, extend) || p.changes.on_press(mut t, focused, x, y, extend) || p.both.on_press(mut t, focused, x, y, extend) { return .Some((focused, 0.0)) }
+    .None
+}
+
+/// False when the drag is of nothing here.
+pub fn Source.on_drag(mut p: Source, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    if d.node == p.editor.view { p.editor.on_drag(mut t, d.x, d.y) } else if d.node == p.changes.view { p.changes.on_drag(mut t, d.x, d.y) } else if d.node == p.both.view { p.both.on_drag(mut t, d.x, d.y) } else { return false }
+    true
+}
+
+pub fn Source.on_drop(mut p: Source) {
+    p.editor.on_drop()
+    p.changes.on_drop()
+    p.both.on_drop()
+}
+
+pub fn Source.on_wheel(mut p: Source, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    p.editor.on_wheel(mut t, w) || p.changes.on_wheel(mut t, w) || p.both.on_wheel(mut t, w)
+}
+
+pub fn Source.on_key(mut p: Source, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    let r = p.editor.on_key(mut t, focused, key, mods)
+    if !r.took() { r = p.changes.on_key(mut t, focused, key, mods) }
+    if !r.took() { r = p.both.on_key(mut t, focused, key, mods) }
+    r
+}
