@@ -465,6 +465,48 @@ test "surfaces: a table sorts numbers as numbers and keeps the selected row" {
     assert t.text_str(tb.cells[0]) == "blood" && tb.row_at(0u64) == 1u64
 }
 
+/// Width and left edge of node `id`.
+fn node_w(t: ovel.core.Tree, id: u32) -> f32 { t.w[id.to_u64()] }
+fn node_x(t: ovel.core.Tree, id: u32) -> f32 { t.x[id.to_u64()] }
+
+test "surfaces: dragging a column's edge sets its width, and the columns to its right follow" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let tb = ovel.surfaces.table(mut t, ovel.core.NO_NODE, 0u16, theme, ["Name", "Stars", "Lang"], [60.0, 40.0, 30.0], ["ovel", "9", "blood", "zed", "950", "rust"], 10.0, 5.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(220u32, 60u32, 0x000000FFu32)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    // A press on the edge between Name and Stars finds the grip, not a title.
+    let st = ovel.input.InputState.new()
+    let _ = st.pointer_down(t, 70.0, 8.0, .Left, 0u8, 0u32)
+    let g = st.pressed
+    assert tb.grip(g) == 0u64 && tb.grip(tb.heads[0]) == tb.cols
+    st.capture(g, 0.0)
+    let .DragStart(d) = st.pointer_move(t, 90.0, 9.0) else {
+        assert false
+        return
+    }
+    assert tb.on_drag(mut t, d.node, d.x)
+    assert node_w(t, tb.heads[0]) == 80.0 && node_x(t, tb.heads[1]) == 90.0 && node_x(t, tb.heads[2]) == 130.0
+    for r in 0..2u64 {
+        assert node_w(t, tb.cells[r * 3u64]) == 80.0 && node_x(t, tb.cells[r * 3u64 + 1u64]) == 90.0 && node_x(t, tb.cells[r * 3u64 + 2u64]) == 130.0
+        assert node_w(t, tb.rows_bg[r]) == 150.0
+    }
+    assert node_w(t, tb.head_bg) == 150.0 && node_x(t, tb.grips[0]) == 88.0 && node_x(t, tb.grips[2]) == 158.0
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // A column is never narrower than COL_MIN, and a click on a grip sorts nothing.
+    assert tb.on_drag(mut t, tb.grips[0], 0.0) && node_w(t, tb.heads[0]) == ovel.surfaces.COL_MIN
+    assert !tb.on_click(mut t, tb.grips[1]) && tb.sort_col == tb.cols
+    assert !tb.on_drag(mut t, tb.heads[1], 50.0)
+    // The sort arrow stays inside its column when the column narrows.
+    assert tb.on_click(mut t, tb.heads[1])
+    tb.set_width(mut t, 1u64, 14.0)
+    assert node_x(t, tb.arrow) + ovel.display.ICON_W <= node_x(t, tb.heads[1]) + node_w(t, tb.heads[1])
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
 test "surfaces: a tree view folds, moves rows up and walks with the keys" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(64u64)
