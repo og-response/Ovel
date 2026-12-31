@@ -55,10 +55,10 @@ pub fn DrawList.pane_at(dl: DrawList, i: u64) -> Option<u64> {
 }
 
 /// Damage `c` for what node `i` draws: the panes over it have to blur again.
-fn DrawList.damage_by(mut dl: DrawList, i: u64, c: Clip) {
+fn DrawList.damage_by(mut dl: DrawList, t: ovel.core.Tree, i: u64, c: Clip) {
     for k in 0..dl.panes.len() {
         let p = dl.panes[k]
-        if p.node.to_u64() > i && !p.stale && !p.seen.intersect(c).is_empty() { dl.panes[k] = Pane { stale: true, ..p } }
+        if !p.stale && t.place_of(p.node) > t.place_of(i.to_u32()) && !p.seen.intersect(c).is_empty() { dl.panes[k] = Pane { stale: true, ..p } }
     }
     dl.add_damage(c)
 }
@@ -103,11 +103,17 @@ fn DrawList.settle_panes(mut dl: DrawList, t: ovel.core.Tree) {
         } else {
             dl.panes.push(now)
         }
-        for j in 0..k {
-            let under = dl.panes[j]
-            if under.stale && under.on && !under.seen.intersect(now.seen).is_empty() { dl.panes[k] = now }
+    }
+    // From the back to the front: a pane under this one is settled by then.
+    dl.by_place(t, t.panes)
+    for a in 0..dl.seq.len() {
+        let k = dl.seq[a].to_u64()
+        let p = dl.panes[k]
+        for b in 0..a {
+            let under = dl.panes[dl.seq[b].to_u64()]
+            if under.stale && under.on && !under.seen.intersect(p.seen).is_empty() { dl.panes[k] = Pane { stale: true, ..p } }
         }
-        if dl.panes[k].stale && now.on { dl.add_damage(now.seen) }
+        if dl.panes[k].stale && p.on { dl.add_damage(p.seen) }
     }
 }
 

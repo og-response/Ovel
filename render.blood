@@ -112,6 +112,9 @@ struct Drawn {
     group: u32
 }
 
+/// The record of a node that was not drawn yet.
+const UNSEEN: Drawn = Drawn { on: false, layer_id: 0u16, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, ink: 0u32, text: 0u64, comp: 0u8, shape: 0u32, group: 0u32 }
+
 /// A content-space rect of one layer. Floats, so the huge edges of an
 /// unclipped layer never overflow.
 @derive(Copy, Eq, Show)
@@ -206,6 +209,8 @@ pub struct DrawList {
     /// Scratch for text layout and one node's glyphs, reused across nodes and frames.
     lines: Vec<ovel.text.WrapLine>
     scratch: Vec<DrawCmd>
+    /// What styled text fills behind its runs, put before its glyphs.
+    unders: Vec<DrawCmd>
     /// Nodes whose inherited alpha changed this frame.
     touched: Vec<u32>
     /// `Tree.shape_gen` and `Tree.alpha_gen` at the last encode or sync.
@@ -269,6 +274,10 @@ pub struct DrawList {
     plan_due: bool
     /// The panes that blur what is behind them, in id order.
     panes: Vec<Pane>
+    /// `Tree.order_gen` at the last encode or sync.
+    order_gen: u64
+    /// Scratch for `by_place`.
+    seq: Vec<u32>
 }
 
 /// No entry of `DrawList.turned`.
@@ -346,6 +355,7 @@ pub fn DrawList.new() -> DrawList {
         fresh_runs: Vec.new<FreshRun>()
         lines: Vec.new<ovel.text.WrapLine>()
         scratch: Vec.new<DrawCmd>()
+        unders: Vec.new<DrawCmd>()
         touched: Vec.new<u32>()
         shape_gen: 0u64
         alpha_gen: 0u64
@@ -379,6 +389,8 @@ pub fn DrawList.new() -> DrawList {
         plan: Vec.new<Stretch>()
         plan_due: false
         panes: Vec.new<Pane>()
+        order_gen: 0u64
+        seq: Vec.new<u32>()
     }
 }
 
@@ -864,6 +876,7 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
             }
         } else {
             // It lay flat until now.
+            dl.damage_inside(t, now.node)
             dl.turned.insert(k, now) ?? ()
             dl.damage_under(now.source)
             let after = dl.turned[dl.outermost(k.to_u32())].dest
@@ -880,6 +893,16 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
     }
     // Entries of another tree.
     dl.turned.truncate(t.posed.len())
+}
+
+/// Damage what the last frame shows of node `id` and all in it, each where it
+/// is: a child may reach past its parent.
+fn DrawList.damage_inside(mut dl: DrawList, t: ovel.core.Tree, id: u32) {
+    for i in id.to_u64()..dl.drawn.len() {
+        let a = i.to_u32()
+        while a != ovel.core.NO_NODE && a > id { a = t.parents[a.to_u64()] }
+        if a == id { dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i])) }
+    }
 }
 
 /// Entry `k` of the tree's posed nodes, whose outer ones are in `turned` already.
@@ -965,8 +988,9 @@ fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
     // Where the row of cards being gathered starts in `plan`, and its parent.
     let row: u64 = 0u64
     let parent = NO_TURN
-    let k: u64 = 0u64
-    while k < dl.turned.len() {
+    dl.by_place(t, t.posed)
+    for a in 0..dl.seq.len() {
+        let k = dl.seq[a].to_u64()
         let g = dl.turned[k].node.to_u64()
         if dl.turned[k].outer == NO_TURN && g < dl.opens.len() && dl.opens[g] {
             let lo = dl.first[g]
@@ -989,9 +1013,24 @@ fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
                 at = hi
             }
         }
-        k = k + 1u64
     }
     if at < end { dl.plan.push(Stretch { lo: at, hi: end, turn: NO_TURN }) }
+}
+
+/// Fill `seq` with the places in `ids`, which are in id order, from the node
+/// that is painted first to the last one.
+fn DrawList.by_place(mut dl: DrawList, t: ovel.core.Tree, ids: Vec<u32>) {
+    dl.seq.clear()
+    for k in 0..ids.len() {
+        dl.seq.push(k.to_u32())
+        // Few nodes ever leave the order of the ids, so few steps are taken.
+        let j = k
+        while j > 0u64 && t.place_of(ids[dl.seq[j - 1u64].to_u64()]) > t.place_of(ids[k]) {
+            dl.seq[j] = dl.seq[j - 1u64]
+            j = j - 1u64
+        }
+        dl.seq[j] = k.to_u32()
+    }
 }
 
 /// Past the instance that closes group `g`.
@@ -1019,16 +1058,11 @@ pub fn DrawList.stretches(dl: DrawList) -> u64 {
 
 /// Compare node `i` with how it looked at the last encode. If it changed,
 /// damage where it was (under the previous views) and where it is now.
-fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
-    if i >= dl.drawn.len() {
-        dl.drawn.push(rec)
-        dl.damage_by(i, dl.seen_box(dl.views, rec))
-        return
-    }
+fn DrawList.note_drawn(mut dl: DrawList, t: ovel.core.Tree, i: u64, rec: Drawn) {
     let old = dl.drawn[i]
     if old == rec { return }
-    dl.damage_by(i, dl.seen_box(dl.prev_views, old))
-    dl.damage_by(i, dl.seen_box(dl.views, rec))
+    dl.damage_by(t, i, dl.seen_box(dl.prev_views, old))
+    dl.damage_by(t, i, dl.seen_box(dl.views, rec))
     dl.drawn[i] = rec
 }
 
@@ -1116,14 +1150,13 @@ fn DrawList.group_structure(mut dl: DrawList, t: ovel.core.Tree, track: bool) {
         dl.closes_now[i] = 0u16
         i = i + 1u64
     }
-    i = 0u64
-    while i < n {
+    for k in 0..n {
+        i = t.painted(k)
         let a = dl.grp[i]
         while a != ovel.core.NO_NODE {
             dl.last[a.to_u64()] = i.to_u32()
             a = dl.grp[a.to_u64()]
         }
-        i = i + 1u64
     }
     i = 0u64
     while i < n {
@@ -1438,18 +1471,36 @@ fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let k = t.text_size(i)
     t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]) / k, mut dl.lines)
     let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines_at(t.h[i], k))
+    // Each ink's part of a line can add a fill and two lines.
+    let runs = t.inks(i.to_u32())
+    let next_ink = 0u64
     let n: u64 = 0u64
     let li: u64 = 0u64
     while li < shown {
         let lo = dl.lines[li].start.to_u64()
+        let run = NO_SEG.run
         let k = lo
         while k < lo + dl.lines[li].len.to_u64() {
-            if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            if ovel.text.starts_char(b[k]) {
+                while next_ink < runs.len() && runs[next_ink].at.to_u64() <= k { next_ink = next_ink + 1u64 }
+                if next_ink != run {
+                    run = next_ink
+                    n = n + marks_of(runs, run)
+                }
+                if b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            }
             k = k + 1u64
         }
         li = li + 1u64
     }
     n
+}
+
+/// Rects the part of ink `run` (the count begun) on one line can draw.
+fn marks_of(runs: [ovel.core.Ink], run: u64) -> u64 {
+    if run == 0u64 { return 0u64 }
+    let r = runs[run - 1u64]
+    (if r.bg != 0u32 { 1u64 } else { 0u64 }) + (if (r.style & ovel.core.STYLE_UNDERLINE) != 0u8 { 1u64 } else { 0u64 }) + (if (r.style & ovel.core.STYLE_STRIKE) != 0u8 { 1u64 } else { 0u64 })
 }
 
 /// The tree's fonts changed since the last layout: the old masks are useless
@@ -1539,7 +1590,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     // later has to lay it out, though the node itself does not change then.
     let l = lk.rec.layer_id.to_u64()
     if l < dl.bands.len() && !dl.bands[l].touches(lk.rec.x.to_f32(), lk.rec.y.to_f32(), lk.rec.w.to_f32(), lk.rec.h.to_f32()) { dl.due[i] = true }
-    dl.note_drawn(i, lk.rec)
+    dl.note_drawn(t, i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k + j)
     k - k0 + j
@@ -1567,7 +1618,7 @@ fn DrawList.recolor(mut dl: DrawList, t: ovel.core.Tree, i: u64, lk: Look) -> u6
         dl.cmds[k].color_end = ink
         k = k + 1u64
     }
-    dl.note_drawn(i, lk.rec)
+    dl.note_drawn(t, i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k)
     k - k0
@@ -1614,24 +1665,24 @@ fn DrawList.patch_plain(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     if !on && !old.on { return 1u64 }
     // The views stayed, so both boxes shift the same way: once for the two.
     if old.layer_id != layer_id || l >= dl.px_views.len() {
-        dl.damage_by(i, box_in(dl.prev_views, old))
-        dl.damage_by(i, box_in(dl.views, rec))
+        dl.damage_by(t, i, box_in(dl.prev_views, old))
+        dl.damage_by(t, i, box_in(dl.views, rec))
         return 1u64
     }
     let v = dl.px_views[l]
     let now = v.cut(x, y, w, h)
     if !old.on {
-        dl.damage_by(i, now)
+        dl.damage_by(t, i, now)
         return 1u64
     }
     let was = v.cut(old.x, old.y, old.w, old.h)
     if !on {
-        dl.damage_by(i, was)
+        dl.damage_by(t, i, was)
     } else if was.x0 < now.x1 && now.x0 < was.x1 && was.y0 < now.y1 && now.y0 < was.y1 {
-        dl.damage_by(i, Clip { x0: std.num.min(was.x0, now.x0), y0: std.num.min(was.y0, now.y0), x1: std.num.max(was.x1, now.x1), y1: std.num.max(was.y1, now.y1) })
+        dl.damage_by(t, i, Clip { x0: std.num.min(was.x0, now.x0), y0: std.num.min(was.y0, now.y0), x1: std.num.max(was.x1, now.x1), y1: std.num.max(was.y1, now.y1) })
     } else {
-        dl.damage_by(i, was)
-        dl.damage_by(i, now)
+        dl.damage_by(t, i, was)
+        dl.damage_by(t, i, now)
     }
     1u64
 }
@@ -1681,6 +1732,10 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
         dl.glyph_cap.push(0u32)
         dl.roomy.push(false)
     }
+    // The records may be gone where the runs are not.
+    let unseen = if dl.drawn.len() < n { n - dl.drawn.len() } else { 0u64 }
+    dl.drawn.reserve(unseen)
+    while dl.drawn.len() < n { dl.drawn.push(UNSEEN) }
     if dl.closes_now.len() > 0u64 {
         let more = if dl.opens.len() < n { n - dl.opens.len() } else { 0u64 }
         dl.opens.reserve(more)
@@ -1765,7 +1820,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     dl.glyph_cap[i] = cap
     dl.due[i] = false
     dl.roomy[i] = room
-    dl.note_drawn(i, lk.rec)
+    dl.note_drawn(t, i, lk.rec)
     dl.fresh_cmds.len() - start
 }
 
@@ -1797,11 +1852,8 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.opens.clear()
     dl.closes.clear()
     dl.size_nodes(t.len())
-    let i: u64 = 0u64
-    while i < t.len() {
-        dl.push_run(t, i)
-        i = i + 1u64
-    }
+    for k in 0..t.len() { dl.push_run(t, t.painted(k)) }
+    dl.order_gen = t.order_gen
     dl.shape_gen = t.shape_gen
     dl.alpha_gen = t.alpha_gen
     dl.encoded = true
@@ -1855,8 +1907,8 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     dl.fresh_cmds.clear()
     dl.fresh_runs.clear()
     let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
+    for k in 0..n {
+        let i = t.painted(k)
         let keep = i < old_n && !dl.fresh[i] && !dl.due[i] && dl.has_room(t, i) == dl.roomy[i] && !dl.group_differs(t, i)
         dl.next_first[i] = total.to_u32()
         if keep {
@@ -1868,7 +1920,6 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
             total = total + len
         }
         dl.fresh[i] = !keep
-        i = i + 1u64
     }
     // Pass 2: move the kept runs. Runs that move right go first, from the
     // back; then runs that move left, from the front. Neither overwrites a
@@ -1877,23 +1928,23 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     dl.cmds.reserve(grow)
     while dl.cmds.len() < total { dl.cmds.push(empty_cmd(CMD_RECT, 0u16)) }
     let written: u64 = 0u64
-    i = n
-    while i > 0u64 {
-        i = i - 1u64
+    k = n
+    while k > 0u64 {
+        k = k - 1u64
+        let i = t.painted(k)
         if !dl.fresh[i] && dl.next_first[i] > dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
             dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
     }
-    i = 0u64
-    while i < n {
+    for k in 0..n {
+        let i = t.painted(k)
         if !dl.fresh[i] && dl.next_first[i] < dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
             dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
-        i = i + 1u64
     }
     // Pass 3: write the fresh runs, then the new starts.
     let r: u64 = 0u64
@@ -1910,7 +1961,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
         r = r + 1u64
     }
     dl.cmds.truncate(total)
-    i = 0u64
+    let i: u64 = 0u64
     while i < n {
         dl.first[i] = dl.next_first[i]
         dl.fresh[i] = false
@@ -1950,8 +2001,19 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     if dl.alpha_gen != t.alpha_gen || dl.alpha.len() < t.len() {
         dl.refresh_alpha(t)
     }
+    let placed = dl.order_gen != t.order_gen
+    dl.order_gen = t.order_gen
+    if placed {
+        // A node that came between two cards ends their row, and they may
+        // change places.
+        for e in dl.turned { dl.damage_under(e.dest) }
+    }
+    if placed && dl.swapped(t, old_n) {
+        dl.encode_all(t)
+        return dl.relayout_if_atlas_cleared(t)
+    }
     // A node added under a group, or a group made or undone, moves group ends.
-    let regrow = !dl.bands_cover() || dl.groups_moved(t, old_n)
+    let regrow = placed || !dl.bands_cover() || dl.groups_moved(t, old_n)
     let written: u64 = 0u64
     let k: u64 = 0u64
     while !regrow && k < t.committed.len() + dl.touched.len() {
@@ -1972,6 +2034,20 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.alpha_gen = t.alpha_gen
     let after = dl.relayout_if_atlas_cleared(t)
     if dl.full_relayout { after } else { written }
+}
+
+/// Nodes of the last layout changed places among themselves, which `regrow`
+/// cannot do by moving runs. That is rare, so all that is seen is damaged.
+fn DrawList.swapped(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> bool {
+    let (last, any) = (0u32, false)
+    for k in 0..t.len() {
+        let i = t.painted(k)
+        if i >= old_n { continue }
+        any = any || dl.first[i] < last
+        last = std.num.max(last, dl.first[i])
+    }
+    if any { for i in 0..old_n { dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i])) } }
+    any
 }
 
 /// The atlas filled up and was cleared while text was laid out: glyphs
@@ -2201,15 +2277,18 @@ fn DrawList.emit_image(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
 /// the rightmost, each letter in one color, by where its middle is.
 fn DrawList.color_letters(mut dl: DrawList, from: u32, to: u32) {
     let n = dl.scratch.len()
-    if n == 0u64 { return }
-    let lo = dl.scratch[0].x
-    let hi = lo
+    let (lo, hi) = (2147483647i32, -2147483647i32)
     for c in dl.scratch {
-        lo = std.num.min(lo, c.x)
-        hi = std.num.max(hi, c.x + c.w)
+        if c.kind != CMD_RECT {
+            lo = std.num.min(lo, c.x)
+            hi = std.num.max(hi, c.x + c.w)
+        }
     }
+    if lo >= hi { return }
     for k in 0..n {
         let c = dl.scratch[k]
+        // Fills and lines keep the color their ink gave them.
+        if c.kind == CMD_RECT { continue }
         let at = ((2i32 * (c.x - lo) + c.w) * 255i32 / (2i32 * (hi - lo))).cast_unsigned()
         let ink = lerp_rgba(from, to, at)
         dl.scratch[k] = DrawCmd { color: ink, color_end: ink, ..c }
@@ -2253,9 +2332,12 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     let (iw, ih) = ((ovel.font.GLYPH_W.to_f32() * cell).round().to_i32(), (ovel.font.GLYPH_H.to_f32() * cell).round().to_i32())
     let icon_dy = ((ink_px - ih.to_f32()) * 0.5).round().to_i32()
     let icon_side = (ICON_SIDE * t.zoom * k).round().to_i32()
-    // The color changes on the way through a text with inks.
+    // The color and style change on the way through a text with inks, and
+    // each run's marks are laid out as its part of a line ends.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
+    let clip = Clip { x0: x0, y0: y0, x1: x0 + w, y1: y0 + h }
+    let ink_h = ink_px.round().to_i32()
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2265,6 +2347,8 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
         let pen = start.to_f32()
         let base = top + (li.to_f32() * line_px).round().to_i32() + ascent
         let prev: u32 = 0u32
+        let seg = NO_SEG
+        let band = NO_SHADE
         let j = lo
         while j < hi {
             if ovel.text.starts_char(b[j]) {
@@ -2274,6 +2358,10 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 }
                 let c = ovel.text.decode_at(b, j)
                 pen = pen + f.kern_px(prev, c) * k
+                if seg.run != next_ink {
+                    dl.mark_seg(t, i, seg, mut band, base - ascent, ink_h, base, clip)
+                    seg = open_seg(runs, next_ink, now, dl.alpha[i], pen)
+                }
                 if ovel.font.is_icon(c) {
                     // An icon whose cell does not fit whole in the node's
                     // rect draws nothing. Of the shape, only its clear edge
@@ -2302,7 +2390,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 } else if c != 32u32 {
                     let px = pen.floor()
                     let sub = ((pen - px) * sub_n).to_u32()
-                    let slot = dl.atlas.glyph_at(f, fid.to_u32(), f.glyph(c), sub, k)
+                    let slot = dl.atlas.glyph_at(f, fid.to_u32(), f.glyph(c), sub, k, seg.style)
                     // Cut to the node's rect, moving the texel origin with
                     // the cut: a bearing, an accent or a line wider than the
                     // box never draws where the node's damage does not reach.
@@ -2328,12 +2416,123 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                     }
                 }
                 pen = pen + f.advance_px(c) * k
+                seg.b = pen
                 prev = c
             }
             j = j + 1u64
         }
+        dl.mark_seg(t, i, seg, mut band, base - ascent, ink_h, base, clip)
+        let _ = dl.lay_shade(t, i, band, true, base - ascent, ink_h, clip)
         li = li + 1u64
     }
+    dl.put_unders()
+}
+
+/// One ink's part of one line of text, from pen `a` to pen `b` in pixels:
+/// what it marks, and the ink it is (`run`, as the count of inks begun).
+/// `fill` says the ink has a fill, even one faded to nothing, which still
+/// takes its slot; `key` is that fill before the fade, `bg` after it.
+@derive(Copy)
+struct Seg {
+    run: u64
+    style: u8
+    fill: bool
+    key: u32
+    bg: u32
+    color: u32
+    a: f32
+    b: f32
+}
+
+/// No part yet: every line starts with none.
+const NO_SEG: Seg = Seg { run: 18446744073709551615u64, style: 0u8, fill: false, key: 0u32, bg: 0u32, color: 0u32, a: 0.0, b: 0.0 }
+
+/// The part of ink `run` (the count begun, so 0 is the text before any)
+/// that starts at pen `pen` in color `color`.
+fn open_seg(runs: [ovel.core.Ink], run: u64, color: u32, alpha: f32, pen: f32) -> Seg {
+    if run == 0u64 { return Seg { run: 0u64, style: 0u8, fill: false, key: 0u32, bg: 0u32, color, a: pen, b: pen } }
+    let r = runs[run - 1u64]
+    Seg { run, style: r.style, fill: r.bg != 0u32, key: r.bg, bg: scale_alpha(r.bg, alpha), color, a: pen, b: pen }
+}
+
+/// The fill laid along a line so far, from pixel `a` to `b`, and whether it
+/// reaches past `a`, but not left of `free`, where the fill before it
+/// ended. Parts next to each other with the same fill (`key`, as the ink
+/// has it) join, so a translucent one is laid once; parts with different
+/// fills meet edge to edge, and so do fills a narrow part apart.
+@derive(Copy)
+struct Shade {
+    on: bool
+    key: u32
+    bg: u32
+    a: i32
+    b: i32
+    pad_a: bool
+    free: i32
+}
+
+/// No fill on the line yet.
+const NO_SHADE: Shade = Shade { on: false, key: 0u32, bg: 0u32, a: 0i32, b: 0i32, pad_a: true, free: -2147483648i32 }
+
+/// Lay `band`, on a line whose ink box is `ink` pixels tall from `top`, cut
+/// to `clip`, before the node's glyphs. It reaches an eighth of the ink box
+/// past an end with no fill beside it, and is round only when both do.
+/// Returns where it ends, padding included.
+fn DrawList.lay_shade(mut dl: DrawList, t: ovel.core.Tree, i: u64, band: Shade, pad_b: bool, top: i32, ink: i32, clip: Clip) -> i32 {
+    if !band.on { return band.free }
+    let pad = std.num.max((ink.to_f32() * 0.12).round().to_i32(), 1i32)
+    let (pa, pb) = (if band.pad_a { pad } else { 0i32 }, if pad_b { pad } else { 0i32 })
+    let r = Clip { x0: std.num.max(band.a - pa, band.free), y0: top, x1: band.b + pb, y1: top + ink }.intersect(clip)
+    if r.is_empty() { return band.b + pb }
+    let radius = if band.pad_a && pad_b { std.num.min(pad, std.num.min(r.x1 - r.x0, r.y1 - r.y0) / 2i32) } else { 0i32 }
+    dl.unders.push(DrawCmd { kind: CMD_RECT, layer_id: t.layer_ids[i], x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, color: band.bg, color_end: band.bg, glyph: radius.cast_unsigned() << SHAPE_RADIUS_SHIFT, group: dl.tag_of(t, i) })
+    band.b + pb
+}
+
+/// The marks of part `s`, on a line whose ink box is `ink` pixels tall from
+/// `top`, its baseline at `base`, cut to `clip`: its fill joins `band`, and
+/// an underline and a strike line go after the glyphs. The underline sits a
+/// pixel or so below the baseline and the strike line across the middle of
+/// the small letters, both about a fourteenth of the ink box thick.
+fn DrawList.mark_seg(mut dl: DrawList, t: ovel.core.Tree, i: u64, s: Seg, mut band: Shade, top: i32, ink: i32, base: i32, clip: Clip) {
+    if s.run == NO_SEG.run || s.b <= s.a { return }
+    let (x0, x1) = (s.a.round().to_i32(), s.b.round().to_i32())
+    if s.fill && band.on && band.key == s.key {
+        band.b = x1
+    } else if s.fill {
+        // A fill that follows another starts where that one ends.
+        let _ = dl.lay_shade(t, i, band, !band.on, top, ink, clip)
+        band = Shade { on: true, key: s.key, bg: s.bg, a: if band.on { band.b } else { x0 }, b: x1, pad_a: !band.on, free: band.free }
+    } else if band.on {
+        let edge = dl.lay_shade(t, i, band, true, top, ink, clip)
+        band = Shade { free: edge, ..NO_SHADE }
+    }
+    if (s.style & (ovel.core.STYLE_UNDERLINE | ovel.core.STYLE_STRIKE)) == 0u8 { return }
+    let layer = t.layer_ids[i]
+    let tag = dl.tag_of(t, i)
+    let thick = std.num.max((ink.to_f32() / 14.0).round().to_i32(), 1i32)
+    if (s.style & ovel.core.STYLE_UNDERLINE) != 0u8 {
+        dl.push_line(x0, x1, base + std.num.max((ink.to_f32() * 0.06).round().to_i32(), 1i32), thick, s.color, layer, tag, clip)
+    }
+    if (s.style & ovel.core.STYLE_STRIKE) != 0u8 {
+        dl.push_line(x0, x1, base - (ink.to_f32() * 0.22).round().to_i32() - thick / 2i32, thick, s.color, layer, tag, clip)
+    }
+}
+
+/// A line `thick` pixels tall from `x0` to `x1`, its top at `y`, cut to `clip`.
+fn DrawList.push_line(mut dl: DrawList, x0: i32, x1: i32, y: i32, thick: i32, color: u32, layer: u16, tag: u32, clip: Clip) {
+    let r = Clip { x0, y0: y, x1, y1: y + thick }.intersect(clip)
+    if r.is_empty() { return }
+    dl.scratch.push(DrawCmd { kind: CMD_RECT, layer_id: layer, x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, color, color_end: color, glyph: 0u32, group: tag })
+}
+
+/// Put the fills behind runs before the node's glyphs.
+fn DrawList.put_unders(mut dl: DrawList) {
+    if dl.unders.len() == 0u64 { return }
+    for c in dl.scratch { dl.unders.push(c) }
+    dl.scratch.clear()
+    for c in dl.unders { dl.scratch.push(c) }
+    dl.unders.clear()
 }
 
 /// `emit_text` in the built-in 5x7 bitmap font: one instance per lit glyph.
@@ -2363,13 +2562,16 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
     let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
     let block_h = ((shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)) * m).to_f32()
     let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
-    // A cell cannot be cut: one whose place in the layout does not fit
-    // whole in the node's box draws nothing, so a glyph never draws far past
-    // the box, where the node's damage does not reach.
+    // The color and style change on the way through a text with inks. Bold
+    // strikes each glyph twice, the second a pixel or more to the right;
+    // the bitmap has no italic. A cell cannot be cut: one whose place in
+    // the layout does not fit whole in the node's box draws nothing, so a
+    // glyph never draws far past the box, where the node's damage does not reach.
     let (cell_w, cell_h) = ((ovel.font.GLYPH_W * m).to_f32(), (ovel.font.GLYPH_H * m).to_f32())
-    // The color changes on the way through a text with inks.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
+    let clip = Clip { x0: (x0 * z).round().to_i32(), y0: (y0 * z).round().to_i32(), x1: ((x0 + w) * z).round().to_i32(), y1: ((y0 + h) * z).round().to_i32() }
+    let ink_h = ovel.font.GLYPH_H * cell
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2380,6 +2582,8 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
         let ly = top + (li.to_i32() * ovel.font.LINE_H * m).to_f32()
         let gy = (ly * z).round().to_i32()
         let row_fits = ly >= y0 && ly + cell_h <= y0 + h
+        let seg = NO_SEG
+        let band = NO_SHADE
         let j = lo
         while j < hi {
             let ch = b[j]
@@ -2388,11 +2592,16 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                     now = if runs[next_ink].color == 0u32 { ink } else { scale_alpha(runs[next_ink].color, dl.alpha[i]) }
                     next_ink = next_ink + 1u64
                 }
+                if seg.run != next_ink {
+                    dl.mark_seg(t, i, seg, mut band, gy, ink_h, gy + ink_h, clip)
+                    seg = open_seg(runs, next_ink, now, dl.alpha[i], pen * z)
+                }
+                let gx = (pen * z).round().to_i32()
                 if ch != 32u8 && row_fits && pen >= x0 && pen + cell_w <= x0 + w {
-                    dl.scratch.push(DrawCmd {
+                    let glyph = DrawCmd {
                         kind: CMD_GLYPH
                         layer_id: t.layer_ids[i]
-                        x: (pen * z).round().to_i32()
+                        x: gx
                         y: gy
                         w: ovel.font.GLYPH_W * cell
                         h: ovel.font.GLYPH_H * cell
@@ -2400,14 +2609,22 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                         color_end: now
                         glyph: ovel.text.decode_at(b, j)
                         group: tag
-                    })
+                    }
+                    dl.scratch.push(glyph)
+                    let off = std.num.max(cell / 2i32, 1i32)
+                    if (seg.style & ovel.core.STYLE_BOLD) != 0u8 && pen + cell_w + off.to_f32() / z <= x0 + w { dl.scratch.push(DrawCmd { x: gx + off, ..glyph }) }
                 }
                 pen = pen + (ovel.font.ADVANCE * m).to_f32()
+                // The part ends where its last cell does.
+                seg.b = (gx + ovel.font.GLYPH_W * cell).to_f32()
             }
             j = j + 1u64
         }
+        dl.mark_seg(t, i, seg, mut band, gy, ink_h, gy + ink_h, clip)
+        let _ = dl.lay_shade(t, i, band, true, gy, ink_h, clip)
         li = li + 1u64
     }
+    dl.put_unders()
 }
 
 /// Pixel-space clip rect, `[x0, x1) x [y0, y1)`.

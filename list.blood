@@ -89,6 +89,8 @@ priv fn VirtualList.add_slots(mut l: VirtualList, mut t: ovel.core.Tree, pool: u
         k = k + 1u64
     }
     let v = l.view.node_id.to_u64()
+    let from = t.len().to_u32()
+    let last = if l.slots.len() > 0u64 { l.slots[l.slots.len() - 1u64] } else { l.view.node_id }
     l.slots.reserve(pool - l.slots.len())
     while l.slots.len() < pool {
         let id = t.add_node(l.view.node_id, ovel.core.KIND_BOX, l.view.layer_id, t.x[v] + l.spec.pad, t.y[v], t.w[v] - 2.0 * l.spec.pad, l.spec.row_h, l.row_bg, t.fg[l.view.node_id.to_u64()])
@@ -96,6 +98,7 @@ priv fn VirtualList.add_slots(mut l: VirtualList, mut t: ovel.core.Tree, pool: u
         l.slots.push(id)
         l.bound.push(NO_ROW)
     }
+    t.paint_after(from, last)
 }
 
 /// Height of row `r`.

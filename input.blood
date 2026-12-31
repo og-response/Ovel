@@ -73,12 +73,13 @@ pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
 
 /// `hit_test` that looks through `skip` and everything inside it.
 pub fn hit_under(t: ovel.core.Tree, px: f32, py: f32, skip: u32) -> u32 {
-    let i = t.len()
+    let k = t.len()
     // The posed card hit so far. Its neighbours may still be nearer to the eye.
     let best = NO_NODE
     let card = NO_NODE
-    while i > 0u64 {
-        i = i - 1u64
+    while k > 0u64 {
+        k = k - 1u64
+        let i = t.painted(k)
         let root = t.posed_root(i.to_u32())
         if card != NO_NODE {
             if root == NO_NODE || t.parents[root.to_u64()] != t.parents[card.to_u64()] { return best }

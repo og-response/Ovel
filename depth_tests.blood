@@ -159,6 +159,30 @@ test "depth: a repaint of the damage is the whole frame, for moves, words, fades
     assert !t.has_changes()
 }
 
+test "depth: a group that is turned for the first time leaves nothing of what reached past it" {
+    // What stands out: a letter and a line of its own, and a box in a box.
+    for inner in [false, true] {
+        let t = ovel.core.Tree.new()
+        let back = block(mut t, NO, 0.0, 0.0, 160.0, 120.0, 0x203040FFu32)
+        let card = block(mut t, back, 60.0, 40.0, 50.0, 40.0, GREEN)
+        t.set_group(card, true)
+        let held = if inner { block(mut t, card, 70.0, 50.0, 10.0, 10.0, BLUE) } else { card }
+        let _ = t.add_letter(held, 0u16, "g", 100.0, 60.0, 5.0, 0xF0F0F0FFu32)
+        let line = block(mut t, held, 0.0, 0.0, 1.0, 1.0, 0xF0F0F0FFu32)
+        t.set_line(line, 40.0, 30.0, 105.0, 95.0, 3.0)
+        let _ = block(mut t, held, 20.0, 60.0, 60.0, 10.0, RED)
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BLACK)
+        let _ = step(mut t, mut dl, mut fb)
+        assert fb.pixel_at(25u32, 65u32) == RED
+        t.set_pose(card, ovel.depth.Pose { turn_y: 35.0, eye: 150.0 })
+        let _ = step(mut t, mut dl, mut fb)
+        assert fb.pixel_at(25u32, 65u32) == 0x203040FFu32
+        t.set_pose(card, ovel.depth.Pose { turn_y: 55.0, turn_z: 10.0, eye: 150.0 })
+        let _ = step(mut t, mut dl, mut fb)
+    }
+}
+
 test "cards: the tilt card leans to the pointer and lies down when it leaves" {
     let t = ovel.core.Tree.new()
     let theme = ovel.visual.Theme.crimson()

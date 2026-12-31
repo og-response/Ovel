@@ -124,6 +124,7 @@ fn Chat.fill_ring(mut c: Chat, mut t: ovel.core.Tree) {
     if n <= c.slots.len() && c.pill != NONE { return }
     c.unbind()
     let theme = c.theme
+    let (from, had) = (t.len().to_u32(), c.slots.len())
     while c.slots.len() < n {
         let bubble = t.add_node(c.view, ovel.core.KIND_BOX, c.layer, 0.0, 0.0, 0.0, 0.0, theme.surface_alt, theme.text)
         t.set_radius(bubble, 6.0)
@@ -138,11 +139,12 @@ fn Chat.fill_ring(mut c: Chat, mut t: ovel.core.Tree) {
         t.set_visible(bubble, false)
         c.slots.push(Slot { line: NO_LINE, bubble, text, name, face, time })
     }
-    // A taller view got more slots: a new button, above those too.
-    if c.pill != NONE { t.set_visible(c.pill, false) }
-    c.pill = t.add_node(c.view, ovel.core.KIND_BUTTON, c.outer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
-    t.set_radius(c.pill, 8.0)
-    t.set_visible(c.pill, false)
+    // A taller view got more slots: they go under the button.
+    if had > 0u64 { t.paint_after(from, c.slots[had - 1u64].time) }
+    if c.pill == NONE {
+        c.pill = t.add_node(c.view, ovel.core.KIND_BUTTON, c.outer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
+        t.set_radius(c.pill, 8.0)
+    }
     c.place_pill(mut t)
 }
 

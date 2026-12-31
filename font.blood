@@ -399,12 +399,25 @@ pub fn Font.glyph_bounds(f: Font, gid: u32) -> ((i32, i32, i32, i32), f32) {
 /// Rasterize a glyph from `glyph` at `size` times the font's size, shifted
 /// right by `sub_x` pixels, into `out`. The bitmap font has none.
 pub fn Font.rasterize(f: Font, gid: u32, size: f32, sub_x: f32, mut r: ovel.ttf.Raster, mut out: ovel.ttf.Mask) {
+    f.rasterize_styled(gid, size, sub_x, 0u8, mut r, mut out)
+}
+
+/// How far an italic glyph leans: x per y, about 11 degrees.
+pub const SLANT: f32 = 0.2
+/// How much wider a bold glyph's strokes are, in ems.
+pub const BOLD_EM: f32 = 0.04
+
+/// `rasterize` in the bold and italic of `style`'s `STYLE_` bits.
+pub fn Font.rasterize_styled(f: Font, gid: u32, size: f32, sub_x: f32, style: u8, mut r: ovel.ttf.Raster, mut out: ovel.ttf.Mask) {
+    let slant = if (style & ovel.core.STYLE_ITALIC) != 0u8 { SLANT } else { 0.0 }
+    // A fallback is scaled to the same em as the font.
+    let bold = if (style & ovel.core.STYLE_BOLD) != 0u8 { f.size * size * BOLD_EM } else { 0.0 }
     let n = (gid >> FACE_SHIFT).to_u64()
     if n > 0u64 {
         let b = f.fallbacks[n - 1u64]
-        r.glyph(b.face, gid & GLYPH_MASK, b.scale * size, sub_x, mut out)
+        r.styled(b.face, gid & GLYPH_MASK, b.scale * size, sub_x, slant, bold, mut out)
     } else if f.face is .Some(face) {
-        r.glyph(face, gid, f.scale * size, sub_x, mut out)
+        r.styled(face, gid, f.scale * size, sub_x, slant, bold, mut out)
     }
 }
 

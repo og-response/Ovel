@@ -100,12 +100,23 @@ pub struct TextSpan {
 }
 
 /// From byte `at` of a text on its letters have `color`, up to the next ink;
-/// 0 is the node's own text color. See `Tree.set_inks`.
+/// 0 is the node's own text color. `bg` fills behind them, as inline code
+/// has, and 0 fills nothing; `style` holds `STYLE_` bits. See `Tree.set_inks`.
 @derive(Copy, Eq, Show)
 pub struct Ink {
     at: u32
     color: u32
+    bg: u32 = 0u32
+    style: u8 = 0u8
 }
+
+/// `Ink.style` bits. Bold and italic come from the same face: a bold glyph
+/// is drawn wider and an italic one leans, and both keep their advance, so
+/// a styled word wraps, and its caret stands, where the plain one would.
+pub const STYLE_BOLD: u8 = 1u8
+pub const STYLE_ITALIC: u8 = 2u8
+pub const STYLE_UNDERLINE: u8 = 4u8
+pub const STYLE_STRIKE: u8 = 8u8
 
 /// The inks of one text node, and a hash of them.
 struct InkRuns {
@@ -170,6 +181,12 @@ pub struct Tree {
     /// The glass nodes that blur what is behind them, in id order, and how far.
     panes: Vec<u32>
     blurs: Vec<f32>
+    /// The nodes from the back to the front, and each node's place there.
+    /// Both stay empty while that is the order of their ids: `paint_after`.
+    order: Vec<u32>
+    place: Vec<u32>
+    /// Bumped when nodes change places.
+    order_gen: u64
     frame_gen: u64
     encoded_count: u64
     skipped_noop: u64
@@ -240,6 +257,9 @@ pub fn Tree.new() -> Tree {
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
+        order: Vec.new<u32>()
+        place: Vec.new<u32>()
+        order_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -289,6 +309,9 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
+        order: Vec.new<u32>()
+        place: Vec.new<u32>()
+        order_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -318,7 +341,7 @@ pub fn node_bytes() -> u64 {
 
 pub fn Tree.bytes_used(t: Tree) -> u64 {
     t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
-        + t.text_bytes.len() + t.text_spans.len() * 12u64
+        + t.text_bytes.len() + t.text_spans.len() * 12u64 + t.order.len() * 8u64
 }
 
 /// Use `ui` for interface text and `mono` for nodes marked with
@@ -620,7 +643,8 @@ fn Tree.view_under(t: Tree, ly: Layer, p: LayerView) -> LayerView {
 
 /// Adds a node under `parent`: `NO_NODE` for a root, else a node that already
 /// exists. So a parent's id is always lower than its children's: one forward
-/// pass sees every parent first, and a walk up the parents always ends.
+/// pass sees every parent first, and a walk up the parents always ends. It is
+/// painted over all that is there already, unless `paint_after` moves it.
 pub fn Tree.add_node(
     mut t: Tree,
     parent: u32,
@@ -650,8 +674,68 @@ pub fn Tree.add_node(
     t.opacity.push(1.0)
     t.text_slot.push(NO_TEXT)
     t.dirty_queue.push(id)
+    if t.order.len() > 0u64 {
+        t.place.push(id)
+        t.order.push(id)
+    }
     t.shape_gen = t.shape_gen + 1u64
     id
+}
+
+/// Paint node `from` and those added after it right after node `after`: over
+/// it, and under what was over it until now. A view that needs more rows later
+/// calls this once it added them, so a menu or a popup made before them stays
+/// on top. Only what covers what changes: the ids stay, and what goes by them,
+/// as Tab does. No node goes under its parent.
+pub fn Tree.paint_after(mut t: Tree, from: u32, after: u32) requires after < from {
+    let n = t.len()
+    if from.to_u64() >= n { return }
+    let at = t.place_of(after)
+    for i in from.to_u64()..n {
+        let p = t.parents[i]
+        if p < from { at = std.num.max(at, t.place_of(p)) }
+    }
+    if t.order.len() == 0u64 {
+        // They are where they should be: nothing lies between.
+        if at + 1u64 >= from.to_u64() { return }
+        t.order.reserve(n)
+        t.place.reserve(n)
+        for i in 0..n {
+            t.order.push(i.to_u32())
+            t.place.push(i.to_u32())
+        }
+    }
+    // The new ones move down over those that were there, which follow them then.
+    let over = Vec.new<u32>()
+    let to = at + 1u64
+    let moved = false
+    for k in at + 1u64..n {
+        let id = t.order[k]
+        if id < from {
+            over.push(id)
+        } else {
+            moved = moved || over.len() > 0u64
+            t.order[to] = id
+            to = to + 1u64
+        }
+    }
+    if !moved { return }
+    for id in over {
+        t.order[to] = id
+        to = to + 1u64
+    }
+    for k in at + 1u64..n { t.place[t.order[k].to_u64()] = k.to_u32() }
+    t.order_gen = t.order_gen + 1u64
+}
+
+/// The node that is painted `k`-th, from the back.
+pub fn Tree.painted(t: Tree, k: u64) -> u64 {
+    if t.order.len() == 0u64 { k } else { t.order[k].to_u64() }
+}
+
+/// How many nodes are painted before node `id`.
+pub fn Tree.place_of(t: Tree, id: u32) -> u64 {
+    if t.order.len() == 0u64 { id.to_u64() } else { t.place[id.to_u64()].to_u64() }
 }
 
 @inline(always)
@@ -734,8 +818,10 @@ pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
 }
 
 /// Color parts of node `id`'s text, as code is colored: each ink holds from
-/// its byte on, and `runs` is in the order of the text. An empty list gives
-/// the node one color again. The text of a node with inks is still one node.
+/// its byte on, and `runs` is in the order of the text. An ink can also make
+/// its part bold, italic, underlined or struck through, or fill behind it.
+/// An empty list gives the node one color again. The text of a node with
+/// inks is still one node.
 pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
     let k = t.ink_slot(id)
     let has = k < t.inked.len() && t.inked[k] == id
@@ -760,6 +846,7 @@ pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
     for r in runs {
         t.inks[k].runs.push(r)
         hash = (hash ^ (r.at.to_u64() << 32u64 | r.color.to_u64())).wrapping_mul(1099511628211u64)
+        hash = (hash ^ (r.bg.to_u64() << 8u64 | r.style.to_u64())).wrapping_mul(1099511628211u64)
     }
     t.inks[k].hash = hash
     mark_dirty(mut t, id)

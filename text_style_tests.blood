@@ -1,0 +1,347 @@
+// Styled parts of a text: bold, italic, underline, strike and a fill,
+// from the inks of `Tree.set_inks`.
+namespace ovel
+
+/// Glyphs and marks after a sync of `t`, in drawing order; empty slots out.
+fn style_cmds(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList) -> Vec<ovel.render.DrawCmd> {
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let out = Vec.new<ovel.render.DrawCmd>()
+    for c in dl.cmds {
+        let mark = c.kind == ovel.render.CMD_ATLAS || c.kind == ovel.render.CMD_GLYPH || c.kind == ovel.render.CMD_RECT
+        if mark && c.w > 0i32 && c.h > 0i32 { out.push(c) }
+    }
+    out
+}
+
+/// The kinds of `cmds`, one letter each: a for atlas, g for glyph, r for rect.
+fn kinds_of(cmds: [ovel.render.DrawCmd]) -> str {
+    let s = ""
+    for c in cmds {
+        s = "${s}${if c.kind == ovel.render.CMD_ATLAS { "a" } else if c.kind == ovel.render.CMD_GLYPH { "g" } else { "r" }}"
+    }
+    s
+}
+
+/// Where the ink of row `y` of mask `m` is, weighted, in 1/256 pixels;
+/// 0 for a row with none.
+fn row_middle(m: ovel.ttf.Mask, y: u32) -> u64 {
+    let (sum, at) = (0u64, 0u64)
+    for x in 0..m.w.to_u64() {
+        let v = m.pixels[y.to_u64() * m.w.to_u64() + x].to_u64()
+        sum = sum + v
+        at = at + v * (x * 256u64 + 128u64)
+    }
+    if sum == 0u64 { 0u64 } else { at / sum }
+}
+
+fn mask_sum(m: ovel.ttf.Mask) -> u64 {
+    let n: u64 = 0u64
+    for p in m.pixels { n = n + p.to_u64() }
+    n
+}
+
+test "text style: a bold glyph is wider by its stroke, an italic one leans, both from the same face" { provide { std.sys.Host } { style_raster() } }
+
+fn style_raster() needs { std.sys.Fs } {
+    let f = inter(40.0)
+    let r = ovel.ttf.Raster.new()
+    let (plain, bold, italic) = (ovel.ttf.Mask.new(), ovel.ttf.Mask.new(), ovel.ttf.Mask.new())
+    let g = f.glyph(73u32)
+    f.rasterize(g, 1.0, 0.0, mut r, mut plain)
+    f.rasterize_styled(g, 1.0, 0.0, ovel.core.STYLE_BOLD, mut r, mut bold)
+    f.rasterize_styled(g, 1.0, 0.0, ovel.core.STYLE_ITALIC, mut r, mut italic)
+    // "I" is one upright stem: as tall in every style.
+    assert bold.h == plain.h && italic.h == plain.h && bold.top == plain.top
+    // Bold: 0.04 em wider, 1.6 px at 40 px, and that much more ink down the stem.
+    assert bold.w == plain.w + 1u32 || bold.w == plain.w + 2u32
+    let more = mask_sum(bold) - mask_sum(plain)
+    let stem = (plain.h * 255u32).to_u64()
+    assert more > stem && more < 2u64 * stem
+    // Italic: the top row's ink sits 0.2 px right of the bottom's for each
+    // pixel up, and the plain stem not at all.
+    let rise = (plain.h - 1u32).to_u64()
+    assert size_near(row_middle(plain, 0u32).to_i32(), row_middle(plain, plain.h - 1u32).to_i32())
+    let lean = row_middle(italic, 0u32) - row_middle(italic, italic.h - 1u32)
+    assert lean * 10u64 >= rise * 256u64 * 2u64 - 2560u64 && lean * 10u64 <= rise * 256u64 * 2u64 + 2560u64
+    assert italic.w >= plain.w + (rise / 5u64).to_u32()
+    // Leaning keeps a glyph's ink, below the baseline too.
+    let (p, upright, leaning) = (f.glyph(112u32), ovel.ttf.Mask.new(), ovel.ttf.Mask.new())
+    f.rasterize(p, 1.0, 0.0, mut r, mut upright)
+    f.rasterize_styled(p, 1.0, 0.0, ovel.core.STYLE_ITALIC, mut r, mut leaning)
+    let (was, now) = (mask_sum(upright), mask_sum(leaning))
+    assert now * 50u64 > was * 49u64 && now * 50u64 < was * 51u64
+    // The atlas keeps one slot per look; lines and fills share the plain one.
+    let a = ovel.atlas.Atlas.new()
+    let one = a.glyph_at(f, 0u32, g, 0u32, 1.0)
+    let b = a.glyph_at(f, 0u32, g, 0u32, 1.0, ovel.core.STYLE_BOLD)
+    let it = a.glyph_at(f, 0u32, g, 0u32, 1.0, ovel.core.STYLE_ITALIC)
+    let both = a.glyph_at(f, 0u32, g, 0u32, 1.0, ovel.core.STYLE_BOLD | ovel.core.STYLE_ITALIC)
+    assert b != one && it != one && both != b && both != it && b.w == bold.w && it.w == italic.w
+    assert a.glyph_at(f, 0u32, g, 0u32, 1.0, ovel.core.STYLE_UNDERLINE | ovel.core.STYLE_STRIKE) == one
+    assert a.glyph_at(f, 0u32, g, 0u32, 2.0, ovel.core.STYLE_BOLD) != b
+}
+
+test "text style: bold and italic keep every advance, and underline, strike and a fill mark only their part" { provide { std.sys.Host } { style_ttf() } }
+
+fn style_ttf() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 60.0, 0u32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 190.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "ab cd ef")
+    let dl = ovel.render.DrawList.new()
+    let plain = style_cmds(mut t, mut dl)
+    assert kinds_of(plain) == "aaaaaa"
+    // Bold "cd", italic "ef": each glyph starts where the plain one did, give
+    // or take the pixel of its wider ink.
+    let bold = ovel.core.Ink { at: 3u32, color: 0u32, style: ovel.core.STYLE_BOLD }
+    let italic = ovel.core.Ink { at: 6u32, color: 0u32, style: ovel.core.STYLE_ITALIC }
+    t.set_inks(id, [bold, italic])
+    let styled = style_cmds(mut t, mut dl)
+    assert kinds_of(styled) == "aaaaaa"
+    for k in 0..6u64 { assert size_near(styled[k].x, plain[k].x) }
+    assert styled[0u64] == plain[0u64] && styled[1u64] == plain[1u64]
+    assert styled[2u64].w > plain[2u64].w && styled[4u64].w > plain[4u64].w + 1i32
+    // Underline, strike and a fill on "cd", in a color of its own: the fill
+    // goes first, under every glyph, and the lines after "cd".
+    let mark = ovel.core.Ink { at: 3u32, color: 0xFF8800FFu32, bg: 0x334455FFu32, style: ovel.core.STYLE_UNDERLINE | ovel.core.STYLE_STRIKE }
+    t.set_inks(id, [mark, ovel.core.Ink { at: 5u32, color: 0u32 }])
+    let marked = style_cmds(mut t, mut dl)
+    assert kinds_of(marked) == "raaaarraa"
+    let (fill, c, d, under, strike) = (marked[0u64], marked[3u64], marked[4u64], marked[5u64], marked[6u64])
+    assert fill.color == 0x334455FFu32 && under.color == 0xFF8800FFu32 && strike.color == 0xFF8800FFu32 && c.color == 0xFF8800FFu32
+    assert (fill.glyph >> ovel.render.SHAPE_RADIUS_SHIFT) > 0u32
+    // The fill reaches past both letters and covers their ink box.
+    assert fill.x < c.x && fill.x + fill.w > d.x + d.w && fill.y <= c.y && fill.y + fill.h >= c.y + c.h
+    // The underline lies under the letters' baseline, the strike line across
+    // them, and both span the part, from "c" to the end of "d".
+    assert under.y >= c.y + c.h && strike.y > c.y && strike.y + strike.h < c.y + c.h
+    assert under.h == strike.h && under.h >= 1i32 && under.x == strike.x && under.w == strike.w
+    assert size_near(under.x, c.x) && under.x + under.w >= d.x + d.w - 2i32
+    // At twice the size: the fill reaches an eighth of its ink box past the
+    // part, a line is a fourteenth of it thick, the underline sits 0.06 of
+    // it below the baseline and the strike line 0.22 above.
+    t.set_text_size(id, 2.0)
+    assert t.set_rect(id, 4.0, 4.0, 190.0, ovel.widgets.sized_height(t, 1u64, 2.0))
+    let big = style_cmds(mut t, mut dl)
+    assert kinds_of(big) == "raaaarraa"
+    let (bf, bu, bs) = (big[0u64], big[5u64], big[6u64])
+    let ink = bf.h.to_f32()
+    let pad = std.num.max((ink * 0.12).round().to_i32(), 1i32)
+    let thick = std.num.max((ink / 14.0).round().to_i32(), 1i32)
+    assert thick >= 2i32 && bu.h == thick && bs.h == thick
+    assert bf.x == bu.x - pad && bf.w == bu.w + 2i32 * pad
+    assert bu.y - bs.y == std.num.max((ink * 0.06).round().to_i32(), 1i32) + (ink * 0.22).round().to_i32() + thick / 2i32
+    t.set_text_size(id, 1.0)
+    // A faded text fades its fill as it fades its letters.
+    t.set_opacity(id, 0.5)
+    assert t.set_rect(id, 4.0, 4.0, 190.0, 11.0)
+    let faded = style_cmds(mut t, mut dl)
+    assert (faded[0u64].color & 255u32) < 0xC0u32 && (faded[0u64].color & 255u32) > 0x40u32 && (faded[0u64].color >> 8u32) == 0x334455u32
+    t.set_opacity(id, 1.0)
+    // A part that wraps is marked on each line.
+    assert t.set_rect(id, 4.0, 4.0, ovel.widgets.text_width(t, "ab cd"), ovel.widgets.text_height(t, 2u64))
+    t.set_inks(id, [ovel.core.Ink { at: 3u32, color: 0u32, style: ovel.core.STYLE_UNDERLINE }])
+    let wrapped = style_cmds(mut t, mut dl)
+    assert kinds_of(wrapped) == "aaaaraar"
+    assert wrapped[7u64].y > wrapped[4u64].y && wrapped[7u64].x < wrapped[4u64].x
+    // Marks are cut to the node's rect too.
+    assert t.set_rect(id, 4.0, 4.0, 190.0, 11.0)
+    t.set_text(id, "ab cd ef ghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz")
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg: 0x334455FFu32, style: ovel.core.STYLE_UNDERLINE }])
+    for c in style_cmds(mut t, mut dl) { assert c.x >= 8i32 && c.x + c.w <= 388i32 && c.y >= 8i32 && c.y + c.h <= 30i32 }
+}
+
+test "text style: the bitmap font strikes bold twice, a pixel apart, marks its parts and has no italic" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0u32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 90.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "ab cd")
+    t.set_inks(id, [ovel.core.Ink { at: 3u32, color: 0u32, bg: 0x334455FFu32, style: ovel.core.STYLE_BOLD | ovel.core.STYLE_ITALIC | ovel.core.STYLE_UNDERLINE }])
+    let dl = ovel.render.DrawList.new()
+    let cmds = style_cmds(mut t, mut dl)
+    assert kinds_of(cmds) == "rggggggr"
+    let (fill, a, b, c, c2, d, d2, under) = (cmds[0u64], cmds[1u64], cmds[2u64], cmds[3u64], cmds[4u64], cmds[5u64], cmds[6u64], cmds[7u64])
+    // "a" at the inset, "c" four cells on, each bold one struck again a pixel right.
+    assert a.x == 6i32 && b.x == 12i32 && c.x == 24i32 && c2.x == 25i32 && c2.glyph == c.glyph && c2.y == c.y
+    assert d.x == 30i32 && d2.x == 31i32 && d2.glyph == 100u32
+    // The underline lies in the gap under the cells, from "c" to the end of "d".
+    assert under.y == c.y + 8i32 && under.h == 1i32 && under.x == 24i32 && under.w == 11i32
+    // The fill covers the glyph cells and a pixel more on each side.
+    assert fill.x == 23i32 && fill.w == 13i32 && fill.y == c.y && fill.h == 7i32
+    // A second strike that would pass the box's edge is left out.
+    assert t.set_rect(id, 4.0, 4.0, 7.0, 11.0)
+    t.set_text(id, "a")
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, style: ovel.core.STYLE_BOLD }])
+    let edge = style_cmds(mut t, mut dl)
+    assert kinds_of(edge) == "g" && edge[0u64].x == 6i32
+    // Cells four pixels wide strike bold two pixels apart.
+    let z = ovel.core.Tree.new()
+    z.set_zoom(2.0)
+    let zroot = z.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0u32, 0u32)
+    let zid = z.add_node(zroot, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 90.0, 30.0, 0u32, 0xFFFFFFFFu32)
+    z.set_text(zid, "a")
+    z.set_text_size(zid, 2.0)
+    z.set_inks(zid, [ovel.core.Ink { at: 0u32, color: 0u32, style: ovel.core.STYLE_BOLD }])
+    let zdl = ovel.render.DrawList.new()
+    let zc = style_cmds(mut z, mut zdl)
+    assert kinds_of(zc) == "gg" && zc[0u64].w == 20i32 && zc[1u64].x - zc[0u64].x == 2i32
+}
+
+test "text style: a style is part of a text's look, and hidden styled text keeps slots for its marks" { provide { std.sys.Host } { style_look() } }
+
+fn style_look() needs { std.sys.Fs } {
+    let t = black_page(80.0, 30.0, 2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let id = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 2.0, 2.0, 70.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "Hello")
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 60u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let before = fb.pixels.clone()
+    // Each new style alone repaints the node.
+    let last = fb.pixels.clone()
+    for style in [ovel.core.STYLE_BOLD, ovel.core.STYLE_ITALIC, ovel.core.STYLE_UNDERLINE, ovel.core.STYLE_STRIKE] {
+        t.set_inks(id, [ovel.core.Ink { at: 1u32, color: 0u32, style }])
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert fb.pixels != last
+        last = fb.pixels.clone()
+    }
+    t.set_inks(id, [ovel.core.Ink { at: 1u32, color: 0u32, bg: 0x203040FFu32 }])
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixels != last
+    t.set_inks(id, [ovel.core.Ink { at: 1u32, color: 0u32, bg: 0x203040FFu32 }])
+    assert !t.has_changes()
+    t.set_inks(id, [])
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixels == before
+    // Hidden, then shown: its fill and lines fit the slots it kept.
+    let hidden = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 2.0, 16.0, ovel.widgets.text_width(t, "ab cd"), 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(hidden, "ab cd ef")
+    t.set_inks(hidden, [ovel.core.Ink { at: 0u32, color: 0u32, bg: 0x203040FFu32, style: ovel.core.STYLE_UNDERLINE | ovel.core.STYLE_STRIKE }, ovel.core.Ink { at: 3u32, color: 0u32, bg: 0x405060FFu32, style: ovel.core.STYLE_UNDERLINE }])
+    t.set_visible(hidden, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let regrows = dl.regrows
+    t.set_visible(hidden, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert dl.regrows == regrows
+    // Gradient text colors its glyphs across, and its marks keep their ink.
+    let fancy = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 40.0, 16.0, 38.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(fancy, "Hi")
+    t.set_gradient(fancy, 0xFF0000FFu32, 0x0000FFFFu32)
+    t.set_inks(fancy, [ovel.core.Ink { at: 0u32, color: 0x00FF00FFu32, style: ovel.core.STYLE_UNDERLINE }])
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let lines: u64 = 0u64
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_RECT && c.w > 0i32 && c.h > 0i32 && c.h < 6i32 && c.color == 0x00FF00FFu32 { lines = lines + 1u64 }
+    }
+    assert lines == 1u64
+    // Its glyphs take the colors they take with no marks.
+    let tinted = Vec.new<u32>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS && c.x >= 80i32 && c.y >= 32i32 { tinted.push(c.color) } }
+    t.set_inks(fancy, [])
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let bare = Vec.new<u32>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS && c.x >= 80i32 && c.y >= 32i32 { bare.push(c.color) } }
+    assert tinted.len() == 2u64 && tinted == bare
+}
+
+test "text style: parts next to each other with one fill are laid as one, and parts with different fills meet edge to edge" { provide { std.sys.Host } { style_bands() } }
+
+fn style_bands() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 60.0, 0u32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 190.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "foo(bar) x")
+    // Code colored by its syntax: three inks, one translucent fill.
+    let bg = 0xFFFFFF40u32
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0xFF0000FFu32, bg }, ovel.core.Ink { at: 3u32, color: 0x00FF00FFu32, bg }, ovel.core.Ink { at: 4u32, color: 0x0000FFFFu32, bg }, ovel.core.Ink { at: 8u32, color: 0u32 }])
+    let dl = ovel.render.DrawList.new()
+    let one = style_cmds(mut t, mut dl)
+    assert kinds_of(one) == "raaaaaaaaa"
+    let (fill, f, r) = (one[0u64], one[1u64], one[8u64])
+    assert fill.color == bg && fill.x < f.x && fill.x + fill.w > r.x + r.w && (fill.glyph >> ovel.render.SHAPE_RADIUS_SHIFT) > 0u32
+    // Two fills: the first ends where the second starts, and only their
+    // outer ends reach past the text, square where they meet.
+    let other = 0x2040A0FFu32
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg }, ovel.core.Ink { at: 3u32, color: 0u32, bg: other }, ovel.core.Ink { at: 8u32, color: 0u32 }])
+    let two = style_cmds(mut t, mut dl)
+    assert kinds_of(two) == "rraaaaaaaaa"
+    let (left, right) = (two[0u64], two[1u64])
+    assert left.color == bg && right.color == other && left.x + left.w == right.x
+    assert left.x < two[2u64].x && right.x + right.w > two[9u64].x + two[9u64].w
+    assert (left.glyph >> ovel.render.SHAPE_RADIUS_SHIFT) == 0u32 && (right.glyph >> ovel.render.SHAPE_RADIUS_SHIFT) == 0u32
+    // Kerned letters pull the second part back: it still starts where the
+    // first one ends, with no overlap.
+    t.set_text(id, "LTLT")
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg }, ovel.core.Ink { at: 1u32, color: 0u32, bg: other }, ovel.core.Ink { at: 2u32, color: 0u32, bg }, ovel.core.Ink { at: 3u32, color: 0u32, bg: other }])
+    let kerned = style_cmds(mut t, mut dl)
+    assert kinds_of(kerned) == "rrrraaaa"
+    for k in 0..3u64 { assert kerned[k].x + kerned[k].w == kerned[k + 1u64].x }
+    t.set_text(id, "foo(bar) x")
+    // A part with no fill between two with the same one splits them.
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg }, ovel.core.Ink { at: 3u32, color: 0u32 }, ovel.core.Ink { at: 4u32, color: 0u32, bg }, ovel.core.Ink { at: 8u32, color: 0u32 }])
+    let split = style_cmds(mut t, mut dl)
+    assert kinds_of(split) == "rraaaaaaaaa" && split[0u64].x + split[0u64].w > split[4u64].x - 3i32
+    assert (split[0u64].glyph >> ovel.render.SHAPE_RADIUS_SHIFT) > 0u32 && (split[1u64].glyph >> ovel.render.SHAPE_RADIUS_SHIFT) > 0u32
+    // Split by a part narrower than their two pads, they still meet edge to
+    // edge.
+    t.set_text_size(id, 3.0)
+    assert t.set_rect(id, 4.0, 4.0, 190.0, ovel.widgets.sized_height(t, 1u64, 3.0))
+    for narrow in ["ab!cd", "abl cd", "ab cd"] {
+        t.set_text(id, narrow)
+        let gap = if narrow == "abl cd" { 4u32 } else { 3u32 }
+        t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg }, ovel.core.Ink { at: 2u32, color: 0u32 }, ovel.core.Ink { at: gap, color: 0u32, bg }])
+        let near = style_cmds(mut t, mut dl)
+        assert near[0u64].kind == ovel.render.CMD_RECT && near[1u64].kind == ovel.render.CMD_RECT
+        assert near[0u64].x + near[0u64].w <= near[1u64].x
+    }
+    t.set_text_size(id, 1.0)
+    assert t.set_rect(id, 4.0, 4.0, 190.0, 11.0)
+    // Fills of one color but not one alpha stay apart while faded, so they
+    // keep their shape and their slots.
+    t.set_text(id, "aaaa bbbb")
+    t.set_inks(id, [ovel.core.Ink { at: 0u32, color: 0u32, bg: 0xFFFF0040u32 }, ovel.core.Ink { at: 2u32, color: 0u32, bg: 0xFFFF0080u32 }, ovel.core.Ink { at: 4u32, color: 0u32 }])
+    t.set_opacity(id, 0.003)
+    let faint = style_cmds(mut t, mut dl)
+    assert faint[0u64].kind == ovel.render.CMD_RECT && faint[1u64].kind == ovel.render.CMD_RECT
+    let regrows = dl.regrows
+    t.set_opacity(id, 1.0)
+    let full = style_cmds(mut t, mut dl)
+    assert dl.regrows == regrows && full[0u64].x == faint[0u64].x && full[1u64].x + full[1u64].w == faint[1u64].x + faint[1u64].w
+}
+
+test "text style: bitmap marks end with the last cell, and faded fills keep their slots" {
+    // At 150%, the cells are a pixel per unit and the pen moves 1.5 pixels
+    // per unit: the underline and the fill end with "d".
+    let t = ovel.core.Tree.new()
+    t.set_scale(1.5)
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0u32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 90.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "ab cd ef")
+    t.set_inks(id, [ovel.core.Ink { at: 3u32, color: 0u32, bg: 0x334455FFu32, style: ovel.core.STYLE_UNDERLINE }, ovel.core.Ink { at: 5u32, color: 0u32 }])
+    let dl = ovel.render.DrawList.new()
+    let cmds = style_cmds(mut t, mut dl)
+    assert kinds_of(cmds) == "rggggrgg"
+    let (fill, c, d, under) = (cmds[0u64], cmds[3u64], cmds[4u64], cmds[5u64])
+    assert under.x == c.x && under.x + under.w == d.x + d.w
+    assert fill.x == c.x - 1i32 && fill.x + fill.w == d.x + d.w + 1i32
+    // Hidden text with a dark translucent fill: its fill keeps a slot while
+    // hidden, so showing it patches in place.
+    let page = ovel.core.Tree.new()
+    let proot = page.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 40.0, 0xFFFFFFFFu32, 0u32)
+    let hidden = page.add_node(proot, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 90.0, 11.0, 0u32, 0x000000FFu32)
+    page.set_text(hidden, "ab cd ef")
+    page.set_inks(hidden, [ovel.core.Ink { at: 3u32, color: 0u32, bg: 0x00000030u32 }, ovel.core.Ink { at: 4u32, color: 0u32, bg: 0x00000060u32 }, ovel.core.Ink { at: 5u32, color: 0u32 }])
+    page.set_visible(hidden, false)
+    let pdl = ovel.render.DrawList.new()
+    let _ = style_cmds(mut page, mut pdl)
+    let regrows = pdl.regrows
+    page.set_visible(hidden, true)
+    let shown = style_cmds(mut page, mut pdl)
+    assert pdl.regrows == regrows && kinds_of(shown) == "rrrgggggg" && shown[1u64].color == 0x00000030u32 && shown[2u64].color == 0x00000060u32
+}

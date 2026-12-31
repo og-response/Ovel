@@ -230,7 +230,7 @@ fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
     Vec.new<u8>()
 }
 
-test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all, at a size of its own too" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
+test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all, at a size of its own and styled too" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
 
 fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
@@ -247,6 +247,15 @@ fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     let title = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 90.0, 70.0, 70.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xF2F2F2FFu32)
     t.set_text(title, "Big Ag")
     t.set_text_size(title, 2.0)
+    // Bold, italic, underlined, struck and filled parts of one line.
+    let styled = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 10.0, 88.0, 140.0, 11.0, 0u32, 0xE0E0E0FFu32)
+    t.set_text(styled, "bold italic under code")
+    t.set_inks(styled, [
+        ovel.core.Ink { at: 0u32, color: 0u32, style: ovel.core.STYLE_BOLD }
+        ovel.core.Ink { at: 5u32, color: 0u32, style: ovel.core.STYLE_ITALIC | ovel.core.STYLE_STRIKE }
+        ovel.core.Ink { at: 12u32, color: 0x5EB1FFFFu32, style: ovel.core.STYLE_UNDERLINE }
+        ovel.core.Ink { at: 18u32, color: 0u32, bg: 0x2A2F3AFFu32 }
+    ])
     let .Some(host) = target(320i32, 200i32, 0x000000FFu32) else { assert false; return }
     // A process has one host: a second open is refused and leaves the first alone.
     assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None
@@ -649,6 +658,66 @@ fn gpu_images_in_depth() needs { Native, std.sys.Env } {
         if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, fb.pixels, 160u32)}") }
         assert bad == 0u64
     }
+    host.close()
+}
+
+test "win: letters and lines in a posed card match the CPU, however it stands" { provide { std.sys.Host } { provide { Native } { gpu_marks_in_depth() } } }
+
+fn gpu_marks_in_depth() needs { Native, std.sys.Fs, std.sys.Env } {
+    if !std.os.windows() { return }
+    for face in [false, true] {
+        for what in 0..2u64 {
+            let t = ovel.core.Tree.new()
+            if face {
+                let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 10.0) else { assert false; return }
+                t.set_fonts(move ui, ovel.font.Font.bitmap())
+            }
+            let (_, card, _) = test_scene(mut t)
+            if what == 0u64 {
+                let _ = t.add_letter(card, 0u16, "g", 100.0, 40.0, 3.0, 0xF0F0F0FFu32)
+            } else {
+                let line = t.add_node(card, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 1.0, 0xF0F0F0FFu32, 0xFFFFFFFFu32)
+                t.set_line(line, 90.0, 12.0, 140.0, 47.0, 2.0)
+            }
+            let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
+            for step in 0..4u64 {
+                if step == 1u64 { t.set_pose(card, ovel.depth.Pose { turn_y: 35.0, eye: 150.0 }) }
+                if step == 2u64 { t.set_pose(card, ovel.depth.Pose { turn_y: 55.0, turn_z: 10.0, eye: 150.0 }) }
+                if step == 3u64 { t.set_pose(card, ovel.depth.Pose { turn_x: 60.0, turn_z: -30.0, eye: 150.0 }) }
+                assert host.frame(mut t)
+                let (gpu, cpu) = (host.read(), cpu_pixels(t, 160u32, 100u32, 0x000000FFu32))
+                let (bad, worst) = diff(gpu, cpu, 3u32)
+                if bad != 0u64 { let _ = dbg("face ${face}, what ${what}, step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, 160u32)}") }
+                assert bad == 0u64
+            }
+            host.close()
+        }
+    }
+}
+
+test "win: rows that a taller view puts under a popup, a card and glass match the CPU" { provide { std.sys.Host } { provide { Native } { gpu_order() } } }
+
+fn gpu_order() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.new()
+    let _ = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 160.0, 100.0, 0x101018FFu32, 0u32)
+    let g = ovel.surfaces.virtual_grid(mut t, 0u32, 0u16, theme, 0.0, 0.0, 160.0, 30.0, 3u64, 20.0, 300u64)
+    let pane = t.add_node(0u32, ovel.core.KIND_GLASS, 0u16, 10.0, 20.0, 60.0, 60.0, 0x20304060u32, 0u32)
+    t.set_blur(pane, 8.0)
+    let top = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 80.0, 25.0, 40.0, 30.0, 0xFF00AAFFu32, 0u32)
+    let card = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 90.0, 60.0, 50.0, 30.0, 0x30A46CFFu32, 0u32)
+    t.set_pose(card, ovel.depth.Pose { turn_y: 35.0, eye: 150.0 })
+    let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
+    for h in [30.0f32, 70.0, 100.0] {
+        g.set_rect(mut t, 0.0, 0.0, 160.0, h)
+        assert host.frame(mut t)
+        let (gpu, cpu) = (host.read(), cpu_pixels(t, 160u32, 100u32, 0x000000FFu32))
+        let (bad, worst) = diff(gpu, cpu, 3u32)
+        if bad != 0u64 { let _ = dbg("${h} high: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, 160u32)}") }
+        assert bad == 0u64 && gpu[40u64 * 160u64 + 100u64] == t.bg[top.to_u64()]
+    }
+    assert t.order.len() > 0u64
     host.close()
 }
 
