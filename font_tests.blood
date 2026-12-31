@@ -318,6 +318,25 @@ test "render: bitmap text at zoom 1 sits on whole pixels, as it always did" {
     assert glyphs[2].y == 5i32 + (15i32 - ovel.font.GLYPH_H) / 2i32
 }
 
+test "ttf: glyph ids and kerning looked up at once are those looked up one by one" { provide { std.sys.Host } { ttf_kerning_of() } }
+
+fn ttf_kerning_of() needs { std.sys.Fs } {
+    for name in ["Inter-Regular.ttf", "Inter-SemiBold.ttf", "JetBrainsMonoNL-Regular.ttf"] {
+        let .Some(face) = ovel.ttf.Face.parse(test_font_bytes(name)) else { assert false; return }
+        let codes = face.glyph_ids(9000u32)
+        assert codes.len() == 9000u64
+        for c in 0u32..9000u32 { assert codes[c.to_u64()] == face.glyph_id(c) }
+        let gids = Vec.new<u32>()
+        for c in 32u64..127u64 { gids.push(codes[c]) }
+        // Out of order, twice, and one the font lacks.
+        for c in [1046u32, 65u32, 1040u32, 19968u32] { gids.push(face.glyph_id(c)) }
+        let all = face.kerning_of(gids)
+        for a in 0..gids.len() {
+            for b in 0..gids.len() { assert all[a * gids.len() + b] == face.kerning(gids[a], gids[b]) }
+        }
+    }
+}
+
 test "ttf: kerning takes the first subtable of a lookup that applies, not every one" { provide { std.sys.Host } { ttf_kerning_lookups() } }
 
 /// Inter lists some pairs both as exceptions and in its class kerning, in

@@ -207,12 +207,7 @@ pub fn Font.bitmap() -> Font {
 /// takes. A tree that takes it sets its scale and zoom.
 pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
     let .Some(face) = ovel.ttf.Face.parse(move data) else { return .None }
-    let gids = Vec.with_capacity<u32>(CACHE_CODES.to_u64())
-    let c: u32 = 0u32
-    while c < CACHE_CODES {
-        gids.push(face.glyph_id(c))
-        c = c + 1u32
-    }
+    let gids = face.glyph_ids(CACHE_CODES)
     let f = Font {
         face: .Some(face)
         fallbacks: Vec.new<Fallback>()
@@ -284,15 +279,14 @@ fn Font.measure(mut f: Font) {
     for g in f.gids { f.advs.push(f.glyph_advance(g)) }
     f.kerns.clear()
     if face.kern.len() == 0u64 { return }
-    let a = KERN_FIRST
-    while a <= KERN_LAST {
-        let b = KERN_FIRST
-        while b <= KERN_LAST {
-            let k = f.glyph_kerning(f.gids[a.to_u64()], f.gids[b.to_u64()])
-            f.kerns.push((k * 64.0).round().to_i16())
-            b = b + 1u32
+    let gids = f.gids[KERN_FIRST.to_u64()..KERN_LAST.to_u64() + 1u64]
+    let units = face.kerning_of(gids)
+    f.kerns.reserve(KERN_N * KERN_N)
+    for a in 0..KERN_N {
+        for b in 0..KERN_N {
+            let own = (gids[a] | gids[b]) <= GLYPH_MASK
+            f.kerns.push(if own { (units[a * KERN_N + b].to_f32() * scale * 64.0).round().to_i16() } else { 0i16 })
         }
-        a = a + 1u32
     }
 }
 
