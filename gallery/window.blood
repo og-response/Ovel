@@ -21,13 +21,13 @@ struct App {
 }
 
 /// Open the page and run until the user closes it. False when there is no window.
-pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool needs { ovel_window.Native } {
+pub fn run_window(move fonts: Fonts) -> bool needs { ovel_window.Native } {
     let theme = ovel.visual.Theme.indigo()
     let spec = ovel.host.WindowSpec { width: (PAGE_W * 2.0).to_u32(), height: (PAGE_H * 2.0).to_u32(), clear_rgba: theme.bg, transparent_glass: false }
     let .Some(window) = ovel_window.WindowHost.open(spec, "Ovel gallery") else { return false }
     window.set_min_size(320u32, 200u32)
     window.host.tree.set_zoom(2.0)
-    window.host.tree.set_fonts(move ui, move mono)
+    fonts.wear(mut window.host.tree)
     let (w, h) = window.host.size()
     let view = ovel.widgets.scroll_view(mut window.host.tree, NONE, 0u16, theme, w, h)
     let page = build(mut window.host.tree, theme, view.layer_id)
@@ -37,10 +37,10 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let source = build_source(mut window.host.tree, theme, view.layer_id, 4.0 * PAGE_H)
     let reading = build_reading(mut window.host.tree, theme, view.layer_id, 5.0 * PAGE_H)
     let board = build_board(mut window.host.tree, theme, view.layer_id, 6.0 * PAGE_H)
-    let alive = build_alive(mut window.host.tree, theme, view.layer_id, 7.0 * PAGE_H)
-    let scenery = build_scenery(mut window.host.tree, theme, view.layer_id, 8.0 * PAGE_H)
+    let alive = build_alive(mut window.host.tree, mut window.host.draw_list.images, theme_of(8u32), view.layer_id, 7.0 * PAGE_H)
+    let scenery = build_scenery(mut window.host.tree, theme_of(9u32), view.layer_id, 8.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
-    alive.build_over(mut window.host.tree, theme, 0u16, w, h)
+    alive.build_over(mut window.host.tree, theme_of(8u32), 0u16, w, h)
     let app = App { window, page, lively, deep, desk, source, reading, board, alive, scenery, view, ring, last_ns: 0u64 }
     app.frame()
     loop {

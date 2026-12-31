@@ -1067,7 +1067,8 @@ priv fn FocusRing.show(fr: FocusRing, mut t: ovel.core.Tree, on: bool) {
 }
 
 pub fn FocusRing.follow(fr: FocusRing, mut t: ovel.core.Tree, focused: u32) {
-    if focused == NO_NODE || focused.to_u64() >= t.len() || !t.shown(focused) {
+    // Nor is there one round what cannot be seen, as a card whose page still closes.
+    if focused == NO_NODE || focused.to_u64() >= t.len() || !t.shown(focused) || t.opacity[focused.to_u64()] == 0.0 {
         fr.show(mut t, false)
         return
     }

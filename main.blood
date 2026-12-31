@@ -49,7 +49,7 @@ test "A: layer-cached scroll encodes zero nodes" {
 
 test "A: compact SoA memory beats fat rebuild node" {
     assert ovel.core.node_bytes() < ovel.bench.rebuild_node_bytes()
-    assert ovel.core.node_bytes() == 44u64
+    assert ovel.core.node_bytes() == 46u64
 }
 
 test "B: glass theme, gradient text, spring settles, shared atlas" {

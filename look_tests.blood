@@ -118,10 +118,10 @@ test "look: the mark of a tree slides to the selection and goes where its row go
 
 test "look: the soft themes cast shadows and the others add no node for one" {
     let t = ovel.core.Tree.with_capacity(16u64)
-    let old = ovel.visual.Theme.crimson()
+    let old = ovel.visual.Theme.obsidian()
     assert ovel.widgets.shadow(mut t, NO_NODE, 0u16, old, 0.0, 0.0, 10.0, 10.0) == NO_NODE && t.len() == 0u64
     assert old.accent_ink() == old.text && old.hot() == old.accent
-    for theme in [ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight()] {
+    for theme in [ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight(), ovel.visual.Theme.graphite(), ovel.visual.Theme.porcelain()] {
         assert theme.accent_ink() == theme.on_accent && theme.hot() != theme.accent
         let id = ovel.widgets.shadow(mut t, NO_NODE, 0u16, theme, 20.0, 20.0, 10.0, 10.0)
         assert id != NO_NODE && t.x[id.to_u64()] < 20.0 && t.y[id.to_u64()] + t.h[id.to_u64()] > 30.0

@@ -44,6 +44,9 @@ pub const FLAG_GRADIENT: u8 = 128u8
 /// The tree's fonts: `FONT_UI` for interface text, `FONT_MONO` for code.
 pub const FONT_UI: u64 = 0u64
 pub const FONT_MONO: u64 = 1u64
+/// `set_heading_fonts` adds these: for labels and headings, and for titles.
+pub const FONT_STRONG: u64 = 2u64
+pub const FONT_TITLE: u64 = 3u64
 
 /// Id that names no node: an empty hover/focus slot, or a layer with no clip owner.
 pub const NO_NODE: u32 = 4294967295u32
@@ -128,6 +131,9 @@ pub struct Tree {
     bg: Vec<u32>
     fg: Vec<u32>
     radius: Vec<f32>
+    /// The light on a fill's top, and the font of the text.
+    sheen: Vec<u8>
+    faces: Vec<u8>
     opacity: Vec<f32>
     /// Index into `text_spans`, or `NO_TEXT`.
     text_slot: Vec<u32>
@@ -203,6 +209,8 @@ pub fn Tree.new() -> Tree {
         bg: Vec.new<u32>()
         fg: Vec.new<u32>()
         radius: Vec.new<f32>()
+        sheen: Vec.new<u8>()
+        faces: Vec.new<u8>()
         opacity: Vec.new<f32>()
         text_slot: Vec.new<u32>()
         text_bytes: Vec.new<u8>()
@@ -246,6 +254,8 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         bg: Vec.with_capacity<u32>(n)
         fg: Vec.with_capacity<u32>(n)
         radius: Vec.with_capacity<f32>(n)
+        sheen: Vec.with_capacity<u8>(n)
+        faces: Vec.with_capacity<u8>(n)
         opacity: Vec.with_capacity<f32>(n)
         text_slot: Vec.with_capacity<u32>(n)
         text_bytes: Vec.with_capacity<u8>(n * 16u64)
@@ -284,10 +294,10 @@ pub fn Tree.dirty_len(t: Tree) -> u64 {
 
 /// Exact compact data footprint in bytes per live node:
 /// parents(4) + kinds(1) + flags(1) + layer_ids(2) + x(4) + y(4) + w(4) + h(4)
-/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_slot(4) = 44 bytes/node.
+/// + bg(4) + fg(4) + radius(4) + opacity(4) + text_slot(4) + sheen(1) + face(1) = 46 bytes/node.
 /// Text is counted in `bytes_used`: its arena bytes plus 12 per text node.
 pub fn node_bytes() -> u64 {
-    44u64
+    46u64
 }
 
 pub fn Tree.bytes_used(t: Tree) -> u64 {
@@ -305,6 +315,20 @@ pub fn Tree.set_fonts(mut t: Tree, move ui: ovel.font.Font, move mono: ovel.font
     mono.set_zoom(t.zoom)
     t.fonts[FONT_UI] = ui
     t.fonts[FONT_MONO] = mono
+    t.fonts_gen = t.fonts_gen + 1u64
+}
+
+/// Two more fonts, for text that leads: `strong` for the labels of buttons
+/// and for headings, and `title`, larger, for the first line of a page.
+/// Call this after `set_fonts`. Without it both are the UI font.
+pub fn Tree.set_heading_fonts(mut t: Tree, move strong: ovel.font.Font, move title: ovel.font.Font) {
+    strong.set_scale(t.scale)
+    title.set_scale(t.scale)
+    strong.set_zoom(t.zoom)
+    title.set_zoom(t.zoom)
+    t.fonts.truncate(2u64)
+    t.fonts.push(strong)
+    t.fonts.push(title)
     t.fonts_gen = t.fonts_gen + 1u64
 }
 
@@ -350,7 +374,31 @@ pub fn Tree.has_changes(t: Tree) -> bool {
 
 /// Which of the tree's fonts node `i` draws its text in.
 pub fn Tree.font_of(t: Tree, i: u64) -> u64 {
-    if (t.flags[i] & FLAG_MONO) != 0u8 { FONT_MONO } else { FONT_UI }
+    if (t.flags[i] & FLAG_MONO) != 0u8 { return FONT_MONO }
+    let f = t.faces[i].to_u64()
+    if f < t.fonts.len() { f } else { FONT_UI }
+}
+
+/// Draw node `id`'s text in font `f`: `FONT_STRONG` or `FONT_TITLE`, or back
+/// in `FONT_UI`. Where the tree has no such font it is the UI font.
+pub fn Tree.set_face(mut t: Tree, id: u32, f: u64) requires f < 256u64 && f != FONT_MONO {
+    let i = id.to_u64()
+    if t.faces[i].to_u64() == f { return }
+    t.faces[i] = f.to_u8()
+    mark_dirty(mut t, id)
+}
+
+/// The font that `set_face(id, f)` has text drawn in: `f`, or the UI font.
+pub fn Tree.face(t: Tree, f: u64) -> u64 { if f < t.fonts.len() { f } else { FONT_UI } }
+
+/// Let light fall on the top of node `id`'s fill: `amount` of 255 on the way
+/// to white there, and none at its lower edge. It takes on any fill, so it
+/// stays when the color changes. Not for a gradient, a line or a soft node.
+pub fn Tree.set_sheen(mut t: Tree, id: u32, amount: u8) {
+    let i = id.to_u64()
+    if t.sheen[i] == amount { return }
+    t.sheen[i] = amount
+    mark_dirty(mut t, id)
 }
 
 /// Draw node `id`'s text in the monospace font, or back in the UI font.
@@ -548,6 +596,8 @@ pub fn Tree.add_node(
     t.bg.push(bg)
     t.fg.push(fg)
     t.radius.push(0.0)
+    t.sheen.push(0u8)
+    t.faces.push(0u8)
     t.opacity.push(1.0)
     t.text_slot.push(NO_TEXT)
     t.dirty_queue.push(id)

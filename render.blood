@@ -1239,6 +1239,8 @@ fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
 /// A rect's shape in `DrawCmd.glyph`: its corner radius in pixels, shifted
 /// by this, or in the low bits the width of its soft edge. 0 is square.
 pub const SHAPE_RADIUS_SHIFT: u32 = 16u32
+/// The bits over the soft edge's: how much light falls on a rect's top.
+pub const SHAPE_SHEEN_SHIFT: u32 = 8u32
 /// The largest radius or soft edge, in pixels.
 pub const SHAPE_MAX: i32 = 255i32
 
@@ -1246,11 +1248,12 @@ pub const SHAPE_MAX: i32 = 255i32
 /// the shorter side, or its soft edge, in whole pixels. Glass stays square.
 fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let v = t.radius[i]
-    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
+    let lit = t.sheen[i].to_u32() << SHAPE_SHEEN_SHIFT
+    if (v == 0.0 && lit == 0u32) || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
-    r.cast_unsigned() << SHAPE_RADIUS_SHIFT
+    (r.cast_unsigned() << SHAPE_RADIUS_SHIFT) | lit
 }
 
 /// Coverage 0..255 of pixel (`x`, `y`) of a `w` x `h` rect of shape `s`.
@@ -1259,7 +1262,7 @@ fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
 /// steps; a soft edge ramps up along a smoothstep inside the rect, on each
 /// axis, and the two multiply, as a blurred box does.
 pub fn shape_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
-    let soft = (s & 65535u32).to_i32()
+    let soft = (s & 255u32).to_i32()
     if soft > 0i32 { return (soft_ramp(std.num.min(x, w - 1i32 - x), soft) * soft_ramp(std.num.min(y, h - 1i32 - y), soft) + 127u32) / 255u32 }
     let r = (s >> SHAPE_RADIUS_SHIFT).to_i32()
     // Twice the pixel center's offset from the corner circle's center.
@@ -1275,6 +1278,16 @@ pub fn shape_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
         m = m - 1i32
     }
     (m.cast_unsigned() * 255u32 + 8u32) / 16u32
+}
+
+/// The color of row `y` of a rect `h` pixels high in `color` of shape `s`:
+/// its light is all there at the top and gone at the bottom.
+fn sheen_row(color: u32, s: u32, y: i32, h: i32) -> u32 {
+    let lit = (s >> SHAPE_SHEEN_SHIFT) & 255u32
+    if lit == 0u32 { return color }
+    let k = lit * (h - 1i32 - y).cast_unsigned() / std.num.max(h - 1i32, 1i32).cast_unsigned()
+    let (r, g, b) = ((color >> 24u32) & 255u32, (color >> 16u32) & 255u32, (color >> 8u32) & 255u32)
+    ((r + (255u32 - r) * k / 255u32) << 24u32) | ((g + (255u32 - g) * k / 255u32) << 16u32) | ((b + (255u32 - b) * k / 255u32) << 8u32) | (color & 255u32)
 }
 
 /// A soft edge's coverage `d` pixels in from the edge, 0..255.
@@ -2568,16 +2581,19 @@ pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, c
     // Past the corners or the soft edge every pixel is covered: that middle
     // is a plain fill, and only the band around it is worked out pixel by pixel.
     let r = (c.glyph >> SHAPE_RADIUS_SHIFT).to_i32()
-    let band = if r > 0i32 { r } else { (c.glyph & 65535u32).to_i32() }
+    let band = if r > 0i32 { r } else { (c.glyph & 255u32).to_i32() }
     let (mx0, mx1, my0, my1) = (x + band, x + c.w - band, y + band, y + c.h - band)
     let solid = mx0 < mx1 && my0 < my1
-    if solid { fb.fill_rect_clipped(mx0, my0, mx1 - mx0, my1 - my0, c.color, clip) }
+    let lit = (c.glyph >> SHAPE_SHEEN_SHIFT) & 255u32
+    if solid && lit == 0u32 { fb.fill_rect_clipped(mx0, my0, mx1 - mx0, my1 - my0, c.color, clip) }
     let stride = fb.width.to_u64()
     let py = v.y0
     while py < v.y1 {
         let off = py.to_u64() * stride
         let px = v.x0
         let in_middle = solid && py >= my0 && py < my1
+        let ink = sheen_row(c.color, c.glyph, py - y, c.h)
+        if in_middle && lit != 0u32 { fb.fill_rect_clipped(mx0, py, mx1 - mx0, 1i32, ink, clip) }
         while px < v.x1 {
             if in_middle && px == std.num.max(mx0, v.x0) && px < mx1 {
                 px = mx1
@@ -2586,7 +2602,7 @@ pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, c
             let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
             if a > 0u32 {
                 let idx = off + px.to_u64()
-                fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
+                fb.pixels[idx] = if a >= 255u32 { ink } else { blend_rgba(fb.pixels[idx], ink, a) }
             }
             px = px + 1i32
         }
@@ -2801,7 +2817,7 @@ fn cover_of(dl: DrawList, k: u64) -> Option<Cover> {
     let (g, c) = (dl.cmds[s.lo.to_u64()], dl.cmds[s.lo.to_u64() + 1u64])
     if g.kind != CMD_GROUP_BEGIN || (g.color & 255u32) != 255u32 || c.group != g.group { return .None }
     let opaque = c.kind == CMD_GRADIENT_BAR || (c.kind == CMD_RECT && (c.color & 255u32) == 255u32)
-    if !opaque || (c.glyph & 65535u32) != 0u32 { return .None }
+    if !opaque || (c.glyph & 255u32) != 0u32 { return .None }
     let e = dl.turned[s.turn.to_u64()]
     if e.outer != NO_TURN || e.dest.is_empty() { return .None }
     let (dx, dy, clip) = view_pixels(dl.views[c.layer_id.to_u64()])
@@ -2944,6 +2960,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
             py = py + 1i32
             continue
         }
+        let lit = if c.kind == CMD_RECT { sheen_row(c.color, c.glyph, py - y, c.h) } else { c.color }
         let px = w.x0
         while px < w.x1 {
             let idx = base + py.to_u64() * stride + px.to_u64()
@@ -2971,7 +2988,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
                 if a > 0u32 {
                     let d = fb.layers[idx]
-                    fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
+                    fb.layers[idx] = blend_over(d, lit, a, d & 255u32)
                 }
             } else if c.kind == CMD_ATLAS {
                 let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()

@@ -127,7 +127,7 @@ test "dashboard: a card lies on its shadow, and a period switch slides" {
     let p = ovel.dashboard.period_switch(mut t, c.body, 0u16, theme, ["7 days", "30 days"], 14.0, 20.0, 92.0, 0u64)
     assert p.on_click(mut t, p.segs[1u64]) && p.tick(mut t, 0.05) && !p.tick(mut t, 1.0)
     // Without shadows there is a card all the same.
-    let old = ovel.dashboard.card(mut t, NO_NODE, 0u16, ovel.visual.Theme.crimson(), 0.0, 0.0, 10.0, 10.0)
+    let old = ovel.dashboard.card(mut t, NO_NODE, 0u16, ovel.visual.Theme.obsidian(), 0.0, 0.0, 10.0, 10.0)
     assert old.shadow == NO_NODE && old.body != NO_NODE
 }
 
