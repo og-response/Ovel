@@ -274,3 +274,39 @@ fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native } {
     assert bad == 0u64
     host.close()
 }
+
+test "win: the gallery's second page matches the CPU, at rest and while it moves" { provide { std.sys.Host } { provide { Native } { gpu_lively() } } }
+
+/// Paths, gradients and the controls that move, on the GPU host.
+fn gpu_lively() needs { Native, std.sys.Fs } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let small = ovel.core.Tree.new()
+    let a = ovel_gallery.build_lively(mut small, theme, 0u16, 0.0)
+    a.pose(mut small)
+    same_page(mut small, 1.0, theme.bg)
+    let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, move mono)
+    let b = ovel_gallery.build_lively(mut t, theme, 0u16, 0.0)
+    b.pose(mut t)
+    let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
+    let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
+    let .Some(host) = WinHost.offscreen(w.to_i32(), h.to_i32(), theme.bg, true) else { assert false; return }
+    // At rest, then halfway through a rolling number and a new mark on the
+    // chart, drawn from damage rects only.
+    for step in 0..4u64 {
+        if step == 1u64 {
+            assert b.on_click(mut t, b.more)
+            b.sales.mark(mut t, 2u64)
+        }
+        if step > 0u64 { let _ = b.tick(mut t, 0.04) }
+        assert host.frame(mut t)
+        let (bad, worst) = diff(host.read(), cpu_pixels(t, w, h, theme.bg), 2u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}") }
+        assert bad == 0u64
+    }
+    host.close()
+}
