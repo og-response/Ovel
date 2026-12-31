@@ -486,8 +486,17 @@ pub fn SplitPane.on_key(mut s: SplitPane, mut t: ovel.core.Tree, focused: u32, k
 /// a second click reverses; numbers sort as numbers. Sorting rewrites the
 /// cells' text in place. A click on a row selects it, and the selection
 /// stays with its row through a sort.
+///
+/// Each column has a grip on its right edge in the header. Dragging it
+/// sets the column's width, and the columns to its right move with it:
+///
+///     if tb.grip(node) < tb.cols { st.capture(node, 0.0) }
+///     // then, for each drag: tb.on_drag(mut t, d.node, d.x)
 pub struct Table {
     heads: Vec<u32>
+    grips: Vec<u32>
+    head_bg: u32
+    widths: Vec<f32>
     arrow: u32
     rows_bg: Vec<u32>
     cells: Vec<u32>
@@ -502,6 +511,11 @@ pub struct Table {
     pick: u32
 }
 
+/// The least width a drag leaves a column.
+pub const COL_MIN: f32 = 12.0
+/// The width of the grip on a column's right edge.
+const GRIP_W: f32 = 4.0
+
 pub fn table(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, heads: [str], widths: [f32], data: [str], x: f32, y: f32) -> Table {
     let cols = heads.len()
     let rows = data.len() / cols
@@ -509,6 +523,9 @@ pub fn table(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
     for c in 0..cols { w = w + widths[c] }
     let tb = Table {
         heads: Vec.with_capacity<u32>(cols)
+        grips: Vec.with_capacity<u32>(cols)
+        head_bg: NO_NODE
+        widths: Vec.with_capacity<f32>(cols)
         arrow: NO_NODE
         rows_bg: Vec.with_capacity<u32>(rows)
         cells: Vec.with_capacity<u32>(rows * cols)
@@ -523,16 +540,24 @@ pub fn table(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         pick: ovel.display.with_alpha(theme.accent, 90u32)
     }
     let head_bg = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ROW_H + 2.0, theme.bg, theme.text)
+    tb.head_bg = head_bg
     let pen = x
     for c in 0..cols {
         let id = t.add_node(head_bg, ovel.core.KIND_TEXT, layer, pen, y + 1.0, widths[c], ROW_H, 0u32, theme.text_muted)
         t.set_focusable(id, true)
         t.set_text(id, heads[c])
         tb.heads.push(id)
+        tb.widths.push(widths[c])
         pen = pen + widths[c]
     }
     tb.arrow = ovel.display.icon(mut t, head_bg, layer, ovel.icons.CHEVRON_UP, x, y + 1.0, theme.accent)
     t.set_visible(tb.arrow, false)
+    // The grips come after the heads, so a press on a column's edge finds the grip.
+    pen = x
+    for c in 0..cols {
+        pen = pen + widths[c]
+        tb.grips.push(t.add_node(head_bg, ovel.core.KIND_BOX, layer, pen - 0.5 * GRIP_W, y, GRIP_W, ROW_H + 2.0, 0u32, theme.text))
+    }
     for r in 0..rows {
         let ry = y + ROW_H + 3.0 + r.to_f32() * ROW_H
         let bg = t.add_node(parent, ovel.core.KIND_BOX, layer, x, ry, w, ROW_H, if r % 2u64 == 1u64 { theme.surface_alt } else { theme.surface }, theme.text)
@@ -611,12 +636,17 @@ pub fn Table.sort_by(mut tb: Table, mut t: ovel.core.Tree, col: u64) {
     for i in 0..n {
         for c in 0..tb.cols { t.set_text(tb.cells[i * tb.cols + c], tb.data[tb.order[i] * tb.cols + c]) }
     }
-    let h = tb.heads[col].to_u64()
-    let tw = ovel.widgets.text_width(t, t.text_str(tb.heads[col]))
-    t.move_to(tb.arrow, t.x[h] + tw - 2.0, t.y[h])
+    tb.place_arrow(mut t)
     ovel.display.set_icon(mut t, tb.arrow, if tb.desc { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_UP })
     t.set_visible(tb.arrow, true)
     tb.paint_rows(mut t)
+}
+
+/// The sort arrow just after the sorted column's title, inside the column.
+priv fn Table.place_arrow(tb: Table, mut t: ovel.core.Tree) {
+    let h = tb.heads[tb.sort_col].to_u64()
+    let tw = ovel.widgets.text_width(t, t.text_str(tb.heads[tb.sort_col]))
+    t.move_to(tb.arrow, t.x[h] + std.f32.min(tw - 2.0, t.w[h] - ovel.display.ICON_W), t.y[h])
 }
 
 priv fn Table.paint_rows(tb: Table, mut t: ovel.core.Tree) {
@@ -629,6 +659,51 @@ priv fn Table.paint_rows(tb: Table, mut t: ovel.core.Tree) {
 /// The data row shown at display row `i`.
 pub fn Table.row_at(tb: Table, i: u64) -> u64 {
     tb.order[i]
+}
+
+/// The column whose right edge `node` is the grip of, or `cols`.
+pub fn Table.grip(tb: Table, node: u32) -> u64 {
+    in_list(tb.grips, node)
+}
+
+/// A drag of a grip to window x `px`: its column's right edge follows the
+/// pointer, also in a scrolled layer. Whether `node` is a grip.
+pub fn Table.on_drag(mut tb: Table, mut t: ovel.core.Tree, node: u32, px: f32) -> bool {
+    let c = tb.grip(node)
+    if c == tb.cols { return false }
+    let h = tb.heads[c].to_u64()
+    let v = t.layer_view(t.layer_ids[h])
+    tb.set_width(mut t, c, px + v.dx - t.x[h])
+    true
+}
+
+/// Make column `col` `w` units wide, at least `COL_MIN`; the columns to its
+/// right move with its edge, and the header and the rows widen or narrow.
+pub fn Table.set_width(mut tb: Table, mut t: ovel.core.Tree, col: u64, w: f32) {
+    if col >= tb.cols { return }
+    let nw = std.f32.max(w, COL_MIN)
+    let d = nw - tb.widths[col]
+    if d == 0.0 { return }
+    tb.widths[col] = nw
+    let rows = tb.rows_bg.len()
+    for c in col..tb.cols {
+        let grip = tb.grips[c].to_u64()
+        t.move_to(tb.grips[c], t.x[grip] + d, t.y[grip])
+        for r in 0..rows + 1u64 {
+            // Row `rows` is the header.
+            let id = if r == rows { tb.heads[c] } else { tb.cells[r * tb.cols + c] }
+            let i = id.to_u64()
+            let x = if c == col { t.x[i] } else { t.x[i] + d }
+            let _ = t.set_rect(id, x, t.y[i], tb.widths[c], t.h[i])
+        }
+    }
+    let hb = tb.head_bg.to_u64()
+    let _ = t.set_rect(tb.head_bg, t.x[hb], t.y[hb], t.w[hb] + d, t.h[hb])
+    for r in 0..rows {
+        let i = tb.rows_bg[r].to_u64()
+        let _ = t.set_rect(tb.rows_bg[r], t.x[i], t.y[i], t.w[i] + d, t.h[i])
+    }
+    if tb.sort_col < tb.cols { tb.place_arrow(mut t) }
 }
 
 pub fn Table.on_click(mut tb: Table, mut t: ovel.core.Tree, node: u32) -> bool {

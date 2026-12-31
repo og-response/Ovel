@@ -195,6 +195,86 @@ test "pickers: a menu opens at a point, skips separators and runs a command" {
     assert m.on_click(mut t, m.keys[1]) is .Some(1u64)
 }
 
+test "pickers: a menu greys off commands, colors a danger, and moves by Home, End and letters" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let m = ovel.pickers.menu(mut t, 0u16, theme, ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "-", "Delete"], ["", "", "", "", "", "", "", "Del"], 80.0)
+    m.set_enabled(mut t, 1u64, false)
+    m.set_danger(mut t, 7u64, true)
+    assert t.fg[m.popup.rows[1].to_u64()] == theme.text_muted && t.fg[m.popup.rows[7].to_u64()] == theme.danger
+    assert !m.can_run(1u64) && !m.can_run(2u64) && m.can_run(7u64)
+    m.open_at(mut t, 10.0, 10.0)
+    // Down skips the off command and the separator.
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    assert m.popup.hot == 3u64
+    // The pointer gives no highlight to an off command, and a click on it runs nothing.
+    m.hover(mut t, m.popup.rows[1])
+    assert m.popup.hot == 3u64
+    assert m.on_click(mut t, m.popup.rows[1]) is .None && m.is_open()
+    let _ = m.on_key(mut t, ovel.input.KEY_HOME)
+    assert m.popup.hot == 0u64
+    let _ = m.on_key(mut t, ovel.input.KEY_END)
+    // Highlighted, the danger command reads in the plain ink on the accent.
+    assert m.popup.hot == 7u64 && t.fg[m.popup.rows[7].to_u64()] == theme.text
+    // A letter goes to the next command that starts with it, round the end, in either case.
+    let _ = m.on_key(mut t, 99u32)
+    assert m.popup.hot == 3u64 && t.fg[m.popup.rows[7].to_u64()] == theme.danger
+    let _ = m.on_key(mut t, 99u32)
+    assert m.popup.hot == 4u64
+    let _ = m.on_key(mut t, 67u32)
+    assert m.popup.hot == 3u64
+    let _ = m.on_key(mut t, 114u32)
+    assert m.popup.hot == 3u64
+    m.set_enabled(mut t, 1u64, true)
+    assert t.fg[m.popup.rows[1].to_u64()] == theme.text
+    let _ = m.on_key(mut t, 114u32)
+    assert m.popup.hot == 1u64
+    // Turning the highlighted command off takes the highlight away.
+    m.set_enabled(mut t, 1u64, false)
+    assert m.popup.hot == 8u64 && m.on_key(mut t, ovel.input.KEY_ENTER) is .None
+}
+
+test "pickers: a context menu opens away from the edges, over a shadow that takes no press" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let m = ovel.pickers.menu(mut t, 0u16, theme, ["Open", "Rename", "-", "Delete"], ["", "", "", ""], 80.0)
+    let (f, sh) = (m.popup.frame.to_u64(), m.popup.shadow.to_u64())
+    assert t.w[f] == 82.0 && t.h[f] == 48.0
+    m.open_within(mut t, 10.0, 10.0, 200.0, 100.0)
+    assert t.x[f] == 9.0 && t.y[f] == 9.0
+    // Near the right and bottom edges it opens to the left of the point and above it.
+    m.open_within(mut t, 190.0, 90.0, 200.0, 100.0)
+    assert t.x[f] == 108.0 && t.y[f] == 42.0
+    // And it keeps its margin from the top left.
+    m.open_within(mut t, 0.0, 0.0, 200.0, 100.0)
+    assert t.x[f] == ovel.pickers.MENU_MARGIN && t.y[f] == ovel.pickers.MENU_MARGIN
+    // The shadow moves with the frame, shows with it and is only paint.
+    assert t.x[sh] == t.x[f] - 4.0 && t.radius[sh] < 0.0 && t.shown(m.popup.shadow)
+    assert ovel.input.hit_test(t, t.x[f] + 30.0, t.y[f] + t.h[f] + 2.0) == ovel.core.NO_NODE
+    let clear = 0x808080FFu32
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 100u32, clear)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, clear)
+    assert (fb.pixel_at((t.x[f] + 30.0).to_u32(), (t.y[f] + t.h[f] + 1.0).to_u32()) >> 24u32) < 0x80u32
+    m.close(mut t)
+    assert !t.shown(m.popup.shadow)
+    // A menu in a scrolled layer opens at the point on screen.
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 100.0)
+    let sm = ovel.pickers.menu(mut t, view.layer_id, theme, ["One", "Two"], ["", ""], 60.0)
+    t.scroll_layer(view.layer_id, 0.0, 30.0)
+    sm.open_within(mut t, 10.0, 10.0, 200.0, 100.0)
+    assert t.y[sm.popup.frame.to_u64()] == 39.0
+    // Near the view's edge it opens inside the view, not only inside the window.
+    let small = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 60.0)
+    let cm = ovel.pickers.menu(mut t, small.layer_id, theme, ["One", "Two"], ["", ""], 60.0)
+    let cf = cm.popup.frame.to_u64()
+    cm.open_within(mut t, 95.0, 55.0, 800.0, 600.0)
+    assert t.x[cf] + t.w[cf] <= 100.0 && t.y[cf] + t.h[cf] <= 60.0
+}
+
 test "pickers: a combobox suggests what contains the text and takes one" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(96u64)
@@ -221,6 +301,8 @@ test "pickers: the palette ranks commands as you type and returns the chosen one
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(128u64)
     let p = ovel.pickers.palette(mut t, ovel.core.NO_NODE, 0u16, theme, ["Open file", "Save all", "Toggle sidebar", "Find in files"], ["Ctrl+O", "Ctrl+S", "Ctrl+B", ""], 0.0, 0.0, 140.0, 4u64)
+    // The palette's list sits in its panel: no shadow spills out of it.
+    assert p.popup.shadow == ovel.core.NO_NODE && !t.shown(p.popup.frame - 1u32)
     assert p.count == 4u64
     assert p.on_text(mut t, p.field(), "fi")
     // Word starts score more: "Find in files" before "Open file".
@@ -396,6 +478,56 @@ test "surfaces: a table sorts numbers as numbers and keeps the selected row" {
     assert t.bg[tb.rows_bg[2].to_u64()] != theme.surface && t.shown(tb.arrow)
     assert tb.on_key(mut t, tb.heads[1], ovel.input.KEY_ENTER) && tb.desc
     assert t.text_str(tb.cells[0]) == "blood" && tb.row_at(0u64) == 1u64
+}
+
+/// Width and left edge of node `id`.
+fn node_w(t: ovel.core.Tree, id: u32) -> f32 { t.w[id.to_u64()] }
+fn node_x(t: ovel.core.Tree, id: u32) -> f32 { t.x[id.to_u64()] }
+
+test "surfaces: dragging a column's edge sets its width, and the columns to its right follow" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let tb = ovel.surfaces.table(mut t, ovel.core.NO_NODE, 0u16, theme, ["Name", "Stars", "Lang"], [60.0, 40.0, 30.0], ["ovel", "9", "blood", "zed", "950", "rust"], 10.0, 5.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(220u32, 60u32, 0x000000FFu32)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    // A press on the edge between Name and Stars finds the grip, not a title.
+    let st = ovel.input.InputState.new()
+    let _ = st.pointer_down(t, 70.0, 8.0, .Left, 0u8, 0u32)
+    let g = st.pressed
+    assert tb.grip(g) == 0u64 && tb.grip(tb.heads[0]) == tb.cols
+    st.capture(g, 0.0)
+    let .DragStart(d) = st.pointer_move(t, 90.0, 9.0) else {
+        assert false
+        return
+    }
+    assert tb.on_drag(mut t, d.node, d.x)
+    assert node_w(t, tb.heads[0]) == 80.0 && node_x(t, tb.heads[1]) == 90.0 && node_x(t, tb.heads[2]) == 130.0
+    for r in 0..2u64 {
+        assert node_w(t, tb.cells[r * 3u64]) == 80.0 && node_x(t, tb.cells[r * 3u64 + 1u64]) == 90.0 && node_x(t, tb.cells[r * 3u64 + 2u64]) == 130.0
+        assert node_w(t, tb.rows_bg[r]) == 150.0
+    }
+    assert node_w(t, tb.head_bg) == 150.0 && node_x(t, tb.grips[0]) == 88.0 && node_x(t, tb.grips[2]) == 158.0
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // A column is never narrower than COL_MIN, and a click on a grip sorts nothing.
+    assert tb.on_drag(mut t, tb.grips[0], 0.0) && node_w(t, tb.heads[0]) == ovel.surfaces.COL_MIN
+    assert !tb.on_click(mut t, tb.grips[1]) && tb.sort_col == tb.cols
+    assert !tb.on_drag(mut t, tb.heads[1], 50.0)
+    // In a layer scrolled 50 to the right, the edge still follows the pointer on screen.
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 40.0)
+    let s = ovel.surfaces.table(mut t, view.node_id, view.layer_id, theme, ["A", "B"], [60.0, 40.0], ["1", "2"], 0.0, 0.0)
+    t.scroll_layer(view.layer_id, 50.0, 0.0)
+    assert s.on_drag(mut t, s.grips[0], 40.0) && node_w(t, s.heads[0]) == 90.0
+    // A column that is not there changes nothing.
+    s.set_width(mut t, s.cols, 50.0)
+    assert node_w(t, s.heads[1]) == 40.0
+    // The sort arrow stays inside its column when the column narrows.
+    assert tb.on_click(mut t, tb.heads[1])
+    tb.set_width(mut t, 1u64, 14.0)
+    assert node_x(t, tb.arrow) + ovel.display.ICON_W <= node_x(t, tb.heads[1]) + node_w(t, tb.heads[1])
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
 }
 
 test "surfaces: a tree view folds, moves rows up and walks with the keys" {
