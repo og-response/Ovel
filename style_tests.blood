@@ -1,0 +1,80 @@
+/// The light on fills, the heading fonts and the themes that use them.
+namespace ovel_style_tests
+
+const NO: u32 = 4294967295u32
+
+fn drawn(t: ovel.core.Tree, w: u32, h: u32) -> ovel.render.FrameBuffer {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, 0x000000FFu32)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    fb
+}
+
+test "style: light falls on a fill's top and is gone at its lower edge" {
+    for r in [0.0f32, 4.0] {
+        let t = ovel.core.Tree.new()
+        let id = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 20.0, 11.0, 0x404040FFu32, 0u32)
+        t.set_radius(id, r)
+        t.set_sheen(id, 60u8)
+        let fb = drawn(t, 20u32, 11u32)
+        // 0x40 + (255 - 0x40) * 60 / 255
+        assert fb.pixels[10] == 0x6C6C6CFFu32
+        assert fb.pixels[210] == 0x404040FFu32
+        for y in 1..11u64 { assert fb.pixels[y * 20u64 + 10u64] <= fb.pixels[(y - 1u64) * 20u64 + 10u64] }
+        t.set_sheen(id, 0u8)
+        assert drawn(t, 20u32, 11u32).pixels[10] == 0x404040FFu32
+    }
+}
+
+test "style: a group draws a lit fill as the page does" {
+    let t = ovel.core.Tree.new()
+    let id = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 2.0, 2.0, 30.0, 16.0, 0x336699FFu32, 0u32)
+    t.set_radius(id, 5.0)
+    t.set_sheen(id, 40u8)
+    let flat = drawn(t, 34u32, 20u32)
+    t.set_group(id, true)
+    let grouped = drawn(t, 34u32, 20u32)
+    for y in 4..16u64 { assert flat.pixels[y * 34u64 + 16u64] == grouped.pixels[y * 34u64 + 16u64] }
+}
+
+test "style: a change of the light is a change of the node alone" {
+    let t = ovel.core.Tree.new()
+    let id = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 8.0, 8.0, 0x404040FFu32, 0u32)
+    let (_, _) = t.commit_frame()
+    t.set_sheen(id, 0u8)
+    assert !t.has_changes()
+    t.set_sheen(id, 9u8)
+    assert t.has_changes()
+}
+
+test "style: without heading fonts a heading is in the UI font" {
+    let t = ovel.core.Tree.new()
+    let id = ovel.widgets.label_in(mut t, NO, 0u16, ovel.visual.Theme.graphite(), ovel.core.FONT_TITLE, "Ovel", 0.0, 0.0).node_id
+    assert t.font_of(id.to_u64()) == ovel.core.FONT_UI
+    t.set_heading_fonts(ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
+    assert t.font_of(id.to_u64()) == ovel.core.FONT_TITLE
+    t.set_mono(id, true)
+    assert t.font_of(id.to_u64()) == ovel.core.FONT_MONO
+}
+
+test "style: the semibold font has what interfaces are written in" { provide { std.sys.Host } { has_letters() } }
+
+fn has_letters() needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/Inter-SemiBold.ttf", mut data) catch { _ => { assert false; return } }
+    let .Some(f) = ovel.font.Font.from_ttf(data.into_vec(), 13.0) else { assert false; return }
+    for c in [65u32, 122, 233, 337, 0x416, 0x44F, 0x4D9, 0x2014, 0x2026, 0x20BD] { assert f.glyph(c) != 0u32 }
+}
+
+test "style: there is no focus ring round a card that cannot be seen" {
+    let t = ovel.core.Tree.new()
+    let th = ovel.visual.Theme.graphite()
+    let id = ovel.widgets.button(mut t, NO, 0u16, th, "Open", 40.0, 16.0).node_id
+    let ring = ovel.controls.focus_ring(mut t, th)
+    ring.follow(mut t, id)
+    assert t.shown(ring.top)
+    t.set_opacity(id, 0.0)
+    ring.follow(mut t, id)
+    assert !t.shown(ring.top)
+}

@@ -129,20 +129,42 @@ pub struct Page {
     instances: u64
 }
 
-/// Draw page `page` of 9, or 10 for the seventh in the light theme, at `zoom` with `ui` and `mono` fonts.
-pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.font.Font) -> Page needs { std.sys.Clock } {
-    let theme = if page == 10u32 { ovel.visual.Theme.daylight() } else { ovel.visual.Theme.indigo() }
+/// The fonts of the pages: for interface text, code, headings and titles.
+pub struct Fonts {
+    ui: ovel.font.Font
+    mono: ovel.font.Font
+    strong: ovel.font.Font
+    title: ovel.font.Font
+}
+
+/// The built-in bitmap font for all of them.
+pub fn plain_fonts() -> Fonts { Fonts { ui: ovel.font.Font.bitmap(), mono: ovel.font.Font.bitmap(), strong: ovel.font.Font.bitmap(), title: ovel.font.Font.bitmap() } }
+
+pub fn Fonts.wear(move f: Fonts, mut t: ovel.core.Tree) {
+    let Fonts { ui, mono, strong, title } = f
+    t.set_fonts(move ui, move mono)
+    t.set_heading_fonts(move strong, move title)
+}
+
+/// The theme of page `page`.
+fn theme_of(page: u32) -> ovel.visual.Theme {
+    if page == 10u32 { ovel.visual.Theme.daylight() } else if page >= 8u32 { ovel.visual.Theme.graphite() } else { ovel.visual.Theme.indigo() }
+}
+
+/// Draw page `page` of 9, or 10 for the seventh in the light theme, at `zoom` with `fonts`.
+pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.Clock } {
+    let theme = theme_of(page)
     let w = (PAGE_W * zoom).to_u32()
     let h = (PAGE_H * zoom).to_u32()
     let t = ovel.core.Tree.with_capacity(1024u64)
     t.set_zoom(zoom)
-    t.set_fonts(move ui, move mono)
+    fonts.wear(mut t)
     let dl = ovel.render.DrawList.with_capacity(1024u64)
     if page == 9u32 {
         let p = build_scenery(mut t, theme, 0u16, 0.0)
         p.pose(mut t, mut dl.images)
     } else if page == 8u32 {
-        let p = build_alive(mut t, theme, 0u16, 0.0)
+        let p = build_alive(mut t, mut dl.images, theme, 0u16, 0.0)
         p.pose(mut t)
     } else if page >= 7u32 {
         let p = build_board(mut t, theme, 0u16, 0.0)
@@ -172,7 +194,7 @@ pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.fon
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
     // Patch one label (the title, node 1) and encode again.
-    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Ovel kit that moves for a reason", "Ovel kit in motion", "Ovel kit at a glance"][page.to_u64() - 1u64]
+    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit at a glance"][page.to_u64() - 1u64]
     t.set_text(1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
@@ -233,70 +255,31 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.sys.Env.arg(0u64) ?? "."
-    let .Some(ui) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
     if dir == "--window" {
-        let opened = provide { ovel_window.Native } { run_window(move ui, move mono) }
+        let .Some(fonts) = page_fonts()? else { return }
+        let opened = provide { ovel_window.Native } { run_window(move fonts) }
         if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
         return
     }
-    let a = render(1u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("bitmap 5x7, zoom 1", a)
-    std.sys.Fs.write("${dir}/gallery-bitmap.ppm", ppm(a.fb))?
-    let c = render(2u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("second page, bitmap", c)
-    std.sys.Fs.write("${dir}/gallery-2-bitmap.ppm", ppm(c.fb))?
-    let .Some(ui2) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono2) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let d = render(2u32, 2.0, move ui2, move mono2)
-    report("second page, Inter", d)
-    std.sys.Fs.write("${dir}/gallery-2-inter.ppm", ppm(d.fb))?
-    let e = render(3u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("third page, bitmap", e)
-    std.sys.Fs.write("${dir}/gallery-3-bitmap.ppm", ppm(e.fb))?
-    let .Some(ui3) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono3) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let f = render(3u32, 2.0, move ui3, move mono3)
-    report("third page, Inter", f)
-    std.sys.Fs.write("${dir}/gallery-3-inter.ppm", ppm(f.fb))?
-    let g = render(4u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("fourth page, bitmap", g)
-    std.sys.Fs.write("${dir}/gallery-4-bitmap.ppm", ppm(g.fb))?
-    let .Some(ui4) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono4) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let k = render(4u32, 2.0, move ui4, move mono4)
-    report("fourth page, Inter", k)
-    std.sys.Fs.write("${dir}/gallery-4-inter.ppm", ppm(k.fb))?
-    let i = render(5u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("fifth page, bitmap", i)
-    std.sys.Fs.write("${dir}/gallery-5-bitmap.ppm", ppm(i.fb))?
-    let .Some(ui5) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono5) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let j = render(5u32, 2.0, move ui5, move mono5)
-    report("fifth page, Inter", j)
-    std.sys.Fs.write("${dir}/gallery-5-inter.ppm", ppm(j.fb))?
-    let l = render(6u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("sixth page, bitmap", l)
-    std.sys.Fs.write("${dir}/gallery-6-bitmap.ppm", ppm(l.fb))?
-    let .Some(ui6) = font("Inter-Regular.ttf", 13.0)? else { return }
-    let .Some(mono6) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let m = render(6u32, 2.0, move ui6, move mono6)
-    report("sixth page, Inter", m)
-    std.sys.Fs.write("${dir}/gallery-6-inter.ppm", ppm(m.fb))?
-    for (page, name) in [(7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-7-light")] {
-        let n = render(page, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-        report("${name}, bitmap", n)
-        std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(n.fb))?
-        let .Some(ui7) = font("Inter-Regular.ttf", 13.0)? else { return }
-        let .Some(mono7) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-        let q = render(page, 2.0, move ui7, move mono7)
-        report("${name}, Inter", q)
-        std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(q.fb))?
+    for (page, name) in [(1u32, "gallery"), (2u32, "gallery-2"), (3u32, "gallery-3"), (4u32, "gallery-4"), (5u32, "gallery-5"), (6u32, "gallery-6"), (7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-7-light")] {
+        let plain = render(page, 1.0, plain_fonts())
+        report("${name}, bitmap", plain)
+        std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(plain.fb))?
+        let .Some(fonts) = page_fonts()? else { return }
+        let inter = render(page, 2.0, move fonts)
+        report("${name}, Inter", inter)
+        std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(inter.fb))?
     }
-    let b = render(1u32, 2.0, move ui, move mono)
-    report("Inter 13 px, zoom 2", b)
-    std.sys.Fs.write("${dir}/gallery-inter.ppm", ppm(b.fb))?
     std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-9 to ${dir}")
+}
+
+/// Inter and JetBrains Mono at the sizes of the pages, `.None` when a file is no font.
+fn page_fonts() -> Option<Fonts> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(ui) = font("Inter-Regular.ttf", 13.0)? else { return .None }
+    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return .None }
+    let .Some(strong) = font("Inter-SemiBold.ttf", 13.0)? else { return .None }
+    let .Some(title) = font("Inter-SemiBold.ttf", 22.0)? else { return .None }
+    .Some(Fonts { ui, mono, strong, title })
 }
 
 /// Move what moves on the first page. True while something does.

@@ -3,8 +3,8 @@
 **Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.28`). The library has no C code; its Windows host, `win/`, is one C file on Direct3D 11, and `window/`, which shows the CPU's frame, is one C file per system.
 
 It combines:
-- **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
-- **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` / `crimson` themes, and the pair `indigo` (dark) and `daylight` (light): deep blue or white surfaces, one accent with its own ink (`Theme.on_accent`), rounder corners and soft shadows under cards and popups (`Theme.shadow`, `widgets.shadow`).
+- **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**46 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
+- **B — Visual-First Engine (`visual.blood`)**: `GlassSpec` backdrop blur (24-byte value type), `TextGradient`, critically-damped `Spring` physics, `SharedTransition` between screens/windows, multi-window shared `AtlasPool`, and `obsidian` / `pearl` / `ovel_glass` / `crimson` themes, and the pair `indigo` (dark) and `daylight` (light): deep blue or white surfaces, one accent with its own ink (`Theme.on_accent`), rounder corners and soft shadows under cards and popups (`Theme.shadow`, `widgets.shadow`). `graphite` (dark) and `porcelain` (light) are the quiet pair: near-black or warm white, thin edges (`widgets.sheet`), a soft light on the top of buttons and tiles (`Theme.sheen`, `Tree.set_sheen`), and headings in a stronger font (`Tree.set_heading_fonts`, `widgets.label_in`).
 - **C — AI & DevTools (`ai.blood`)**: incremental streaming Markdown (`O(delta)` append, `block_text` for display, fenced code blocks that open and close even when a fence arrives split across chunks), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
 - **Layout (`layout.blood`)**: zero-allocation Flex/Column/Row solver writing through `Tree.set_rect`: unchanged rects are skipped, moved ones are marked dirty for the next frame.
 - **Font (`font.blood`)**: built-in 5×7 bitmap font for printable ASCII, Cyrillic (А–я, Ё, ё) and « » — – … ° • ← → № (one packed `u64` per glyph, no allocation; Cyrillic letters that share a Latin shape reuse it), a hollow box for any other character, and the text metrics layout uses: `fit_cols`, `fit_lines`, `box_height`. Glyph instances carry the Unicode code point (`ovel.text.decode_at`). `Font` is what a tree measures and wraps text with: the bitmap font, or a TrueType font from `Font.from_ttf(bytes, size_px)`. A tree holds two, one for UI text and one for code (`Tree.set_fonts(ui, mono)`, `Tree.set_mono(id, true)`); the app passes the font files in, and the library embeds none. `Font.add_fallback(face)` gives a font a face for the characters it lacks, such as Japanese or Korean; several are tried in order, and measuring, wrapping and the caret use the same choice.
@@ -94,7 +94,7 @@ On Linux, building it needs the X11 headers (`libx11-dev` on Debian and Ubuntu),
 
 Every pull request is checked and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`), and each system opens the gallery in a window; its pictures are in the run's artifacts. The runners have no video card, so Direct3D 11 runs on WARP there, and a fault of one maker's driver does not show. On a PC with a card, `OVEL_TEST_GPU=1 blood test -k win:` runs the same tests on it, and fails if Windows offers only its software rasterizer. `OVEL_TEST_DIALOG=1 blood test -k dialog` closes windows while the system's file dialog is open; the dialogs flash on the screen.
 
-`fonts/` holds Inter and JetBrains Mono, each under the SIL Open Font License (its text is next to the font). The tests and the gallery read them; the library does not.
+`fonts/` holds Inter, its semibold cut to Latin, Greek and Cyrillic (64 KB), and JetBrains Mono, each under the SIL Open Font License (its text is next to the font). The tests and the gallery read them; the library does not.
 
 The workspace also holds `win/`, the Windows host, `window/`, the window for any system, `benchmark/`, the program above, `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), `compare-organza/`, which depends on Ovel and the Windows host, and `gallery/`, which depends on Ovel and `window/`, so `blood check` checks them all. The library itself has no program, so another workspace can take it as a git dependency without granting it any access.
 
@@ -151,7 +151,7 @@ Memory:
 |---|---:|---:|---:|
 | process, peak | **10.1 MiB** | 37.4 MiB | - |
 | heap, biggest scene | **6.9 MiB** | 9.9 MiB | - |
-| a tree node | **44 B** | 904 B | - |
+| a tree node | **46 B** | 904 B | - |
 | a GPU instance | **32 B** | 64 B | 128 B |
 
 What it does not show:
@@ -205,6 +205,8 @@ These came later: medians of five rounds, with Organza at commit `80090b4`, and 
 | a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
 
 Ovel is slower where each frame changes everything (confetti: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
+
+The look that these ten have since then, with an edge, a shadow and light on their tops, takes the same time a frame to within 0.13 µs, and has their drawing take up to a third longer: 1.87 ms after 1.45 for the launch bar, 0.57 after 0.43 for the island, on another machine than the table's.
 
 A new picture of a moving background, 640x400 pixels: medians of three rounds. Ovel works on one thread, lavapipe on all four. With a video card Organza leaves this work to it, and Ovel does not: 30 pictures a second take 2 to 7% of one core.
 
@@ -367,7 +369,7 @@ The rebuild side here is a model written in this repo (`bench.blood`), not `pkg/
 
 | Metric / Scenario | Ovel | Rebuild model | Improvement |
 |---|---|---|---|
-| Memory per node | **44 B** | 112 B | **2.5× less** |
+| Memory per node | **46 B** | 112 B | **2.4× less** |
 | Single-node update (`200 nodes × 50 frames`) | **50** nodes, **0** frame allocs | 10,000 nodes, 50 allocs | **200× less work** |
 | Layer-cached scroll (`200 nodes × 50 frames`) | **0** nodes encoded | 10,000 nodes | **∞ less encode** |
 | Streaming Markdown (`80 chunks`) | `O(delta)` incremental | `O(N²)` full re-parse | Linear vs quadratic |

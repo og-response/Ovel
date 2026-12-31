@@ -5,6 +5,7 @@ namespace ovel.work
 
 const NO_NODE: u32 = ovel.core.NO_NODE
 const TURN: f32 = 6.2831855
+const STRONG: u64 = ovel.core.FONT_STRONG
 
 // ------------------------------------------------------------------ work button
 
@@ -53,12 +54,13 @@ pub struct WorkButton {
 /// `labels` are the words for idle, done and failed.
 pub fn work_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, labels: [str; 3], x: f32, y: f32) -> WorkButton {
     let w: f32 = 0.0
-    for i in 0..3u64 { w = std.f32.max(w, ovel.widgets.text_width(t, labels[i]) + (if i > 0u64 { MARK + 4.0 } else { 0.0 })) }
+    for i in 0..3u64 { w = std.f32.max(w, ovel.widgets.face_width(t, STRONG, labels[i]) + (if i > 0u64 { MARK + 4.0 } else { 0.0 })) }
     w = w + 18.0
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, 0u32, theme.text)
     t.set_focusable(node, true)
     let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.accent, theme.text)
-    let inks = [theme.accent_ink(), ink_on(theme, theme.ok), theme.text]
+    t.set_sheen(fill, theme.sheen)
+    let inks = [theme.accent_ink(), ink_on(theme, theme.ok), ink_on(theme, theme.danger)]
     let b = WorkButton {
         node, fill, labels: [NO_NODE, NO_NODE, NO_NODE], marks: [NO_NODE, NO_NODE, NO_NODE, NO_NODE], arcs: [NO_NODE, NO_NODE], work: IDLE, x, y, w
         radius: theme.radius, colors: [theme.accent, theme.accent, theme.ok, theme.danger], inks
@@ -66,8 +68,9 @@ pub fn work_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     }
     for i in 0..3u64 {
         let mark = if i > 0u64 { MARK + 4.0 } else { 0.0 }
-        let long = ovel.widgets.text_width(t, labels[i])
+        let long = ovel.widgets.face_width(t, STRONG, labels[i])
         let id = t.add_node(node, ovel.core.KIND_TEXT, layer, (x + 0.5 * (w - long + mark)).round(), y, long + 2.0, 11.0, 0u32, inks[i])
+        t.set_face(id, STRONG)
         t.set_text(id, labels[i])
         b.labels[i] = id
     }
@@ -226,6 +229,8 @@ pub struct HoldButton {
     node: u32
     /// The part that is full, which shows the same words in another color.
     fill: u32
+    /// The bright line at the end of that part.
+    front: u32
     x: f32
     y: f32
     w: f32
@@ -238,21 +243,27 @@ pub struct HoldButton {
 }
 
 pub fn hold_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, x: f32, y: f32) -> HoldButton {
-    let long = ovel.widgets.text_width(t, label)
+    let long = ovel.widgets.face_width(t, STRONG, label)
     let w = long + 16.0
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.surface_alt, theme.text)
     t.set_radius(node, theme.radius)
+    t.set_sheen(node, theme.sheen)
     t.set_focusable(node, true)
     let (tx, ty) = ((x + 0.5 * (w - long)).round(), y + 0.5 * (HEIGHT - 11.0))
     let words = t.add_node(node, ovel.core.KIND_TEXT, layer, tx, ty, long + 2.0, 11.0, 0u32, theme.danger)
+    t.set_face(words, STRONG)
     t.set_text(words, label)
     let fill = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, y, 0.0, HEIGHT, 0u32, theme.text)
     let inner = t.add_scroll_layer(fill)
-    let red = t.add_node(fill, ovel.core.KIND_BOX, inner, x, y, w, HEIGHT, theme.danger, theme.text)
+    let red = t.add_node(fill, ovel.core.KIND_BOX, inner, x, y, w, HEIGHT, ovel.render.lerp_rgba(theme.surface_alt, theme.danger, 96u32), theme.text)
     t.set_radius(red, theme.radius)
+    t.set_sheen(red, theme.sheen)
     let over = t.add_node(fill, ovel.core.KIND_TEXT, inner, tx, ty, long + 2.0, 11.0, 0u32, theme.text)
+    t.set_face(over, STRONG)
     t.set_text(over, label)
-    HoldButton { node, fill, x, y, w, state: RESTS, share: 0.0, from: 0.0, time: BACK_S, confirmed: false }
+    let front = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + 3.0, 1.0, HEIGHT - 6.0, 0u32, theme.danger)
+    t.set_radius(front, 0.5)
+    HoldButton { node, fill, front, x, y, w, state: RESTS, share: 0.0, from: 0.0, time: BACK_S, confirmed: false }
 }
 
 fn HoldButton.stop(mut b: HoldButton) {
@@ -329,6 +340,9 @@ pub fn HoldButton.tick(mut b: HoldButton, mut t: ovel.core.Tree, dt_s: f32) -> b
     }
     // Only what is cut moves: the words and the color stay as they were drawn.
     let _ = t.set_rect(b.fill, b.x, b.y, b.w * b.share, HEIGHT)
+    // It is not at the round ends, where it would stand out of the button.
+    let _ = t.set_rect(b.front, b.x + b.w * b.share - 1.0, b.y + 3.0, 1.0, HEIGHT - 6.0)
+    t.set_bg(b.front, if b.share > 0.03 && b.share < 0.98 { t.fg[b.front.to_u64()] } else { 0u32 })
     moves
 }
 
@@ -360,7 +374,7 @@ pub struct BusyCard {
 }
 
 pub fn busy_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> BusyCard {
-    let r = theme.radius + 2.0
+    let r = theme.radius + 4.0
     let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.border, theme.text)
     t.set_radius(edge, r)
     let node = t.add_node(edge, ovel.core.KIND_BOX, layer, x + 0.5, y + 0.5, w - 1.0, h - 1.0, theme.surface, theme.text)

@@ -50,6 +50,57 @@ pub struct Theme {
     on_accent: u32 = 0u32
     /// Color of the soft shadow under cards and popups; 0 casts none.
     shadow: u32 = 0u32
+    /// Light on the top of raised fills, as of a button, of 255; 0 keeps them flat.
+    sheen: u8 = 0u8
+}
+
+/// Graphite surfaces, thin light edges and ivory for the main action: the
+/// quiet look, in which the pictures and the content have the color.
+pub fn Theme.graphite() -> Theme {
+    Theme {
+        name_id: 7u8
+        bg: 0x0B0C0EFF
+        surface: 0x15161AFF
+        surface_alt: 0x222429FF
+        border: 0xFFFFFF1C
+        text: 0xF3F2EFFF
+        text_muted: 0x8F9198FF
+        accent: 0xF0EDE6FF
+        accent_2: 0xD9B88CFF
+        glass_blur: 28u16
+        glass_tint: 0x15161AC8
+        ok: 0x63C08FFF
+        warn: 0xE0AE5AFF
+        danger: 0xE5626AFF
+        radius: 4.0
+        on_accent: 0x16171AFF
+        shadow: 0x00000090
+        sheen: 16u8
+    }
+}
+
+/// The light pair of `graphite`: warm white, with near-black for the main action.
+pub fn Theme.porcelain() -> Theme {
+    Theme {
+        name_id: 8u8
+        bg: 0xF5F4F1FF
+        surface: 0xFFFFFFFF
+        surface_alt: 0xEBE9E4FF
+        border: 0x1A1B1E1E
+        text: 0x1A1B1EFF
+        text_muted: 0x6A6C73FF
+        accent: 0x1D1F23FF
+        accent_2: 0x96682FFF
+        glass_blur: 20u16
+        glass_tint: 0xFFFFFFD0
+        ok: 0x2B8259FF
+        warn: 0xA8690FFF
+        danger: 0xC63C46FF
+        radius: 4.0
+        on_accent: 0xFFFFFFFF
+        shadow: 0x2A241A30
+        sheen: 20u8
+    }
 }
 
 /// The ink that reads on the accent.
@@ -162,6 +213,8 @@ pub fn Theme.crimson() -> Theme {
         ok: 0x3DD68CFF
         warn: 0xF5B83DFF
         danger: 0xFF4D5EFF
+        shadow: 0x00000080
+        sheen: 14u8
     }
 }
 
