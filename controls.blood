@@ -578,7 +578,10 @@ priv fn TextInput.pos_at(ti: TextInput, t: ovel.core.Tree, li: u64, x: f32) -> u
 priv fn TextInput.cell(ti: TextInput, t: ovel.core.Tree, li: u64, pos: u64) -> (f32, f32) {
     let i = ti.text_id.to_u64()
     let f = t.font_of(i)
-    let x = t.x[i] + t.fonts[f].pad - 1.0 + ti.x_of(t, pos, li)
+    // A bitmap letter ends in an empty column for the caret. One of a TrueType
+    // font does not, so the middle of the caret is where the letters meet.
+    let back = if t.fonts[f].face is .None { 1.0f32 } else { 0.5 }
+    let x = t.x[i] + t.fonts[f].pad - back + ti.x_of(t, pos, li)
     let y = t.y[i] + t.fonts[f].line_top(li)
     (x, y)
 }
