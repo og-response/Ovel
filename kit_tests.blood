@@ -208,6 +208,13 @@ test "pickers: a combobox suggests what contains the text and takes one" {
     assert c.count == 1u64 && t.text_str(c.popup.rows[0]) == "Apricot" && !t.shown(c.popup.rows[1]) && c.popup.hot == 0u64
     assert c.on_key(mut t, c.field(), ovel.input.KEY_ENTER, 0u8).took()
     assert c.input.content() == "Apricot" && !c.popup.open
+    // Copying changes no text, so the list stays closed.
+    let ctrl = ovel.input.MOD_CTRL
+    assert c.on_key(mut t, c.field(), 97u32, ctrl) == .Done && c.on_key(mut t, c.field(), 99u32, ctrl) == .Copy("Apricot")
+    assert !c.popup.open
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_BACKSPACE, 0u8) == .Done && c.on_text(mut t, c.field(), "ap")
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8) == .Done && c.on_key(mut t, c.field(), 97u32, ctrl) == .Done
+    assert c.popup.open && c.popup.hot == 1u64
 }
 
 test "pickers: the palette ranks commands as you type and returns the chosen one" {
@@ -220,6 +227,9 @@ test "pickers: the palette ranks commands as you type and returns the chosen one
     assert p.count == 2u64 && p.chosen() is .Some(3u64)
     assert t.text_str(p.popup.rows[1]) == "Open file" && t.text_str(p.hints[1]) == "Ctrl+O"
     assert p.on_key(mut t, p.field(), ovel.input.KEY_DOWN, 0u8) == .Field(.Done)
+    // Selecting and copying keep the highlight.
+    let ctrl = ovel.input.MOD_CTRL
+    assert p.on_key(mut t, p.field(), 97u32, ctrl) == .Field(.Done) && p.on_key(mut t, p.field(), 99u32, ctrl) == .Field(.Copy(p.input.content()))
     assert p.on_key(mut t, p.field(), ovel.input.KEY_ENTER, 0u8) == .Run(0u64)
     assert p.on_click(mut t, p.hints[0]) is .Some(3u64)
 }
@@ -455,7 +465,7 @@ test "input: a press knows its button and counts clicks by time, place and butto
     let t = ovel.core.Tree.with_capacity(8u64)
     let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Run", 100.0, 40.0)
     let st = ovel.input.InputState.new()
-    assert st.pointer_down(t, 20.0, 20.0, .Left, ovel.input.MOD_SHIFT, 1000u32) == b.node_id
+    assert st.pointer_down(t, 20.0, 20.0, .Left, ovel.input.MOD_SHIFT, 1000u32) == .Some(b.node_id)
     assert st.clicks == 1u32 && st.button == .Left && st.mods == ovel.input.MOD_SHIFT
     assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b.node_id)
     // Soon after and near it: a double click, then a triple one.
@@ -491,7 +501,9 @@ test "input: a second button changes nothing, and a release elsewhere is no clic
     // Up without down, such as after a press that opened the window.
     assert st.pointer_up(t, 20.0, 20.0, .Left) == .Nothing
     let _ = st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 0u32)
-    assert st.pointer_down(t, 20.0, 20.0, .Right, 0u8, 10u32) == b.node_id
+    assert st.pointer_down(t, 20.0, 20.0, .Right, 0u8, 10u32) is .None
+    // Not even the focus moves with it.
+    assert st.pointer_down(t, 20.0, 90.0, .Right, 0u8, 10u32) is .None && st.focused == b.node_id
     assert st.button == .Left && st.pressed == b.node_id
     assert st.pointer_up(t, 20.0, 20.0, .Right) == .Nothing
     assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b.node_id)
@@ -567,6 +579,19 @@ test "input: a drag starts after a small distance, holds the pointer, and drops 
     assert d.node == a && d.x == 30.0 && d.x0 == 10.0
     assert st.pointer_move(t, 35.0, 30.0) == .Nothing
     assert st.pointer_up(t, 10.0, 30.0, .Left) == .Nothing
+
+    // The system takes the pointer: no drop, and any button starts anew.
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 12000u32)
+    st.capture(a, ovel.input.DRAG_START)
+    let _ = st.pointer_move(t, 60.0, 10.0)
+    let .Some(d) = st.pointer_lost(t) else {
+        assert false
+        return
+    }
+    assert d.node == a && d.over == b && !st.down && st.pointer_up(t, 60.0, 10.0, .Left) == .Nothing
+    assert st.pointer_down(t, 60.0, 30.0, .Right, 0u8, 12100u32) == .Some(b) && st.pointer_lost(t) is .None
+    // A press on no node is still a press.
+    assert st.pointer_down(t, 45.0, 90.0, .Left, 0u8, 20000u32) == .Some(ovel.core.NO_NODE)
 }
 
 test "input: the wheel finds the nearest scroll layer, then the one around it" {
@@ -863,4 +888,12 @@ test "controls: text that an input method has not finished shows, but is not in 
     assert ti.set_marked(mut t, id, "日", 1u64, 99u64) && ti.ed.anchor == 2u64 && ti.ed.cursor == 5u64
     ti.show_focus(mut t, ovel.core.NO_NODE)
     assert t.text_str(ti.text_id) == "ab" && ti.ed.mark_len == 0u64
+
+    // Undo and redo end it too, also with nothing in the history.
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Name", 10.0, 40.0, 180.0)
+    let id = ti.box_id
+    ti.show_focus(mut t, id)
+    assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && !ti.undo(mut t) && t.text_str(ti.text_id) == "Name"
+    assert ti.on_press(mut t, id, 100.0, 45.0, 1u32, false) && ti.ed.cursor == 0u64
+    assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && !ti.redo(mut t) && t.text_str(ti.text_id) == "Name"
 }

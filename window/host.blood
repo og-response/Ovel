@@ -52,6 +52,7 @@ const EV_FOCUS: i32 = 13i32
 const EV_THEME: i32 = 14i32
 const EV_WAKE: i32 = 15i32
 const EV_SCROLL: i32 = 16i32
+const EV_LOST: i32 = 17i32
 const EVENT_INTS: u64 = 6u64
 
 const WAIT_EVENT: i32 = 0i32
@@ -196,6 +197,8 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         w.host.set_scale(scale)
         w.full = true
         out.push(.Scale(scale))
+    } else if kind == EV_LOST {
+        out.push(.PointerLost)
     } else if kind == EV_LEAVE {
         out.push(.PointerLeave)
     } else if kind == EV_EXPOSE {

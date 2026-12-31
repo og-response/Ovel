@@ -703,8 +703,10 @@ pub fn Combobox.on_key(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, key
             return .Done
         }
     }
+    // Copying or moving the caret leaves the list as it is.
+    let was = c.input.content()
     let r = c.input.on_key(mut t, focused, key, mods)
-    if r.took() { c.refilter(mut t) }
+    if c.input.content() != was { c.refilter(mut t) }
     r
 }
 
@@ -844,8 +846,9 @@ pub fn Palette.on_key(mut p: Palette, mut t: ovel.core.Tree, focused: u32, key: 
     if key == ovel.input.KEY_ENTER {
         return if p.chosen() is .Some(i) { .Run(i) } else { .Field(.Done) }
     }
+    let was = p.input.content()
     let r = p.input.on_key(mut t, focused, key, mods)
-    if r.took() { p.rank(mut t) }
+    if p.input.content() != was { p.rank(mut t) }
     .Field(r)
 }
 

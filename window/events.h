@@ -27,6 +27,7 @@ enum {
     EV_THEME = 14,  // 1 dark, 0 light
     EV_WAKE = 15,
     EV_SCROLL = 16, // x, y, dx, dy (1/1000 of a pixel, right and down), mods
+    EV_LOST = 17,   // the pointer went away with a button down, and no EV_UP comes
 };
 
 enum { WAIT_EVENT = 0, WAIT_TICK = 1, WAIT_POLL = 2 };

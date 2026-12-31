@@ -98,6 +98,15 @@ fn whole_life() needs { Native } {
     }
     assert w.host.input.clicks == 2u32
 
+    // The system takes the pointer: one event, and the release that follows is none.
+    Native.fake(EV_DOWN, px, py, 0i32)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && pressed(got[0u64], x, y, .Left)
+    Native.fake(EV_LOST, 0i32, 0i32, 0i32)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == .PointerLost
+    Native.fake(EV_UP, px, py, 0i32)
+
     // Keys by their code, text by what it types.
     let keys = [
         97u32, 53u32, 32u32, ovel.input.KEY_BACKSPACE, ovel.input.KEY_TAB, ovel.input.KEY_ENTER, ovel.input.KEY_ESCAPE,

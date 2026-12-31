@@ -886,14 +886,17 @@ pub fn TextInput.on_wheel(ti: TextInput, mut t: ovel.core.Tree, w: ovel.input.Wh
 }
 
 pub fn TextInput.undo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    // Unfinished text goes away even when there is nothing to undo.
+    let marked = ti.ed.mark_len > 0u64
     let done = ti.ed.undo()
-    if done { ti.after_edit(mut t) }
+    if done || marked { ti.after_edit(mut t) }
     done
 }
 
 pub fn TextInput.redo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    let marked = ti.ed.mark_len > 0u64
     let done = ti.ed.redo()
-    if done { ti.after_edit(mut t) }
+    if done || marked { ti.after_edit(mut t) }
     done
 }
 

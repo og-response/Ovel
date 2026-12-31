@@ -343,11 +343,9 @@ static void button(NSEvent *e, int b, int down) {
     if (!H.buttons && (x < 0 || y < 0 || x >= H.w || y >= H.h)) leave();
 }
 
-// The buttons count as released: the window went away under a drag.
-static void release_buttons(void) {
-    for (int b = 0; b < 3; b++) {
-        if (H.buttons & (1 << b)) queue_push(EV_UP, H.last_x, H.last_y, b, 0, 0);
-    }
+// The window went away under a drag. The user did not let go.
+static void lose_pointer(void) {
+    if (H.buttons) queue_push(EV_LOST, 0, 0, 0, 0, 0);
     H.buttons = 0;
 }
 
@@ -501,7 +499,7 @@ static void release_buttons(void) {
 
 - (void)windowDidMiniaturize:(NSNotification *)n {
     (void)n;
-    release_buttons();
+    lose_pointer();
 }
 
 // Quit, from the menu, the Dock or the system: the app decides, as for its close button.
@@ -949,6 +947,9 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         }
         case EV_SCALE:
             change_scale(a);
+            break;
+        case EV_LOST:
+            lose_pointer();
             break;
         case EV_LEAVE:
             leave();

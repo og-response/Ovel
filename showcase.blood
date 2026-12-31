@@ -108,8 +108,7 @@ pub fn run_workspace() -> Workspace {
 
     // Hover & click the button -> focus + a11y update
     let _ = h.input.pointer_move(h.tree, 12.0, 28.0)
-    let clicked = h.input.pointer_down(h.tree, 12.0, 28.0, .Left, 0u8, 0u32)
-    h.sem.set_focused(clicked)
+    if h.input.pointer_down(h.tree, 12.0, 28.0, .Left, 0u8, 0u32) is .Some(clicked) { h.sem.set_focused(clicked) }
     let _ = h.input.pointer_up(h.tree, 12.0, 28.0, .Left)
 
     // The header fade repaints the header only.
@@ -237,8 +236,7 @@ pub fn run_settings() -> SettingsReport {
     let p_tab = h.step_frame(1.0 / 60.0)
 
     // Press the slider rail at three quarters.
-    let hit = h.input.pointer_down(h.tree, 88.0, 122.0, .Left, 0u8, 0u32)
-    let _ = zoom.on_press(mut h.tree, hit, 88.0)
+    if h.input.pointer_down(h.tree, 88.0, 122.0, .Left, 0u8, 0u32) is .Some(hit) { let _ = zoom.on_press(mut h.tree, hit, 88.0) }
     let _ = h.input.pointer_up(h.tree, 88.0, 122.0, .Left)
     h.sem.set_value(zoom.area, zoom.permille())
     ring.follow(mut h.tree, h.input.focused)

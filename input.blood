@@ -225,11 +225,12 @@ pub fn InputState.pointer_leave(mut st: InputState) -> Moved {
 /// clock in milliseconds; it may start over at 2^32. Ctrl and a click is
 /// the right button on macOS, and the window host says so itself.
 ///
-/// A second button that goes down while one is held changes nothing here:
-/// the first one's click or drag goes on.
-pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32, button: PointerButton, mods: u8, time_ms: u32) -> u32 {
+/// A second button that goes down while one is held changes nothing here,
+/// and the first one's click or drag goes on: that press returns `.None`, and
+/// is not for a control either. A press on no node returns `.Some(NO_NODE)`.
+pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32, button: PointerButton, mods: u8, time_ms: u32) -> Option<u32> {
+    if st.down && button != st.button { return .None }
     let hit = hit_test(t, px, py)
-    if st.down && button != st.button { return hit }
     let near = (px - st.press_x).abs() <= MULTI_CLICK_DIST && (py - st.press_y).abs() <= MULTI_CLICK_DIST
     let again = st.clicks > 0u32 && button == st.button && near && since(st.press_ms, time_ms) <= MULTI_CLICK_MS.to_u64()
     st.clicks = if again && st.clicks < 1000u32 { st.clicks + 1u32 } else { 1u32 }
@@ -247,7 +248,7 @@ pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, p
         target = t.parents[target.to_u64()]
     }
     st.focus(target)
-    hit
+    .Some(hit)
 }
 
 /// Give the pointer to `node` until the button comes up: call it after a
@@ -297,6 +298,15 @@ pub fn InputState.cancel_drag(mut st: InputState, t: ovel.core.Tree) -> Option<D
     // The next press is not the second half of a double click.
     st.clicks = 0u32
     if was { .Some(d) } else { .None }
+}
+
+/// The system took the pointer away while a button was down
+/// (`Event.PointerLost`): nobody let go, so there is no click and no drop.
+/// Returns the drag that ended, as `cancel_drag` does.
+pub fn InputState.pointer_lost(mut st: InputState, t: ovel.core.Tree) -> Option<Drag> {
+    let d = st.cancel_drag(t)
+    st.down = false
+    d
 }
 
 /// A button came up. A drag ends in a drop where the pointer is; otherwise

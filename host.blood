@@ -24,6 +24,10 @@ pub enum Event {
     /// to tell a double click by. It starts over at 2^32.
     PointerDown { x: f32, y: f32, button: ovel.input.PointerButton, mods: u8, time: u32 }
     PointerUp { x: f32, y: f32, button: ovel.input.PointerButton, mods: u8 }
+    /// The system took the pointer away while a button was down, as when the
+    /// window is minimized under a drag. No `PointerUp` follows, and nothing
+    /// was clicked or dropped: see `InputState.pointer_lost`.
+    PointerLost
     /// The pointer left the window.
     PointerLeave
     /// How far the content under the pointer should scroll: add it to the layer's offset.

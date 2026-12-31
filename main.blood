@@ -243,7 +243,7 @@ test "input: layer-aware hit test, hover/click transitions, tab focus, keymap" {
     assert st.pointer_move(t, 20.0, 20.0) == .Hover { from: ovel.core.NO_NODE, to: b1.node_id }
     // Moving inside b1 does NOT trigger a redundant transition
     assert st.pointer_move(t, 25.0, 25.0) == .Nothing
-    assert st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 0u32) == b1.node_id
+    assert st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 0u32) == .Some(b1.node_id)
     assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b1.node_id)
 
     // Scroll layer down by 100px: screen point (20, 30) now maps to y=130 -> hits b2!

@@ -47,9 +47,12 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.window.host.cursor = a.cursor()
         }
         .PointerLeave => { let _ = a.window.host.input.pointer_leave() }
+        // What a drag did so far stays: a slider's value, a selection.
+        .PointerLost => { let _ = a.window.host.input.pointer_lost(a.window.host.tree) }
         .PointerDown { x, y, button, mods, time } => {
-            let hit = a.window.host.input.pointer_down(a.window.host.tree, x, y, button, mods, time)
-            if button is .Left { a.press(hit, x, y, mods) }
+            if a.window.host.input.pointer_down(a.window.host.tree, x, y, button, mods, time) is .Some(hit) {
+                if button is .Left { a.press(hit, x, y, mods) }
+            }
         }
         .PointerUp { x, y, button, .. } => {
             match a.window.host.input.pointer_up(a.window.host.tree, x, y, button) {

@@ -462,11 +462,9 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
 
 // ---------------------------------------------------------------- events
 
-// The buttons count as released: the window went away under a drag.
-static void release_buttons(void) {
-    for (int b = 0; b < 3; b++) {
-        if (H.buttons & (1 << b)) queue_push(EV_UP, H.last_x, H.last_y, b, 0, 0);
-    }
+// The window went away under a drag. The user did not let go.
+static void lose_pointer(void) {
+    if (H.buttons) queue_push(EV_LOST, 0, 0, 0, 0, 0);
     H.buttons = 0;
 }
 
@@ -522,7 +520,7 @@ static void handle(XEvent *e) {
         break;
     case UnmapNotify:
         H.minimized = 1;
-        release_buttons();
+        lose_pointer();
         break;
     case MotionNotify:
         H.time = e->xmotion.time;
@@ -860,6 +858,9 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
     }
     case EV_SCALE:
         change_scale(a);
+        return;
+    case EV_LOST:
+        lose_pointer();
         return;
     case EV_LEAVE:
         e.type = LeaveNotify;
