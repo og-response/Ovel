@@ -97,11 +97,11 @@ Instances written to the buffer the GPU reads, a frame on average, and their siz
 | Scene | Ovel, instances | Ovel, KB | Organza, instances | Organza, KB |
 |---|---:|---:|---:|---:|
 | Spinner | 6.4 | 0.2 | 0.5 | 0.0 |
-| ScrollSidebar | 107.8 | 3.9 | 0.0 | 0.0 |
-| ScrollPage | 54.5 | 2.0 | 0.0 | 0.0 |
-| ScrollTable | 152.3 | 5.5 | 82.7 | 5.3 |
-| RefreshTable | 46.1 | 1.7 | 0.1 | 0.0 |
-| ScrollList | 218.2 | 7.9 | 52.5 | 3.4 |
+| ScrollSidebar | 107.8 | 3.4 | 0.0 | 0.0 |
+| ScrollPage | 54.5 | 1.7 | 0.0 | 0.0 |
+| ScrollTable | 152.3 | 4.9 | 82.7 | 5.3 |
+| RefreshTable | 46.1 | 1.5 | 0.1 | 0.0 |
+| ScrollList | 218.2 | 7.0 | 52.5 | 3.4 |
 
 Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added.
 
