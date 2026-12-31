@@ -205,7 +205,7 @@ pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.C
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
     // Patch one label (the title, node 1) and encode again.
-    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit for an assistant", "Ovel kit in glass", "Ovel kit at a glance"][page.to_u64() - 1u64]
+    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit for an assistant", "Ovel kit in glass", "Ovel kit on the way", "Ovel kit at a glance"][page.to_u64() - 1u64]
     t.set_text(1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
