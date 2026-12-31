@@ -102,8 +102,11 @@ uint shape_cover(int2 p, int w, int h, uint s) {
 uint place(uint k, uint n, uint size) {
     if (n <= size + 1 && size <= n + 1) return min(k, size - 1) * 256;
     uint d = n * 2;
-    uint q = (k * 2 + 1) * size;
-    uint at = q / d * 256 + q % d * 256 / d;
+    // (k * 2 + 1) * size in two parts: whole it would not fit in 32 bits.
+    uint a = k * 2 + 1;
+    uint high = a * (size >> 7);
+    uint rest = high % d * 128 + a * (size & 127);
+    uint at = (high / d * 128 + rest / d) * 256 + rest % d * 256 / d;
     return min(max(at, 128) - 128, (size - 1) * 256);
 }
 
@@ -113,7 +116,7 @@ uint4 image_texel(uint2 p) {
 }
 
 // The image's color at pixel p of a rect of w x h pixels, mixed from the
-// four texels around it.
+// four texels around it. A see-through one counts less, as on the CPU.
 uint4 image_at(uint2 p, uint w, uint h) {
     uint iw, ih;
     image.GetDimensions(iw, ih);
@@ -123,9 +126,15 @@ uint4 image_at(uint2 p, uint w, uint h) {
     uint2 f = at & 255;
     if (f.x == 0 && f.y == 0) return image_texel(a);
     uint2 b = min(a + 1, uint2(iw - 1, ih - 1));
-    uint4 top = image_texel(a) * (256 - f.x) + image_texel(uint2(b.x, a.y)) * f.x;
-    uint4 low = image_texel(uint2(a.x, b.y)) * (256 - f.x) + image_texel(b) * f.x;
-    return (top * (256 - f.y) + low * f.y + 32768) >> 16;
+    uint4 c0 = image_texel(a), c1 = image_texel(uint2(b.x, a.y));
+    uint4 c2 = image_texel(uint2(a.x, b.y)), c3 = image_texel(b);
+    uint4 weight = uint4((256 - f.x) * (256 - f.y), f.x * (256 - f.y), (256 - f.x) * f.y, f.x * f.y);
+    if ((c0.a & c1.a & c2.a & c3.a) == 255) return (c0 * weight.x + c1 * weight.y + c2 * weight.z + c3 * weight.w + 32768) >> 16;
+    weight *= uint4(c0.a, c1.a, c2.a, c3.a);
+    uint all = weight.x + weight.y + weight.z + weight.w;
+    if (all == 0) return uint4(0, 0, 0, 0);
+    uint3 rgb = (c0.rgb * weight.x + c1.rgb * weight.y + c2.rgb * weight.z + c3.rgb * weight.w + all / 2) / all;
+    return uint4(rgb, (all + 32768) >> 16);
 }
 
 float4 ps_quad(QuadOut i) : SV_Target {
