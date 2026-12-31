@@ -1713,6 +1713,8 @@ fn lerp_u8(a: u32, b: u32, t: u32) -> u32 {
     (a * (255u32 - t) + b * t) / 255u32
 }
 
+/// `src` at `alpha` over the opaque `dst`, rounded to the nearest as a GPU
+/// does: cut off instead, each see-through layer over another would darken it.
 fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     let dr = (dst >> 24u32) & 255u32
     let dg = (dst >> 16u32) & 255u32
@@ -1720,9 +1722,10 @@ fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     let sr = (src >> 24u32) & 255u32
     let sg = (src >> 16u32) & 255u32
     let sb = (src >> 8u32) & 255u32
-    let rr = lerp_u8(dr, sr, alpha)
-    let rg = lerp_u8(dg, sg, alpha)
-    let rb = lerp_u8(db, sb, alpha)
+    let keep = 255u32 - alpha
+    let rr = (dr * keep + sr * alpha + 127u32) / 255u32
+    let rg = (dg * keep + sg * alpha + 127u32) / 255u32
+    let rb = (db * keep + sb * alpha + 127u32) / 255u32
     (rr << 24u32) | (rg << 16u32) | (rb << 8u32) | 255u32
 }
 

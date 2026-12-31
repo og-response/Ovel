@@ -54,6 +54,15 @@ fn diff(a: [u32], b: [u32], tol: u32) -> (u64, u32) {
     (bad, worst)
 }
 
+/// Where the first of the pixels `diff` counts is, and its two colors.
+fn first_off(gpu: [u32], cpu: [u32], w: u32) -> str {
+    for i in 0..gpu.len() {
+        let (bad, _) = diff(gpu[i..i + 1u64], cpu[i..i + 1u64], 2u32)
+        if bad != 0u64 { return "at ${i % w.to_u64()}, ${i / w.to_u64()}, GPU ${ovel.color.hex(gpu[i])}, CPU ${ovel.color.hex(cpu[i])}" }
+    }
+    "nowhere"
+}
+
 /// Distinct colors in a frame, up to 64: a blank or one-color frame has 1.
 fn colors(a: [u32]) -> u64 {
     let seen = Vec.with_capacity<u32>(64u64)
@@ -270,7 +279,7 @@ fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native } {
     let cpu = cpu_pixels(t, w, h, bg)
     assert gpu.len() == cpu.len() && colors(gpu) > 10u64
     let (bad, worst) = diff(gpu, cpu, 2u32)
-    if bad != 0u64 { let _ = dbg("${bad} pixels of the page differ, by up to ${worst}") }
+    if bad != 0u64 { let _ = dbg("${bad} pixels of the page differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
     assert bad == 0u64
     host.close()
 }
@@ -304,8 +313,10 @@ fn gpu_lively() needs { Native, std.sys.Fs } {
         }
         if step > 0u64 { let _ = b.tick(mut t, 0.04) }
         assert host.frame(mut t)
-        let (bad, worst) = diff(host.read(), cpu_pixels(t, w, h, theme.bg), 2u32)
-        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}") }
+        let gpu = host.read()
+        let cpu = cpu_pixels(t, w, h, theme.bg)
+        let (bad, worst) = diff(gpu, cpu, 2u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
         assert bad == 0u64
     }
     host.close()
