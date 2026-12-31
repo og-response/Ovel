@@ -1826,10 +1826,9 @@ fn letter_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
         let cell = letter_cell(t, i)
         return (px.round().to_i32(), py.round().to_i32() - ovel.font.GLYPH_H * cell, ovel.font.GLYPH_W * cell, ovel.font.GLYPH_H * cell)
     }
-    let .Some(face) = t.fonts[fid].face else { return (0i32, 0i32, 0i32, 0i32) }
-    let (x0, y0, x1, y1) = face.bounds(t.fonts[fid].glyph(code))
+    let ((x0, y0, x1, y1), scale) = t.fonts[fid].glyph_bounds(t.fonts[fid].glyph(code))
     if x1 <= x0 || t.h[i] <= 0.0 { return (px.to_i32(), py.to_i32(), 0i32, 0i32) }
-    let k = t.fonts[fid].scale * t.h[i]
+    let k = scale * t.h[i]
     // The mask is whole pixels of its own size, up to one more on each side.
     let edge = 1.0 + t.h[i] / letter_mask(t, i)
     let (left, top) = ((px + x0.to_f32() * k - edge).floor(), (py - y1.to_f32() * k - edge).floor())
