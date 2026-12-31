@@ -1289,3 +1289,27 @@ fn ttf_collection() needs { std.sys.Fs } {
     put(mut bad, 8u64, 4u64, 0xFFFFFFFFu64)
     assert ovel.ttf.Face.parse_nth(bad.clone(), 0xFFFFFFFFu32) is .None && ovel.ttf.Face.parse_nth(move bad, 2u32) is .None
 }
+
+test "controls: the caret stands where two letters of a TrueType font meet" { provide { std.sys.Host } { caret_between_letters() } }
+
+fn caret_between_letters() needs { std.sys.Fs } {
+    for zoom in [1.0f32, 1.25, 2.0] {
+        let t = ovel.core.Tree.new()
+        t.set_zoom(zoom)
+        t.set_fonts(inter(13.0), ovel.font.Font.bitmap())
+        let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "", 0.0, 0.0, 60.0)
+        ti.show_focus(mut t, ti.box_id)
+        let _ = ti.on_text(mut t, ti.box_id, "Wave")
+        let f = ovel.core.FONT_UI
+        let caret = ti.caret.to_u64()
+        let end = t.x[ti.text_id.to_u64()] + t.fonts[f].pad + t.fonts[f].run_w(ti.ed.text, 0u64, 4u64)
+        let middle = t.x[caret] + t.w[caret] / 2.0
+        // At 100% it stands on a whole pixel.
+        assert (middle - end).abs() < if zoom == 1.0 { 0.51 } else { 0.01 }
+        assert zoom != 1.0 || t.x[caret] == t.x[caret].round()
+        // What is selected ends with its last letter.
+        let _ = ti.on_key(mut t, ti.box_id, 'a', ovel.input.MOD_CTRL)
+        let sel = ti.sel_first.to_u64()
+        assert (t.x[sel] + t.w[sel] - end).abs() < 0.01
+    }
+}

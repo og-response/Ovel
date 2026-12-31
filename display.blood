@@ -45,6 +45,19 @@ pub fn set_icon(mut t: ovel.core.Tree, id: u32, code: u32) {
     t.set_text(id, ovel.icons.text(code))
 }
 
+/// The icon `code` in `ink` with smooth edges, `size` units wide and high.
+/// An icon without a shape draws nothing: see `ovel.icons.shape`.
+pub fn smooth_icon(mut t: ovel.core.Tree, parent: u32, layer: u16, code: u32, x: f32, y: f32, size: f32, ink: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, ink)
+    set_smooth_icon(mut t, id, code)
+    id
+}
+
+/// Change the icon a node from `smooth_icon` shows; the same icon writes nothing.
+pub fn set_smooth_icon(mut t: ovel.core.Tree, id: u32, code: u32) {
+    t.set_path(id, ovel.icons.shape(code, t.w[id.to_u64()]) ?? ovel.path.Path.new())
+}
+
 // ------------------------------------------------------------------ big glyph
 
 /// A glyph of the font drawn big: one box of `scale` px per lit pixel, so a

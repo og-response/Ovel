@@ -22,6 +22,8 @@ StructuredBuffer<int4> views : register(t2);
 
 Texture2D<float> atlas : register(t0);
 Texture2D<float4> layer : register(t1);
+// The image of an image instance; none bound reads as clear.
+Texture2D<float4> image : register(t3);
 
 struct Inst {
     int4 rect : RECT;    // content x, y, w, h
@@ -44,6 +46,7 @@ static const uint CMD_GROUP_END = 6;
 static const uint CMD_ATLAS = 7;
 static const uint CMD_LINE = 8;
 static const uint CMD_LETTER = 9;
+static const uint CMD_IMAGE = 10;
 
 QuadOut vs_quad(uint vid : SV_VertexID, Inst i) {
     uint kind = i.data.w & 255;
@@ -139,6 +142,47 @@ uint letter_cover(int2 p, uint a, uint b) {
     return uint(lerp(up, low, k.y) * 255 + 0.5);
 }
 
+// Where pixel k of a side n pixels long falls on a side of the image size
+// pixels long, in 1/256 of its pixels: the same whole-number steps as place
+// in image.blood, so both draw the same pixels.
+uint place(uint k, uint n, uint size) {
+    if (n <= size + 1 && size <= n + 1) return min(k, size - 1) * 256;
+    uint d = n * 2;
+    // (k * 2 + 1) * size in two parts: whole it would not fit in 32 bits.
+    uint a = k * 2 + 1;
+    uint high = a * (size >> 7);
+    uint rest = high % d * 128 + a * (size & 127);
+    uint at = (high / d * 128 + rest / d) * 256 + rest % d * 256 / d;
+    return min(max(at, 128) - 128, (size - 1) * 256);
+}
+
+// A texel as red, green, blue, alpha: the texture holds them the other way round.
+uint4 image_texel(uint2 p) {
+    return uint4(image.Load(int3(p, 0)).abgr * 255.0 + 0.5);
+}
+
+// The image's color at pixel p of a rect of w x h pixels, mixed from the
+// four texels around it. A see-through one counts less, as on the CPU.
+uint4 image_at(uint2 p, uint w, uint h) {
+    uint iw, ih;
+    image.GetDimensions(iw, ih);
+    if (iw == 0 || ih == 0) return uint4(0, 0, 0, 0);
+    uint2 at = uint2(place(p.x, w, iw), place(p.y, h, ih));
+    uint2 a = at >> 8;
+    uint2 f = at & 255;
+    if (f.x == 0 && f.y == 0) return image_texel(a);
+    uint2 b = min(a + 1, uint2(iw - 1, ih - 1));
+    uint4 c0 = image_texel(a), c1 = image_texel(uint2(b.x, a.y));
+    uint4 c2 = image_texel(uint2(a.x, b.y)), c3 = image_texel(b);
+    uint4 weight = uint4((256 - f.x) * (256 - f.y), f.x * (256 - f.y), (256 - f.x) * f.y, f.x * f.y);
+    if ((c0.a & c1.a & c2.a & c3.a) == 255) return (c0 * weight.x + c1 * weight.y + c2 * weight.z + c3 * weight.w + 32768) >> 16;
+    weight *= uint4(c0.a, c1.a, c2.a, c3.a);
+    uint all = weight.x + weight.y + weight.z + weight.w;
+    if (all == 0) return uint4(0, 0, 0, 0);
+    uint3 rgb = (c0.rgb * weight.x + c1.rgb * weight.y + c2.rgb * weight.z + c3.rgb * weight.w + all / 2) / all;
+    return uint4(rgb, (all + 32768) >> 16);
+}
+
 float4 ps_quad(QuadOut i) : SV_Target {
     uint kind = i.data.w & 255;
     int2 local = int2(i.pos.xy) - i.rect.xy;
@@ -181,6 +225,11 @@ float4 ps_quad(QuadOut i) : SV_Target {
         uint a = (bytes_of(i.data.x).a * letter_cover(local, i.data.z, i.data.y) + 127) / 255;
         if (a == 0) discard;
         c.a = float(a) / 255.0;
+    } else if (kind == CMD_IMAGE) {
+        uint4 v = image_at(uint2(local), uint(i.rect.z), uint(i.rect.w));
+        uint a = (v.a * bytes_of(i.data.x).a + 127) / 255;
+        if (a == 0) discard;
+        c = float4(float3(v.rgb), float(a)) / 255.0;
     }
     // A group past the GPU's layers draws its children at its alpha.
     return float4(c.rgb * c.a, c.a) * group_alpha;

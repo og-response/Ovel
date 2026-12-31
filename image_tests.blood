@@ -1,0 +1,124 @@
+// Images: pixels of the app, shown as they are, stretched or see-through.
+namespace ovel
+
+/// An image `w` x `h` whose red is its column, green its row, times `step`.
+fn ramp(w: u32, h: u32, step: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
+    for y in 0..h {
+        for x in 0..w { out.push(((x * step) << 24u32) | ((y * step) << 16u32) | 255u32) }
+    }
+    out
+}
+
+/// A 40 x 30 page with an image node at (`x`, `y`), `w` x `h` units.
+fn image_page(zoom: f32, x: f32, y: f32, w: f32, h: f32) -> (ovel.core.Tree, u32) {
+    let t = black_page(40.0, 30.0, zoom)
+    let id = t.add_node(0u32, ovel.core.KIND_IMAGE, 0u16, x, y, w, h, 0u32, 0xFFFFFFFFu32)
+    (t, id)
+}
+
+test "image: one as large as its node is copied, also when rounding moves the node's edge" {
+    // At this zoom the node is 15 x 12 pixels at some places and 16 x 13 at others.
+    for x in [10.0f32, 10.1f32, 10.2f32, 10.3f32, 10.4f32] {
+        let (t, id) = image_page(1.5, x, x, 10.3, 8.3)
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(60u32, 45u32, 0x000000FFu32)
+        let src = ramp(15u32, 12u32, 10u32)
+        t.set_image(id, dl.images.add(15u32, 12u32, src.clone()))
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        let at = (x * 1.5).round().to_u32()
+        for k in 0..12u32 {
+            for i in 0..15u32 { assert fb.pixel_at(at + i, at + k) == src[(k * 15u32 + i).to_u64()] }
+        }
+        assert fb.pixel_at(at - 1u32, at) == 0x000000FFu32 && fb.pixel_at(at + 16u32, at) == 0x000000FFu32
+    }
+}
+
+test "image: a stretched one runs smoothly from its first pixel to its last" {
+    let (t, id) = image_page(1.0, 0.0, 0.0, 40.0, 30.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    t.set_image(id, dl.images.add(4u32, 3u32, ramp(4u32, 3u32, 80u32)))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(0u32, 0u32) == 0x000000FFu32 && fb.pixel_at(39u32, 29u32) == 0xF0A000FFu32
+    for x in 1..40u32 {
+        let step = red(fb, x, 7u32) - red(fb, x - 1u32, 7u32)
+        assert step <= 9u32
+    }
+    // Ten pixels stand for each one of the image: its middle has its color.
+    assert red(fb, 14u32, 0u32) <= 80u32 && red(fb, 15u32, 0u32) >= 80u32
+    // Smaller than the image: every pixel comes from inside it.
+    assert t.set_rect(id, 5.0, 5.0, 3.0, 1.0)
+    t.set_image(id, dl.images.add(200u32, 100u32, ramp(200u32, 100u32, 1u32)))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 5u32, 5u32) > 25u32 && red(fb, 5u32, 5u32) < 40u32 && red(fb, 7u32, 5u32) > 160u32
+    assert fb.pixel_at(4u32, 5u32) == 0x000000FFu32 && fb.pixel_at(8u32, 5u32) == 0x000000FFu32
+}
+
+test "image: the hidden color of a see-through pixel does not show when it is stretched" {
+    let (t, id) = image_page(1.0, 0.0, 0.0, 40.0, 30.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0xFFFFFFFFu32)
+    t.set_bg(0u32, 0xFFFFFFFFu32)
+    t.set_image(id, dl.images.add(2u32, 2u32, [0xFFFFFFFFu32, 0x00000000u32, 0x00000000u32, 0xFFFFFF80u32]))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for px in fb.pixels { assert px == 0xFFFFFFFFu32 }
+    // On black the alpha itself still runs smoothly.
+    t.set_bg(0u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 0u32, 0u32) == 255u32 && red(fb, 39u32, 0u32) == 0u32 && red(fb, 20u32, 0u32) > 100u32 && red(fb, 20u32, 0u32) < 150u32
+}
+
+test "image: its alpha, the node's and a group's mix with what is below" {
+    let (t, id) = image_page(1.0, 10.0, 10.0, 2.0, 1.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    t.set_image(id, dl.images.add(2u32, 1u32, [0xFFFFFF80u32, 0xFFFFFF00u32]))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 128u32 && red(fb, 11u32, 10u32) == 0u32
+    t.set_opacity(id, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 64u32
+    t.set_group(id, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 64u32 && red(fb, 11u32, 10u32) == 0u32
+}
+
+test "image: a new one repaints its node only, and the same one nothing" {
+    let (t, id) = image_page(1.0, 10.0, 10.0, 8.0, 6.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    let a = dl.images.add(8u32, 6u32, Vec.filled(48u64, 0x112233FFu32))
+    t.set_image(id, a)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    t.set_image(id, a)
+    assert !t.has_changes()
+    let b = dl.images.add(8u32, 6u32, Vec.filled(48u64, 0x445566FFu32))
+    t.set_image(id, b)
+    assert t.image_of(id) == b
+    let (_, _) = t.commit_frame()
+    // One instance, written in its place.
+    assert dl.sync(t) == 1u64
+    assert ovel.render.repaint(mut dl, mut fb, 0x000000FFu32) == 48u64
+    assert fb.pixel_at(17u32, 15u32) == 0x445566FFu32
+    t.set_image(id, ovel.image.NO_IMAGE)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(17u32, 15u32) == 0x000000FFu32
+}
+
+test "image: a removed one gives its pixels back, and its id shows nothing again" {
+    let s = ovel.image.Images.new()
+    let a = s.add(2u32, 2u32, Vec.filled(4u64, 1u32))
+    let b = s.add(1u32, 1u32, [2u32])
+    assert s.bytes_used() == 20u64
+    assert s.remove(a) == [1u32, 1u32, 1u32, 1u32] && s.remove(a).is_empty()
+    assert s.find(a) is .None && s.id_at(0u64) == ovel.image.NO_IMAGE && s.id_at(1u64) == b
+    let c = s.add(1u32, 1u32, [3u32])
+    assert c != a && s.find(c) == .Some(0u64) && s.find(a) is .None && s.list.len() == 2u64
+    // Many images after one another in one slot never name an old one.
+    for _ in 0..70000u64 {
+        let id = s.add(1u32, 1u32, [4u32])
+        assert id != ovel.image.NO_IMAGE && s.find(id) is .Some(_)
+        let _ = s.remove(id)
+    }
+}

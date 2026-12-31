@@ -8,10 +8,14 @@
 // copies its frame buffer to the window itself. With no event and no
 // animation neither thread runs.
 
+#define COBJMACROS
+
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <imm.h>
+#include <shellapi.h>
+#include <shlobj.h>
 
 #include "events.h"
 
@@ -23,6 +27,7 @@
 #define WM_APP_COMMIT (WM_APP + 5)
 #define WM_APP_CARET (WM_APP + 6)
 #define WM_APP_MARK (WM_APP + 7)
+#define WM_APP_ASK (WM_APP + 8)
 
 typedef struct {
     HWND hwnd;
@@ -38,6 +43,7 @@ typedef struct {
     HBRUSH brush;
     HCURSOR cursor;
     int min_w, min_h;  // client size at 100%, 0 for none
+    int theme;         // of the title bar: 0 the system's, 1 light, 2 dark
     int tracking, buttons, last_x, last_y;
     WCHAR high;        // a UTF-16 high surrogate waiting for its pair
     // The input method.
@@ -46,7 +52,15 @@ typedef struct {
     RECT caret;        // the app's caret, empty until the app says
     uint8_t *paste;    // the clipboard's text between its two calls
     int paste_len;
+    IFileOpenDialog *dialog;  // the one that is open now
+    volatile LONG asking;     // one is open, or was asked for
+    int quitting;      // the app closed the window under it
 } Host;
+
+// What `ask_file` wants, on its way to the window's thread.
+typedef struct {
+    WCHAR *title, *kinds;
+} Ask;
 
 static Host H;
 // Guards the queue and `open_now`, so `wake` is safe from any thread, also
@@ -77,18 +91,23 @@ static uint8_t *utf8_of(const WCHAR *s, int n, int len) {
     return utf8;
 }
 
-// Queue text an input method finished. The app puts it where the unfinished
-// text was.
-static void push_commit(const WCHAR *s, int n) {
+// Queue text an input method finished, or the path of a file.
+static void push_text(const WCHAR *s, int n, void (*queue)(const uint8_t *, int)) {
     int len = utf8_len(s, n);
     uint8_t *utf8 = utf8_of(s, n, len);
     if (!utf8) return;
     AcquireSRWLockExclusive(&lock);
-    queue_commit(utf8, len);
+    queue(utf8, len);
     SetEvent(H.signal);
     ReleaseSRWLockExclusive(&lock);
     free(utf8);
-    H.marking = 0;
+}
+
+// Queue text an input method finished. The app puts it where the unfinished
+// text was.
+static void push_commit(const WCHAR *s, int n) {
+    push_text(s, n, queue_commit);
+    if (n > 0) H.marking = 0;
 }
 
 // Queue the text an input method has not finished, of which it selects `lo`
@@ -227,8 +246,9 @@ static int system_dark(void) {
     return light == 0;
 }
 
-// A title bar in the system's theme.
-static void theme_title(HWND hwnd, BOOL dark) {
+// A title bar in the system's theme, or in the one the program asks for.
+static void theme_title(HWND hwnd) {
+    BOOL dark = H.theme ? H.theme == 2 : H.dark;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
 }
 
@@ -320,6 +340,46 @@ static LRESULT paste_text(HWND hwnd) {
     }
     CloseClipboard();
     return r;
+}
+
+static void drop_files(HDROP drop) {
+    UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+    for (UINT i = 0; i < count; i++) {
+        UINT n = DragQueryFileW(drop, i, NULL, 0);
+        WCHAR *path = malloc((n + 1) * sizeof(WCHAR));
+        if (path && DragQueryFileW(drop, i, path, n + 1)) push_text(path, (int)n, queue_file);
+        free(path);
+    }
+    DragFinish(drop);
+}
+
+// Show the system's dialog until the user is done with it. It runs a loop of
+// its own on this thread, so the window goes on hearing the system.
+static void ask_file(HWND hwnd, Ask *ask) {
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *d = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d))) {
+        COMDLG_FILTERSPEC spec = {ask->kinds, ask->kinds};
+        if (ask->title && *ask->title) IFileOpenDialog_SetTitle(d, ask->title);
+        if (ask->kinds && *ask->kinds) IFileOpenDialog_SetFileTypes(d, 1, &spec);
+        H.dialog = d;
+        IShellItem *item = NULL;
+        if (SUCCEEDED(IFileOpenDialog_Show(d, hwnd)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &item))) {
+            WCHAR *path = NULL;
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) push_text(path, lstrlenW(path), queue_file);
+            CoTaskMemFree(path);
+            IShellItem_Release(item);
+        }
+        H.dialog = NULL;
+        IFileOpenDialog_Release(d);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
+}
+
+static void free_ask(Ask *ask) {
+    free(ask->title);
+    free(ask->kinds);
+    free(ask);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -475,7 +535,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int dark = system_dark();
             if (dark != H.dark) {
                 H.dark = dark;
-                theme_title(hwnd, dark);
+                theme_title(hwnd);
                 push(EV_THEME, dark, 0, 0, 0, 0);
             }
         }
@@ -509,6 +569,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_COMMIT:
         push_commit((const WCHAR *)lp, (int)wp);
         return 0;
+    case WM_DROPFILES:
+        drop_files((HDROP)wp);
+        return 0;
+    case WM_APP_ASK:
+        if (!H.quitting) ask_file(hwnd, (Ask *)lp);
+        free_ask((Ask *)lp);
+        InterlockedExchange(&H.asking, 0);
+        if (H.quitting) DestroyWindow(hwnd);
+        return 0;
     case WM_APP_MARK:
         push_marked((const WCHAR *)lp, LOBYTE(wp), HIBYTE(wp), HIWORD(wp));
         return 0;
@@ -525,7 +594,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_QUIT:
-        DestroyWindow(hwnd);
+        H.quitting = 1;
+        // An open dialog ends first; the window goes when its loop is done.
+        // Before the dialog shows, `Close` ends it, and after that only its own window does.
+        if (H.dialog) {
+            IOleWindow *shown = NULL;
+            HWND box = NULL;
+            IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
+            if (SUCCEEDED(IFileOpenDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
+                if (SUCCEEDED(IOleWindow_GetWindow(shown, &box)) && box) PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
+                IOleWindow_Release(shown);
+            }
+        } else if (!H.asking) DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -545,6 +625,8 @@ static void make_window(void) {
     wc.hInstance = inst;
     wc.hbrBackground = H.brush;
     wc.lpszClassName = L"OvelWindowHost";
+    // The first icon in the program's file, in the size that each place asks for.
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     if (!RegisterClassExW(&wc)) return;
     H.dpi = (int)GetDpiForSystem();
     RECT r = {0, 0, MulDiv(H.want_w, H.dpi, 96), MulDiv(H.want_h, H.dpi, 96)};
@@ -564,10 +646,11 @@ static void make_window(void) {
     H.h = c.bottom;
     H.dark = system_dark();
     H.last_x = H.last_y = -32768;
-    theme_title(hwnd, H.dark);
+    theme_title(hwnd);
     // A hidden window is open and gets its pixels, but the desktop leaves it out.
     BOOL cloak = TRUE;
     if (H.flags & OPEN_HIDDEN) DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof cloak);
+    DragAcceptFiles(hwnd, TRUE);
     H.hwnd = hwnd;
 }
 
@@ -674,6 +757,17 @@ int32_t ovel_window_wait(int32_t mode, int32_t *out, size_t out_len, uint8_t *te
     return n;
 }
 
+// A frame goes to the window in bands of this many pixels. Windows can take
+// the frame as it is, but moves the channels one pixel at a time, which takes
+// 40 times as long as to hand it pixels of its own kind.
+#define BAND_PIXELS (1 << 17)
+static uint32_t band[BAND_PIXELS];
+
+// From 0xRRGGBBAA to 0x00RRGGBB.
+static void to_window_pixels(uint32_t *restrict out, const uint32_t *restrict in, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = in[i] >> 8;
+}
+
 // Copy `rects` (x0, y0, x1, y1 each, inside the frame) of the `w` x `h` frame
 // `px`, 0xRRGGBBAA a pixel, to the same place in the window. The first call
 // shows the window.
@@ -687,11 +781,7 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
     // The app's thread may still count in the pixels of a 100% screen.
     DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HDC dc = GetDC(H.hwnd);
-    // Windows reads the frame as it is, with the channels where Ovel has them.
-    struct {
-        BITMAPINFOHEADER head;
-        DWORD red, green, blue;
-    } bmi = {{sizeof(BITMAPINFOHEADER), w, 0, 1, 32, BI_BITFIELDS, 0, 0, 0, 0, 0}, 0xFF000000, 0x00FF0000, 0x0000FF00};
+    BITMAPINFO bmi = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB, 0, 0, 0, 0, 0}, {{0}}};
     for (size_t i = 0; dc && i + 3 < rects_len; i += 4) {
         int32_t x0 = rects[i], y0 = rects[i + 1], x1 = rects[i + 2], y1 = rects[i + 3];
         if (x0 < 0) x0 = 0;
@@ -699,9 +789,16 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
         if (x1 > w) x1 = w;
         if (y1 > h) y1 = h;
         if (x0 >= x1 || y0 >= y1) continue;
-        // The rect's rows as an image of their own, top row first.
-        bmi.head.biHeight = -(y1 - y0);
-        SetDIBitsToDevice(dc, x0, y0, (DWORD)(x1 - x0), (DWORD)(y1 - y0), x0, 0, 0, (UINT)(y1 - y0), px + (size_t)y0 * (size_t)w, (BITMAPINFO *)&bmi, DIB_RGB_COLORS);
+        int32_t wide = x1 - x0, rows = BAND_PIXELS / wide;
+        if (rows < 1) continue;
+        bmi.bmiHeader.biWidth = wide;
+        for (int32_t y = y0; y < y1; y += rows) {
+            int32_t n = y1 - y < rows ? y1 - y : rows;
+            for (int32_t r = 0; r < n; r++) to_window_pixels(band + (size_t)r * (size_t)wide, px + (size_t)(y + r) * (size_t)w + x0, (size_t)wide);
+            // The top row comes first.
+            bmi.bmiHeader.biHeight = -n;
+            SetDIBitsToDevice(dc, x0, y, (DWORD)wide, (DWORD)n, 0, 0, 0, (UINT)n, band, &bmi, DIB_RGB_COLORS);
+        }
     }
     GdiFlush();
     if (dc) ReleaseDC(H.hwnd, dc);
@@ -712,6 +809,12 @@ void ovel_window_title(const uint8_t *s, size_t len) {
     WCHAR *t = H.hwnd ? wide_of(s, len) : NULL;
     if (t) SetWindowTextW(H.hwnd, t);
     free(t);
+}
+
+// The title bar's theme: 0 the system's, 1 light, 2 dark.
+void ovel_window_theme(int32_t theme) {
+    H.theme = theme;
+    if (H.hwnd) theme_title(H.hwnd);
 }
 
 // 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.
@@ -748,6 +851,36 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
     H.paste_len = 0;
 }
 
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!H.hwnd || InterlockedExchange(&H.asking, 1)) return 0;
+    Ask *ask = calloc(1, sizeof *ask);
+    // "*." before each ending.
+    uint8_t *mask = malloc(kinds_len * 3 + 2);
+    if (!ask || !mask) {
+        free(ask);
+        free(mask);
+        InterlockedExchange(&H.asking, 0);
+        return 0;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < kinds_len; i++) {
+        if (i == 0 || kinds[i - 1] == ';') {
+            mask[n++] = '*';
+            mask[n++] = '.';
+        }
+        mask[n++] = kinds[i];
+    }
+    ask->title = wide_of(title, title_len);
+    ask->kinds = wide_of(mask, n);
+    free(mask);
+    if (PostMessageW(H.hwnd, WM_APP_ASK, 0, (LPARAM)ask)) return 1;
+    free_ask(ask);
+    InterlockedExchange(&H.asking, 0);
+    return 0;
+}
+
 // Wake the app out of `wait`. Any thread may call it, at any time.
 void ovel_window_wake(void) {
     AcquireSRWLockExclusive(&lock);
@@ -757,7 +890,8 @@ void ovel_window_wake(void) {
 
 void ovel_window_close(void) {
     if (H.thread) {
-        if (H.hwnd) SendMessageW(H.hwnd, WM_APP_QUIT, 0, 0);
+        // Posted, not sent: an open dialog ends when its loop takes a message.
+        if (H.hwnd) PostMessageW(H.hwnd, WM_APP_QUIT, 0, 0);
         WaitForSingleObject(H.thread, INFINITE);
         CloseHandle(H.thread);
     }
@@ -848,6 +982,20 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         WCHAR s[64];
         for (int i = 0; i < 64; i++) s[i] = i % 2 ? 0x672C : 0x65E5;
         SendMessageW(w, WM_APP_MARK, MAKEWPARAM(MAKEWORD(a * 2, b), c), (LPARAM)s);
+        break;
+    }
+    // `a` files dropped at once.
+    case EV_FILE: {
+        static const WCHAR name[] = L"C:\\\x65E5\x672C.pdf";
+        HGLOBAL g = GlobalAlloc(GHND, sizeof(DROPFILES) + ((size_t)a * 32 + 1) * sizeof(WCHAR));
+        DROPFILES *d = g ? GlobalLock(g) : NULL;
+        if (!d) break;
+        d->pFiles = sizeof *d;
+        d->fWide = TRUE;
+        WCHAR *at = (WCHAR *)(d + 1);
+        for (int i = 0; i < a; i++, at += sizeof name / sizeof *name) memcpy(at, name, sizeof name);
+        GlobalUnlock(g);
+        PostMessageW(w, WM_DROPFILES, (WPARAM)g, 0);
         break;
     }
     // `a` is the scale in 1/1000; the window grows with it, as on a real change.

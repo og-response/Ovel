@@ -1130,3 +1130,35 @@ test "controls: the caret's place on the screen follows the scrolling and stays 
     ti.show_focus(mut t, ovel.core.NO_NODE)
     assert ti.caret_at(t) is .None
 }
+
+test "icons: a shape fills its square to the edge and not past it, and scales with it" {
+    let drawn: u64 = 0u64
+    for i in 0..ovel.font.ICON_COUNT {
+        let code = ovel.font.ICON_FIRST + i
+        let .Some(small) = ovel.icons.shape(code, 16.0) else { continue }
+        let .Some(big) = ovel.icons.shape(code, 48.0) else { assert false; return }
+        drawn = drawn + 1u64
+        let n = ovel.path.count(small.bytes)
+        assert n > 3u64 && ovel.path.count(big.bytes) >= n
+        let (x0, y0, x1, y1) = (99.0f32, 99.0f32, 0.0f32, 0.0f32)
+        for k in 0..n {
+            let .Some((x, y)) = ovel.path.at(small.bytes, k) else { continue }
+            x0 = std.f32.min(x0, x)
+            y0 = std.f32.min(y0, y)
+            x1 = std.f32.max(x1, x)
+            y1 = std.f32.max(y1, y)
+        }
+        assert x0 >= 1.0 && y0 >= 1.0 && x1 <= 15.0 && y1 <= 15.0
+        assert std.f32.max(x1 - x0, y1 - y0) >= 8.0
+    }
+    assert drawn == 21u64 && ovel.icons.shape(ovel.icons.HEART, 16.0) is .None
+    let t = ovel.core.Tree.new()
+    let id = ovel.display.smooth_icon(mut t, ovel.core.NO_NODE, 0u16, ovel.icons.PLUS, 0.0, 0.0, 16.0, 0xFFFFFFFFu32)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 8u32, 5u32) > 100u32 && red(fb, 5u32, 5u32) == 0u32
+    ovel.display.set_smooth_icon(mut t, id, ovel.icons.MINUS)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 8u32, 5u32) == 0u32 && red(fb, 5u32, 8u32) > 60u32
+}

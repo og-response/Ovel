@@ -3,7 +3,8 @@
 //
 // X11 has no loop of its own while the user drags an edge, so all of this
 // runs on the app's thread: `wait` sleeps on the connection to the server,
-// and turns what arrives into the queue's events. Only `wake` may come from
+// and turns what arrives into the queue's events. The dialog that asks for a
+// file is another program, whose answer `wait` watches for. Only `wake` may come from
 // another thread; it writes to `wake_fd`, which `wait` watches too.
 
 #define _GNU_SOURCE
@@ -14,15 +15,19 @@
 #include <X11/XKBlib.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -46,11 +51,12 @@
 
 enum {
     A_PROTOCOLS, A_DELETE, A_NAME, A_UTF8, A_USER_TIME, A_CLIPBOARD, A_TARGETS, A_PLAIN, A_INCR, A_PASTE,
-    A_RESOURCES, A_MANAGER, A_SETTINGS, A_COUNT,
+    A_RESOURCES, A_MANAGER, A_SETTINGS, A_VARIANT, A_COUNT,
 };
 static const char *const ATOMS[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_USER_TIME", "CLIPBOARD", "TARGETS",
     "text/plain;charset=utf-8", "INCR", "OVEL_PASTE", "RESOURCE_MANAGER", "MANAGER", "_XSETTINGS_SETTINGS",
+    "_GTK_THEME_VARIANT",
 };
 
 // A key the input method has not answered for.
@@ -106,6 +112,10 @@ typedef struct {
     int clip_len;
     uint8_t *paste;            // the clipboard's text between its two calls
     int paste_len;
+    // The program that asks for a file, 0 for none, and what it wrote so far.
+    pid_t asking;
+    int answer_fd, answer_len;
+    uint8_t answer[PATH_BYTES + 1];
 } Host;
 
 static Host H;
@@ -119,11 +129,11 @@ static int64_t now_ns(void) {
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-// Sleep until the server sends something, `wake` is called or `ns` pass; negative is no limit.
+// Sleep until the server sends something, the dialog answers, `wake` is called or `ns` pass; negative is no limit.
 static void sleep_for(int64_t ns) {
-    struct pollfd f[2] = {{ConnectionNumber(H.d), POLLIN, 0}, {wake_fd, POLLIN, 0}};
+    struct pollfd f[3] = {{ConnectionNumber(H.d), POLLIN, 0}, {wake_fd, POLLIN, 0}, {H.asking ? H.answer_fd : -1, POLLIN, 0}};
     struct timespec t = {ns / 1000000000LL, ns % 1000000000LL};
-    ppoll(f, 2, ns < 0 ? NULL : &t, NULL);
+    ppoll(f, 3, ns < 0 ? NULL : &t, NULL);
 }
 
 // Another program's window may go away while we talk to it. By default Xlib
@@ -822,6 +832,95 @@ static void handle(XEvent *e) {
     }
 }
 
+// ---------------------------------------------------------------- files
+
+static void end_dialog(void) {
+    if (!H.asking) return;
+    close(H.answer_fd);
+    waitpid(H.asking, NULL, 0);
+    H.asking = 0;
+}
+
+// Take what the dialog wrote: a path and a line end, or nothing when the
+// user cancelled. It ends when it closes its side.
+static void read_answer(void) {
+    if (!H.asking) return;
+    uint8_t rest[256];
+    ssize_t n;
+    for (;;) {
+        int room = (int)sizeof H.answer - H.answer_len;
+        n = room > 0 ? read(H.answer_fd, H.answer + H.answer_len, (size_t)room) : read(H.answer_fd, rest, sizeof rest);
+        if (n <= 0) break;
+        // Longer than any path that counts: the length alone says so.
+        if (room > 0) H.answer_len += (int)n;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    if (H.answer_len && H.answer[H.answer_len - 1] == '\n') queue_file(H.answer, H.answer_len - 1);
+    end_dialog();
+}
+
+// Whether the shell would find the program `name`.
+static int installed(const char *name) {
+    const char *dir = getenv("PATH");
+    while (dir && *dir) {
+        size_t n = strcspn(dir, ":");
+        char path[PATH_BYTES];
+        if (n && snprintf(path, sizeof path, "%.*s/%s", (int)n, dir, name) < (int)sizeof path && access(path, X_OK) == 0) return 1;
+        dir += n + (dir[n] == ':');
+    }
+    return 0;
+}
+
+// Copy text with a 0 at its end, cut before a character that does not fit.
+static size_t copy_text(char *to, size_t room, const uint8_t *s, size_t len) {
+    size_t n = len < room ? len : room - 1;
+    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
+    if (n) memcpy(to, s, n);
+    to[n] = 0;
+    return n;
+}
+
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open
+// already, or when there is neither zenity nor kdialog.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    int pipes[2], zenity = installed("zenity");
+    if (!H.win || H.asking || (!zenity && !installed("kdialog")) || pipe2(pipes, O_CLOEXEC)) return 0;
+    char name[256], filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
+    copy_text(name, sizeof name, title, title_len);
+    // "*.pdf *.PDF" for each ending.
+    size_t at = 0;
+    while (at < kinds_len) {
+        size_t end = at;
+        while (end < kinds_len && kinds[end] != ';') end++;
+        for (int upper = 0; upper < 2 && strlen(filter) + (end - at) + 4 < sizeof filter; upper++) {
+            char *to = filter + strlen(filter);
+            memcpy(to, "*.", 2);
+            to += 2;
+            for (size_t i = at; i < end; i++) *to++ = (char)(upper ? toupper(kinds[i]) : tolower(kinds[i]));
+            *to = ' ';
+        }
+        at = end + 1;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        dup2(pipes[1], STDOUT_FILENO);
+        if (zenity) execlp("zenity", "zenity", "--file-selection", "--title", name, *mask ? filter : (char *)NULL, (char *)NULL);
+        else execlp("kdialog", "kdialog", "--title", name, "--getopenfilename", ".", *mask ? mask : (char *)NULL, (char *)NULL);
+        _exit(127);
+    }
+    close(pipes[1]);
+    if (child < 0) {
+        close(pipes[0]);
+        return 0;
+    }
+    fcntl(pipes[0], F_SETFL, O_NONBLOCK);
+    H.asking = child;
+    H.answer_fd = pipes[0];
+    H.answer_len = 0;
+    return 1;
+}
+
 // Turn all that has arrived into events.
 static void pump(void) {
     while (XPending(H.d)) {
@@ -838,6 +937,7 @@ static void pump(void) {
             key_sent(&e.xkey, drawn);
         }
     }
+    read_answer();
     uint64_t calls;
     if (read(wake_fd, &calls, sizeof calls) == sizeof calls) queue_push(EV_WAKE, 0, 0, 0, 0, 0);
     // An answer to another program must not wait for our next event.
@@ -874,13 +974,19 @@ void ovel_window_wake(void) {
 void ovel_window_title(const uint8_t *s, size_t len) {
     if (!H.win) return;
     char t[1024];
-    size_t n = len < sizeof t ? len : sizeof t - 1;
-    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
-    if (n) memcpy(t, s, n);
-    t[n] = 0;
+    size_t n = copy_text(t, sizeof t, s, len);
     // The name window managers read now, and the old one in its old encoding.
     XChangeProperty(H.d, H.win, H.atom[A_NAME], H.atom[A_UTF8], 8, PropModeReplace, (uint8_t *)t, (int)n);
     Xutf8SetWMProperties(H.d, H.win, t, t, NULL, 0, NULL, NULL, NULL);
+    XFlush(H.d);
+}
+
+// The theme of the frame around the window, which the window manager draws: 0 the desktop's, 1 light, 2 dark.
+void ovel_window_theme(int32_t theme) {
+    if (!H.win) return;
+    const char *name = theme == 2 ? "dark" : "light";
+    if (theme) XChangeProperty(H.d, H.win, H.atom[A_VARIANT], H.atom[A_UTF8], 8, PropModeReplace, (const uint8_t *)name, (int)strlen(name));
+    else XDeleteProperty(H.d, H.win, H.atom[A_VARIANT]);
     XFlush(H.d);
 }
 
@@ -926,6 +1032,8 @@ void ovel_window_min_size(int32_t w, int32_t h) {
 }
 
 void ovel_window_close(void) {
+    if (H.asking) kill(H.asking, SIGTERM);
+    end_dialog();
     if (H.d) {
         if (H.ic) XDestroyIC(H.ic);
         if (H.im) XCloseIM(H.im);
@@ -1159,6 +1267,10 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         mark_draw(NULL, NULL, (XPointer)&d);
         return;
     }
+    // `a` files at once.
+    case EV_FILE:
+        for (int i = 0; i < a; i++) queue_file((const uint8_t *)"/\xE6\x97\xA5\xE6\x9C\xAC.pdf", 11);
+        return;
     case EV_SCALE:
         change_scale(a);
         return;

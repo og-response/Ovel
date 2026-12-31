@@ -27,13 +27,19 @@ pub extern service Native {
     fn cursor(shape: i32) = "ovel_window_cursor"
     fn min_size(w: i32, h: i32) = "ovel_window_min_size"
     fn caret(x: i32, y: i32, h: i32) = "ovel_window_caret"
+    fn theme(theme: i32) = "ovel_window_theme"
     fn copy(s: [u8]) -> i32 = "ovel_window_copy"
     fn paste() -> i32 = "ovel_window_paste"
     fn paste_into(mut out: [u8]) = "ovel_window_paste_into"
-    fn wake() = "ovel_window_wake"
+    fn ask_file(title: [u8], kinds: [u8]) -> i32 = "ovel_window_ask_file"
     fn close() = "ovel_window_close"
     fn read(mut px: [u32], w: i32, h: i32) -> i32 = "ovel_window_read"
     fn fake(kind: i32, a: i32, b: i32, c: i32) = "ovel_window_fake"
+}
+
+/// The one call of the C side that any thread may make.
+pub shareable extern service Waker {
+    fn wake() = "ovel_window_wake"
 }
 
 // Event kinds and what `a` to `e` hold, as in the C side. Pixels, not units.
@@ -55,6 +61,7 @@ const EV_WAKE: i32 = 15i32
 const EV_SCROLL: i32 = 16i32
 const EV_LOST: i32 = 17i32
 const EV_MARKED: i32 = 18i32
+const EV_FILE: i32 = 19i32
 const EVENT_INTS: u64 = 6u64
 const TEXT_ROOM: u64 = 4096u64
 
@@ -215,6 +222,8 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         if b > 0i32 && !w.marking { w.texts = w.texts + 1u64 }
         w.marking = b > 0i32
         out.push(.ImeMarked { text, lo: c.to_u64(), hi: d.to_u64() })
+    } else if kind == EV_FILE {
+        out.push(.File(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
     } else if kind == EV_SCALE {
         let scale = a.to_f32() / 1000.0
         w.host.set_scale(scale)
@@ -318,6 +327,22 @@ pub fn WindowHost.set_min_size(w: WindowHost, width: u32, height: u32) needs { N
     Native.min_size(width.to_i32(), height.to_i32())
 }
 
+/// Whose colors the title bar has.
+@derive(Copy)
+pub enum FrameTheme {
+    System
+    Light
+    Dark
+}
+
+/// Give the title bar the colors of a program that has a theme of its own.
+/// On macOS no `Theme` event comes until it is `.System` again; on Linux
+/// it is up to the window manager.
+pub fn WindowHost.set_theme(w: WindowHost, theme: FrameTheme) needs { Native } {
+    let _ = w
+    Native.theme(match theme { .System => 0i32, .Light => 1i32, .Dark => 2i32 })
+}
+
 /// The text on the clipboard, its line ends `\n`; `.None` when it holds no text.
 pub fn WindowHost.clipboard(w: WindowHost) -> Option<str> needs { Native } {
     let _ = w
@@ -334,10 +359,23 @@ pub fn WindowHost.set_clipboard(w: WindowHost, text: str) -> bool needs { Native
     Native.copy(std.bytes.of_str(text)) != 0i32
 }
 
+/// Ask the user for a file in the system's own dialog, called `title`. It
+/// lists the files that end in one of `kinds`, such as "pdf", or every file
+/// for none. The window goes on meanwhile: the answer comes later as a
+/// `File` event, and none comes when the user cancels. False when the
+/// dialog is open already or the system has none: on Linux it is the one of
+/// `zenity` or `kdialog`.
+pub fn WindowHost.ask_file(w: WindowHost, title: str, kinds: [str]) -> bool needs { Native } {
+    let _ = w
+    let list = ""
+    for k in kinds { list.push(if list.is_empty() { k } else { ";$k" }) }
+    Native.ask_file(std.bytes.of_str(title), std.bytes.of_str(list)) != 0i32
+}
+
 /// End the `poll` that sleeps, with a `Wake` event. Any thread may call it,
 /// such as one that finished loading a file; with no window it does nothing.
-pub fn wake() needs { Native } {
-    Native.wake()
+pub fn wake() needs { Waker } {
+    Waker.wake()
 }
 
 pub fn WindowHost.close(move w: WindowHost) needs { Native } {

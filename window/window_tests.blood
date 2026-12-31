@@ -39,9 +39,9 @@ fn shows_frame(w: WindowHost) -> bool needs { Native } {
     px == fb.pixels
 }
 
-test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native, std.sys.Host } { whole_life(std.sys.Fs.exists("C:/Windows")?) } }
+test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native, Waker, std.sys.Host } { whole_life(std.sys.Fs.exists("C:/Windows")?) } }
 
-fn whole_life(windows: bool) needs { Native } {
+fn whole_life(windows: bool) needs { Native, Waker } {
     let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Ovel tests", .Hidden) else { assert false; return }
     // One window at a time.
     assert WindowHost.open_as(spec(10u32, 10u32), "Second", .Hidden) is .None
@@ -191,6 +191,15 @@ fn whole_life(windows: bool) needs { Native } {
     let got = collect(mut w, 1u64)
     assert got.len() == 1u64 && got[0u64] == .ImeCommit("日本")
 
+    // Files dropped at once are an event each.
+    Native.fake(EV_FILE, 2i32, 0i32, 0i32)
+    let dropped = collect(mut w, 2u64)
+    assert dropped.len() == 2u64
+    for e in dropped {
+        let .File(path) = e else { assert false; return }
+        assert path.ends_with("日本.pdf")
+    }
+
     // The system's side: focus, theme, close, and a wake.
     Native.fake(EV_FOCUS, 1i32, 0i32, 0i32)
     Native.fake(EV_CLOSE, 0i32, 0i32, 0i32)
@@ -200,6 +209,12 @@ fn whole_life(windows: bool) needs { Native } {
     Native.fake(EV_THEME, 0i32, 0i32, 0i32)
     let themed = collect(mut w, 1u64)
     assert themed.len() == 1u64 && themed[0u64] == .Theme { dark } && w.dark == dark
+    // A theme of the program's own says nothing about the system's.
+    for own in [FrameTheme.Dark, .Light, .System] {
+        w.set_theme(own)
+        let _ = w.frame()
+        assert w.poll(false).is_empty() && w.dark == dark
+    }
     wake()
     wake()
     let woken = w.poll(true)
@@ -273,4 +288,25 @@ fn fn_px(units: f32, scale: f32) -> i32 { (units * scale).round().to_i32() }
 fn drain(mut w: WindowHost) needs { Native } {
     let end = std.perf.now_ns() + 50000000u64
     while std.perf.now_ns() < end { let _ = w.poll(false) }
+}
+
+// A dialog comes to the front of the screen, so this one waits for OVEL_TEST_DIALOG=1.
+test "window: closing under an open file dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog() } } }
+
+fn close_under_dialog() needs { Native, std.sys.Env } {
+    if std.sys.Env.var("OVEL_TEST_DIALOG") != .Some("1") { return }
+    for wait in [0u64, 100000000u64, 800000000u64] {
+        let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Dialog", .Hidden) else { assert false; return }
+        // Linux may have no program that shows one.
+        if !w.ask_file("Open", ["pdf"]) {
+            assert std.os.linux()
+            w.close()
+            return
+        }
+        assert !w.ask_file("Open", ["pdf"])
+        let end = std.perf.now_ns() + wait
+        while std.perf.now_ns() < end { let _ = w.poll(false) }
+        w.close()
+        assert std.perf.now_ns() < end + 5000000000u64
+    }
 }

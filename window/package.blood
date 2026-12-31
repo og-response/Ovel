@@ -4,13 +4,13 @@ Package {
     deps: [
         Dep { name: "ovel" }
     ]
-    test_caps: [.Fs, .Stdio, .Clock]
+    test_caps: [.Fs, .Stdio, .Clock, .Env]
     ffi: .Some { value: Ffi {
         symbols: ["ovel_window_*"]
         macos: Link {
             c_sources: ["cocoa.m"]
             c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "IOSurface", "QuartzCore"]
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "IOSurface", "QuartzCore", "UniformTypeIdentifiers"]
         }
         linux: Link {
             c_sources: ["x11.c"]
@@ -21,7 +21,7 @@ Package {
         windows: Link {
             c_sources: ["win32.c"]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00"]
-            libs: ["user32", "gdi32", "dwmapi", "imm32", "advapi32"]
+            libs: ["user32", "gdi32", "dwmapi", "imm32", "advapi32", "shell32", "ole32", "uuid"]
         }
     } }
 }

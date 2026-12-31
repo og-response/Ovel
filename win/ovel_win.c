@@ -2,7 +2,7 @@
 //
 // The Blood side keeps the tree and the draw list. This file keeps the GPU
 // objects, turns window messages into a queue of small events, and draws
-// what it is given: instance spans to copy, layer views, the glyph atlas's
+// what it is given: instance spans to copy, layer views, images, the glyph atlas's
 // dirty rect, and a short program of draws per damage rect. Nothing here
 // runs between frames: with no event and no animation the thread sleeps in
 // the message wait.
@@ -14,6 +14,7 @@
 #include <dwmapi.h>
 #include <psapi.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "shaders.h"
@@ -58,6 +59,11 @@ typedef struct {
 } Plane;
 
 typedef struct {
+    ID3D11Texture2D *tex;
+    ID3D11ShaderResourceView *srv;
+} Image;
+
+typedef struct {
     HWND hwnd;
     int activate, shown, tracking;
     ID3D11Device *dev;
@@ -83,6 +89,8 @@ typedef struct {
     ID3D11Texture2D *atlas;
     ID3D11ShaderResourceView *atlas_srv;
     uint32_t atlas_w, atlas_h;
+    Image *images;
+    uint32_t image_cap;
     ID3D11BlendState *blend;
     ID3D11RasterizerState *raster;
     Plane planes[MAX_PLANES];
@@ -321,7 +329,7 @@ static Plane *plane(int i) {
 
 // The length of the op at prog[i], or 0 when it is unknown or cut off.
 static size_t op_len(const int32_t *prog, size_t prog_len, size_t i) {
-    static const size_t lens[] = {0, 5, 2, 4, 5, 8 + TURN_FLOATS, 6};
+    static const size_t lens[] = {0, 6, 2, 4, 5, 8 + TURN_FLOATS, 6};
     int32_t op = prog[i];
     size_t n = op >= OP_DRAW && op <= OP_NEAR ? lens[op] : 0;
     return n <= prog_len - i ? n : 0;
@@ -505,6 +513,16 @@ static int make_gpu(void) {
     return 0;
 }
 
+static void release_images(void) {
+    for (uint32_t i = 0; i < H.image_cap; i++) {
+        RELEASE(H.images[i].srv);
+        RELEASE(H.images[i].tex);
+    }
+    free(H.images);
+    H.images = NULL;
+    H.image_cap = 0;
+}
+
 // Everything make_gpu made. The window, the events and the fibers stay.
 static void release_gpu(void) {
     if (H.ctx) {
@@ -514,6 +532,7 @@ static void release_gpu(void) {
         ID3D11DeviceContext_Flush(H.ctx);
     }
     release_planes();
+    release_images();
     RELEASE(H.atlas_srv);
     RELEASE(H.atlas);
     RELEASE(H.inst);
@@ -569,7 +588,7 @@ int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t
 
 // After the device was lost: make it and everything on it again, for the
 // same window. 0, or a negative step. The caller then sends everything
-// again: instances, the atlas and the views.
+// again: instances, images, the atlas and the views.
 int32_t ovel_win_recover(void) {
     if (!H.dev && !H.hwnd && !H.w) return -1;
     release_gpu();
@@ -783,6 +802,39 @@ int32_t ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, ui
     return 0;
 }
 
+// Make the texture of image `slot` from `w` x `h` pixels, 0xRRGGBBAA each,
+// in place of the one the slot has; with no pixels, only drop that one. 0,
+// or -1 when it cannot be made.
+int32_t ovel_win_image(uint32_t slot, const uint32_t *px, size_t len, uint32_t w, uint32_t h) {
+    if (!H.dev) return -1;
+    if (slot >= H.image_cap) {
+        if (len == 0) return 0;
+        uint32_t cap = slot + 1 > H.image_cap * 2 ? slot + 1 : H.image_cap * 2;
+        Image *next = realloc(H.images, cap * sizeof *next);
+        if (!next) return -1;
+        memset(next + H.image_cap, 0, (cap - H.image_cap) * sizeof *next);
+        H.images = next;
+        H.image_cap = cap;
+    }
+    Image *m = &H.images[slot];
+    RELEASE(m->srv);
+    RELEASE(m->tex);
+    if (len == 0) return 0;
+    if (w == 0 || h == 0 || len < (size_t)w * h) return -1;
+    D3D11_TEXTURE2D_DESC d = {0};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_IMMUTABLE;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA init = {px, w * 4, 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, &init, &m->tex)) ||
+        FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)m->tex, NULL, &m->srv))) {
+        RELEASE(m->tex);
+        return -1;
+    }
+    return 0;
+}
+
 // Resize the swap chain to the client size, if it changed. 0, or -1 when
 // that failed: the caller then makes the device again at the new size.
 static int resize_if_asked(void) {
@@ -885,6 +937,7 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
             int32_t op = prog[i];
             if (op == OP_DRAW) {
                 int32_t first = prog[i + 1], count = prog[i + 2], t = prog[i + 3];
+                int m = prog[i + 5];
                 float alpha = prog[i + 4] / 255.0f;
                 if (t != bound) {
                     ID3D11RenderTargetView *v = target_of(t);
@@ -892,6 +945,10 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
                     bound = t;
                 }
                 if (alpha != H.alpha) update_frame_cb(alpha);
+                if (m >= 0) {
+                    ID3D11ShaderResourceView *srv = (uint32_t)m < H.image_cap ? H.images[m].srv : NULL;
+                    ID3D11DeviceContext_PSSetShaderResources(H.ctx, 3, 1, &srv);
+                }
                 if (count > 0) ID3D11DeviceContext_DrawInstanced(H.ctx, 4, (UINT)count, 0, (UINT)first);
             } else if (op == OP_BEGIN) {
                 Plane *p = plane(prog[i + 1]);

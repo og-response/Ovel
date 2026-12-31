@@ -367,6 +367,80 @@ fn gpu_deep() needs { Native, std.sys.Fs, std.sys.Env } {
     host.close()
 }
 
+test "win: images match the CPU: as they are, stretched, faded, in a group and in a scrolled layer" { provide { std.sys.Host } { provide { Native } { gpu_images() } } }
+
+/// `w` x `h` pixels where neighbours differ in every channel, the alpha too if asked.
+fn speckle(w: u32, h: u32, clear: bool) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>((w * h).to_u64())
+    let seed: u32 = 7u32
+    for _ in 0..w * h {
+        seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        let c = seed ^ (seed >> 13u32)
+        out.push(if clear { c } else { c | 255u32 })
+    }
+    out
+}
+
+fn gpu_images() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    let (label, card, layer) = test_scene(mut t)
+    let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
+    let sizes = [(30u32, 20u32, false), (7u32, 5u32, false), (90u32, 70u32, false), (30u32, 20u32, true), (1u32, 1u32, false), (12000u32, 1u32, false)]
+    let ids = Vec.new<u32>()
+    for (w, h, clear) in sizes { ids.push(host.dl.images.add(w, h, speckle(w, h, clear))) }
+    let nodes = Vec.new<u32>()
+    for (parent, at, x, y, w, h) in [
+        (0u32, 0u16, 5.0f32, 3.0f32, 30.0f32, 20.0f32),
+        (0u32, 0u16, 40.0f32, 3.0f32, 45.0f32, 26.0f32),
+        (0u32, 0u16, 5.0f32, 70.0f32, 31.0f32, 21.0f32),
+        (card, 0u16, 105.0f32, 22.0f32, 41.0f32, 15.0f32),
+        (0u32, layer, 95.0f32, 72.0f32, 12.0f32, 40.0f32),
+        // So large that a place in it needs more than 32 bits on the way.
+        (0u32, 0u16, -90000.0f32, 96.0f32, 200000.0f32, 4.0f32),
+    ] {
+        let id = t.add_node(parent, ovel.core.KIND_IMAGE, at, x, y, w, h, 0u32, 0xFFFFFFFFu32)
+        t.set_image(id, ids[nodes.len()])
+        nodes.push(id)
+    }
+    t.set_opacity(nodes[1u64], 0.6)
+    let step = 0u32
+    while step < 5u32 {
+        if step == 1u32 {
+            // Other pixels in one node, and a scroll under another.
+            let _ = host.dl.images.remove(ids[0u64])
+            ids[0u64] = host.dl.images.add(30u32, 20u32, speckle(30u32, 20u32, true))
+            t.set_image(nodes[0u64], ids[0u64])
+            t.scroll_layer(layer, 0.0, 5.0)
+        } else if step == 2u32 {
+            // The device is lost, and every texture with it.
+            assert host.recover()
+            t.set_text(label, "again")
+        } else if step == 3u32 {
+            let _ = host.dl.images.remove(ids[2u64])
+            t.set_opacity(nodes[2u64], 0.9)
+        } else if step == 4u32 {
+            // Another list, whose first image has an id the GPU knows.
+            host.reset()
+            ids[1u64] = host.dl.images.add(20u32, 20u32, speckle(20u32, 20u32, false))
+            for id in nodes { t.set_image(id, ids[1u64]) }
+        }
+        assert host.frame(mut t)
+        let gpu = host.read()
+        let dl = ovel.render.DrawList.new()
+        dl.images = copy_of(host.dl.images)
+        let _ = dl.sync(t)
+        let fb = ovel.render.FrameBuffer.new(160u32, 100u32, 0x000000FFu32)
+        let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+        assert gpu.len() == fb.pixels.len() && colors(gpu) == 64u64
+        let (bad, worst) = diff(gpu, fb.pixels, 2u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, fb.pixels, 160u32)}") }
+        assert bad == 0u64
+        step = step + 1u32
+    }
+    host.close()
+}
+
 test "win: the gallery's fourth page matches the CPU while its panels, messages and sidebar move" { provide { std.sys.Host } { provide { Native } { gpu_desk() } } }
 
 fn gpu_desk() needs { Native, std.sys.Fs, std.sys.Env } {
@@ -424,6 +498,46 @@ fn gpu_source() needs { Native, std.sys.Fs, std.sys.Env } {
         let cpu = cpu_pixels(t, w, h, theme.bg)
         let (bad, worst) = diff(gpu, cpu, 3u32)
         if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
+        assert bad == 0u64
+    }
+    host.close()
+}
+
+fn copy_of(s: ovel.image.Images) -> ovel.image.Images {
+    let out = ovel.image.Images.new()
+    for p in s.list { out.list.push(ovel.image.Image { w: p.w, h: p.h, pixels: p.pixels.clone(), opaque: p.opaque, gen: p.gen }) }
+    out
+}
+
+test "win: images in one frame with a line and a posed card match the CPU" { provide { std.sys.Host } { provide { Native } { gpu_images_in_depth() } } }
+
+fn gpu_images_in_depth() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    let (_, card, _) = test_scene(mut t)
+    let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
+    let image = host.dl.images.add(30u32, 20u32, speckle(30u32, 20u32, true))
+    let flat = t.add_node(0u32, ovel.core.KIND_IMAGE, 0u16, 5.0, 3.0, 30.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    let held = t.add_node(card, ovel.core.KIND_IMAGE, 0u16, 100.0, 15.0, 40.0, 26.0, 0u32, 0xFFFFFFFFu32)
+    t.set_image(flat, image)
+    t.set_image(held, image)
+    // An image is hit like any node, though its kind comes after the lines'.
+    assert t.kinds[flat.to_u64()] == ovel.core.KIND_IMAGE && ovel.input.hit_test(t, 10.0, 8.0) == flat
+    let line = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 1.0, 0xF0F0F0FFu32, 0xFFFFFFFFu32)
+    t.set_line(line, 3.0, 6.0, 80.0, 47.0, 2.0)
+    for step in 0..3u64 {
+        // Flat, leaning, then turned further.
+        if step == 1u64 { t.set_pose(card, ovel.depth.Pose { turn_y: 35.0, eye: 150.0 }) }
+        if step == 2u64 { t.set_pose(card, ovel.depth.Pose { turn_y: 55.0, turn_z: 10.0, eye: 150.0 }) }
+        assert host.frame(mut t)
+        let gpu = host.read()
+        let dl = ovel.render.DrawList.new()
+        dl.images = copy_of(host.dl.images)
+        let _ = dl.sync(t)
+        let fb = ovel.render.FrameBuffer.new(160u32, 100u32, 0x000000FFu32)
+        let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+        let (bad, worst) = diff(gpu, fb.pixels, 3u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, fb.pixels, 160u32)}") }
         assert bad == 0u64
     }
     host.close()

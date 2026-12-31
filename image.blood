@@ -1,0 +1,161 @@
+/// Ovel Image — pictures of pixels: a photo, a page of a document, a video
+/// frame. The renderer keeps them (`DrawList.images`); a `KIND_IMAGE` node
+/// names one with `Tree.set_image` and shows it over its rect.
+///
+/// The pixels of an image never change. New pixels are a new image, so a
+/// node that shows the same one costs nothing, and a GPU host sends each
+/// image once.
+namespace ovel.image
+
+/// Id that names no image.
+pub const NO_IMAGE: u32 = 4294967295u32
+
+/// The largest side of an image: what every Direct3D 11 card can hold.
+pub const MAX_SIDE: u32 = 16384u32
+
+const MAX_IMAGES: u64 = 65535u64
+
+pub struct Image {
+    w: u32
+    h: u32
+    /// `0xRRGGBBAA`, row by row from the top left; the color is not
+    /// multiplied by the alpha.
+    pixels: Vec<u32>
+    /// Every pixel has full alpha.
+    opaque: bool
+    /// Counts the images that had this slot: the high half of an id.
+    gen: u32
+}
+
+pub struct Images {
+    list: Vec<Image>
+    /// Bumped by each `add` and `remove`.
+    changes: u64
+}
+
+pub fn Images.new() -> Images {
+    Images { list: Vec.new<Image>(), changes: 0u64 }
+}
+
+/// Keep an image and give its id. The slot of a removed one is used again,
+/// but under the same id only after 65535 other images in it.
+pub fn Images.add(mut s: Images, w: u32, h: u32, move pixels: Vec<u32>) -> u32
+    requires w > 0u32 && h > 0u32 && w <= MAX_SIDE && h <= MAX_SIDE && pixels.len() == w.to_u64() * h.to_u64()
+{
+    let all: u32 = 255u32
+    for p in pixels { all = all & p }
+    let slot: u64 = 0u64
+    while slot < s.list.len() && s.list[slot].w > 0u32 { slot = slot + 1u64 }
+    if slot == s.list.len() {
+        if slot == MAX_IMAGES { return NO_IMAGE }
+        s.list.push(Image { w: 0u32, h: 0u32, pixels: Vec.new<u32>(), opaque: false, gen: 0u32 })
+    }
+    let gen = s.list[slot].gen % 65535u32 + 1u32
+    s.list[slot] = Image { w, h, pixels, opaque: all == 255u32, gen }
+    s.changes = s.changes + 1u64
+    (gen << 16u32) | slot.to_u32()
+}
+
+/// Forget an image and give its pixels back, for the next one to reuse;
+/// empty when there is no such image. A node that still names it keeps what
+/// is on screen until its area is painted again, and then draws nothing.
+pub fn Images.remove(mut s: Images, id: u32) -> Vec<u32> {
+    let .Some(slot) = s.find(id) else { return Vec.new<u32>() }
+    let pixels = std.mem.take(mut s.list[slot].pixels)
+    s.list[slot].w = 0u32
+    s.list[slot].h = 0u32
+    s.changes = s.changes + 1u64
+    pixels
+}
+
+/// The slot of image `id` in `list`, `.None` when it was removed.
+pub fn Images.find(s: Images, id: u32) -> Option<u64> {
+    let slot = (id & 65535u32).to_u64()
+    if slot < s.list.len() && s.list[slot].w > 0u32 && s.list[slot].gen == (id >> 16u32) { .Some(slot) } else { .None }
+}
+
+/// The id of the image in `slot`, `NO_IMAGE` for a free one.
+pub fn Images.id_at(s: Images, slot: u64) -> u32 {
+    if slot >= s.list.len() || s.list[slot].w == 0u32 { return NO_IMAGE }
+    (s.list[slot].gen << 16u32) | slot.to_u32()
+}
+
+pub fn Images.bytes_used(s: Images) -> u64 {
+    let n: u64 = 0u64
+    for p in s.list { n = n + p.pixels.len() * 4u64 }
+    n
+}
+
+/// Where pixel `k` of a side `n` pixels long falls on a side of the image
+/// `size` pixels long, in 1/256 of its pixels, from the middle of the first
+/// one to the middle of the last. An image within one pixel of the node's
+/// side is not stretched: rounding the node's rect to whole pixels must not
+/// blur what was made at its size. Whole numbers only, the same steps as the
+/// GPU shader, so both draw the same pixels.
+pub fn place(k: u32, n: u32, size: u32) -> u32 {
+    if n <= size + 1u32 && size <= n + 1u32 { return std.num.min(k, size - 1u32) * 256u32 }
+    let d = n.to_u64() * 2u64
+    let q = (k.to_u64() * 2u64 + 1u64) * size.to_u64()
+    let at = q / d * 256u64 + q % d * 256u64 / d
+    std.num.min(std.num.max(at, 128u64) - 128u64, (size.to_u64() - 1u64) * 256u64).to_u32()
+}
+
+/// The two rows of the image around a `place` down, and how far the place is
+/// from the upper one, in 1/256.
+pub fn Image.rows(p: Image, down: u32) -> ([u32], [u32], u32) {
+    let w = p.w.to_u64()
+    let y = (down >> 8u32).to_u64()
+    let y1 = std.num.min(y + 1u64, p.h.to_u64() - 1u64)
+    (p.pixels[y * w..y * w + w], p.pixels[y1 * w..y1 * w + w], down & 255u32)
+}
+
+/// The color at a `place` across two rows, mixed from the four pixels around
+/// it. A see-through pixel counts less, so its hidden color does not show.
+@inline(always)
+@overflow(wrap)
+pub fn color_at(top: [u32], low: [u32], fy: u32, across: u32) -> u32 {
+    let x = (across >> 8u32).to_u64()
+    let fx = across & 255u32
+    if (fx | fy) == 0u32 { return top[x] }
+    let x1 = std.num.min(x + 1u64, top.len() - 1u64)
+    let (a, b, c, d) = (top[x], top[x1], low[x], low[x1])
+    if (a & b & c & d & 255u32) != 255u32 { return mix_clear(a, b, c, d, fx, fy) }
+    let odd = mix_pairs(pair(a), pair(b), pair(c), pair(d), fx, fy)
+    let even = mix_pairs(pair(a >> 8u32), pair(b >> 8u32), pair(c >> 8u32), pair(d >> 8u32), fx, fy)
+    odd | (even << 8u32)
+}
+
+/// The mean of four colors, each one weighted by its place and its alpha.
+@overflow(wrap)
+fn mix_clear(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
+    let wa = (256u32 - fx) * (256u32 - fy) * (a & 255u32)
+    let wb = fx * (256u32 - fy) * (b & 255u32)
+    let wc = (256u32 - fx) * fy * (c & 255u32)
+    let wd = fx * fy * (d & 255u32)
+    let all = wa + wb + wc + wd
+    if all == 0u32 { return 0u32 }
+    // The weights add up to 65536, so the largest sum just fits in 32 bits.
+    let half = all / 2u32
+    let r = ((a >> 24u32) * wa + (b >> 24u32) * wb + (c >> 24u32) * wc + (d >> 24u32) * wd + half) / all
+    let g = ((a >> 16u32 & 255u32) * wa + (b >> 16u32 & 255u32) * wb + (c >> 16u32 & 255u32) * wc + (d >> 16u32 & 255u32) * wd + half) / all
+    let l = ((a >> 8u32 & 255u32) * wa + (b >> 8u32 & 255u32) * wb + (c >> 8u32 & 255u32) * wc + (d >> 8u32 & 255u32) * wd + half) / all
+    r << 24u32 | g << 16u32 | l << 8u32 | (all + 32768u32) >> 16u32
+}
+
+/// Channels 1 and 3 of a color, each in a half of a number of its own.
+@inline(always)
+@overflow(wrap)
+fn pair(c: u32) -> u64 {
+    let v = (c & 16711935u32).to_u64()
+    (v | (v << 16u32)) & 1095216660735u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn mix_pairs(a: u64, b: u64, c: u64, d: u64, fx: u32, fy: u32) -> u32 {
+    let (x, y) = (fx.to_u64(), fy.to_u64())
+    let top = a * (256u64 - x) + b * x
+    let low = c * (256u64 - x) + d * x
+    let v = ((top * (256u64 - y) + low * y + 140737488388096u64) >> 16u32) & 1095216660735u64
+    ((v | (v >> 16u32)) & 16711935u64).to_u32()
+}

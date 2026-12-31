@@ -1,6 +1,8 @@
 /// Ovel Icons — 42 pixel icons drawn by the built-in font at U+E000 and up.
 /// Put one in any text with its `\u{...}` escape, or use `text(code)`;
-/// `ovel.display.icon` makes a node that shows one.
+/// `ovel.display.icon` makes a node that shows one. The common ones are
+/// also shapes with smooth edges, for apps with smooth text: `shape`, and
+/// `ovel.display.smooth_icon` for a node.
 namespace ovel.icons
 
 pub const CHECK: u32 = 57344u32
@@ -69,4 +71,107 @@ pub const NAMES: [str; 42] = [
 pub fn text(code: u32) -> str {
     if code < ovel.font.ICON_FIRST || code >= ovel.font.ICON_FIRST + ovel.font.ICON_COUNT { return "" }
     TEXT[(code - ovel.font.ICON_FIRST).to_u64()]
+}
+
+// ------------------------------------------------------------------ shapes
+
+/// The side of the square the shapes are drawn on, and the width of a line.
+const GRID_SIDE: f32 = 16.0
+const LINE: f32 = 1.4
+
+/// Lines through points of the grid, corners filled.
+fn lines(mut p: ovel.path.Path, k: f32, points: [(f32, f32)]) {
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1u64], points[i])
+        p.stroke(a.0 * k, a.1 * k, b.0 * k, b.1 * k, LINE * k, LINE * k * 0.5)
+    }
+}
+
+fn dot(mut p: ovel.path.Path, k: f32, x: f32, y: f32, r: f32) {
+    p.sector(x * k, y * k, 0.0, r * k, 0.0, 1.0)
+}
+
+fn ring(mut p: ovel.path.Path, k: f32, x: f32, y: f32, r: f32) {
+    p.sector(x * k, y * k, (r - LINE * 0.5) * k, (r + LINE * 0.5) * k, 0.0, 1.0)
+}
+
+/// Icon `code` as a shape `size` units wide and high, for a `KIND_PATH` node
+/// of that size. `.None` for an icon that has only its pixels.
+pub fn shape(code: u32, size: f32) -> Option<ovel.path.Path> {
+    let p = ovel.path.Path.new()
+    let k = size / GRID_SIDE
+    if code == CHECK {
+        lines(mut p, k, [(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)])
+    } else if code == CLOSE {
+        lines(mut p, k, [(4.0, 4.0), (12.0, 12.0)])
+        lines(mut p, k, [(12.0, 4.0), (4.0, 12.0)])
+    } else if code == CHEVRON_RIGHT {
+        lines(mut p, k, [(6.0, 3.5), (10.5, 8.0), (6.0, 12.5)])
+    } else if code == CHEVRON_LEFT {
+        lines(mut p, k, [(10.0, 3.5), (5.5, 8.0), (10.0, 12.5)])
+    } else if code == CHEVRON_DOWN {
+        lines(mut p, k, [(3.5, 6.0), (8.0, 10.5), (12.5, 6.0)])
+    } else if code == CHEVRON_UP {
+        lines(mut p, k, [(3.5, 10.0), (8.0, 5.5), (12.5, 10.0)])
+    } else if code == PLUS {
+        lines(mut p, k, [(8.0, 3.5), (8.0, 12.5)])
+        lines(mut p, k, [(3.5, 8.0), (12.5, 8.0)])
+    } else if code == MINUS {
+        lines(mut p, k, [(3.5, 8.0), (12.5, 8.0)])
+    } else if code == SEARCH {
+        ring(mut p, k, 7.0, 7.0, 4.3)
+        lines(mut p, k, [(11.1, 11.1), (13.4, 13.4)])
+    } else if code == MENU {
+        for y in [4.0f32, 8.0f32, 12.0f32] { lines(mut p, k, [(2.7, y), (13.3, y)]) }
+    } else if code == MORE {
+        for x in [3.5f32, 8.0f32, 12.5f32] { dot(mut p, k, x, 8.0, 1.2) }
+    } else if code == ARROW_UP {
+        lines(mut p, k, [(8.0, 13.0), (8.0, 3.2)])
+        lines(mut p, k, [(4.0, 7.2), (8.0, 3.2), (12.0, 7.2)])
+    } else if code == ARROW_DOWN {
+        lines(mut p, k, [(8.0, 3.0), (8.0, 12.8)])
+        lines(mut p, k, [(4.0, 8.8), (8.0, 12.8), (12.0, 8.8)])
+    } else if code == DOWNLOAD {
+        lines(mut p, k, [(8.0, 2.5), (8.0, 9.6)])
+        lines(mut p, k, [(4.8, 6.4), (8.0, 9.6), (11.2, 6.4)])
+        lines(mut p, k, [(2.7, 10.5), (2.7, 13.3), (13.3, 13.3), (13.3, 10.5)])
+    } else if code == UPLOAD {
+        lines(mut p, k, [(8.0, 9.8), (8.0, 2.7)])
+        lines(mut p, k, [(4.8, 5.9), (8.0, 2.7), (11.2, 5.9)])
+        lines(mut p, k, [(2.7, 10.5), (2.7, 13.3), (13.3, 13.3), (13.3, 10.5)])
+    } else if code == FOLDER {
+        lines(mut p, k, [(2.2, 3.2), (6.0, 3.2), (7.8, 5.0), (13.8, 5.0), (13.8, 12.8), (2.2, 12.8), (2.2, 3.2)])
+    } else if code == FILE {
+        lines(mut p, k, [(3.6, 2.2), (9.2, 2.2), (12.4, 5.4), (12.4, 13.8), (3.6, 13.8), (3.6, 2.2)])
+        lines(mut p, k, [(9.0, 2.6), (9.0, 5.6), (12.0, 5.6)])
+    } else if code == GRID {
+        for (x, y) in [(2.7f32, 2.7f32), (9.7f32, 2.7f32), (2.7f32, 9.7f32), (9.7f32, 9.7f32)] {
+            lines(mut p, k, [(x, y), (x + 3.6, y), (x + 3.6, y + 3.6), (x, y + 3.6), (x, y)])
+        }
+    } else if code == INFO {
+        ring(mut p, k, 8.0, 8.0, 5.8)
+        lines(mut p, k, [(8.0, 7.6), (8.0, 10.8)])
+        dot(mut p, k, 8.0, 5.2, 0.9)
+    } else if code == SUN {
+        ring(mut p, k, 8.0, 8.0, 2.8)
+        for i in 0..8u64 {
+            let (x0, y0) = ovel.path.on_circle(8.0, 8.0, 5.1, i.to_f32() / 8.0)
+            let (x1, y1) = ovel.path.on_circle(8.0, 8.0, 6.2, i.to_f32() / 8.0)
+            lines(mut p, k, [(x0, y0), (x1, y1)])
+        }
+    } else if code == MOON {
+        // A disc without what a second one, up and to the right, covers.
+        for i in 0..=36u64 {
+            let (x, y) = ovel.path.on_circle(8.0, 8.0, 5.9, 0.2673 + 0.7154 * i.to_f32() / 36.0)
+            p.point(x * k, y * k)
+        }
+        for i in 0..=24u64 {
+            let (x, y) = ovel.path.on_circle(10.6, 5.4, 4.6, 0.8756 - 0.5012 * i.to_f32() / 24.0)
+            p.point(x * k, y * k)
+        }
+        p.close()
+    } else {
+        return .None
+    }
+    .Some(p)
 }
