@@ -123,18 +123,18 @@ In Organza's repository: `cargo run --release -p organza-perf -- --headless --au
 
 Scenes: **Spinner** turns the toolbar spinner; **ScrollSidebar** scrolls the sidebar; **ScrollPage** scrolls the components page; **ScrollTable** scrolls the table; **RefreshTable** updates a third of the first 2,000 rows every 33 ms; **ScrollList** scrolls the message list.
 
-Medians of three rounds, run in turn on one Windows 11 PC with a fast video card while little else ran on it. Ovel at commit `af1067a`, Organza at `fb826d8`; both release builds. Ovel's median frame is 3.1× to 19.8× shorter.
+Medians of three rounds, run in turn on one Windows 11 PC with a fast video card. A render was using the card at the time, and the processor was mostly free. Ovel at commit `648f053`, Organza at `fb826d8`; both release builds. Ovel's median frame is 2.8× to 16.6× shorter.
 
 Frame time in µs, median and p95 of 240 frames:
 
 | Scene | Ovel, median | Ovel, p95 | Organza, median | Organza, p95 |
 |---|---:|---:|---:|---:|
-| Spinner | **5.0** | 13.4 | 18.8 | 42.9 |
-| ScrollSidebar | **1.6** | 29.1 | 23.3 | 42.6 |
-| ScrollPage | **1.6** | 18.8 | 21.6 | 39.8 |
-| ScrollTable | **9.2** | 47.0 | 84.1 | 133 |
-| RefreshTable | **12.4** | 28.5 | 38.0 | 80.6 |
-| ScrollList | **2.2** | 65.8 | 43.5 | 122 |
+| Spinner | **4.5** | 13.6 | 16.4 | 28.6 |
+| ScrollSidebar | **1.5** | 41.4 | 21.0 | 44.3 |
+| ScrollPage | **1.5** | 23.3 | 20.1 | 34.0 |
+| ScrollTable | **8.6** | 43.4 | 76.8 | 125 |
+| RefreshTable | **13.7** | 31.2 | 38.8 | 62.7 |
+| ScrollList | **2.3** | 70.3 | 38.2 | 113 |
 
 Instances written to the buffer the GPU reads, a frame on average, and their size: 32 B each in Ovel, 64 B in Organza. Both scroll by moving a layer. Organza keeps every instance of a layer encoded, so a scroll writes only the rows a virtual list brings in. Ovel keeps instances only for what shows plus one view past each edge, and writes more each time the scroll leaves that band.
 
@@ -144,25 +144,25 @@ Instances written to the buffer the GPU reads, a frame on average, and their siz
 | ScrollSidebar | 107.8 | 3.4 | 0.0 | 0.0 |
 | ScrollPage | 54.5 | 1.7 | 0.0 | 0.0 |
 | ScrollTable | 152.3 | 4.9 | 82.7 | 5.3 |
-| RefreshTable | 46.1 | 1.5 | 0.2 | 0.0 |
-| ScrollList | 284.4 | 9.1 | 52.5 | 3.4 |
+| RefreshTable | 46.1 | 1.5 | 0.1 | 0.0 |
+| ScrollList | 284.4 | 9.1 | 52.6 | 3.4 |
 
-Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added. A slower card takes longer: with the older versions of both, on a PC with Intel UHD Graphics 630, these were 862 to 1,771 µs at 1× and 852 to 3,921 at 2×, and Ovel's 12 to 615.
+Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820; a scroll moves the pixels that are there and draws only what came into view or stands still over it. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added. Organza's columns are from earlier rounds of the same version on the same PC, while the card was free. A slower card takes longer: with the older versions of both, on a PC with Intel UHD Graphics 630, these were 862 to 1,771 µs at 1× and 852 to 3,921 at 2×, and Ovel's 12 to 615.
 
 | Scene | Ovel, CPU | Organza, GPU 1× | Organza, GPU 2× |
 |---|---:|---:|---:|
-| Spinner | **6.9** | 230 | 213 |
-| ScrollSidebar | **80.7** | 502 | 489 |
-| ScrollPage | **164** | 482 | 486 |
-| ScrollTable | **208** | 579 | 586 |
-| RefreshTable | **59.1** | 491 | 494 |
-| ScrollList | **213** | 536 | 531 |
+| Spinner | **7.2** | 230 | 213 |
+| ScrollSidebar | **39.8** | 502 | 489 |
+| ScrollPage | **80.2** | 482 | 486 |
+| ScrollTable | **90.8** | 579 | 586 |
+| RefreshTable | **57.9** | 491 | 494 |
+| ScrollList | **76.0** | 536 | 531 |
 
 Memory:
 
 | Measure | Ovel | Organza | BamboUI |
 |---|---:|---:|---:|
-| process, peak | **12.4 MiB** | 42.4 MiB | - |
+| process, peak | **12.5 MiB** | 42.4 MiB | - |
 | heap, biggest scene | **2.9 MiB** | 4.0 MiB | - |
 | heap, with the pixels Ovel draws | 6.9 MiB | **4.0 MiB** | - |
 | a tree node | **46 B** | 368 B | - |
@@ -171,13 +171,13 @@ Memory:
 What it does not show:
 
 - Ovel's frame time is the wall time of the frame's work on the main thread. Organza's is its main thread's CPU time. Wall time also counts waits, so this favors Organza.
-- These numbers are with Ovel's 5×7 bitmap font. Ovel also draws TrueType fonts now, with kerning and a glyph atlas but no shaping; Organza shapes text. On the gallery page (814 instances), the first frame in Inter takes 0.58 ms against 0.08 ms in the bitmap font, most of it rasterizing glyphs into the atlas, and a changed label then takes under 2 µs. The atlas holds 70 KB, and the font file stays in memory (402 KB for Inter).
+- These numbers are with Ovel's 5×7 bitmap font. Ovel also draws TrueType fonts now, with kerning and a glyph atlas but no shaping; Organza shapes text. On the gallery page (814 instances), the first frame in Inter takes 0.55 ms against 0.08 ms in the bitmap font, most of it rasterizing glyphs into the atlas, and a changed label then takes under 2 µs. The atlas holds 70 KB, and the font file stays in memory (402 KB for Inter).
 - Ovel's tree has about half the nodes for the same screen (485 against 932 on the table page), because a text lives in its node.
 - Organza's process holds a GPU device even with no window; Ovel makes none. Organza's peak is what it held after these six scenes. Its heap is the most it held at once in any of them, read with a counting allocator added to `organza-perf` for this measure only. Ovel's is every byte allocated to build the scene and prepare its first frame, freed or not, so it is an upper bound. To draw the pixels too, it adds a 4 MiB framebuffer; Organza's pixels are in the memory of the video card, which is not counted.
 - Organza's time to finished pixels is mostly a wait for the GPU, and twice the scale takes no longer on this card. Ovel's is all the work of one thread.
 - The tables above run without a window. The instance table counts what each frame writes for a GPU; the finished-pixels table sets Ovel's CPU rasterizer against Organza's GPU. The window measures are below.
 - Organza's three workspace scenes are not built in Ovel.
-- From round to round, a median moved by up to 10% for Ovel and 15% for Organza.
+- From round to round, a median moved by up to 22% for Ovel and 13% for Organza.
 
 ### Single components
 
@@ -354,23 +354,23 @@ On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC heade
 
 Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel. The program also prints both Ovel window variants with 13 px **Inter** in place of the 5×7 font.
 
-Median µs per frame, with heap allocations over the 200 frames in brackets: medians of fifteen runs of one release build on one Windows 11 PC, whose clock counts in steps of 0.1 µs. The first frame is a single sample in each run and moves by up to 40%.
+Median µs per frame, with heap allocations over the 200 frames in brackets: medians of fifteen runs of one release build on one Windows 11 PC, whose clock counts in steps of 0.1 µs. The first frame is a single sample in each run, and the slowest took up to 3.3 times the median.
 
 | Frame | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---|---:|---:|---:|---:|---:|
-| cold (build + first frame) | **208** (21) | 887 (13) | **39** (14) | 95 (6) | 297 (59) |
+| cold (build + first frame) | **229** (21) | 902 (13) | **40** (14) | 99 (6) | 277 (63) |
 | idle | 0.1 (0) | 0.0 (0) | 0.1 (0) | 0.0 (0) | 0.1 (0) |
-| color | **0.2** (0) | 448 (0) | **0.2** (0) | 19.2 (0) | 3.1 (0) |
-| text | **4.0** (0) | 452 (0) | **0.4** (0) | 19.2 (0) | 4.4 (0) |
-| grow | **4.3** (1) | 451 (0) | **0.6** (2) | 19.4 (0) | 5.3 (2) |
-| append | **7.4** (1) | 504 (241) | **0.2** (0) | 19.2 (0) | 0.2 (0) |
-| scroll | **0.1** (0) | 287 (0) | **0.2**, p95 5.5 (1) | 20.4 (0) | 94.2 (1) |
+| color | **0.2** (0) | 455 (0) | **0.2** (0) | 19.4 (0) | 2.6 (0) |
+| text | **4.0** (0) | 455 (0) | **0.4** (0) | 19.2 (0) | 3.3 (0) |
+| grow | **4.3** (1) | 457 (0) | **0.5** (2) | 19.2 (0) | 4.2 (2) |
+| append | **7.3** (1) | 508 (241) | **0.2** (0) | 19.1 (0) | 0.2 (0) |
+| scroll | **0.1** (0) | 288 (0) | **0.2**, p95 5.4 (1) | 20.4 (0) | 18.7 (2) |
 
 Heap bytes allocated from creating the window state to the end of the first frame (`std.perf.heap_bytes()` counts every allocation, freed or not):
 
 | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---:|---:|---:|---:|---:|
-| **360 KB** | 21,524 KB | **90 KB** | 21,111 KB | 2,057 KB (1,875 KB of it the 800×600 framebuffer) |
+| **360 KB** | 21,524 KB | **90 KB** | 21,111 KB | 2,058 KB (1,875 KB of it the 800×600 framebuffer) |
 
 Ovel's share includes the per-node bookkeeping that lets a frame move runs in place instead of encoding again (about 6 B a node) and the group each instance draws into (4 B an instance).
 
