@@ -32,6 +32,9 @@ pub extern service Native {
     fn paste() -> i32 = "ovel_window_paste"
     fn paste_into(mut out: [u8]) = "ovel_window_paste_into"
     fn ask_file(title: [u8], kinds: [u8]) -> i32 = "ovel_window_ask_file"
+    fn ask_save(title: [u8], name: [u8], kinds: [u8]) -> i32 = "ovel_window_ask_save"
+    fn browse(url: [u8]) -> i32 = "ovel_window_browse"
+    fn explore(path: [u8]) -> i32 = "ovel_window_explore"
     fn close() = "ovel_window_close"
     fn read(mut px: [u32], w: i32, h: i32) -> i32 = "ovel_window_read"
     fn fake(kind: i32, a: i32, b: i32, c: i32) = "ovel_window_fake"
@@ -62,6 +65,7 @@ const EV_SCROLL: i32 = 16i32
 const EV_LOST: i32 = 17i32
 const EV_MARKED: i32 = 18i32
 const EV_FILE: i32 = 19i32
+const EV_SAVE: i32 = 20i32
 const EVENT_INTS: u64 = 6u64
 const TEXT_ROOM: u64 = 4096u64
 
@@ -224,6 +228,8 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         out.push(.ImeMarked { text, lo: c.to_u64(), hi: d.to_u64() })
     } else if kind == EV_FILE {
         out.push(.File(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
+    } else if kind == EV_SAVE {
+        out.push(.SavePath(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
     } else if kind == EV_SCALE {
         let scale = a.to_f32() / 1000.0
         w.host.set_scale(scale)
@@ -362,14 +368,70 @@ pub fn WindowHost.set_clipboard(w: WindowHost, text: str) -> bool needs { Native
 /// Ask the user for a file in the system's own dialog, called `title`. It
 /// lists the files that end in one of `kinds`, such as "pdf", or every file
 /// for none. The window goes on meanwhile: the answer comes later as a
-/// `File` event, and none comes when the user cancels. False when the
-/// dialog is open already or the system has none: on Linux it is the one of
-/// `zenity` or `kdialog`.
+/// `File` event, and none comes when the user cancels. False when a dialog
+/// of `ask_file` or `ask_save` is open already, or the system has none: on
+/// Linux it is the one of `zenity` or `kdialog`.
 pub fn WindowHost.ask_file(w: WindowHost, title: str, kinds: [str]) -> bool needs { Native } {
     let _ = w
+    Native.ask_file(std.bytes.of_str(title), std.bytes.of_str(kind_list(kinds))) != 0i32
+}
+
+/// Ask the user where to save, in the system's own dialog called `title`,
+/// with `name` filled in as the file's name: a name, not a path. `kinds` are
+/// the endings to save as, such as "pdf", the first the usual one; a name
+/// with none of them gets one. With no kinds the name stays as typed. The
+/// system asks before it names a file that is there, so the app writes to
+/// the path without asking again. The answer comes later as a `SavePath`
+/// event, and none comes when the user cancels. False as for `ask_file`.
+pub fn WindowHost.ask_save(w: WindowHost, title: str, name: str, kinds: [str]) -> bool needs { Native } {
+    let _ = w
+    Native.ask_save(std.bytes.of_str(title), std.bytes.of_str(name), std.bytes.of_str(kind_list(kinds))) != 0i32
+}
+
+/// The endings as the C side takes them: "pdf;png".
+fn kind_list(kinds: [str]) -> str {
     let list = ""
     for k in kinds { list.push(if list.is_empty() { k } else { ";$k" }) }
-    Native.ask_file(std.bytes.of_str(title), std.bytes.of_str(list)) != 0i32
+    list
+}
+
+/// Longer addresses than this are not links a person follows.
+const URL_BYTES: u64 = 8000u64
+
+/// Open an `http`, `https` or `mailto` address with the program the system
+/// has for it, such as the browser. Anything else is refused, so an address
+/// from a document cannot run a file: see `is_link`. False when refused, or
+/// when the system could not open it.
+pub fn open_url(url: str) -> bool needs { Native } {
+    if !is_link(url) { return false }
+    Native.browse(std.bytes.of_str(url)) != 0i32
+}
+
+/// Show the folder at the absolute path `path` in the system's file manager.
+/// False for what is not a folder that is there: a file is never opened.
+pub fn open_folder(path: str) -> bool needs { Native } {
+    if has_control(path, 0u8) { return false }
+    Native.explore(std.bytes.of_str(path)) != 0i32
+}
+
+/// Whether `url` is one `open_url` takes: of its three schemes, with
+/// something after it, and with no space or control character.
+fn is_link(url: str) -> bool {
+    if url.len() > URL_BYTES || has_control(url, 32u8) { return false }
+    let low = std.text.ascii_lower_str(url)
+    for scheme in ["http://", "https://", "mailto:"] {
+        if low.starts_with(scheme) { return url.len() > scheme.len() }
+    }
+    false
+}
+
+/// Whether `s` has a byte up to `most`, or a delete.
+fn has_control(s: str, most: u8) -> bool {
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c <= most || c == 127u8 { return true }
+    }
+    false
 }
 
 /// End the `poll` that sleeps, with a `Wake` event. Any thread may call it,

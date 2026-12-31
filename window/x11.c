@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <strings.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,6 +117,10 @@ typedef struct {
     pid_t asking;
     int answer_fd, answer_len;
     uint8_t answer[PATH_BYTES + 1];
+    // What it asks, to ask once more: see `answer_save`.
+    int saving;
+    char ask_title[256];
+    char ask_kinds[512];       // "pdf;png"
 } Host;
 
 static Host H;
@@ -841,6 +846,41 @@ static void end_dialog(void) {
     H.asking = 0;
 }
 
+static int show_dialog(const char *start);
+
+// Whether `path` ends in one of the endings asked for, in any case, or none were.
+static int has_kind(const char *path, size_t n) {
+    const char *k = H.ask_kinds;
+    if (!*k) return 1;
+    while (*k) {
+        size_t len = strcspn(k, ";");
+        if (n > len && path[n - len - 1] == '.' && strncasecmp(path + n - len, k, len) == 0) return 1;
+        k += len + (k[len] == ';');
+    }
+    return 0;
+}
+
+// The path a save dialog gave. These dialogs add no ending, so it is added
+// here; when that names a file that is there, which the user was not asked
+// about, the dialog comes again with the whole name, and asks.
+static void answer_save(const uint8_t *s, int n) {
+    char path[PATH_BYTES + 1];
+    if (n <= 0 || n > PATH_BYTES) return;
+    memcpy(path, s, (size_t)n);
+    path[n] = 0;
+    if (!has_kind(path, (size_t)n)) {
+        int first = (int)strcspn(H.ask_kinds, ";");
+        if (snprintf(path + n, sizeof path - (size_t)n, ".%.*s", first, H.ask_kinds) >= (int)sizeof path - n) return;
+        n += first + 1;
+        struct stat there;
+        if (lstat(path, &there) == 0) {
+            show_dialog(path);
+            return;
+        }
+    }
+    queue_save((const uint8_t *)path, n);
+}
+
 // Take what the dialog wrote: a path and a line end, or nothing when the
 // user cancelled. It ends when it closes its side.
 static void read_answer(void) {
@@ -855,8 +895,10 @@ static void read_answer(void) {
         if (room > 0) H.answer_len += (int)n;
     }
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-    if (H.answer_len && H.answer[H.answer_len - 1] == '\n') queue_file(H.answer, H.answer_len - 1);
+    int got = H.answer_len && H.answer[H.answer_len - 1] == '\n' ? H.answer_len - 1 : 0;
     end_dialog();
+    if (H.saving) answer_save(H.answer, got);
+    else queue_file(H.answer, got);
 }
 
 // Whether the shell would find the program `name`.
@@ -880,16 +922,15 @@ static size_t copy_text(char *to, size_t room, const uint8_t *s, size_t len) {
     return n;
 }
 
-// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
-// or for any file. The path comes as an EV_FILE. 0 when one is open
-// already, or when there is neither zenity nor kdialog.
-int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+// Start zenity or kdialog for what `H.ask_title`, `H.ask_kinds` and
+// `H.saving` say. A save dialog starts at `start`, a path or "./name".
+static int show_dialog(const char *start) {
     int pipes[2], zenity = installed("zenity");
-    if (!H.win || H.asking || (!zenity && !installed("kdialog")) || pipe2(pipes, O_CLOEXEC)) return 0;
-    char name[256], filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
-    copy_text(name, sizeof name, title, title_len);
+    if ((!zenity && !installed("kdialog")) || pipe2(pipes, O_CLOEXEC)) return 0;
+    char filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
     // "*.pdf *.PDF" for each ending.
-    size_t at = 0;
+    const char *kinds = H.ask_kinds;
+    size_t at = 0, kinds_len = strlen(kinds);
     while (at < kinds_len) {
         size_t end = at;
         while (end < kinds_len && kinds[end] != ';') end++;
@@ -902,11 +943,35 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
         }
         at = end + 1;
     }
+    char filename[PATH_BYTES + 16];
+    snprintf(filename, sizeof filename, "--filename=%s", start ? start : "");
+    const char *args[10];
+    int n = 0;
+    if (zenity) {
+        args[n++] = "zenity";
+        args[n++] = "--file-selection";
+        args[n++] = "--title";
+        args[n++] = H.ask_title;
+        if (H.saving) {
+            args[n++] = "--save";
+            // Newer ones always ask, and only warn about this.
+            args[n++] = "--confirm-overwrite";
+            args[n++] = filename;
+        }
+        if (*mask) args[n++] = filter;
+    } else {
+        args[n++] = "kdialog";
+        args[n++] = "--title";
+        args[n++] = H.ask_title;
+        args[n++] = H.saving ? "--getsavefilename" : "--getopenfilename";
+        args[n++] = H.saving ? start : ".";
+        if (*mask) args[n++] = mask;
+    }
+    args[n] = NULL;
     pid_t child = fork();
     if (child == 0) {
         dup2(pipes[1], STDOUT_FILENO);
-        if (zenity) execlp("zenity", "zenity", "--file-selection", "--title", name, *mask ? filter : (char *)NULL, (char *)NULL);
-        else execlp("kdialog", "kdialog", "--title", name, "--getopenfilename", ".", *mask ? mask : (char *)NULL, (char *)NULL);
+        execvp(args[0], (char *const *)args);
         _exit(127);
     }
     close(pipes[1]);
@@ -919,6 +984,68 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
     H.answer_fd = pipes[0];
     H.answer_len = 0;
     return 1;
+}
+
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open
+// already, or when there is neither zenity nor kdialog.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!H.win || H.asking) return 0;
+    H.saving = 0;
+    copy_text(H.ask_title, sizeof H.ask_title, title, title_len);
+    copy_text(H.ask_kinds, sizeof H.ask_kinds, kinds, kinds_len);
+    return show_dialog(NULL);
+}
+
+// The dialog that asks where to save, with `name` filled in. The path, with
+// one of `kinds` at its end, comes as an EV_SAVE. 0 as for `ask_file`.
+int32_t ovel_window_ask_save(const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!H.win || H.asking) return 0;
+    H.saving = 1;
+    copy_text(H.ask_title, sizeof H.ask_title, title, title_len);
+    copy_text(H.ask_kinds, sizeof H.ask_kinds, kinds, kinds_len);
+    char start[512] = "./";
+    copy_text(start + 2, sizeof start - 2, name, name_len);
+    // A name, not a way to another folder.
+    for (char *c = start + 2; *c; c++) if (*c == '/') *c = '_';
+    return show_dialog(start);
+}
+
+// ---------------------------------------------------------------- opening
+
+// Hand `what` to the desktop's opener. A child in between ends at once, so
+// no process is left to wait for.
+static int32_t hand_over(const uint8_t *what, size_t len) {
+    char arg[8192];
+    if (!len || len >= sizeof arg || !installed("xdg-open")) return 0;
+    memcpy(arg, what, len);
+    arg[len] = 0;
+    pid_t child = fork();
+    if (child == 0) {
+        if (fork() == 0) {
+            execlp("xdg-open", "xdg-open", arg, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (child < 0) return 0;
+    waitpid(child, NULL, 0);
+    return 1;
+}
+
+// Open an address that `open_url` let through.
+int32_t ovel_window_browse(const uint8_t *url, size_t len) {
+    return hand_over(url, len);
+}
+
+// Show a folder in the file manager. Anything but a folder is refused.
+int32_t ovel_window_explore(const uint8_t *path, size_t len) {
+    char dir[PATH_BYTES + 1];
+    struct stat s;
+    if (!len || len > PATH_BYTES || path[0] != '/') return 0;
+    memcpy(dir, path, len);
+    dir[len] = 0;
+    return stat(dir, &s) == 0 && S_ISDIR(s.st_mode) ? hand_over(path, len) : 0;
 }
 
 // Turn all that has arrived into events.
@@ -1267,6 +1394,10 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         mark_draw(NULL, NULL, (XPointer)&d);
         return;
     }
+    // `a` answers of a save dialog.
+    case EV_SAVE:
+        for (int i = 0; i < a; i++) queue_save((const uint8_t *)"/\xE6\x97\xA5\xE6\x9C\xAC.pdf", 11);
+        return;
     // `a` files at once.
     case EV_FILE:
         for (int i = 0; i < a; i++) queue_file((const uint8_t *)"/\xE6\x97\xA5\xE6\x9C\xAC.pdf", 11);

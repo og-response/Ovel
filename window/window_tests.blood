@@ -200,6 +200,13 @@ fn whole_life(windows: bool) needs { Native, Waker } {
         assert path.ends_with("日本.pdf")
     }
 
+    // A save dialog's answer is not a file the user dropped.
+    Native.fake(EV_SAVE, 1i32, 0i32, 0i32)
+    let saved = collect(mut w, 1u64)
+    assert saved.len() == 1u64
+    let .SavePath(target) = saved[0u64] else { assert false; return }
+    assert target.ends_with("日本.pdf")
+
     // The system's side: focus, theme, close, and a wake.
     Native.fake(EV_FOCUS, 1i32, 0i32, 0i32)
     Native.fake(EV_CLOSE, 0i32, 0i32, 0i32)
@@ -290,20 +297,44 @@ fn drain(mut w: WindowHost) needs { Native } {
     while std.perf.now_ns() < end { let _ = w.poll(false) }
 }
 
-// A dialog comes to the front of the screen, so this one waits for OVEL_TEST_DIALOG=1.
-test "window: closing under an open file dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog() } } }
+// Nothing here opens a program: each of these is refused.
+test "window: only web and mail addresses open, and only folders" {
+    assert is_link("http://a.example") && is_link("HTTPS://a.example/x?y=1#z") && is_link("mailto:a@b.example")
+    for bad in ["", "https://", "mailto:", "file:///C:/Windows/notepad.exe", "ftp://a.example", "C:\\Windows\\notepad.exe", "/bin/sh", "javascript:alert(1)", "https:a", " https://a.example", "https://a.example/a b", "https://a.example/\n", "ms-settings:"] {
+        assert !is_link(bad)
+    }
+    provide { Native } { refused() }
+}
 
-fn close_under_dialog() needs { Native, std.sys.Env } {
+fn refused() needs { Native } {
+    assert !open_url("file:///etc/passwd") && !open_url("calc.exe")
+    // Not there, not absolute, and a program rather than a folder.
+    for bad in ["", ".", "window", "/no/such/folder", "C:/no/such/folder", "C:/Windows/notepad.exe", "/bin/sh"] {
+        assert !open_folder(bad)
+    }
+}
+
+// A dialog comes to the front of the screen, so these wait for OVEL_TEST_DIALOG=1.
+test "window: closing under an open file dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog(false) } } }
+
+test "window: closing under an open save dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog(true) } } }
+
+fn open_dialog(w: WindowHost, save: bool) -> bool needs { Native } {
+    if save { w.ask_save("Save", "Отчёт: a/b", ["pdf", "png"]) } else { w.ask_file("Open", ["pdf"]) }
+}
+
+fn close_under_dialog(save: bool) needs { Native, std.sys.Env } {
     if std.sys.Env.var("OVEL_TEST_DIALOG") != .Some("1") { return }
     for wait in [0u64, 100000000u64, 800000000u64] {
         let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Dialog", .Hidden) else { assert false; return }
         // Linux may have no program that shows one.
-        if !w.ask_file("Open", ["pdf"]) {
+        if !open_dialog(w, save) {
             assert std.os.linux()
             w.close()
             return
         }
-        assert !w.ask_file("Open", ["pdf"])
+        // One dialog at a time, of either kind.
+        assert !open_dialog(w, save) && !open_dialog(w, !save)
         let end = std.perf.now_ns() + wait
         while std.perf.now_ns() < end { let _ = w.poll(false) }
         w.close()

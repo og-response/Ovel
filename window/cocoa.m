@@ -81,7 +81,7 @@ static CFRunLoopTimerRef timer;
 // Guards these two, so `wake` is safe at any time.
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int open_now, woken;
-static NSOpenPanel *panel;         // the dialog that asks for a file, while it is open
+static NSSavePanel *panel;         // the dialog that asks for a file, while it is open; an open panel is one too
 
 static int64_t now_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
@@ -212,13 +212,17 @@ void ovel_window_wake(void) {
     pthread_mutex_unlock(&lock);
 }
 
-static void push_files(NSArray<NSURL *> *urls) {
+static void push_paths(NSArray<NSURL *> *urls, void (*queue)(const uint8_t *, int)) {
     for (NSURL *u in urls) {
         const char *path = u.fileURL ? u.fileSystemRepresentation : NULL;
         size_t n = path ? strlen(path) : 0;
-        if (n <= PATH_BYTES) queue_file((const uint8_t *)path, (int)n);
+        if (n <= PATH_BYTES) queue((const uint8_t *)path, (int)n);
     }
     nudge();
+}
+
+static void push_files(NSArray<NSURL *> *urls) {
+    push_paths(urls, queue_file);
 }
 
 // ---------------------------------------------------------------- window's state
@@ -641,25 +645,76 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
     H.paste_len = 0;
 }
 
+// The file types of the endings in "pdf;png".
+static NSArray<UTType *> *types_of(const uint8_t *kinds, size_t kinds_len) {
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *k in [string_of(kinds, kinds_len) componentsSeparatedByString:@";"]) {
+        UTType *t = k.length ? [UTType typeWithFilenameExtension:k] : nil;
+        if (t) [types addObject:t];
+    }
+    return types;
+}
+
 // Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
 // or for any file. The path comes as an EV_FILE. 0 when one is open already.
 int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
     if (!window || panel) return 0;
     @autoreleasepool {
-        NSMutableArray<UTType *> *types = [NSMutableArray array];
-        for (NSString *k in [string_of(kinds, kinds_len) componentsSeparatedByString:@";"]) {
-            UTType *t = k.length ? [UTType typeWithFilenameExtension:k] : nil;
-            if (t) [types addObject:t];
-        }
-        panel = [NSOpenPanel openPanel];
-        panel.message = string_of(title, title_len);
-        if (types.count) panel.allowedContentTypes = types;
-        [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
-            if (answer == NSModalResponseOK) push_files(panel.URLs);
+        NSArray<UTType *> *types = types_of(kinds, kinds_len);
+        NSOpenPanel *open = [NSOpenPanel openPanel];
+        panel = open;
+        open.message = string_of(title, title_len);
+        if (types.count) open.allowedContentTypes = types;
+        [open beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
+            if (answer == NSModalResponseOK) push_files(open.URLs);
             panel = nil;
         }];
     }
     return 1;
+}
+
+// The dialog that asks where to save, with `name` filled in. The panel adds
+// the ending and asks before an existing file. The path comes as an EV_SAVE.
+// 0 when a dialog is open already.
+int32_t ovel_window_ask_save(const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len, const uint8_t *kinds, size_t kinds_len) {
+    if (!window || panel) return 0;
+    @autoreleasepool {
+        NSArray<UTType *> *types = types_of(kinds, kinds_len);
+        NSSavePanel *save = [NSSavePanel savePanel];
+        panel = save;
+        save.message = string_of(title, title_len);
+        if (types.count) save.allowedContentTypes = types;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        // A list to choose what to save as.
+        if (@available(macOS 15.0, *)) save.showsContentTypes = types.count > 1;
+#endif
+        // A slash shows as a colon there, and the other way round.
+        save.nameFieldStringValue = [string_of(name, name_len) stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+        [save beginSheetModalForWindow:window completionHandler:^(NSModalResponse answer) {
+            if (answer == NSModalResponseOK && save.URL) push_paths(@[save.URL], queue_save);
+            panel = nil;
+        }];
+    }
+    return 1;
+}
+
+// Open an address that `open_url` let through.
+int32_t ovel_window_browse(const uint8_t *url, size_t len) {
+    @autoreleasepool {
+        NSURL *u = [NSURL URLWithString:string_of(url, len)];
+        return u && [NSWorkspace.sharedWorkspace openURL:u];
+    }
+}
+
+// Show a folder in the Finder. It only shows what is in it, so an app, which
+// is a folder too, does not start.
+int32_t ovel_window_explore(const uint8_t *path, size_t len) {
+    @autoreleasepool {
+        NSString *p = string_of(path, len);
+        BOOL dir = NO;
+        if (!p.absolutePath || ![NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&dir] || !dir) return 0;
+        return [NSWorkspace.sharedWorkspace selectFile:nil inFileViewerRootedAtPath:p];
+    }
 }
 
 // ---------------------------------------------------------------- window
@@ -739,6 +794,8 @@ static void stay(void) {
 
 void ovel_window_close(void) {
     @autoreleasepool {
+        // Its own question, as whether to replace a file, goes first.
+        if (panel.attachedSheet) [panel endSheet:panel.attachedSheet returnCode:NSModalResponseCancel];
         [panel cancel:nil];
         [window orderOut:nil];
     }
@@ -1078,6 +1135,13 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         case EV_MARKED: {
             NSString *s = [@"" stringByPaddingToLength:(NSUInteger)a * 2 withString:@"\u65E5\u672C" startingAtIndex:0];
             [view setMarkedText:s selectedRange:NSMakeRange((NSUInteger)b, (NSUInteger)(c - b)) replacementRange:NSMakeRange(NSNotFound, 0)];
+            break;
+        }
+        // `a` answers of a save dialog.
+        case EV_SAVE: {
+            NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+            for (int i = 0; i < a; i++) [urls addObject:[NSURL fileURLWithPath:@"/\u65E5\u672C.pdf"]];
+            push_paths(urls, queue_save);
             break;
         }
         // `a` files at once.
