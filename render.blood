@@ -117,6 +117,9 @@ struct Drawn {
     group: u32
 }
 
+/// The record of a node that was not drawn yet.
+const UNSEEN: Drawn = Drawn { on: false, layer_id: 0u16, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, ink: 0u32, text: 0u64, tx: 0.0, ty: 0.0, tw: 0.0, th: 0.0, comp: 0u8, shape: 0u32, group: 0u32 }
+
 /// A content-space rect of one layer. Floats, so the huge edges of an
 /// unclipped layer never overflow.
 @derive(Copy, Eq, Show)
@@ -268,6 +271,10 @@ pub struct DrawList {
     plan_due: bool
     /// The panes that blur what is behind them, in id order.
     panes: Vec<Pane>
+    /// `Tree.order_gen` at the last encode or sync.
+    order_gen: u64
+    /// Scratch for `by_place`.
+    seq: Vec<u32>
 }
 
 /// No entry of `DrawList.turned`.
@@ -375,6 +382,8 @@ pub fn DrawList.new() -> DrawList {
         plan: Vec.new<Stretch>()
         plan_due: false
         panes: Vec.new<Pane>()
+        order_gen: 0u64
+        seq: Vec.new<u32>()
     }
 }
 
@@ -831,6 +840,7 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
             }
         } else {
             // It lay flat until now.
+            dl.damage_inside(t, now.node)
             dl.turned.insert(k, now) ?? ()
             dl.damage_under(now.source)
             let after = dl.turned[dl.outermost(k.to_u32())].dest
@@ -847,6 +857,16 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
     }
     // Entries of another tree.
     dl.turned.truncate(t.posed.len())
+}
+
+/// Damage what the last frame shows of node `id` and all in it, each where it
+/// is: a child may reach past its parent.
+fn DrawList.damage_inside(mut dl: DrawList, t: ovel.core.Tree, id: u32) {
+    for i in id.to_u64()..dl.drawn.len() {
+        let a = i.to_u32()
+        while a != ovel.core.NO_NODE && a > id { a = t.parents[a.to_u64()] }
+        if a == id { dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i])) }
+    }
 }
 
 /// Entry `k` of the tree's posed nodes, whose outer ones are in `turned` already.
@@ -932,8 +952,9 @@ fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
     // Where the row of cards being gathered starts in `plan`, and its parent.
     let row: u64 = 0u64
     let parent = NO_TURN
-    let k: u64 = 0u64
-    while k < dl.turned.len() {
+    dl.by_place(t, t.posed)
+    for a in 0..dl.seq.len() {
+        let k = dl.seq[a].to_u64()
         let g = dl.turned[k].node.to_u64()
         if dl.turned[k].outer == NO_TURN && g < dl.opens.len() && dl.opens[g] {
             let lo = dl.first[g]
@@ -956,9 +977,24 @@ fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
                 at = hi
             }
         }
-        k = k + 1u64
     }
     if at < end { dl.plan.push(Stretch { lo: at, hi: end, turn: NO_TURN }) }
+}
+
+/// Fill `seq` with the places in `ids`, which are in id order, from the node
+/// that is painted first to the last one.
+fn DrawList.by_place(mut dl: DrawList, t: ovel.core.Tree, ids: Vec<u32>) {
+    dl.seq.clear()
+    for k in 0..ids.len() {
+        dl.seq.push(k.to_u32())
+        // Few nodes ever leave the order of the ids, so few steps are taken.
+        let j = k
+        while j > 0u64 && t.place_of(ids[dl.seq[j - 1u64].to_u64()]) > t.place_of(ids[k]) {
+            dl.seq[j] = dl.seq[j - 1u64]
+            j = j - 1u64
+        }
+        dl.seq[j] = k.to_u32()
+    }
 }
 
 /// Past the instance that closes group `g`.
@@ -986,16 +1022,11 @@ pub fn DrawList.stretches(dl: DrawList) -> u64 {
 
 /// Compare node `i` with how it looked at the last encode. If it changed,
 /// damage where it was (under the previous views) and where it is now.
-fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
-    if i >= dl.drawn.len() {
-        dl.drawn.push(rec)
-        dl.damage_by(i, dl.seen_box(dl.views, rec))
-        return
-    }
+fn DrawList.note_drawn(mut dl: DrawList, t: ovel.core.Tree, i: u64, rec: Drawn) {
     let old = dl.drawn[i]
     if old == rec { return }
-    dl.damage_by(i, dl.seen_box(dl.prev_views, old))
-    dl.damage_by(i, dl.seen_box(dl.views, rec))
+    dl.damage_by(t, i, dl.seen_box(dl.prev_views, old))
+    dl.damage_by(t, i, dl.seen_box(dl.views, rec))
     dl.drawn[i] = rec
 }
 
@@ -1083,14 +1114,13 @@ fn DrawList.group_structure(mut dl: DrawList, t: ovel.core.Tree, track: bool) {
         dl.closes_now[i] = 0u16
         i = i + 1u64
     }
-    i = 0u64
-    while i < n {
+    for k in 0..n {
+        i = t.painted(k)
         let a = dl.grp[i]
         while a != ovel.core.NO_NODE {
             dl.last[a.to_u64()] = i.to_u32()
             a = dl.grp[a.to_u64()]
         }
-        i = i + 1u64
     }
     i = 0u64
     while i < n {
@@ -1488,7 +1518,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     // later has to lay it out, though the node itself does not change then.
     let l = lk.rec.layer_id.to_u64()
     if l < dl.bands.len() && !dl.bands[l].touches(lk.rec.x.to_f32(), lk.rec.y.to_f32(), lk.rec.w.to_f32(), lk.rec.h.to_f32()) { dl.due[i] = true }
-    dl.note_drawn(i, lk.rec)
+    dl.note_drawn(t, i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k + j)
     k - k0 + j
@@ -1539,6 +1569,10 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
         dl.glyph_cap.push(0u32)
         dl.roomy.push(false)
     }
+    // The records may be gone where the runs are not.
+    let unseen = if dl.drawn.len() < n { n - dl.drawn.len() } else { 0u64 }
+    dl.drawn.reserve(unseen)
+    while dl.drawn.len() < n { dl.drawn.push(UNSEEN) }
     if dl.closes_now.len() > 0u64 {
         let more = if dl.opens.len() < n { n - dl.opens.len() } else { 0u64 }
         dl.opens.reserve(more)
@@ -1623,7 +1657,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     dl.glyph_cap[i] = cap
     dl.due[i] = false
     dl.roomy[i] = room
-    dl.note_drawn(i, lk.rec)
+    dl.note_drawn(t, i, lk.rec)
     dl.fresh_cmds.len() - start
 }
 
@@ -1655,11 +1689,8 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.opens.clear()
     dl.closes.clear()
     dl.size_nodes(t.len())
-    let i: u64 = 0u64
-    while i < t.len() {
-        dl.push_run(t, i)
-        i = i + 1u64
-    }
+    for k in 0..t.len() { dl.push_run(t, t.painted(k)) }
+    dl.order_gen = t.order_gen
     dl.shape_gen = t.shape_gen
     dl.alpha_gen = t.alpha_gen
     dl.encoded = true
@@ -1713,8 +1744,8 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     dl.fresh_cmds.clear()
     dl.fresh_runs.clear()
     let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
+    for k in 0..n {
+        let i = t.painted(k)
         let keep = i < old_n && !dl.fresh[i] && !dl.due[i] && dl.has_room(t, i) == dl.roomy[i] && !dl.group_differs(t, i)
         dl.next_first[i] = total.to_u32()
         if keep {
@@ -1726,7 +1757,6 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
             total = total + len
         }
         dl.fresh[i] = !keep
-        i = i + 1u64
     }
     // Pass 2: move the kept runs. Runs that move right go first, from the
     // back; then runs that move left, from the front. Neither overwrites a
@@ -1735,23 +1765,23 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     dl.cmds.reserve(grow)
     while dl.cmds.len() < total { dl.cmds.push(empty_cmd(CMD_RECT, 0u16)) }
     let written: u64 = 0u64
-    i = n
-    while i > 0u64 {
-        i = i - 1u64
+    k = n
+    while k > 0u64 {
+        k = k - 1u64
+        let i = t.painted(k)
         if !dl.fresh[i] && dl.next_first[i] > dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
             dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
     }
-    i = 0u64
-    while i < n {
+    for k in 0..n {
+        let i = t.painted(k)
         if !dl.fresh[i] && dl.next_first[i] < dl.first[i] {
             dl.cmds.copy_within(dl.next_first[i].to_u64(), dl.first[i].to_u64(), dl.run_len(i))
             dl.mark_upload(dl.next_first[i].to_u64(), dl.next_first[i].to_u64() + dl.run_len(i))
             written = written + dl.run_len(i)
         }
-        i = i + 1u64
     }
     // Pass 3: write the fresh runs, then the new starts.
     let r: u64 = 0u64
@@ -1768,7 +1798,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
         r = r + 1u64
     }
     dl.cmds.truncate(total)
-    i = 0u64
+    let i: u64 = 0u64
     while i < n {
         dl.first[i] = dl.next_first[i]
         dl.fresh[i] = false
@@ -1808,8 +1838,19 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     if dl.alpha_gen != t.alpha_gen || dl.alpha.len() < t.len() {
         dl.refresh_alpha(t)
     }
+    let placed = dl.order_gen != t.order_gen
+    dl.order_gen = t.order_gen
+    if placed {
+        // A node that came between two cards ends their row, and they may
+        // change places.
+        for e in dl.turned { dl.damage_under(e.dest) }
+    }
+    if placed && dl.swapped(t, old_n) {
+        dl.encode_all(t)
+        return dl.relayout_if_atlas_cleared(t)
+    }
     // A node added under a group, or a group made or undone, moves group ends.
-    let regrow = !dl.bands_cover() || dl.groups_moved(t, old_n)
+    let regrow = placed || !dl.bands_cover() || dl.groups_moved(t, old_n)
     let written: u64 = 0u64
     let k: u64 = 0u64
     while !regrow && k < t.committed.len() + dl.touched.len() {
@@ -1830,6 +1871,20 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     dl.alpha_gen = t.alpha_gen
     let after = dl.relayout_if_atlas_cleared(t)
     if dl.full_relayout { after } else { written }
+}
+
+/// Nodes of the last layout changed places among themselves, which `regrow`
+/// cannot do by moving runs. That is rare, so all that is seen is damaged.
+fn DrawList.swapped(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> bool {
+    let (last, any) = (0u32, false)
+    for k in 0..t.len() {
+        let i = t.painted(k)
+        if i >= old_n { continue }
+        any = any || dl.first[i] < last
+        last = std.num.max(last, dl.first[i])
+    }
+    if any { for i in 0..old_n { dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i])) } }
+    any
 }
 
 /// The atlas filled up and was cleared while text was laid out: glyphs
