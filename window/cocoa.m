@@ -225,6 +225,8 @@ static int is_dark(void) {
 }
 
 static void theme_changed(void) {
+    // The program chose this one, so it says nothing about the system's.
+    if (window.appearance) return;
     int dark = is_dark();
     if (dark == H.dark) return;
     H.dark = dark;
@@ -617,6 +619,12 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
 void ovel_window_title(const uint8_t *s, size_t len) {
     if (!window) return;
     @autoreleasepool { window.title = string_of(s, len); }
+}
+
+// The theme of the window and its title bar: 0 the system's, 1 light, 2 dark.
+void ovel_window_theme(int32_t theme) {
+    if (!window) return;
+    @autoreleasepool { window.appearance = theme ? [NSAppearance appearanceNamed:theme == 2 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua] : nil; }
 }
 
 // 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.

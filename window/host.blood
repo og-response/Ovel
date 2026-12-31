@@ -26,6 +26,7 @@ pub extern service Native {
     fn title(s: [u8]) = "ovel_window_title"
     fn cursor(shape: i32) = "ovel_window_cursor"
     fn min_size(w: i32, h: i32) = "ovel_window_min_size"
+    fn theme(theme: i32) = "ovel_window_theme"
     fn copy(s: [u8]) -> i32 = "ovel_window_copy"
     fn paste() -> i32 = "ovel_window_paste"
     fn paste_into(mut out: [u8]) = "ovel_window_paste_into"
@@ -273,6 +274,22 @@ pub fn WindowHost.set_cursor(mut w: WindowHost, shape: ovel.host.CursorShape) ne
 pub fn WindowHost.set_min_size(w: WindowHost, width: u32, height: u32) needs { Native } {
     let _ = w
     Native.min_size(width.to_i32(), height.to_i32())
+}
+
+/// Whose colors the title bar has.
+@derive(Copy)
+pub enum FrameTheme {
+    System
+    Light
+    Dark
+}
+
+/// Give the title bar the colors of a program that has a theme of its own.
+/// On macOS no `Theme` event comes until it is `.System` again; on Linux
+/// it is up to the window manager.
+pub fn WindowHost.set_theme(w: WindowHost, theme: FrameTheme) needs { Native } {
+    let _ = w
+    Native.theme(match theme { .System => 0i32, .Light => 1i32, .Dark => 2i32 })
 }
 
 /// The text on the clipboard, its line ends `\n`; `.None` when it holds no text.

@@ -163,6 +163,12 @@ fn whole_life() needs { Native, Waker } {
     Native.fake(EV_THEME, 0i32, 0i32, 0i32)
     let themed = collect(mut w, 1u64)
     assert themed.len() == 1u64 && themed[0u64] == .Theme { dark } && w.dark == dark
+    // A theme of the program's own says nothing about the system's.
+    for own in [FrameTheme.Dark, .Light, .System] {
+        w.set_theme(own)
+        let _ = w.frame()
+        assert w.poll(false).is_empty() && w.dark == dark
+    }
     wake()
     wake()
     let woken = w.poll(true)

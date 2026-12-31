@@ -41,6 +41,7 @@ typedef struct {
     HBRUSH brush;
     HCURSOR cursor;
     int min_w, min_h;  // client size at 100%, 0 for none
+    int theme;         // of the title bar: 0 the system's, 1 light, 2 dark
     int tracking, buttons, last_x, last_y;
     WCHAR high;        // a UTF-16 high surrogate waiting for its pair
     uint8_t *paste;    // the clipboard's text between its two calls
@@ -146,8 +147,9 @@ static int system_dark(void) {
     return light == 0;
 }
 
-// A title bar in the system's theme.
-static void theme_title(HWND hwnd, BOOL dark) {
+// A title bar in the system's theme, or in the one the program asks for.
+static void theme_title(HWND hwnd) {
+    BOOL dark = H.theme ? H.theme == 2 : H.dark;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
 }
 
@@ -436,7 +438,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int dark = system_dark();
             if (dark != H.dark) {
                 H.dark = dark;
-                theme_title(hwnd, dark);
+                theme_title(hwnd);
                 push(EV_THEME, dark, 0, 0, 0, 0);
             }
         }
@@ -523,7 +525,7 @@ static void make_window(void) {
     H.h = c.bottom;
     H.dark = system_dark();
     H.last_x = H.last_y = -32768;
-    theme_title(hwnd, H.dark);
+    theme_title(hwnd);
     // A hidden window is open and gets its pixels, but the desktop leaves it out.
     BOOL cloak = TRUE;
     if (H.flags & OPEN_HIDDEN) DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof cloak);
@@ -686,6 +688,12 @@ void ovel_window_title(const uint8_t *s, size_t len) {
     WCHAR *t = H.hwnd ? wide_of(s, len) : NULL;
     if (t) SetWindowTextW(H.hwnd, t);
     free(t);
+}
+
+// The title bar's theme: 0 the system's, 1 light, 2 dark.
+void ovel_window_theme(int32_t theme) {
+    H.theme = theme;
+    if (H.hwnd) theme_title(H.hwnd);
 }
 
 // 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.

@@ -38,11 +38,12 @@
 
 enum {
     A_PROTOCOLS, A_DELETE, A_NAME, A_UTF8, A_USER_TIME, A_CLIPBOARD, A_TARGETS, A_PLAIN, A_INCR, A_PASTE,
-    A_RESOURCES, A_MANAGER, A_SETTINGS, A_COUNT,
+    A_RESOURCES, A_MANAGER, A_SETTINGS, A_VARIANT, A_COUNT,
 };
 static const char *const ATOMS[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_USER_TIME", "CLIPBOARD", "TARGETS",
     "text/plain;charset=utf-8", "INCR", "OVEL_PASTE", "RESOURCE_MANAGER", "MANAGER", "_XSETTINGS_SETTINGS",
+    "_GTK_THEME_VARIANT",
 };
 
 typedef struct {
@@ -688,6 +689,15 @@ void ovel_window_title(const uint8_t *s, size_t len) {
     // The name window managers read now, and the old one in its old encoding.
     XChangeProperty(H.d, H.win, H.atom[A_NAME], H.atom[A_UTF8], 8, PropModeReplace, (uint8_t *)t, (int)n);
     Xutf8SetWMProperties(H.d, H.win, t, t, NULL, 0, NULL, NULL, NULL);
+    XFlush(H.d);
+}
+
+// The theme of the frame around the window, which the window manager draws: 0 the desktop's, 1 light, 2 dark.
+void ovel_window_theme(int32_t theme) {
+    if (!H.win) return;
+    const char *name = theme == 2 ? "dark" : "light";
+    if (theme) XChangeProperty(H.d, H.win, H.atom[A_VARIANT], H.atom[A_UTF8], 8, PropModeReplace, (const uint8_t *)name, (int)strlen(name));
+    else XDeleteProperty(H.d, H.win, H.atom[A_VARIANT]);
     XFlush(H.d);
 }
 
