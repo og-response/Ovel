@@ -56,6 +56,7 @@ pub fn accordion(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     }
     for i in 0..n {
         let head = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEAD_H, theme.surface, theme.text)
+        t.set_radius(head, theme.radius)
         t.set_focusable(head, true)
         let tl = ovel.widgets.label(mut t, head, layer, theme, titles[i], x + 3.0, y + 2.0)
         let ch = ovel.display.icon(mut t, head, layer, ovel.icons.CHEVRON_RIGHT, x + w - ovel.display.ICON_W - 3.0, y + 2.0, theme.text_muted)
@@ -165,6 +166,7 @@ pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title
     let x = 0.5 * (scene_w - w)
     let y = 0.5 * (scene_h - h)
     let panel = t.add_node(scrim, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius)
     let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, y, w, 2.0, theme.accent, theme.text)
     let _ = ovel.widgets.label(mut t, panel, layer, theme, title, x + 6.0, y + 6.0)
     let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 6.0, y + 8.0 + line(), w - 12.0, bh, 0u32, theme.text_muted)
@@ -173,8 +175,10 @@ pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title
     let ow = ovel.widgets.text_width(t, confirm) + 12.0
     let cw = ovel.widgets.text_width(t, cancel) + 12.0
     let ok = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 6.0 - ow, by, ow, 15.0, theme.accent, theme.text)
+    t.set_radius(ok, theme.radius)
     t.set_text(ok, confirm)
     let no = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 10.0 - ow - cw, by, cw, 15.0, theme.surface_alt, theme.text)
+    t.set_radius(no, theme.radius)
     t.set_text(no, cancel)
     t.set_visible(scrim, false)
     Dialog { scrim, panel, cancel: no, confirm: ok, open: false, result: 0u8 }
@@ -299,8 +303,10 @@ pub fn toaster(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, x: f
     for i in 0..slots {
         let y = bottom - (i + 1u64).to_f32() * (h + 3.0)
         let b = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
+        t.set_radius(b, theme.radius)
         t.set_group(b, true)
         let bar = t.add_node(b, ovel.core.KIND_BOX, layer, x, y, 2.0, h, theme.accent, theme.text)
+        t.set_radius(bar, theme.radius)
         let tx = t.add_node(b, ovel.core.KIND_TEXT, layer, x + 5.0, y + 3.0, w - 8.0, line(), 0u32, theme.text)
         t.set_visible(b, false)
         s.boxes.push(b)
@@ -367,6 +373,7 @@ pub fn popover(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, titl
     let bh = wrapped_h(t, body, w - 8.0)
     let h = 4.0 + line() + bh + 4.0
     let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface_alt, theme.text)
+    t.set_radius(panel, theme.radius)
     let tip = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 5.0, 2.0, theme.surface_alt, theme.text)
     let tip_top = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 3.0, 1.0, theme.surface_alt, theme.text)
     let _ = ovel.widgets.label(mut t, panel, layer, theme, title, 4.0, 4.0)
@@ -841,7 +848,9 @@ pub fn scroll_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let body = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, w - 7.0, content_h, 0u32, theme.text)
     t.set_text(body, text)
     let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, h - 2.0, theme.surface_alt, theme.text)
+    t.set_radius(rail, 100.0)
     let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.text_muted, theme.text)
+    t.set_radius(thumb, 100.0)
     let a = ScrollArea { view, layer: inner, body, rail, thumb, content_h, scroll: 0.0, aim: 0.0 }
     a.place_thumb(mut t)
     a
@@ -942,6 +951,7 @@ pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
     for r in 0..ring_rows {
         for c in 0..cols {
             let tile = t.add_node(view, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, tile_w - 2.0, tile_h - 2.0, theme.surface, theme.text)
+            t.set_radius(tile, theme.radius)
             // The view takes the focus and the drags; a tile is only drawn.
             t.set_focusable(tile, false)
             g.tiles.push(tile)

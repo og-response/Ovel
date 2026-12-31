@@ -10,6 +10,7 @@ pub struct WidgetHandle {
 
 pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
+    t.set_radius(id, theme.radius)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
@@ -18,8 +19,33 @@ pub fn glass_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
+/// A button filled with the accent: the main action of its view.
 pub fn button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, w: f32, h: f32) -> WidgetHandle {
-    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, theme.accent, theme.text)
+    button_tone(mut t, parent, layer, theme, label, w, h, BUTTON_PRIMARY)
+}
+
+/// The accent fill, for the one main action of a view.
+pub const BUTTON_PRIMARY: u8 = 0u8
+/// The raised surface with plain text, for the other actions.
+pub const BUTTON_SECONDARY: u8 = 1u8
+/// No fill, accent text: an action that should not draw the eye.
+pub const BUTTON_GHOST: u8 = 2u8
+/// The danger fill, for an action that deletes or cannot be undone.
+pub const BUTTON_DANGER: u8 = 3u8
+
+/// A button in one of the `BUTTON_*` tones.
+pub fn button_tone(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, w: f32, h: f32, tone: u8) -> WidgetHandle {
+    let (fill, ink) = if tone == BUTTON_SECONDARY {
+        (theme.surface_alt, theme.text)
+    } else if tone == BUTTON_GHOST {
+        (0u32, theme.accent)
+    } else if tone == BUTTON_DANGER {
+        (theme.danger, theme.text)
+    } else {
+        (theme.accent, theme.text)
+    }
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, fill, ink)
+    t.set_radius(id, theme.radius)
     t.set_text(id, label)
     WidgetHandle { node_id: id, layer_id: layer }
 }
@@ -68,6 +94,7 @@ pub fn label(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
 pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
     let (w, h) = (text_width(t, text) + 4.0, text_height(t, 1u64))
     let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, theme.accent, theme.bg)
+    t.set_radius(id, 100.0)
     t.set_focusable(id, false)
     t.set_text(id, text)
     WidgetHandle { node_id: id, layer_id: layer }

@@ -44,6 +44,7 @@ pub const ICON_BUTTON: f32 = 15.0
 
 pub fn icon_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, code: u32, x: f32, y: f32, toggle: bool) -> IconButton {
     let node = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, ICON_BUTTON, ICON_BUTTON, theme.surface_alt, theme.text)
+    t.set_radius(node, theme.radius)
     let icon_id = ovel.display.icon(mut t, node, layer, code, x + 3.0, y + 2.0, theme.text)
     IconButton { node, icon_id, toggle, pressed: false, on_bg: theme.accent, off_bg: theme.surface_alt }
 }
@@ -87,11 +88,13 @@ pub fn segmented(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     let total: f32 = 2.0
     for i in 0..n { total = total + ovel.widgets.text_width(t, names[i]) + 8.0 }
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, FIELD_H + 2.0, theme.surface_alt, theme.text)
+    t.set_radius(track, theme.radius)
     let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_bg: theme.accent, on_ink: theme.text, off_ink: theme.text_muted }
     let pen = x + 1.0
     for i in 0..n {
         let w = ovel.widgets.text_width(t, names[i]) + 8.0
         let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, w, FIELD_H, 0u32, theme.text_muted)
+        t.set_radius(id, theme.radius)
         t.set_text(id, names[i])
         g.segs.push(id)
         pen = pen + w
@@ -147,9 +150,12 @@ pub struct NumberField {
 
 pub fn number_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, value: i64, min: i64, max: i64, step: i64) -> NumberField {
     let minus = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(minus, theme.radius)
     t.set_text(minus, ovel.icons.text(ovel.icons.MINUS))
     let value_id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 1.0, y, w - 2.0 * FIELD_H - 2.0, FIELD_H, theme.surface, theme.text)
+    t.set_radius(value_id, theme.radius)
     let plus = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + w - FIELD_H, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(plus, theme.radius)
     t.set_text(plus, ovel.icons.text(ovel.icons.PLUS))
     let f = NumberField { minus, value_id, plus, value: min - 1i64, min, max, step, ink: theme.text, muted: theme.border }
     f.set(mut t, value)
@@ -227,6 +233,7 @@ pub fn steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
             s.links.push(t.add_node(parent, ovel.core.KIND_BOX, layer, mx - pitch + FIELD_H + 2.0, y + 6.0, pitch - FIELD_H - 4.0, 1.0, theme.surface_alt, theme.text))
         }
         let m = t.add_node(parent, ovel.core.KIND_BUTTON, layer, mx, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text_muted)
+        t.set_radius(m, 100.0)
         t.set_focusable(m, false)
         s.marks.push(m)
         let lw = ovel.widgets.text_width(t, names[i])
@@ -306,11 +313,15 @@ pub fn pager(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         muted: theme.text_muted
     }
     t.set_text(g.prev, ovel.icons.text(ovel.icons.CHEVRON_LEFT))
+    t.set_radius(g.prev, theme.radius)
     for k in 0..PAGER_SLOTS {
-        g.slots.push(t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 2.0 + k.to_f32() * cell, y, cell - 1.0, FIELD_H, 0u32, theme.text_muted))
+        let slot = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 2.0 + k.to_f32() * cell, y, cell - 1.0, FIELD_H, 0u32, theme.text_muted)
+        t.set_radius(slot, theme.radius)
+        g.slots.push(slot)
     }
     g.next = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x + FIELD_H + 3.0 + PAGER_SLOTS.to_f32() * cell, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
     t.set_text(g.next, ovel.icons.text(ovel.icons.CHEVRON_RIGHT))
+    t.set_radius(g.next, theme.radius)
     g.set(mut t, page)
     g
 }
@@ -372,7 +383,9 @@ pub struct ListPopup {
 
 pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rows: u64) -> ListPopup {
     let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 1.0, y - 1.0, w + 2.0, rows.to_f32() * ROW_H + 4.0, theme.border, theme.text)
+    t.set_radius(frame, theme.radius + 1.0)
     let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * ROW_H + 2.0, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius)
     let p = ListPopup { frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.accent, open: false }
     for i in 0..rows {
         p.rows.push(t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0 + i.to_f32() * ROW_H, w - 2.0, ROW_H, 0u32, theme.text))
@@ -424,6 +437,7 @@ pub struct Select {
 
 pub fn select(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, w: f32, selected: u64) -> Select {
     let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(field, theme.radius)
     t.set_focusable(field, true)
     let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0, w - ovel.display.ICON_W - 2.0, ROW_H, 0u32, theme.text)
     let chevron = ovel.display.icon(mut t, field, layer, ovel.icons.CHEVRON_DOWN, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
@@ -746,6 +760,7 @@ pub struct Palette {
 pub fn palette(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, commands: [str], shortcuts: [str], x: f32, y: f32, w: f32, rows: u64) -> Palette {
     let n = commands.len()
     let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, line() + 8.0 + rows.to_f32() * ROW_H + 6.0, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius)
     let _ = ovel.display.icon(mut t, panel, layer, ovel.icons.SEARCH, x + 3.0, y + 3.0, theme.text_muted)
     let input = ovel.controls.text_input(mut t, panel, layer, theme, "Type a command", x + 13.0, y + 3.0, w - 16.0)
     let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, y + line() + 6.0, w, 1.0, theme.border, theme.text)
@@ -917,12 +932,15 @@ pub const CALENDAR_H: f32 = 2.0 + FIELD_H + 2.0 + ROW_H + 6.0 * CELL_H + 2.0
 
 pub fn calendar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, year: u32, month: u32, day: u32) -> Calendar {
     let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, CALENDAR_W, CALENDAR_H, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius)
     let gx = x + 2.0
     let prev = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx, y + 2.0, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(prev, theme.radius)
     t.set_text(prev, ovel.icons.text(ovel.icons.CHEVRON_LEFT))
     let title = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + FIELD_H, y + 2.0, 7.0 * CELL_W - 2.0 * FIELD_H, FIELD_H, 0u32, theme.text)
     t.set_focusable(title, false)
     let next = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + 7.0 * CELL_W - FIELD_H, y + 2.0, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(next, theme.radius)
     t.set_text(next, ovel.icons.text(ovel.icons.CHEVRON_RIGHT))
     let hy = y + 4.0 + FIELD_H
     for d in 0..7 {
@@ -936,6 +954,7 @@ pub fn calendar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
         let col = (k % 7u64).to_f32()
         let row = (k / 7u64).to_f32()
         let id = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx + col * CELL_W, cy + row * CELL_H, CELL_W - 1.0, CELL_H - 1.0, 0u32, theme.text)
+        t.set_radius(id, theme.radius)
         t.set_focusable(id, false)
         c.cells.push(id)
     }
@@ -1072,6 +1091,7 @@ pub struct DatePicker {
 
 pub fn date_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, year: u32, month: u32, day: u32) -> DatePicker {
     let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(field, theme.radius)
     t.set_focusable(field, true)
     let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0, w - ovel.display.ICON_W - 2.0, ROW_H, 0u32, theme.text)
     let icon_id = ovel.display.icon(mut t, field, layer, ovel.icons.CALENDAR, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
