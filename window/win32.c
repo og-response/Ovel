@@ -670,7 +670,7 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
     // The app's thread may still count in the pixels of a 100% screen.
     DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HDC dc = GetDC(H.hwnd);
-    BITMAPINFO bmi = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
+    BITMAPINFO bmi = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB, 0, 0, 0, 0, 0}, {{0}}};
     for (size_t i = 0; dc && i + 3 < rects_len; i += 4) {
         int32_t x0 = rects[i], y0 = rects[i + 1], x1 = rects[i + 2], y1 = rects[i + 3];
         if (x0 < 0) x0 = 0;
