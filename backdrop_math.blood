@@ -1,0 +1,207 @@
+/// The sums of the moving backgrounds, on eight numbers at once: waves,
+/// noise, colors and light. The processor does eight in about the time of one.
+namespace ovel.backdrop
+
+@inline(always)
+fn all(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+/// `from`, `from + step` and on.
+@inline(always)
+fn steps(from: f32, step: f32) -> simd<f32, 8> {
+    all(from) + all(step) * std.simd.f32x8.from_array([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+}
+
+@inline(always)
+fn load(v: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, at) }
+
+@inline(always)
+fn store(v: simd<f32, 8>, mut to: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut to, at) }
+
+@inline(always)
+fn any(m: simd<bool, 8>) -> bool { std.simd.boolx8.any(m) }
+
+@inline(always)
+fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, a, b) }
+
+/// Between 0 and 1.
+@inline(always)
+fn unit(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.min(std.simd.f32x8.max(v, all(0.0)), all(1.0)) }
+
+@inline(always)
+fn above(v: simd<f32, 8>, least: f32) -> simd<f32, 8> { std.simd.f32x8.max(v, all(least)) }
+
+@inline(always)
+fn absolute(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.abs(v) }
+
+@inline(always)
+fn root(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(v) }
+
+@inline(always)
+fn mix(a: simd<f32, 8>, b: simd<f32, 8>, k: simd<f32, 8>) -> simd<f32, 8> { a + (b - a) * k }
+
+/// From 0 at `a` to 1 at `b`, without a corner.
+@inline(always)
+fn ease(a: f32, b: f32, v: simd<f32, 8>) -> simd<f32, 8> {
+    let k = unit((v - all(a)) * all(1.0 / (b - a)))
+    k * k * (all(3.0) - k - k)
+}
+
+@inline(always)
+fn whole(v: simd<f32, 8>) -> simd<i32, 8> { std.simd.f32x8.to_i32(v) }
+
+@inline(always)
+fn floor(v: simd<f32, 8>) -> simd<f32, 8> {
+    let f = std.simd.i32x8.to_f32(whole(v))
+    pick(f > v, f - all(1.0), f)
+}
+
+/// The sine, to a thousandth.
+@inline(always)
+fn wave(v: simd<f32, 8>) -> simd<f32, 8> {
+    let turns = v * all(0.15915494)
+    let q = turns - floor(turns + all(0.5))
+    let y = q * (all(8.0) - all(16.0) * absolute(q))
+    y * (all(0.775) + all(0.225) * absolute(y))
+}
+
+@inline(always)
+fn cowave(v: simd<f32, 8>) -> simd<f32, 8> { wave(v + all(1.5707963)) }
+
+/// e to the power of minus `v`, for `v` from 0 up, to a hundredth.
+@inline(always)
+fn fade(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = above(all(1.0) - v * all(0.0078125), 0.0)
+    let b = a * a
+    let c = b * b
+    let d = c * c
+    let e = d * d
+    let f = e * e
+    let g = f * f
+    g * g
+}
+
+/// The bits of a cell, stirred, without a pattern.
+@inline(always)
+@overflow(wrap)
+fn stirred(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let by = std.simd.i32x8.splat(15i32)
+    let v = x * std.simd.i32x8.splat(-1640531535i32) + y * std.simd.i32x8.splat(-2048144777i32) + std.simd.i32x8.splat(668265263i32)
+    v = (v ^ (v >> by)) * std.simd.i32x8.splat(739982445i32)
+    v = (v ^ (v >> by)) * std.simd.i32x8.splat(695872825i32)
+    v ^ (v >> by)
+}
+
+/// The low and the high half of a cell's bits, each from 0 to 65535.
+@inline(always)
+@overflow(wrap)
+fn halves(v: simd<i32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let low = std.simd.i32x8.splat(65535i32)
+    (std.simd.i32x8.to_f32(v & low), std.simd.i32x8.to_f32((v >> std.simd.i32x8.splat(16i32)) & low))
+}
+
+/// Two numbers from 0 to 1 for a cell; `x` and `y` are whole.
+@inline(always)
+fn chances(x: simd<f32, 8>, y: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (a, b) = halves(stirred(whole(x), whole(y)))
+    (a * all(0.0000152587890625), b * all(0.0000152587890625))
+}
+
+/// How far (`dx`, `dy`) is up the slope that a corner has by chance.
+@inline(always)
+fn slope(x: simd<i32, 8>, y: simd<i32, 8>, dx: simd<f32, 8>, dy: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, b) = halves(stirred(x, y))
+    (a - all(32768.0)) * dx + (b - all(32768.0)) * dy
+}
+
+/// Smooth noise from about -1 to 1.
+@inline(always)
+fn noise(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (fx, fy) = (floor(x), floor(y))
+    let (cx, cy) = (whole(fx), whole(fy))
+    let one = std.simd.i32x8.splat(1i32)
+    let (dx, dy) = (std.simd.i32x8.wrapping_add(cx, one), std.simd.i32x8.wrapping_add(cy, one))
+    let (qx, qy) = (x - fx, y - fy)
+    let (rx, ry) = (qx - all(1.0), qy - all(1.0))
+    let wx = qx * qx * qx * (qx * (qx * all(6.0) - all(15.0)) + all(10.0))
+    let wy = qy * qy * qy * (qy * (qy * all(6.0) - all(15.0)) + all(10.0))
+    let top = mix(slope(cx, cy, qx, qy), slope(dx, cy, rx, qy), wx)
+    let low = mix(slope(cx, dy, qx, ry), slope(dx, dy, rx, ry), wx)
+    mix(top, low, wy) * all(0.000058)
+}
+
+/// Three layers of noise, each finer.
+@inline(always)
+fn cloud(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let (qx, qy) = (all(1.6754) * x - all(1.1462) * y + all(17.1), all(1.1462) * x + all(1.6754) * y + all(17.1))
+    let (rx, ry) = (all(1.6589) * qx - all(1.1349) * qy + all(9.7), all(1.1349) * qx + all(1.6589) * qy + all(9.7))
+    noise(x, y) * all(0.57) + noise(qx, qy) * all(0.285) + noise(rx, ry) * all(0.145)
+}
+
+/// Red, green and blue, 0 to 1.
+@derive(Copy)
+struct Ink {
+    r: f32
+    g: f32
+    b: f32
+}
+
+/// Eight colors.
+@derive(Copy)
+struct Inks {
+    r: simd<f32, 8>
+    g: simd<f32, 8>
+    b: simd<f32, 8>
+}
+
+/// A color `0xRRGGBBAA` without its alpha.
+fn ink(c: u32) -> Ink {
+    Ink { r: (c >> 24u32).to_f32() / 255.0, g: ((c >> 16u32) & 255u32).to_f32() / 255.0, b: ((c >> 8u32) & 255u32).to_f32() / 255.0 }
+}
+
+fn Ink.times(a: Ink, k: f32) -> Ink { Ink { r: a.r * k, g: a.g * k, b: a.b * k } }
+
+fn Ink.plus(a: Ink, b: Ink) -> Ink { Ink { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b } }
+
+fn Ink.mix(a: Ink, b: Ink, k: f32) -> Ink { Ink { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k } }
+
+/// A color as light: what is half as bright to the eye is a quarter of it.
+fn Ink.light(a: Ink) -> Ink { Ink { r: a.r * a.r, g: a.g * a.g, b: a.b * a.b } }
+
+fn Ink.root(a: Ink) -> Ink { Ink { r: a.r.sqrt(), g: a.g.sqrt(), b: a.b.sqrt() } }
+
+@inline(always)
+fn Ink.wide(a: Ink) -> Inks { Inks { r: all(a.r), g: all(a.g), b: all(a.b) } }
+
+@inline(always)
+fn Inks.times(a: Inks, k: simd<f32, 8>) -> Inks { Inks { r: a.r * k, g: a.g * k, b: a.b * k } }
+
+@inline(always)
+fn Inks.plus(a: Inks, b: Inks) -> Inks { Inks { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b } }
+
+@inline(always)
+fn Inks.mix(a: Inks, b: Inks, k: simd<f32, 8>) -> Inks { Inks { r: mix(a.r, b.r, k), g: mix(a.g, b.g, k), b: mix(a.b, b.b, k) } }
+
+@inline(always)
+fn Inks.light(a: Inks) -> Inks { Inks { r: a.r * a.r, g: a.g * a.g, b: a.b * a.b } }
+
+@inline(always)
+fn Inks.root(a: Inks) -> Inks { Inks { r: root(a.r), g: root(a.g), b: root(a.b) } }
+
+/// Light on a color: the brighter it gets, the less it grows.
+@inline(always)
+fn Inks.lit(a: Inks, light: Inks) -> Inks {
+    let one = all(1.0)
+    Inks { r: one - (one - a.r) * fade(light.r), g: one - (one - a.g) * fade(light.g), b: one - (one - a.b) * fade(light.b) }
+}
+
+/// The colors as pixels `0xRRGGBBFF`, into `to` from `at` on.
+@inline(always)
+@overflow(wrap)
+fn Inks.put(a: Inks, mut to: [u32], at: u64) {
+    let (full, half) = (all(255.0), all(0.5))
+    let r = std.simd.f32x8.to_u32(unit(a.r) * full + half)
+    let g = std.simd.f32x8.to_u32(unit(a.g) * full + half)
+    let b = std.simd.f32x8.to_u32(unit(a.b) * full + half)
+    let v = (r << std.simd.u32x8.splat(24u32)) | (g << std.simd.u32x8.splat(16u32)) | (b << std.simd.u32x8.splat(8u32)) | std.simd.u32x8.splat(255u32)
+    std.simd.u32x8.store_slice(v, mut to, at)
+}

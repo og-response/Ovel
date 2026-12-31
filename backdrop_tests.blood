@@ -1,0 +1,134 @@
+/// Tests of the moving backgrounds.
+namespace ovel.backdrop_tests
+
+const W: u32 = 200u32
+const H: u32 = 140u32
+
+fn stage(kind: u8, zoom: f32) -> (ovel.core.Tree, ovel.render.DrawList, ovel.backdrop.Backdrop) {
+    let t = ovel.core.Tree.with_capacity(256u64)
+    t.set_zoom(zoom)
+    let b = ovel.backdrop.backdrop(mut t, ovel.core.NO_NODE, 0u16, kind, 5.0, 5.0, 90.0, 60.0)
+    (t, ovel.render.DrawList.with_capacity(256u64), b)
+}
+
+fn picture(b: ovel.backdrop.Backdrop, t: ovel.core.Tree, dl: ovel.render.DrawList) -> Vec<u32> {
+    let .Some(slot) = dl.images.find(t.image_of(b.node)) else { return Vec.new<u32>() }
+    dl.images.list[slot].pixels.clone()
+}
+
+/// How many colors that differ are among some points of a picture, up to 9.
+fn colors(px: [u32]) -> u64 {
+    let seen = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < px.len() && seen.len() < 9u64 {
+        let found = false
+        for c in seen { if c == px[i] { found = true } }
+        if !found { seen.push(px[i]) }
+        i = i + 7u64
+    }
+    seen.len()
+}
+
+test "backdrop: each one draws a picture without holes, and moves" {
+    for kind in 0u8..ovel.backdrop.KINDS {
+        for zoom in [1.0f32, 1.5f32, 2.0f32] {
+            let (t, dl, b) = stage(kind, zoom)
+            assert b.tick(mut t, mut dl.images, 0.0)
+            let one = picture(b, t, dl)
+            assert one.len() > 0u64
+            for p in one { assert (p & 255u32) == 255u32 }
+            assert colors(one) >= 9u64
+            for _ in 0..20u64 { let _ = b.tick(mut t, mut dl.images, 0.1) }
+            assert picture(b, t, dl) != one
+            // The pictures before are gone, and their memory is used again.
+            assert dl.images.list.len() == 1u64
+        }
+    }
+}
+
+test "backdrop: a new picture is made no more often than its look allows" {
+    let (t, dl, b) = stage(ovel.backdrop.SATIN, 1.0)
+    let _ = b.tick(mut t, mut dl.images, 0.0)
+    let made = dl.images.changes
+    // Sixty frames of a second, thirty pictures of two changes each.
+    for _ in 0..60u64 { let _ = b.tick(mut t, mut dl.images, 1.0 / 60.0) }
+    assert dl.images.changes - made == 60u64
+}
+
+test "backdrop: one that stands still costs nothing, and no more allocations in motion" {
+    let (t, dl, b) = stage(ovel.backdrop.BLOOM, 1.0)
+    b.set_look(ovel.backdrop.Look { speed: 0.0, ..ovel.backdrop.look(ovel.backdrop.BLOOM) })
+    assert !b.tick(mut t, mut dl.images, 0.1)
+    let made = dl.images.changes
+    for _ in 0..10u64 { assert !b.tick(mut t, mut dl.images, 0.1) }
+    assert dl.images.changes == made
+    // The pointer still moves it.
+    b.on_move(t, 40.0, 30.0)
+    assert b.tick(mut t, mut dl.images, 0.1)
+    assert dl.images.changes > made
+    b.on_leave()
+    for _ in 0..40u64 { let _ = b.tick(mut t, mut dl.images, 0.1) }
+    assert !b.tick(mut t, mut dl.images, 0.1)
+}
+
+test "backdrop: the pointer changes those that answer to it" {
+    for kind in 0u8..ovel.backdrop.KINDS {
+        let (t, dl, b) = stage(kind, 2.0)
+        let (u, el, c) = stage(kind, 2.0)
+        b.on_move(t, 70.0, 35.0)
+        c.on_move(u, 1.0, 1.0)
+        for _ in 0..8u64 {
+            let _ = b.tick(mut t, mut dl.images, 0.1)
+            let _ = c.tick(mut u, mut el.images, 0.1)
+        }
+        let other = picture(b, t, dl) != picture(c, u, el)
+        assert (kind, other) == (kind, ovel.backdrop.answers(kind))
+    }
+}
+
+test "backdrop: out of view it makes no picture" {
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let page = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.crimson(), 100.0, 70.0)
+    let b = ovel.backdrop.backdrop(mut t, ovel.core.NO_NODE, page.layer_id, ovel.backdrop.POND, 5.0, 5.0, 90.0, 60.0)
+    let dl = ovel.render.DrawList.with_capacity(256u64)
+    let _ = b.tick(mut t, mut dl.images, 0.1)
+    let made = dl.images.changes
+    t.scroll_layer(page.layer_id, 0.0, 200.0)
+    for _ in 0..5u64 { assert b.tick(mut t, mut dl.images, 0.1) }
+    assert dl.images.changes == made
+    t.scroll_layer(page.layer_id, 0.0, -200.0)
+    let _ = b.tick(mut t, mut dl.images, 0.1)
+    assert dl.images.changes > made
+}
+
+test "backdrop: a huge one is worked out at a bounded number of points" {
+    let t = ovel.core.Tree.with_capacity(256u64)
+    t.set_zoom(2.0)
+    let b = ovel.backdrop.backdrop(mut t, ovel.core.NO_NODE, 0u16, ovel.backdrop.MOSAIC, 0.0, 0.0, 1920.0, 1080.0)
+    let dl = ovel.render.DrawList.with_capacity(256u64)
+    let _ = b.tick(mut t, mut dl.images, 0.1)
+    let n = picture(b, t, dl).len()
+    assert n > 100000u64 && n < 320000u64
+}
+
+test "backdrop: a stretched opaque picture has the colors of its places" {
+    // Rows are stretched once and mixed: the same as each point by itself.
+    let px = Vec.new<u32>()
+    for i in 0u32..35u32 { px.push((i * 7919u32 % 256u32) << 24u32 | (i * 104729u32 % 256u32) << 16u32 | (i * 31u32 % 256u32) << 8u32 | 255u32) }
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_IMAGE, 0u16, 3.0, 4.0, 61.0, 47.0, 0u32, 0xFFFFFFFFu32)
+    let dl = ovel.render.DrawList.with_capacity(8u64)
+    t.set_image(id, dl.images.add(7u32, 5u32, px))
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(80u32, 60u32, 0x000000FFu32)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    let slot = 0u64
+    for y in 0u32..47u32 {
+        let (top, low, fy) = dl.images.list[slot].rows(ovel.image.place(y, 47u32, 5u32))
+        for x in 0u32..61u32 {
+            let at = ((y + 4u32) * 80u32 + x + 3u32).to_u64()
+            assert fb.pixels[at] == ovel.image.color_at(top, low, fy, ovel.image.place(x, 61u32, 7u32))
+        }
+    }
+}

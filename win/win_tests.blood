@@ -656,3 +656,31 @@ fn gpu_cards() needs { Native, std.sys.Env } {
         }
     }
 }
+
+test "win: the moving backgrounds match the CPU" { provide { std.sys.Host } { provide { Native } { gpu_scenery() } } }
+
+fn gpu_scenery() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.new()
+    t.set_zoom(1.5)
+    let p = ovel_gallery.build_scenery(mut t, theme, 0u16, 0.0)
+    let w = (ovel_gallery.PAGE_W * 1.5).to_u32()
+    let h = (ovel_gallery.PAGE_H * 1.5).to_u32()
+    let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+    p.on_move(t, 300.0, 200.0)
+    for step in 0..3u64 {
+        let _ = p.tick(mut t, mut host.dl.images, 0.1)
+        assert host.frame(mut t)
+        let gpu = host.read()
+        let dl = ovel.render.DrawList.new()
+        dl.images = copy_of(host.dl.images)
+        let _ = dl.sync(t)
+        let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
+        let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
+        let (bad, worst) = diff(gpu, fb.pixels, 3u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, fb.pixels, w)}") }
+        assert bad == 0u64
+    }
+    host.close()
+}
