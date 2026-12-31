@@ -1131,7 +1131,6 @@ pub fn TreeView.on_click(mut tv: TreeView, mut t: ovel.core.Tree, node: u32) -> 
         tv.set_open(mut t, i, !tv.open[i])
         return true
     }
-    if i == tv.selected { tv.set_open(mut t, i, !tv.open[i]) }
     tv.select(mut t, i)
     tv.chosen = i
     true
