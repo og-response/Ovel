@@ -377,7 +377,7 @@ fn ttf_broken() needs { std.sys.Fs } {
     // Garbage over each table this reader follows offsets in.
     for tag in [ovel.ttf.TAG_GPOS, ovel.ttf.TAG_CMAP, ovel.ttf.TAG_LOCA, ovel.ttf.TAG_GLYF, ovel.ttf.TAG_HMTX, ovel.ttf.TAG_HEAD, ovel.ttf.TAG_HHEA] {
         let bad = good.clone()
-        let .Some(at) = ovel.ttf.find_table(bad, tag) else { assert false; return }
+        let .Some(at) = ovel.ttf.find_table(bad, 0u64, tag) else { assert false; return }
         let k: u64 = 0u64
         while k < 4096u64 && at + k < bad.len() {
             bad[at + k] = 255u8
@@ -626,7 +626,7 @@ fn put16(mut b: Vec<u8>, at: u64, v: u64) {
 
 fn ttf_gpos_flood() needs { std.sys.Fs } {
     let good = test_font_bytes("Inter-Regular.ttf")
-    let .Some(gpos) = ovel.ttf.find_table(good, ovel.ttf.TAG_GPOS) else { assert false; return }
+    let .Some(gpos) = ovel.ttf.find_table(good, 0u64, ovel.ttf.TAG_GPOS) else { assert false; return }
     let bad = good.clone()
     let at = gpos + 64u64
     // A feature list of 6000 'kern' records, all pointing at one feature
@@ -1006,4 +1006,286 @@ fn hidden_long_text() needs { std.sys.Fs } {
         if dl.cmds.len() >= 200u64 { let _ = dbg("ttf ${ttf}: ${dl.cmds.len()} instances") }
         assert dl.cmds.len() < 200u64 && dl.atlas.slots.len() == 0u64
     }
+}
+
+/// Write `v` as `n` big-endian bytes at `at`.
+fn put(mut d: Vec<u8>, at: u64, n: u64, v: u64) {
+    let k: u64 = 0u64
+    while k < n {
+        d[at + k] = ((v >> ((n - 1u64 - k) * 8u64).to_u32()) & 255u64).to_u8()
+        k = k + 1u64
+    }
+}
+
+/// JetBrains Mono with another character map: of each `(code, like)`, sorted
+/// by code, `code` draws the font's glyph of `like`. A stand-in for a font of
+/// a script the bundled fonts lack: every advance is 0.6 em, at 1000 units.
+fn remapped(map: [(u32, u32)]) -> Option<ovel.ttf.Face> needs { std.sys.Fs } {
+    let d = test_font_bytes("JetBrainsMonoNL-Regular.ttf")
+    let .Some(face) = ovel.ttf.Face.parse(d.clone()) else { return .None }
+    let .Some(cmap) = ovel.ttf.find_table(d, 0u64, ovel.ttf.TAG_CMAP) else { return .None }
+    // One subtable, for all of Unicode, in format 12.
+    put(mut d, cmap, 4u64, 1u64)
+    put(mut d, cmap + 4u64, 4u64, 0x0003000Au64)
+    put(mut d, cmap + 8u64, 4u64, 12u64)
+    put(mut d, cmap + 12u64, 4u64, 0x000C0000u64)
+    put(mut d, cmap + 24u64, 4u64, map.len())
+    let at = cmap + 28u64
+    for (code, like) in map {
+        put(mut d, at, 4u64, code.to_u64())
+        put(mut d, at + 4u64, 4u64, code.to_u64())
+        put(mut d, at + 8u64, 4u64, face.glyph_id(like).to_u64())
+        at = at + 12u64
+    }
+    ovel.ttf.Face.parse(move d)
+}
+
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.01 }
+
+test "font: a character the font lacks comes from the first fallback that has it" { provide { std.sys.Host } { font_fallback() } }
+
+fn font_fallback() needs { std.sys.Fs } {
+    let plain = inter(13.0)
+    let f = inter(13.0)
+    // Kana and Han, then Hangul, and one Han character in both.
+    let .Some(first) = remapped([(0x30E1u32, 65u32), (0x30E2u32, 66u32), (0x65E5u32, 67u32), (0x672Cu32, 68u32), (0x8A9Eu32, 69u32)]) else { assert false; return }
+    let .Some(second) = remapped([(65u32, 90u32), (0x65E5u32, 90u32), (0xAD6Du32, 71u32), (0xC5B4u32, 72u32), (0xD55Cu32, 73u32)]) else { assert false; return }
+    let sun = first.glyph_id(0x65E5u32)
+    let scale = 13.0 / first.upem.to_f32()
+    let r = ovel.ttf.Raster.new()
+    let want = ovel.ttf.Mask.new()
+    r.glyph(first, sun, scale, 0.0, mut want)
+    let line_h = f.line_h
+    f.add_fallback(move first)
+    f.add_fallback(move second)
+    // The font's own characters stay its own, and so does its line.
+    assert f.glyph(65u32) == plain.glyph(65u32) && f.advance_px(65u32) == plain.advance_px(65u32)
+    assert f.kern_px(65u32, 86u32) == plain.kern_px(65u32, 86u32)
+    assert f.line_h == line_h
+    assert plain.glyph(0x65E5u32) == 0u32 && f.glyph(0x65E5u32) != 0u32
+    // One that nothing has is the font's missing glyph.
+    assert f.glyph(0x1F389u32) == 0u32 && f.advance_px(0x1F389u32) == plain.advance_px(0x1F389u32)
+    // The mask is the first fallback's, at the font's size.
+    let a = ovel.atlas.Atlas.new()
+    let s = a.glyph(f, 0u32, f.glyph(0x65E5u32), 0u32)
+    assert s.w == want.w && s.h == want.h && s.left == want.left && s.top == want.top && s.w > 0u32
+    for y in 0..s.h.to_u64() {
+        let at = (s.y.to_u64() + y) * a.w.to_u64() + s.x.to_u64()
+        let from = y * s.w.to_u64()
+        for x in 0..s.w.to_u64() { assert a.pixels[at + x] == want.pixels[from + x] }
+    }
+    // Names with two scripts each measure as their parts: 0.6 em a character
+    // from a fallback, with no kerning between the faces.
+    let cell: f32 = 0.6 * 13.0
+    let tail = ".txt"
+    let japanese = "日本語 メモ.txt"
+    let korean = "한국어.txt"
+    let tail_px = f.run_px(tail, 0u64, tail.len())
+    assert near(f.run_px(japanese, 0u64, japanese.len()), 5.0 * cell + f.advance_px(32u32) + tail_px)
+    assert near(f.run_px(korean, 0u64, korean.len()), 3.0 * cell + tail_px)
+    // The caret and a click agree on every character.
+    for name in [japanese, korean] {
+        let pos: u64 = 0u64
+        while pos < name.len() {
+            assert f.pos_at(name, 0u64, name.len(), f.x_at(name, 0u64, pos)) == pos
+            pos = ovel.text.next_char(name, pos)
+        }
+    }
+    // Wrapped lines fit, and hold as many characters as fit.
+    let lines = Vec.new<ovel.text.WrapLine>()
+    f.wrap_into("日本語日本語日本語", 3.0 * cell, mut lines)
+    assert lines.len() == 3u64
+    for ln in lines { assert ln.len == 9u32 }
+    // On a screen twice as dense everything doubles.
+    f.set_scale(2.0)
+    assert near(f.advance_px(0x65E5u32), 2.0 * cell) && near(f.advance_px(0xD55Cu32), 2.0 * cell)
+}
+
+test "font: a fallback serves the characters a font keeps at hand too, and the bitmap font takes none" { provide { std.sys.Host } { font_fallback_near() } }
+
+fn font_fallback_near() needs { std.sys.Fs } {
+    // Inter has no U+0149, and JetBrains Mono does.
+    let f = inter(13.0)
+    assert f.glyph(0x149u32) == 0u32
+    let .Some(mono) = ovel.ttf.Face.parse(test_font_bytes("JetBrainsMonoNL-Regular.ttf")) else { assert false; return }
+    f.add_fallback(move mono)
+    assert f.glyph(0x149u32) != 0u32 && near(f.advance_px(0x149u32), 0.6 * 13.0)
+    assert f.kern_px(65u32, 0x149u32) == 0.0
+    let b = ovel.font.Font.bitmap()
+    let .Some(mono) = ovel.ttf.Face.parse(test_font_bytes("JetBrainsMonoNL-Regular.ttf")) else { assert false; return }
+    b.add_fallback(move mono)
+    assert b.is_bitmap() && b.glyph(0x149u32) == 0u32 && b.box_w("Medium") == 39.0
+}
+
+test "render: a node draws a fallback's characters next to the font's own" { provide { std.sys.Host } { render_fallback() } }
+
+fn render_fallback() needs { std.sys.Fs } {
+    let ui = inter(13.0)
+    let .Some(face) = remapped([(0x65E5u32, 73u32), (0x672Cu32, 73u32)]) else { assert false; return }
+    ui.add_fallback(move face)
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, inter(12.0))
+    let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_TEXT, 0u16, 10.0, 10.0, 100.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "I日本")
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let glyphs = Vec.new<ovel.render.DrawCmd>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_ATLAS { glyphs.push(c) } }
+    assert glyphs.len() == 3u64
+    // Both draw JetBrains Mono's "I", with its serifs: wider than Inter's,
+    // on the same baseline, and an advance apart.
+    let own = glyphs[0u64]
+    let one = glyphs[1u64]
+    let two = glyphs[2u64]
+    assert one.w > own.w && one.x > own.x + own.w
+    assert (one.y + one.h - own.y - own.h).abs() <= 1i32
+    assert (two.x - one.x - 8i32).abs() <= 1i32
+}
+
+test "font: a fallback whose glyph for a character is blank does not have it, unless it is a space" { provide { std.sys.Host } { fallback_blank() } }
+
+fn fallback_blank() needs { std.sys.Fs } {
+    // A font of pictures: it lists the emoji, and its glyph has no outline.
+    let pictures = [(0x3000u32, 32u32), (0x1F389u32, 32u32)]
+    let f = inter(13.0)
+    let .Some(face) = remapped(pictures) else { assert false; return }
+    f.add_fallback(move face)
+    assert f.glyph(0x1F389u32) == 0u32 && f.advance_px(0x1F389u32) == inter(13.0).advance_px(0x1F389u32)
+    // The wide space is there, and it is as wide as that font says.
+    assert f.glyph(0x3000u32) != 0u32 && near(f.advance_px(0x3000u32), 0.6 * 13.0)
+    // The next fallback draws it.
+    let .Some(face) = remapped([(0x1F389u32, 71u32)]) else { assert false; return }
+    let r = ovel.ttf.Raster.new()
+    let want = ovel.ttf.Mask.new()
+    r.glyph(face, face.glyph_id(0x1F389u32), 13.0 / face.upem.to_f32(), 0.0, mut want)
+    f.add_fallback(move face)
+    let got = ovel.ttf.Mask.new()
+    f.rasterize(f.glyph(0x1F389u32), 1.0, 0.0, mut r, mut got)
+    assert got.pixels == want.pixels && mask_ink(got) > 0u64
+}
+
+test "ttf: a glyph with nothing to fill is blank" { provide { std.sys.Host } { ttf_blank() } }
+
+fn ttf_blank() needs { std.sys.Fs } {
+    let d = test_font_bytes("JetBrainsMonoNL-Regular.ttf")
+    let .Some(face) = ovel.ttf.Face.parse(d.clone()) else { assert false; return }
+    assert face.is_blank(face.glyph_id(32u32)) && face.is_blank(face.glyphs)
+    // Letters, a dot, and one made of two others.
+    for code in [73u32, 46u32, 233u32] { assert !face.is_blank(face.glyph_id(code)) }
+    // Two points enclose nothing.
+    let gid = face.glyph_id(73u32)
+    let (lo, _) = face.glyph_range(gid)
+    put(mut d, lo, 2u64, 1u64)
+    put(mut d, lo + 10u64, 2u64, 1u64)
+    let .Some(cut) = ovel.ttf.Face.parse(d.clone()) else { assert false; return }
+    let r = ovel.ttf.Raster.new()
+    let m = ovel.ttf.Mask.new()
+    r.glyph(cut, gid, 0.1, 0.0, mut m)
+    assert cut.is_blank(gid) && mask_ink(m) == 0u64
+    put(mut d, lo + 10u64, 2u64, 2u64)
+    let .Some(cut) = ovel.ttf.Face.parse(move d) else { assert false; return }
+    assert !cut.is_blank(gid)
+}
+
+test "font: a system's own emoji font never leaves an emoji unseen" { provide { std.sys.Host } { system_emoji()? } }
+
+/// Apple's keeps its emoji as pictures, and Microsoft's has outlines too.
+fn system_emoji() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["/System/Library/Fonts/Apple Color Emoji.ttc", "C:/Windows/Fonts/seguiemj.ttf"] {
+        if !std.sys.Fs.exists(path)? { continue }
+        let data = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut data)?
+        let .Some(face) = ovel.ttf.Face.parse(data.into_vec()) else { continue }
+        let f = inter(13.0)
+        f.add_fallback(move face)
+        let r = ovel.ttf.Raster.new()
+        let m = ovel.ttf.Mask.new()
+        for c in [0x1F389u32, 0x1F600u32, 0x1F680u32, 0x1F4C1u32, 0x1F44Du32, 0x1F331u32] {
+            f.rasterize(f.glyph(c), 4.0, 0.0, mut r, mut m)
+            assert mask_ink(m) > 0u64
+        }
+    }
+}
+
+test "font: a letter node takes its glyph from a fallback too" { provide { std.sys.Host } { fallback_letter() } }
+
+/// The first character of `s` as a letter, three times the size of `ui`.
+fn letter_in(move ui: ovel.font.Font, s: [u8]) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, inter(12.0))
+    let _ = t.add_letter(ovel.core.NO_NODE, 0u16, s, 10.0, 40.0, 3.0, 0xFFFFFFFFu32)
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(100u32, 100u32, 0x000000FFu32)
+    ovel.render.rasterize(dl, mut fb)
+    fb
+}
+
+fn fallback_letter() needs { std.sys.Fs } {
+    let ui = inter(13.0)
+    let .Some(face) = remapped([(0x65E5u32, 73u32)]) else { assert false; return }
+    ui.add_fallback(move face)
+    let .Some(mono) = ovel.font.Font.from_ttf(test_font_bytes("JetBrainsMonoNL-Regular.ttf"), 13.0) else { assert false; return }
+    // JetBrains Mono's "I", whichever way it gets there.
+    let sun = letter_in(move ui, "日")
+    assert ovel.render.diff_pixels(sun, letter_in(move mono, "I")) == 0u64
+    assert ovel.render.diff_pixels(sun, letter_in(inter(13.0), "I")) > 0u64
+    assert ovel.render.diff_pixels(sun, letter_in(inter(13.0), " ")) > 0u64
+}
+
+test "ttf: a collection's fonts are read one by one" { provide { std.sys.Host } { ttf_collection() } }
+
+/// Append a font file to a collection, and point font `n` of it there.
+fn collect_font(mut c: Vec<u8>, n: u64, file: [u8]) {
+    let dir = c.len()
+    for b in file { c.push(b) }
+    put(mut c, 12u64 + n * 4u64, 4u64, dir)
+    // Table offsets count from the start of the collection.
+    let tables = ovel.ttf.u16_at(file, 4u64).to_u64()
+    let k: u64 = 0u64
+    while k < tables {
+        let rec = 12u64 + k * 16u64 + 8u64
+        put(mut c, dir + rec, 4u64, dir + ovel.ttf.u32_at(file, rec))
+        k = k + 1u64
+    }
+}
+
+fn ttf_collection() needs { std.sys.Fs } {
+    let c = Vec.filled<u8>(20u64, 0u8)
+    put(mut c, 0u64, 4u64, ovel.ttf.TAG_TTCF)
+    put(mut c, 4u64, 4u64, 0x00010000u64)
+    put(mut c, 8u64, 4u64, 2u64)
+    collect_font(mut c, 0u64, test_font_bytes("Inter-Regular.ttf"))
+    collect_font(mut c, 1u64, test_font_bytes("JetBrainsMonoNL-Regular.ttf"))
+    for (n, name) in [(0u32, "Inter-Regular.ttf"), (1u32, "JetBrainsMonoNL-Regular.ttf")] {
+        let .Some(got) = ovel.ttf.Face.parse_nth(c.clone(), n) else { assert false; return }
+        let .Some(own) = ovel.ttf.Face.parse(test_font_bytes(name)) else { assert false; return }
+        assert got.upem == own.upem && got.glyphs == own.glyphs && got.kern.len() == own.kern.len()
+        let a = ovel.ttf.Outline.new()
+        let b = ovel.ttf.Outline.new()
+        for code in [65u32, 233u32, 1046u32] {
+            let gid = got.glyph_id(code)
+            assert gid == own.glyph_id(code) && got.advance(gid) == own.advance(gid)
+            got.outline(gid, mut a)
+            own.outline(gid, mut b)
+            assert a.pts == b.pts && a.ends == b.ends && a.pts.len() > 0u64
+        }
+        assert got.kerning(got.glyph_id(65u32), got.glyph_id(86u32)) == own.kerning(own.glyph_id(65u32), own.glyph_id(86u32))
+    }
+    // Plain `parse` takes the first one, and there is none past the last.
+    let .Some(first) = ovel.ttf.Face.parse(c.clone()) else { assert false; return }
+    assert first.upem == 2048u32
+    assert ovel.ttf.Face.parse_nth(c.clone(), 2u32) is .None
+    assert ovel.ttf.Face.parse_nth(test_font_bytes("Inter-Regular.ttf"), 1u32) is .None
+    // A font outside the file, a count that is not true, and a file cut short.
+    let bad = c.clone()
+    put(mut bad, 12u64, 4u64, 0xFFFFFFF0u64)
+    assert ovel.ttf.Face.parse(move bad) is .None
+    let bad = c[0u64..20u64].to_vec()
+    put(mut bad, 8u64, 4u64, 0xFFFFFFFFu64)
+    assert ovel.ttf.Face.parse_nth(bad.clone(), 0xFFFFFFFFu32) is .None && ovel.ttf.Face.parse_nth(move bad, 2u32) is .None
 }

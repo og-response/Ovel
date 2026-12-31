@@ -120,6 +120,17 @@ const KERN_FIRST: u32 = 32u32
 const KERN_LAST: u32 = 126u32
 const KERN_N: u64 = 95u64
 
+/// A glyph of fallback `n`, counted from 1, has the id `n << FACE_SHIFT`
+/// plus its id in that face, which is below 65536 in every font.
+const FACE_SHIFT: u32 = 16u32
+const GLYPH_MASK: u32 = 65535u32
+
+/// A face for characters the font lacks, and its pixels per font unit.
+struct Fallback {
+    face: ovel.ttf.Face
+    scale: f32
+}
+
 /// Height of a one-line box in kit units: what the kit's rows, fields and
 /// labels are sized for. A TrueType font gets the padding that keeps it.
 pub const LINE_BOX: f32 = 11.0
@@ -129,6 +140,8 @@ pub const LINE_BOX: f32 = 11.0
 /// Metrics ending in `_px` are pixels, the others units.
 pub struct Font {
     face: Option<ovel.ttf.Face>
+    /// Tried in order for a character `face` lacks.
+    fallbacks: Vec<Fallback>
     /// Pixels per em, and pixels per font unit.
     size: f32
     scale: f32
@@ -146,7 +159,7 @@ pub struct Font {
     pad: f32
     /// Space after a run's last character that is not ink: the bitmap's gap.
     gap_px: f32
-    gids: Vec<u16>
+    gids: Vec<u32>
     /// Advances in pixels.
     advs: Vec<f32>
     /// Kerning of ASCII pairs, in 1/64 px, `KERN_N * KERN_N`; empty without kerning.
@@ -157,6 +170,7 @@ pub struct Font {
 pub fn Font.bitmap() -> Font {
     Font {
         face: .None
+        fallbacks: Vec.new<Fallback>()
         size: GLYPH_H.to_f32()
         scale: 1.0
         base: GLYPH_H.to_f32()
@@ -170,7 +184,7 @@ pub fn Font.bitmap() -> Font {
         ink_h: GLYPH_H.to_f32()
         pad: PAD.to_f32()
         gap_px: (ADVANCE - GLYPH_W).to_f32()
-        gids: Vec.new<u16>()
+        gids: Vec.new<u32>()
         advs: Vec.new<f32>()
         kerns: Vec.new<i16>()
     }
@@ -181,14 +195,15 @@ pub fn Font.bitmap() -> Font {
 /// takes. A tree that takes it sets its scale and zoom.
 pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
     let .Some(face) = ovel.ttf.Face.parse(move data) else { return .None }
-    let gids = Vec.with_capacity<u16>(CACHE_CODES.to_u64())
+    let gids = Vec.with_capacity<u32>(CACHE_CODES.to_u64())
     let c: u32 = 0u32
     while c < CACHE_CODES {
-        gids.push(face.glyph_id(c).to_u16())
+        gids.push(face.glyph_id(c))
         c = c + 1u32
     }
     let f = Font {
         face: .Some(face)
+        fallbacks: Vec.new<Fallback>()
         size: size_px
         scale: 1.0
         base: size_px
@@ -209,6 +224,23 @@ pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
     f.measure()
     f.set_zoom(1.0)
     .Some(f)
+}
+
+/// Draw the characters this font lacks from `face`, at the same size and on
+/// the same baseline. With several fallbacks, the first that has a character
+/// draws it, so their order picks between Japanese and Chinese shapes. One
+/// that keeps a character as a picture, as fonts of color emoji do, does not
+/// have it. Line height stays the font's own. Add them before a tree takes
+/// the font. The bitmap font takes none.
+pub fn Font.add_fallback(mut f: Font, move face: ovel.ttf.Face) {
+    if f.face is .None { return }
+    f.fallbacks.push(Fallback { face, scale: 0.0 })
+    let c: u64 = 0u64
+    while c < CACHE_CODES.to_u64() {
+        if f.gids[c] == 0u32 { f.gids[c] = f.find_glyph(c.to_u32()) }
+        c = c + 1u64
+    }
+    f.measure()
 }
 
 /// Draw at `density` times the size the font was made at, for a screen of
@@ -238,16 +270,17 @@ fn Font.measure(mut f: Font) {
     f.ascent_px = ascent * f.density
     f.line_px = (ascent + descent + gap) * f.density
     f.ink_px = (ascent + descent) * f.density
+    for b in mut f.fallbacks { b.scale = f.size / b.face.upem.to_f32() }
     f.advs.clear()
-    for g in f.gids { f.advs.push(face.advance(g.to_u32()).to_f32() * scale) }
+    for g in f.gids { f.advs.push(f.glyph_advance(g)) }
     f.kerns.clear()
     if face.kern.len() == 0u64 { return }
     let a = KERN_FIRST
     while a <= KERN_LAST {
         let b = KERN_FIRST
         while b <= KERN_LAST {
-            let k = face.kerning(f.gids[a.to_u64()].to_u32(), f.gids[b.to_u64()].to_u32())
-            f.kerns.push((k.to_f32() * scale * 64.0).round().to_i16())
+            let k = f.glyph_kerning(f.gids[a.to_u64()], f.gids[b.to_u64()])
+            f.kerns.push((k * 64.0).round().to_i16())
             b = b + 1u32
         }
         a = a + 1u32
@@ -291,10 +324,79 @@ pub fn Font.is_bitmap(f: Font) -> bool {
     f.face is .None
 }
 
-/// Glyph id of `code`; 0 for the bitmap font, which draws codes directly.
+/// The glyph that draws `code`: from the font, else from its first fallback
+/// that has one, else 0, the font's missing glyph. The bitmap font draws
+/// codes directly and gives 0.
 pub fn Font.glyph(f: Font, code: u32) -> u32 {
-    if code < CACHE_CODES && f.gids.len() > 0u64 { return f.gids[code.to_u64()].to_u32() }
-    if f.face is .Some(face) { face.glyph_id(code) } else { 0u32 }
+    if code < CACHE_CODES && f.gids.len() > 0u64 { return f.gids[code.to_u64()] }
+    f.find_glyph(code)
+}
+
+/// `code` shows nothing in any font: a space, a control character, or one
+/// that only acts on its neighbours, as a joiner does.
+fn is_unseen(code: u32) -> bool {
+    if code <= 32u32 || (code >= 127u32 && code <= 160u32) { return true }
+    if code >= 0x2000u32 && code <= 0x206Fu32 { return code <= 0x200Fu32 || (code >= 0x2028u32 && code <= 0x202Fu32) || code >= 0x205Fu32 }
+    if code == 0xADu32 || code == 0x34Fu32 || code == 0x61Cu32 || code == 0x115Fu32 || code == 0x1160u32 { return true }
+    if code == 0x1680u32 || code == 0x17B4u32 || code == 0x17B5u32 || (code >= 0x180Bu32 && code <= 0x180Fu32) { return true }
+    if code == 0x2800u32 || code == 0x3000u32 || code == 0x3164u32 { return true }
+    if (code >= 0xFE00u32 && code <= 0xFE0Fu32) || code == 0xFEFFu32 || code == 0xFFA0u32 || (code >= 0xFFF0u32 && code <= 0xFFF8u32) { return true }
+    (code >= 0x1D173u32 && code <= 0x1D17Au32) || (code >= 0xE0000u32 && code <= 0xE0FFFu32)
+}
+
+/// `glyph`, looked up in the faces. A fallback whose glyph is blank does not
+/// have the character, unless it is one that shows nothing.
+fn Font.find_glyph(f: Font, code: u32) -> u32 {
+    let .Some(face) = f.face else { return 0u32 }
+    let g = face.glyph_id(code)
+    if g != 0u32 { return g }
+    let n: u32 = 1u32
+    for b in f.fallbacks {
+        let g = b.face.glyph_id(code)
+        if g != 0u32 && (!b.face.is_blank(g) || is_unseen(code)) { return (n << FACE_SHIFT) | g }
+        n = n + 1u32
+    }
+    0u32
+}
+
+/// Pen advance of a glyph from `glyph`, in pixels.
+fn Font.glyph_advance(f: Font, gid: u32) -> f32 {
+    let n = (gid >> FACE_SHIFT).to_u64()
+    if n > 0u64 {
+        let b = f.fallbacks[n - 1u64]
+        return b.face.advance(gid & GLYPH_MASK).to_f32() * b.scale
+    }
+    if f.face is .Some(face) { face.advance(gid).to_f32() * f.scale } else { 0.0 }
+}
+
+/// Kerning between two glyphs from `glyph`, in pixels. Only the font's own
+/// are kerned: a fallback is mostly there for scripts set on a grid.
+fn Font.glyph_kerning(f: Font, left: u32, right: u32) -> f32 {
+    if (left | right) > GLYPH_MASK { return 0.0 }
+    if f.face is .Some(face) { face.kerning(left, right).to_f32() * f.scale } else { 0.0 }
+}
+
+/// Bounding box of a glyph from `glyph` in units of the face that has it,
+/// as `Face.bounds` gives it, and that face's pixels per unit.
+pub fn Font.glyph_bounds(f: Font, gid: u32) -> ((i32, i32, i32, i32), f32) {
+    let n = (gid >> FACE_SHIFT).to_u64()
+    if n > 0u64 {
+        let b = f.fallbacks[n - 1u64]
+        return (b.face.bounds(gid & GLYPH_MASK), b.scale)
+    }
+    if f.face is .Some(face) { (face.bounds(gid), f.scale) } else { ((0i32, 0i32, 0i32, 0i32), f.scale) }
+}
+
+/// Rasterize a glyph from `glyph` at `size` times the font's size, shifted
+/// right by `sub_x` pixels, into `out`. The bitmap font has none.
+pub fn Font.rasterize(f: Font, gid: u32, size: f32, sub_x: f32, mut r: ovel.ttf.Raster, mut out: ovel.ttf.Mask) {
+    let n = (gid >> FACE_SHIFT).to_u64()
+    if n > 0u64 {
+        let b = f.fallbacks[n - 1u64]
+        r.glyph(b.face, gid & GLYPH_MASK, b.scale * size, sub_x, mut out)
+    } else if f.face is .Some(face) {
+        r.glyph(face, gid, f.scale * size, sub_x, mut out)
+    }
 }
 
 /// `code` is one of the icons, which every font draws from the bitmap.
@@ -306,7 +408,8 @@ pub fn is_icon(code: u32) -> bool {
 pub fn Font.advance_px(f: Font, code: u32) -> f32 {
     if code < CACHE_CODES && f.advs.len() > 0u64 { return f.advs[code.to_u64()] }
     if is_icon(code) { return ADVANCE.to_f32() * f.zoom }
-    if f.face is .Some(face) { face.advance(face.glyph_id(code)).to_f32() * f.scale } else { ADVANCE.to_f32() * f.zoom }
+    if f.face is .None { return ADVANCE.to_f32() * f.zoom }
+    f.glyph_advance(f.find_glyph(code))
 }
 
 /// Pen advance of `code` in units.
@@ -323,7 +426,7 @@ pub fn Font.kern_px(f: Font, prev: u32, code: u32) -> f32 {
         let k = (prev - KERN_FIRST).to_u64() * KERN_N + (code - KERN_FIRST).to_u64()
         return f.kerns[k].to_f32() / 64.0
     }
-    face.kerning(f.glyph(prev), f.glyph(code)).to_f32() * f.scale
+    f.glyph_kerning(f.glyph(prev), f.glyph(code))
 }
 
 /// Width of the ink of bytes `[lo, hi)` of UTF-8 text, in pixels.

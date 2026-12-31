@@ -71,15 +71,24 @@ fn u32_at(d: [u8], at: u64) -> u64 {
     (u16_at(d, at).to_u64() << 16) | u16_at(d, at + 2u64).to_u64()
 }
 
+/// Where the table directory of font `n` of the file starts. A collection
+/// (`.ttc`) holds several fonts, any other file one.
+fn directory(d: [u8], n: u32) -> Option<u64> {
+    if u32_at(d, 0u64) != TAG_TTCF { return if n == 0u32 { .Some(0u64) } else { .None } }
+    let at = 12u64 + n.to_u64() * 4u64
+    if n.to_u64() >= u32_at(d, 8u64) || at + 4u64 > d.len() { return .None }
+    .Some(u32_at(d, at))
+}
+
 /// Offset of table `tag` (four ASCII bytes as a big-endian number), if the
-/// file has it and it fits in the file.
-fn find_table(d: [u8], tag: u64) -> Option<u64> {
-    if d.len() < 12u64 { return .None }
-    let n = u16_at(d, 4u64).to_u64()
-    if 12u64 + n * 16u64 > d.len() { return .None }
+/// directory at `dir` has it and it fits in the file.
+fn find_table(d: [u8], dir: u64, tag: u64) -> Option<u64> {
+    if dir + 12u64 > d.len() { return .None }
+    let n = u16_at(d, dir + 4u64).to_u64()
+    if dir + 12u64 + n * 16u64 > d.len() { return .None }
     let i: u64 = 0u64
     while i < n {
-        let rec = 12u64 + i * 16u64
+        let rec = dir + 12u64 + i * 16u64
         if u32_at(d, rec) == tag {
             let off = u32_at(d, rec + 8u64)
             let len = u32_at(d, rec + 12u64)
@@ -91,6 +100,7 @@ fn find_table(d: [u8], tag: u64) -> Option<u64> {
     .None
 }
 
+const TAG_TTCF: u64 = 0x74746366u64
 const TAG_HEAD: u64 = 0x68656164u64
 const TAG_HHEA: u64 = 0x68686561u64
 const TAG_HMTX: u64 = 0x686D7478u64
@@ -101,26 +111,34 @@ const TAG_GLYF: u64 = 0x676C7966u64
 const TAG_GPOS: u64 = 0x47504F53u64
 const TAG_KERN: u64 = 0x6B65726Eu64
 
-/// Parse a TrueType font. `.None` when a table this reader needs is missing,
-/// or the font has CFF outlines.
+/// Parse a TrueType font: a `.ttf` file, or the first font of a `.ttc`
+/// collection. `.None` when a table this reader needs is missing, or the
+/// font has CFF outlines.
 pub fn Face.parse(move data: Vec<u8>) -> Option<Face> {
+    Face.parse_nth(move data, 0u32)
+}
+
+/// Parse font `n` of a `.ttc` collection, counted from 0; `.None` past the
+/// last one too. Any other file holds one font.
+pub fn Face.parse_nth(move data: Vec<u8>, n: u32) -> Option<Face> {
+    let .Some(dir) = directory(data, n) else { return .None }
     let (head, hhea, hmtx, maxp, cmap, loca, glyf) = {
         let d = data.view_of()
-        let .Some(head) = find_table(d, TAG_HEAD) else { return .None }
-        let .Some(hhea) = find_table(d, TAG_HHEA) else { return .None }
-        let .Some(hmtx) = find_table(d, TAG_HMTX) else { return .None }
-        let .Some(maxp) = find_table(d, TAG_MAXP) else { return .None }
-        let .Some(cmap) = find_table(d, TAG_CMAP) else { return .None }
-        let .Some(loca) = find_table(d, TAG_LOCA) else { return .None }
-        let .Some(glyf) = find_table(d, TAG_GLYF) else { return .None }
+        let .Some(head) = find_table(d, dir, TAG_HEAD) else { return .None }
+        let .Some(hhea) = find_table(d, dir, TAG_HHEA) else { return .None }
+        let .Some(hmtx) = find_table(d, dir, TAG_HMTX) else { return .None }
+        let .Some(maxp) = find_table(d, dir, TAG_MAXP) else { return .None }
+        let .Some(cmap) = find_table(d, dir, TAG_CMAP) else { return .None }
+        let .Some(loca) = find_table(d, dir, TAG_LOCA) else { return .None }
+        let .Some(glyf) = find_table(d, dir, TAG_GLYF) else { return .None }
         (head, hhea, hmtx, maxp, cmap, loca, glyf)
     }
     let d = data.view_of()
     let (sub, fmt) = pick_cmap(d, cmap)
     if fmt == 0u32 { return .None }
-    let glyf_end = glyf_table_end(d, glyf)
+    let glyf_end = glyf_table_end(d, dir, glyf)
     let kern = Vec.new<u64>()
-    if find_table(d, TAG_GPOS) is .Some(gpos) { kern_subtables(d, gpos, mut kern) }
+    if find_table(d, dir, TAG_GPOS) is .Some(gpos) { kern_subtables(d, gpos, mut kern) }
     let face = Face {
         upem: u16_at(d, head + 18u64)
         ascent: i16_at(d, hhea + 4u64)
@@ -143,11 +161,11 @@ pub fn Face.parse(move data: Vec<u8>) -> Option<Face> {
 }
 
 /// Where table `glyf` ends: the length in its directory record.
-fn glyf_table_end(d: [u8], glyf: u64) -> u64 {
-    let n = u16_at(d, 4u64).to_u64()
+fn glyf_table_end(d: [u8], dir: u64, glyf: u64) -> u64 {
+    let n = u16_at(d, dir + 4u64).to_u64()
     let i: u64 = 0u64
     while i < n {
-        let rec = 12u64 + i * 16u64
+        let rec = dir + 12u64 + i * 16u64
         if u32_at(d, rec) == TAG_GLYF { return glyf + u32_at(d, rec + 12u64) }
         i = i + 1u64
     }
@@ -193,7 +211,8 @@ pub fn Face.glyph_id(f: Face, code: u32) -> u32 {
             let start = u32_at(d, g)
             let end = u32_at(d, g + 4u64)
             if code.to_u64() < start { hi = mid } else if code.to_u64() > end { lo = mid + 1u64 } else {
-                return (u32_at(d, g + 8u64) + code.to_u64() - start).to_u32()
+                let id = u32_at(d, g + 8u64) + code.to_u64() - start
+                return if id < f.glyphs.to_u64() { id.to_u32() } else { 0u32 }
             }
         }
         return 0u32
@@ -251,6 +270,19 @@ pub fn Face.bounds(f: Face, gid: u32) -> (i32, i32, i32, i32) {
     if hi < lo + 10u64 { return (0i32, 0i32, 0i32, 0i32) }
     let d = f.data.view_of()
     (i16_at(d, lo + 2u64), i16_at(d, lo + 4u64), i16_at(d, lo + 6u64), i16_at(d, lo + 8u64))
+}
+
+/// Glyph `gid` fills nothing: it has no outline, or one of fewer than three
+/// points, which enclose no area. A space is like that, and so are the glyphs
+/// of a font that keeps its signs as pictures.
+pub fn Face.is_blank(f: Face, gid: u32) -> bool {
+    let (lo, hi) = f.glyph_range(gid)
+    if hi < lo + 10u64 { return true }
+    let d = f.data.view_of()
+    let contours = i16_at(d, lo)
+    // A compound glyph takes its outline from others.
+    if contours < 0i32 { return false }
+    contours == 0i32 || u16_at(d, lo + 8u64 + contours.to_u64() * 2u64) < 2u32
 }
 
 const ON_CURVE: u32 = 1u32

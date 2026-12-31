@@ -247,16 +247,16 @@ fn Atlas.shelf_for(a: Atlas, pw: u32, ph: u32) -> Option<u64> {
     .None
 }
 
-/// The slot of glyph `gid` of font `font_id` (set by the caller, unique per
-/// face and size) shifted right by `sub` quarter pixels, rasterizing it the
-/// first time. A blank glyph gets a 0x0 slot, and so does one with no room:
-/// too large, or the atlas full while frozen; that one is tried again later.
+/// The slot of glyph `gid`, as `Font.glyph` gives it, of font `font_id` (set
+/// by the caller, unique per font and size), shifted right by `sub` quarter
+/// pixels. It is rasterized the first time. A blank glyph gets a 0x0 slot,
+/// and so does one with no room: too large, or the atlas full while frozen;
+/// that one is tried again later.
 pub fn Atlas.glyph(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, sub: u32) -> Slot {
     let key = (font_id.to_u64() << 40u32) | (sub.to_u64() << 32u32) | gid.to_u64()
     if a.slots.get_cloned(key) is .Some(s) { return s }
-    let .Some(face) = f.face else { return Slot { x: 0u32, y: 0u32, w: 0u32, h: 0u32, left: 0i32, top: 0i32 } }
-    let sub_x = sub.to_f32() / SUBPIXELS.to_f32()
-    a.raster.glyph(face, gid, f.scale, sub_x, mut a.mask)
+    if f.is_bitmap() { return Slot { x: 0u32, y: 0u32, w: 0u32, h: 0u32, left: 0i32, top: 0i32 } }
+    f.rasterize(gid, 1.0, sub.to_f32() / SUBPIXELS.to_f32(), mut a.raster, mut a.mask)
     let w = a.mask.w
     let h = a.mask.h
     let (x, y) = if w == 0u32 { (0u32, 0u32) } else {
@@ -269,15 +269,16 @@ pub fn Atlas.glyph(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, sub:
     slot
 }
 
-/// The slot of glyph `gid` of font `font_id` at `size` times the font's size,
-/// in steps of 1/64. Its place between pixels is the caller's.
+/// The slot of glyph `gid`, as `Font.glyph` gives it, of font `font_id` at
+/// `size` times the font's size, in steps of 1/64. Its place between pixels
+/// is the caller's.
 pub fn Atlas.letter(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, size: f32) -> Slot {
     let none = Slot { x: 0u32, y: 0u32, w: 0u32, h: 0u32, left: 0i32, top: 0i32 }
     let step = std.f32.clamp((size * 64.0).round(), 1.0, 65535.0)
     let key = (1u64 << 63u32) | (step.to_u64() << 44u32) | (font_id.to_u64() << 40u32) | gid.to_u64()
     if a.slots.get_cloned(key) is .Some(s) { return s }
-    let .Some(face) = f.face else { return none }
-    a.raster.glyph(face, gid, f.scale * step / 64.0, 0.0, mut a.mask)
+    if f.is_bitmap() { return none }
+    f.rasterize(gid, step / 64.0, 0.0, mut a.raster, mut a.mask)
     let (w, h) = (a.mask.w, a.mask.h)
     let slot = none
     if w > 0u32 {

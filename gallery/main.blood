@@ -180,15 +180,30 @@ fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
     data.into_vec()
 }
 
-fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let f = ovel.font.Font.from_ttf(read("fonts/${name}")?, size_px)
-    if f is .None { std.sys.Stdio.eprintln("fonts/${name} is not a font") }
-    f
+/// Font `name` from `fonts/`, with the font files named on the command line
+/// after the first argument as its fallbacks.
+fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(f) = ovel.font.Font.from_ttf(read("fonts/${name}")?, size_px) else {
+        std.sys.Stdio.eprintln("fonts/${name} is not a font")
+        return .None
+    }
+    let n: u64 = 1u64
+    while std.sys.Env.arg(n) is .Some(path) {
+        let .Some(face) = ovel.ttf.Face.parse(read(path)?) else {
+            std.sys.Stdio.eprintln("${path} is not a font with TrueType outlines")
+            return .None
+        }
+        f.add_fallback(move face)
+        n = n + 1u64
+    }
+    .Some(f)
 }
 
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm`,
 /// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-4` to `dir` (default `.`).
-/// With `--window`, open the pages in a window instead. Both read fonts from `fonts/`.
+/// With `--window`, open the pages in a window instead. Both read fonts from
+/// `fonts/`. Font files after that argument draw what those fonts lack:
+/// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.sys.Env.arg(0u64) ?? "."
     let .Some(ui) = font("Inter-Regular.ttf", 13.0)? else { return }
