@@ -1,0 +1,290 @@
+/// Ovel Glass — what lies behind a frosted pane, blurred. The picture is
+/// kept at a quarter of the size, and is worked out again only when
+/// something under the pane changed: text that ticks on the pane, or its own
+/// color, costs no blur. Whole numbers only, the same steps as the shaders
+/// `ps_shrink`, `ps_across`, `ps_down` and `frost_at`, so both draw the
+/// same pixels.
+namespace ovel.render
+
+/// Pixels a side of one kept point stands for.
+pub const FROST: i32 = 4i32
+/// The farthest a blur reaches, in kept points.
+const FROST_MAX: f32 = 32.0
+/// How much stronger the colors behind get, in 1/256: a blur alone looks gray.
+const FROST_VIVID: u32 = 128u32
+/// The low bits of a glass instance's shape: how much of 255 it shows. 0 is
+/// a pane that blurs nothing, drawn as a rect.
+const FROST_SHOWN: u32 = 255u32
+
+/// A pane that blurs what is behind it, as the last sync saw it.
+@derive(Copy, Eq, Show)
+pub struct Pane {
+    node: u32
+    /// Its instance shows in the frame, and in no group: a group's layer has
+    /// nothing behind it to blur.
+    on: bool
+    /// Its rect on the screen, and the part that its layer's clip leaves.
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+    seen: Clip
+    /// How far the blur reaches, in kept points.
+    reach: i32
+    /// What is behind it changed since the last paint.
+    stale: bool
+}
+
+/// The kept picture of the pane of node `node`, `w` x `h` points.
+struct Frost {
+    node: u32
+    w: u64
+    h: u64
+    points: Vec<u64>
+}
+
+/// How many points a side of `n` pixels keeps.
+pub fn frost_side(n: i32) -> i32 { (n + FROST - 1i32) / FROST }
+
+/// The pane whose instance is number `i`, if it blurs.
+pub fn DrawList.pane_at(dl: DrawList, i: u64) -> Option<u64> {
+    for k in 0..dl.panes.len() {
+        if dl.panes[k].on && dl.first[dl.panes[k].node.to_u64()].to_u64() == i { return .Some(k) }
+    }
+    .None
+}
+
+/// Damage `c` for what node `i` draws: the panes over it have to blur again.
+fn DrawList.damage_by(mut dl: DrawList, i: u64, c: Clip) {
+    for k in 0..dl.panes.len() {
+        let p = dl.panes[k]
+        if p.node.to_u64() > i && !p.stale && !p.seen.intersect(c).is_empty() { dl.panes[k] = Pane { stale: true, ..p } }
+    }
+    dl.add_damage(c)
+}
+
+/// Damage `c`, whatever drew there: every pane in it has to blur again.
+fn DrawList.damage_under(mut dl: DrawList, c: Clip) {
+    for k in 0..dl.panes.len() {
+        let p = dl.panes[k]
+        if !p.stale && !p.seen.intersect(c).is_empty() { dl.panes[k] = Pane { stale: true, ..p } }
+    }
+    dl.add_damage(c)
+}
+
+/// The panes as this sync leaves them. One that has to blur again is damaged
+/// whole, since a blur reads all that is behind it, and so do the panes over it.
+fn DrawList.settle_panes(mut dl: DrawList, t: ovel.core.Tree) {
+    if t.panes.len() == 0u64 {
+        dl.panes.clear()
+        return
+    }
+    dl.panes.truncate(t.panes.len())
+    for k in 0..t.panes.len() {
+        let id = t.panes[k]
+        let i = id.to_u64()
+        let r = dl.drawn[i]
+        let (dx, dy, _) = view_pixels(dl.views[r.layer_id.to_u64()])
+        let now = Pane {
+            node: id
+            on: r.on && r.group == ovel.core.NO_NODE && (r.shape & FROST_SHOWN) != 0u32
+            x: r.x - dx
+            y: r.y - dy
+            w: r.w
+            h: r.h
+            seen: box_in(dl.views, r)
+            reach: std.f32.clamp((t.blurs[k] * t.zoom / FROST.to_f32()).round(), 1.0, FROST_MAX).to_i32()
+            stale: true
+        }
+        if k < dl.panes.len() {
+            let was = dl.panes[k]
+            let same = was == Pane { stale: was.stale, ..now }
+            dl.panes[k] = Pane { stale: was.stale || !same, ..now }
+        } else {
+            dl.panes.push(now)
+        }
+        for j in 0..k {
+            let under = dl.panes[j]
+            if under.stale && under.on && !under.seen.intersect(now.seen).is_empty() { dl.panes[k] = now }
+        }
+        if dl.panes[k].stale && now.on { dl.add_damage(now.seen) }
+    }
+}
+
+/// The frame shows every pane as it is now.
+fn DrawList.panes_painted(mut dl: DrawList) {
+    for k in 0..dl.panes.len() {
+        if dl.panes[k].stale { dl.panes[k] = Pane { stale: false, ..dl.panes[k] } }
+    }
+}
+
+// A color as three lanes of 20 bits, so one sum adds red, green and blue.
+
+const LANES: u64 = 1099512676353u64
+
+fn lanes(c: u32) -> u64 {
+    ((c >> 24u32).to_u64() << 40u32) | (((c >> 16u32) & 255u32).to_u64() << 20u32) | ((c >> 8u32) & 255u32).to_u64()
+}
+
+fn unlanes(v: u64) -> u32 {
+    ((((v >> 40u32) & 255u64) << 24u32) | (((v >> 20u32) & 255u64) << 16u32) | ((v & 255u64) << 8u32) | 255u64).to_u32()
+}
+
+/// Each lane by `n`, rounded to the nearest.
+fn lanes_by(v: u64, n: u64) -> u64 {
+    let half = n / 2u64
+    let (r, g, b) = ((v >> 40u32) & 1048575u64, (v >> 20u32) & 1048575u64, v & 1048575u64)
+    (((r + half) / n) << 40u32) | (((g + half) / n) << 20u32) | ((b + half) / n)
+}
+
+/// `b` over `a` at `alpha` of 255, as `blend_rgba` does it, lane by lane.
+fn lanes_mix(a: u64, b: u64, alpha: u64) -> u64 {
+    let v = a * (255u64 - alpha) + b * alpha + LANES * 127u64
+    ((v + LANES + ((v >> 8u32) & (LANES * 255u64))) >> 8u32) & (LANES * 255u64)
+}
+
+/// A channel further from the gray `l` of its color.
+fn vivid(c: u64, l: u64) -> u64 {
+    let up = c * (256u64 + FROST_VIVID.to_u64()) + 128u64
+    let less = l * FROST_VIVID.to_u64()
+    if up <= less { 0u64 } else { std.num.min((up - less) >> 8u32, 255u64) }
+}
+
+/// Blur the frame behind `p` into the picture `k` of the frame buffer.
+fn FrameBuffer.blur_behind(mut fb: FrameBuffer, k: u64, p: Pane) {
+    let v = p.seen.intersect(fb.bounds())
+    let (w, h) = (frost_side(p.w).to_u64(), frost_side(p.h).to_u64())
+    let n = w * h
+    let small = Vec.with_capacity<u64>(n)
+    fb.shrink(p, v, w, h, mut small)
+    let r = p.reach.to_u64()
+    let all = (r + 1u64) * (r + 1u64)
+    let across = Vec.with_capacity<u64>(n)
+    for y in 0..h { blur_row(small, y * w, w, r, all, mut across) }
+    // Down, all columns of a row at a time: the memory is read in order.
+    let out = Vec.with_capacity<u64>(n)
+    let (sum, ahead, back) = (Vec.with_capacity<u64>(w), Vec.with_capacity<u64>(w), Vec.with_capacity<u64>(w))
+    for x in 0..w {
+        let (s, a, b) = (0u64, 0u64, 0u64)
+        for d in 0..r + 1u64 {
+            let (up, low) = (across[x], across[std.num.min(d, h - 1u64) * w + x])
+            s = s + (r + 1u64 - d) * (if d == 0u64 { low } else { low + up })
+            a = a + across[std.num.min(d + 1u64, h - 1u64) * w + x]
+            b = b + up
+        }
+        sum.push(s)
+        ahead.push(a)
+        back.push(b)
+    }
+    for y in 0..h {
+        let far = std.num.min(y + r + 2u64, h - 1u64) * w
+        let next = std.num.min(y + 1u64, h - 1u64) * w
+        let left = (if y > r { y - r } else { 0u64 }) * w
+        for x in 0..w {
+            let m = lanes_by(sum[x], all)
+            let (cr, cg, cb) = (m >> 40u32, (m >> 20u32) & 255u64, m & 255u64)
+            let l = (cr * 54u64 + cg * 183u64 + cb * 19u64) >> 8u32
+            out.push((vivid(cr, l) << 40u32) | (vivid(cg, l) << 20u32) | vivid(cb, l))
+            sum[x] = sum[x] + ahead[x] - back[x]
+            ahead[x] = ahead[x] + across[far + x] - across[next + x]
+            back[x] = back[x] + across[next + x] - across[left + x]
+        }
+    }
+    fb.frosts[k] = Frost { node: p.node, w, h, points: out }
+}
+
+/// One row of `w` points from `at`, each the sum of those up to `r` away,
+/// which count less the farther they are. Past an end the last one goes on.
+fn blur_row(from: [u64], at: u64, w: u64, r: u64, all: u64, mut to: Vec<u64>) {
+    let (s, a, b) = (0u64, 0u64, 0u64)
+    for d in 0..r + 1u64 {
+        let (up, low) = (from[at], from[at + std.num.min(d, w - 1u64)])
+        s = s + (r + 1u64 - d) * (if d == 0u64 { low } else { low + up })
+        a = a + from[at + std.num.min(d + 1u64, w - 1u64)]
+        b = b + up
+    }
+    for x in 0..w {
+        to.push(lanes_by(s, all))
+        s = s + a - b
+        let next = from[at + std.num.min(x + 1u64, w - 1u64)]
+        a = a + from[at + std.num.min(x + r + 2u64, w - 1u64)] - next
+        b = b + next - from[at + (if x > r { x - r } else { 0u64 })]
+    }
+}
+
+/// The frame behind `p`, each point the mean of its 4 x 4 pixels. Pixels
+/// outside `v`, the part of the pane that shows, are those at its edge.
+fn FrameBuffer.shrink(fb: FrameBuffer, p: Pane, v: Clip, w: u64, h: u64, mut to: Vec<u64>) {
+    let stride = fb.width.to_u64()
+    for ty in 0..h {
+        let y0 = p.y + ty.to_i32() * FROST
+        for tx in 0..w {
+            let x0 = p.x + tx.to_i32() * FROST
+            let s = 0u64
+            if x0 >= v.x0 && x0 + FROST <= v.x1 {
+                for j in 0..FROST {
+                    let at = std.num.clamp(y0 + j, v.y0, v.y1 - 1i32).to_u64() * stride + x0.to_u64()
+                    s = s + lanes(fb.pixels[at]) + lanes(fb.pixels[at + 1u64]) + lanes(fb.pixels[at + 2u64]) + lanes(fb.pixels[at + 3u64])
+                }
+            } else {
+                for j in 0..FROST {
+                    let row = std.num.clamp(y0 + j, v.y0, v.y1 - 1i32).to_u64() * stride
+                    for i in 0..FROST { s = s + lanes(fb.pixels[row + std.num.clamp(x0 + i, v.x0, v.x1 - 1i32).to_u64()]) }
+                }
+            }
+            to.push(((s + LANES * 8u64) >> 4u32) & (LANES * 255u64))
+        }
+    }
+}
+
+/// The kept points on both sides of pixel `at` of a side, and how far from
+/// the first to the second it is, in eighths.
+fn frost_place(at: i32, n: u64) -> (u64, u64, u64) {
+    let q = 2i32 * at - 3i32
+    if q < 0i32 { return (0u64, 0u64, 0u64) }
+    let k = (q / 8i32).to_u64()
+    (std.num.min(k, n - 1u64), std.num.min(k + 1u64, n - 1u64), (q % 8i32).to_u64())
+}
+
+/// Draw pane instance `c`, number `i` of the list, with its corner at (`x`,
+/// `y`): what is behind it, blurred, under its color, its light and its edge.
+fn FrameBuffer.draw_pane(mut fb: FrameBuffer, dl: DrawList, i: u64, x: i32, y: i32, c: DrawCmd, clip: Clip) {
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    if v.is_empty() { return }
+    let .Some(n) = dl.pane_at(i) else { return }
+    let p = dl.panes[n]
+    let k: u64 = 0u64
+    while k < fb.frosts.len() && fb.frosts[k].node != p.node { k = k + 1u64 }
+    let is_new = k == fb.frosts.len()
+    if is_new { fb.frosts.push(Frost { node: p.node, w: 0u64, h: 0u64, points: Vec.new<u64>() }) }
+    if is_new || fb.whole || p.stale { fb.blur_behind(k, p) }
+    let (w, h) = (fb.frosts[k].w, fb.frosts[k].h)
+    let (shown, s) = (c.glyph & FROST_SHOWN, c.glyph & (4294967295u32 ^ FROST_SHOWN))
+    let (r, edge) = (radius_of(s), edge_of(s))
+    let row = Vec.filled<u64>(w, 0u64)
+    for py in v.y0..v.y1 {
+        let ly = py - y
+        let (up, low, fy) = frost_place(ly, h)
+        for q in 0..w { row[q] = fb.frosts[k].points[up * w + q] * (8u64 - fy) + fb.frosts[k].points[low * w + q] * fy }
+        let ink = sheen_row(c.color, s, ly, c.h)
+        let on_edge = ly < edge || ly >= c.h - edge
+        let band = std.num.max(if ly < r || ly >= c.h - r { r } else { 0i32 }, edge)
+        let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
+        let (even_lanes, even_alpha) = (lanes(even), (even & 255u32).to_u64())
+        let off = py.to_u64() * fb.width.to_u64()
+        for px in v.x0..v.x1 {
+            let lx = px - x
+            let (a, b, fx) = frost_place(lx, w)
+            let under = ((row[a] * (8u64 - fx) + row[b] * fx + LANES * 32u64) >> 6u32) & (LANES * 255u64)
+            let idx = off + px.to_u64()
+            if lx >= band && lx < c.w - band {
+                let out = unlanes(lanes_mix(under, even_lanes, even_alpha))
+                fb.pixels[idx] = if shown == 255u32 { out } else { blend_rgba(fb.pixels[idx], out, shown) }
+                continue
+            }
+            let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(lx, ly, c.w, c.h, s)) }
+            let cov = (shown * shape_cover(lx, ly, c.w, c.h, s) + 127u32) / 255u32
+            if cov > 0u32 { fb.pixels[idx] = blend_rgba(fb.pixels[idx], unlanes(lanes_mix(under, lanes(own), (own & 255u32).to_u64())), cov) }
+        }
+    }
+}

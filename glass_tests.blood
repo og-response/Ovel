@@ -1,0 +1,130 @@
+// Frosted glass: what it shows, and when it blurs again.
+namespace ovel.glass_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x101014FFu32
+
+/// Stripes behind a pane, and a word on it. Gives the first stripe, the
+/// pane and the word.
+fn scene(mut t: ovel.core.Tree) -> (u32, u32, u32) {
+    t.set_zoom(2.0)
+    let first = NO
+    for k in 0..8u64 {
+        let id = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 10.0 * k.to_f32(), 0.0, 5.0, 60.0, 0xE05030FFu32, 0u32)
+        if k == 0u64 { first = id }
+    }
+    let pane = t.add_node(NO, ovel.core.KIND_GLASS, 0u16, 12.0, 8.0, 50.0, 36.0, 0x20304060u32, 0u32)
+    t.set_blur(pane, 16.0)
+    t.set_radius(pane, 6.0)
+    t.set_edge(pane, 0xFFFFFF40u32)
+    t.set_sheen(pane, 30u8)
+    let word = t.add_node(pane, ovel.core.KIND_TEXT, 0u16, 20.0, 20.0, 30.0, 10.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(word, "one")
+    (first, pane, word)
+}
+
+fn paint(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    ovel.render.repaint(mut dl, mut fb, BG)
+}
+
+/// Pixels that differ from a frame drawn from nothing.
+fn off(t: ovel.core.Tree, fb: ovel.render.FrameBuffer) -> u64 {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let all = ovel.render.FrameBuffer.new(fb.width, fb.height, BG)
+    ovel.render.rasterize(dl, mut all)
+    ovel.render.diff_pixels(all, fb)
+}
+
+fn red(fb: ovel.render.FrameBuffer, x: u32, y: u32) -> i32 { (fb.pixel_at(x, y) >> 24u32).to_i32() }
+
+test "glass: stripes behind it melt together, and stay sharp around it" {
+    let t = ovel.core.Tree.new()
+    let _ = scene(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BG)
+    let _ = paint(mut t, mut dl, mut fb)
+    let (low, high) = (255i32, 0i32)
+    for x in 50u32..100u32 {
+        low = std.num.min(low, red(fb, x, 76u32))
+        high = std.num.max(high, red(fb, x, 76u32))
+    }
+    assert high - low < 24i32 && low > 40i32
+    assert red(fb, 65u32, 100u32) == 0xE0i32 && red(fb, 75u32, 100u32) == 0x10i32
+    // Its corner is round: the stripe under it shows whole.
+    assert red(fb, 24u32, 16u32) == 0xE0i32
+    assert off(t, fb) == 0u64
+}
+
+test "glass: a change on the pane does not blur again, one behind it does" {
+    let t = ovel.core.Tree.new()
+    let (stripe, pane, word) = scene(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BG)
+    let _ = paint(mut t, mut dl, mut fb)
+    t.set_text(word, "two")
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert !dl.panes[0].stale
+    assert ovel.render.repaint(mut dl, mut fb, BG) < 100u64 * 72u64 && off(t, fb) == 0u64
+    // Its tint is its own too.
+    t.set_bg(pane, 0x80304060u32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert !dl.panes[0].stale
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    assert off(t, fb) == 0u64
+    // A stripe beside the pane is not behind it.
+    t.set_bg(stripe, 0x30E050FFu32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert !dl.panes[0].stale
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    assert off(t, fb) == 0u64
+    // One that goes behind it is, and all of the pane is drawn again.
+    t.move_to(stripe, 30.0, 0.0)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.panes[0].stale
+    assert ovel.render.repaint(mut dl, mut fb, BG) >= 100u64 * 72u64 && off(t, fb) == 0u64
+    assert paint(mut t, mut dl, mut fb) == 0u64
+}
+
+test "glass: it moves, fades, hides, blurs less and lies under other glass, and the frame is right" {
+    let t = ovel.core.Tree.new()
+    let (stripe, pane, _) = scene(mut t)
+    let over = t.add_node(NO, ovel.core.KIND_GLASS, 0u16, 40.0, 30.0, 36.0, 26.0, 0xFFFFFF30u32, 0u32)
+    t.set_blur(over, 10.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BG)
+    let _ = paint(mut t, mut dl, mut fb)
+    for step in 0..8u64 {
+        if step == 0u64 { t.move_to(pane, 17.0, 11.5) }
+        if step == 1u64 { t.set_opacity(pane, 0.4) }
+        if step == 2u64 { t.set_visible(pane, false) }
+        if step == 3u64 { t.set_visible(pane, true) }
+        if step == 4u64 { t.set_blur(pane, 4.0) }
+        if step == 5u64 { t.move_to(pane, -20.0, -10.0) }
+        if step == 6u64 { t.set_bg(stripe, 0x30E050FFu32) }
+        if step == 7u64 { t.set_blur(pane, 0.0) }
+        let _ = paint(mut t, mut dl, mut fb)
+        assert off(t, fb) == 0u64
+    }
+}
+
+test "glass: in a group, and in a posed card, its tint shows without a blur" {
+    let t = ovel.core.Tree.new()
+    let card = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60.0, 40.0, 0x406080FFu32, 0u32)
+    let pane = t.add_node(card, ovel.core.KIND_GLASS, 0u16, 10.0, 10.0, 30.0, 20.0, 0xFFFFFF80u32, 0u32)
+    t.set_blur(pane, 8.0)
+    t.set_group(card, true)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 40u32, BG)
+    let _ = paint(mut t, mut dl, mut fb)
+    assert !dl.panes[0].on && red(fb, 20u32, 20u32) > 0x90i32 && off(t, fb) == 0u64
+    t.set_group(card, false)
+    let _ = paint(mut t, mut dl, mut fb)
+    assert dl.panes[0].on && off(t, fb) == 0u64
+}

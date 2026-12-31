@@ -163,6 +163,9 @@ pub struct Tree {
     no_inks: Vec<Ink>
     /// Bumped when a pose, or the rect of a posed node, changes.
     pose_gen: u64
+    /// The glass nodes that blur what is behind them, in id order, and how far.
+    panes: Vec<u32>
+    blurs: Vec<f32>
     frame_gen: u64
     encoded_count: u64
     skipped_noop: u64
@@ -229,6 +232,8 @@ pub fn Tree.new() -> Tree {
         inks: Vec.new<InkRuns>()
         no_inks: Vec.new<Ink>()
         pose_gen: 0u64
+        panes: Vec.new<u32>()
+        blurs: Vec.new<f32>()
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -274,6 +279,8 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         inks: Vec.new<InkRuns>()
         no_inks: Vec.new<Ink>()
         pose_gen: 0u64
+        panes: Vec.new<u32>()
+        blurs: Vec.new<f32>()
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -395,8 +402,8 @@ const EDGED: u8 = 255u8
 /// Draw a thin edge inside node `id`'s fill, half a unit wide and at least a
 /// pixel: `rgba` over the fill, or on its own where that is clear. It takes the
 /// place of the node's text color, costs no node, and follows the corners. For
-/// a box or a scroll view with an even fill; 0 takes the edge away.
-pub fn Tree.set_edge(mut t: Tree, id: u32, rgba: u32) requires id.to_u64() < t.kinds.len() && (t.kinds[id.to_u64()] == KIND_BOX || t.kinds[id.to_u64()] == KIND_SCROLL) {
+/// a box, a scroll view or glass that blurs, with an even fill; 0 takes the edge away.
+pub fn Tree.set_edge(mut t: Tree, id: u32, rgba: u32) requires id.to_u64() < t.kinds.len() && can_have_edge(t.kinds[id.to_u64()]) {
     let i = id.to_u64()
     let to = if rgba == 0u32 { 0u8 } else { EDGED }
     if t.faces[i] == to && t.fg[i] == rgba { return }
@@ -406,7 +413,9 @@ pub fn Tree.set_edge(mut t: Tree, id: u32, rgba: u32) requires id.to_u64() < t.k
 }
 
 /// True for a node that `set_edge` gave an edge.
-pub fn Tree.has_edge(t: Tree, i: u64) -> bool { t.faces[i] == EDGED && (t.kinds[i] == KIND_BOX || t.kinds[i] == KIND_SCROLL) }
+pub fn Tree.has_edge(t: Tree, i: u64) -> bool { t.faces[i] == EDGED && can_have_edge(t.kinds[i]) }
+
+fn can_have_edge(kind: u8) -> bool { kind == KIND_BOX || kind == KIND_SCROLL || kind == KIND_GLASS }
 
 /// The font that `set_face(id, f)` has text drawn in: `f`, or the UI font.
 pub fn Tree.face(t: Tree, f: u64) -> u64 { if f < t.fonts.len() { f } else { FONT_UI } }
@@ -818,7 +827,7 @@ pub fn Tree.text_str(t: Tree, id: u32) -> str {
 }
 
 /// Round a node's corners by `r` units. Its fill is cut to the rounded
-/// rect, with an anti-aliased edge; a glass node stays square.
+/// rect, with an anti-aliased edge; a glass node needs `set_blur` for that.
 pub fn Tree.set_radius(mut t: Tree, id: u32, r: f32) requires r >= 0.0 {
     t.set_shape(id, r)
 }
@@ -842,6 +851,37 @@ fn Tree.set_shape(mut t: Tree, id: u32, v: f32) {
     }
     t.radius[idx] = v
     mark_dirty(mut t, id)
+}
+
+/// Blur what is behind glass node `id`, up to `reach` units around each
+/// point: it then looks like frosted glass, with its fill as the tint and,
+/// if it has them, its corners, its light and its edge. The blur reads only
+/// what lies under the node, so nothing beside it shines in. 0 takes it
+/// away. In a group or a posed node the tint alone shows.
+pub fn Tree.set_blur(mut t: Tree, id: u32, reach: f32) requires id.to_u64() < t.kinds.len() && t.kinds[id.to_u64()] == KIND_GLASS && reach >= 0.0 {
+    let k: u64 = 0u64
+    while k < t.panes.len() && t.panes[k] < id { k = k + 1u64 }
+    let has = k < t.panes.len() && t.panes[k] == id
+    if (has && t.blurs[k] == reach) || (!has && reach == 0.0) {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    if has && reach == 0.0 {
+        let _ = t.panes.remove(k) ?? 0u32
+        let _ = t.blurs.remove(k) ?? 0.0
+    } else if has {
+        t.blurs[k] = reach
+    } else {
+        t.panes.insert(k, id) ?? ()
+        t.blurs.insert(k, reach) ?? ()
+    }
+    mark_dirty(mut t, id)
+}
+
+/// How far node `id` blurs what is behind it, in units; 0 when it does not.
+pub fn Tree.blur_of(t: Tree, id: u32) -> f32 {
+    for k in 0..t.panes.len() { if t.panes[k] == id { return t.blurs[k] } }
+    0.0
 }
 
 /// Set opacity only if changed.

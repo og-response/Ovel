@@ -68,7 +68,7 @@ pub fn Theme.graphite() -> Theme {
         accent: 0xF0EDE6FF
         accent_2: 0xD9B88CFF
         glass_blur: 28u16
-        glass_tint: 0x15161AC8
+        glass_tint: 0x15161A8C
         ok: 0x63C08FFF
         warn: 0xE0AE5AFF
         danger: 0xE5626AFF
@@ -92,7 +92,7 @@ pub fn Theme.porcelain() -> Theme {
         accent: 0x1D1F23FF
         accent_2: 0x96682FFF
         glass_blur: 20u16
-        glass_tint: 0xFFFFFFD0
+        glass_tint: 0xFFFFFF99
         ok: 0x2B8259FF
         warn: 0xA8690FFF
         danger: 0xC63C46FF
