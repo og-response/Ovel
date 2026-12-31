@@ -1,0 +1,131 @@
+// The soft themes and the eased hover, press and selection: each moves only
+// what changes, and rests.
+namespace ovel.look_tests
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// Step `tick` in frames of 16 ms until it says it rests; the count of frames.
+fn rest_after(mut c: ovel.motion.Touch, mut t: ovel.core.Tree) -> u64 {
+    let n: u64 = 1u64
+    while c.tick(mut t, 0.016) && n < 100u64 { n = n + 1u64 }
+    n
+}
+
+test "look: a glide starts fast, ends exactly and then rests" {
+    let g = ovel.motion.glide(2.0, 0.2)
+    assert g.rests() && !g.step(0.016)
+    g.go(10.0)
+    assert !g.rests() && g.step(0.05) && g.at > 6.0 && g.at < 10.0
+    assert !g.step(1.0) && g.at == 10.0 && g.rests()
+    // Going where it is already going changes nothing.
+    g.go(10.0)
+    assert g.rests()
+    g.jump(1.0)
+    assert g.at == 1.0 && g.rests()
+}
+
+test "look: hover and press tint a fill, come back exactly and ask for no frame at rest" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let b = t.add_node(NO_NODE, ovel.core.KIND_BUTTON, 0u16, 0.0, 0.0, 40.0, 15.0, theme.accent, theme.accent_ink())
+    let inner = t.add_node(b, ovel.core.KIND_BOX, 0u16, 2.0, 2.0, 5.0, 5.0, 0u32, theme.text)
+    let ghost = t.add_node(NO_NODE, ovel.core.KIND_BUTTON, 0u16, 50.0, 0.0, 40.0, 15.0, 0u32, theme.text)
+    let c = ovel.motion.touch(theme)
+    c.add(t, b)
+    c.add(t, b)
+    c.add(t, ghost)
+    assert c.spots.len() == 2u64 && !c.tick(mut t, 0.016)
+    // Over a child of a button is over the button.
+    c.on_hover(t, inner)
+    assert rest_after(mut c, mut t) > 3u64
+    let over = t.bg[b.to_u64()]
+    assert over != theme.accent && t.bg[ghost.to_u64()] == 0u32 && !c.tick(mut t, 0.016)
+    c.on_press(t, b)
+    let _ = rest_after(mut c, mut t)
+    assert t.bg[b.to_u64()] != over
+    c.on_release()
+    c.on_hover(t, ghost)
+    let _ = rest_after(mut c, mut t)
+    assert t.bg[b.to_u64()] == theme.accent && (t.bg[ghost.to_u64()] & 255u32) > 0u32
+    c.on_hover(t, NO_NODE)
+    let _ = rest_after(mut c, mut t)
+    assert t.bg[ghost.to_u64()] == 0u32
+}
+
+test "look: a fill set by its control during a hover becomes the new rest" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let b = t.add_node(NO_NODE, ovel.core.KIND_BUTTON, 0u16, 0.0, 0.0, 40.0, 15.0, theme.surface_alt, theme.text)
+    let c = ovel.motion.touch(theme)
+    c.add(t, b)
+    c.on_hover(t, b)
+    let _ = rest_after(mut c, mut t)
+    t.set_bg(b, theme.accent)
+    c.on_hover(t, NO_NODE)
+    let _ = rest_after(mut c, mut t)
+    assert t.bg[b.to_u64()] == theme.accent
+}
+
+test "look: a switch, tabs and segments slide only when asked to" {
+    let theme = ovel.visual.Theme.daylight()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let sw = ovel.controls.switch(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, false)
+    let tabs = ovel.controls.tabs(mut t, NO_NODE, 0u16, theme, ["One", "Two"], 0.0, 30.0, 0u64)
+    let seg = ovel.pickers.segmented_wide(mut t, NO_NODE, 0u16, theme, ["7 days", "14 days", "30 days"], 0.0, 60.0, 182.0, 0u64)
+    assert t.w[seg.segs[0].to_u64()] == 60.0 && t.w[seg.segs[2].to_u64()] == 60.0
+    assert seg.on_click(mut t, seg.segs[2]) && t.x[seg.pill.to_u64()] == t.x[seg.segs[2].to_u64()]
+    assert !seg.tick(mut t, 0.016) && !sw.tick(mut t, 0.016) && !tabs.tick(mut t, 0.016)
+
+    sw.animate()
+    tabs.animate()
+    seg.animate()
+    let knob = sw.knob.to_u64()
+    let off = t.x[knob]
+    sw.set(mut t, true)
+    assert t.x[knob] == off && sw.tick(mut t, 0.05) && t.x[knob] > off && t.bg[sw.track.to_u64()] != theme.surface_alt
+    assert !sw.tick(mut t, 1.0) && t.x[knob] == off + 12.0 && t.bg[sw.track.to_u64()] == theme.accent
+
+    tabs.select(mut t, 1u64)
+    let (bar, two) = (tabs.bar.to_u64(), tabs.tabs[1].to_u64())
+    assert t.x[bar] != t.x[two] && !tabs.tick(mut t, 1.0) && t.x[bar] == t.x[two] && t.w[bar] == t.w[two]
+
+    seg.select(mut t, 0u64)
+    let pill = seg.pill.to_u64()
+    assert seg.tick(mut t, 0.02) && t.x[pill] < t.x[seg.segs[2].to_u64()] && t.x[pill] > t.x[seg.segs[0].to_u64()]
+    assert !seg.tick(mut t, 1.0) && t.x[pill] == t.x[seg.segs[0].to_u64()]
+    // The names take the ink of what is under them.
+    assert t.fg[seg.segs[0].to_u64()] == theme.on_accent && t.fg[seg.segs[2].to_u64()] == theme.text_muted
+}
+
+test "look: the mark of a tree slides to the selection and goes where its row goes" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let tv = ovel.surfaces.tree_view(mut t, NO_NODE, 0u16, theme, ["src", "a.blood", "b.blood", "docs"], [0u8, 1u8, 1u8, 0u8], 0.0, 0.0, 120.0, 77.0, ovel.surfaces.TreeSpec {})
+    tv.animate()
+    let mark = tv.mark.to_u64()
+    let top = t.y[mark]
+    tv.select(mut t, 3u64)
+    assert t.y[mark] == top && tv.tick(mut t, 0.02) && t.y[mark] > top
+    assert !tv.tick(mut t, 1.0) && t.y[mark] == t.y[tv.node_of(3u64).to_u64()]
+    // Folding the branch above moves the row, and the mark is with it at once.
+    tv.set_open(mut t, 0u64, false)
+    assert t.y[mark] == t.y[tv.node_of(3u64).to_u64()] && !tv.tick(mut t, 0.016)
+    tv.set_open(mut t, 0u64, true)
+    tv.select(mut t, 1u64)
+    tv.set_open(mut t, 0u64, false)
+    assert !t.shown(tv.mark)
+}
+
+test "look: the soft themes cast shadows and the others add no node for one" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let old = ovel.visual.Theme.crimson()
+    assert ovel.widgets.shadow(mut t, NO_NODE, 0u16, old, 0.0, 0.0, 10.0, 10.0) == NO_NODE && t.len() == 0u64
+    assert old.accent_ink() == old.text && old.hot() == old.accent
+    for theme in [ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight()] {
+        assert theme.accent_ink() == theme.on_accent && theme.hot() != theme.accent
+        let id = ovel.widgets.shadow(mut t, NO_NODE, 0u16, theme, 20.0, 20.0, 10.0, 10.0)
+        assert id != NO_NODE && t.x[id.to_u64()] < 20.0 && t.y[id.to_u64()] + t.h[id.to_u64()] > 30.0
+        // It is only paint: a press goes through it.
+        assert ovel.input.hit_test(t, 14.0, 24.0) == NO_NODE
+    }
+}

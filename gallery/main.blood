@@ -37,6 +37,9 @@ pub struct Controls {
     name: ovel.controls.TextInput
     notes: ovel.controls.TextInput
     tabs: ovel.controls.Tabs
+    range: ovel.pickers.Segmented
+    /// Hover and press of the page's buttons, tabs and segments.
+    touch: ovel.motion.Touch
 }
 
 /// Build the page into `layer` of `t`, in kit units from (0, 0) to (PAGE_W, PAGE_H).
@@ -48,11 +51,12 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     let x = 16.0
     heading(mut t, theme, layer, "Buttons", x, 26.0)
     let save = button(mut t, theme, layer, "Save", x, 40.0, theme.accent)
-    let _ = save
-    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
-    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
-    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
-    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
+    let new = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
+    t.set_fg(new, theme.text)
+    let delete = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
+    t.set_fg(delete, theme.text)
+    let star = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
+    let gear = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
     heading(mut t, theme, layer, "Choices", x, 62.0)
     let wrap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Wrap lines", x, 76.0, true)
     let minimap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Show minimap", x, 94.0, false)
@@ -61,7 +65,7 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     let sync = ovel.controls.switch(mut t, NONE, layer, theme, x + 110.0, 94.0, false)
     let _ = label(mut t, theme, layer, "Sync", x + 142.0, 95.0)
     let size = ovel.controls.radio_group(mut t, NONE, layer, theme, ["Small", "Medium", "Large"], x, 114.0, 1u64)
-    let _ = ovel.pickers.segmented(mut t, NONE, layer, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
+    let range = ovel.pickers.segmented(mut t, NONE, layer, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
     heading(mut t, theme, layer, "Values", x, 168.0)
     let level = ovel.controls.slider(mut t, NONE, layer, theme, x, 184.0, 180.0, 0.4)
     let _ = ovel.controls.progress_bar(mut t, NONE, layer, theme, x, 200.0, 180.0, 0.65)
@@ -103,7 +107,15 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     heading(mut t, theme, layer, "Dates", x3, 132.0)
     let _ = ovel.pickers.calendar(mut t, NONE, layer, theme, x3, 146.0, 2026u32, 12u32, 30u32)
     let _ = ovel.surfaces.accordion(mut t, NONE, layer, theme, ["What is Ovel?", "Does it need a GPU?"], ["A retained UI framework in Blood.", "No. It draws on the CPU too."], x3, 270.0, 200.0, 0u64)
-    Controls { wrap, minimap, dark, sync, size, level, name, notes, tabs }
+    let touch = ovel.motion.touch(theme)
+    for id in [save, new, delete, star.node, gear.node, dark.track, sync.track] { touch.add(t, id) }
+    tabs.add_touch(t, mut touch)
+    range.add_touch(t, mut touch)
+    dark.animate()
+    sync.animate()
+    tabs.animate()
+    range.animate()
+    Controls { wrap, minimap, dark, sync, size, level, name, notes, tabs, range, touch }
 }
 
 /// One drawn page: its frame, and what drawing it cost.
@@ -119,7 +131,7 @@ pub struct Page {
 
 /// Draw page `page` of 6 at `zoom` with `ui` and `mono` fonts.
 pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.font.Font) -> Page needs { std.sys.Clock } {
-    let theme = ovel.visual.Theme.crimson()
+    let theme = ovel.visual.Theme.indigo()
     let w = (PAGE_W * zoom).to_u32()
     let h = (PAGE_H * zoom).to_u32()
     let t = ovel.core.Tree.with_capacity(1024u64)
@@ -266,4 +278,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
     report("Inter 13 px, zoom 2", b)
     std.sys.Fs.write("${dir}/gallery-inter.ppm", ppm(b.fb))?
     std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-6 to ${dir}")
+}
+
+/// Move what moves on the first page. True while something does.
+pub fn Controls.tick(mut c: Controls, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = c.touch.tick(mut t, dt_s)
+    if c.dark.tick(mut t, dt_s) { moves = true }
+    if c.sync.tick(mut t, dt_s) { moves = true }
+    if c.tabs.tick(mut t, dt_s) { moves = true }
+    if c.range.tick(mut t, dt_s) { moves = true }
+    moves
 }

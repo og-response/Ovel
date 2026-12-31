@@ -132,8 +132,10 @@ test "pickers: icon button, segmented and number field follow clicks and keys" {
     assert ib.on_click(mut t, ib.icon_id) && ib.pressed && t.bg[ib.node.to_u64()] == theme.accent
     assert ib.on_key(mut t, ib.node, ovel.input.KEY_SPACE) && !ib.pressed
 
-    assert t.bg[sg.segs[1].to_u64()] == theme.accent
-    assert sg.on_click(mut t, sg.segs[2]) && sg.selected == 2u64 && t.bg[sg.segs[1].to_u64()] == 0u32
+    let (pill, mid) = (sg.pill.to_u64(), sg.segs[1].to_u64())
+    assert t.bg[pill] == theme.accent && t.x[pill] == t.x[mid] && t.w[pill] == t.w[mid]
+    assert sg.on_click(mut t, sg.segs[2]) && sg.selected == 2u64 && t.x[pill] == t.x[sg.segs[2].to_u64()]
+    assert t.fg[mid] == theme.text_muted
     let st = ovel.input.InputState.new()
     st.focus(sg.segs[2])
     assert sg.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && sg.selected == 0u64 && st.focused == sg.segs[0]
@@ -614,8 +616,8 @@ test "surfaces: a tree starts closed without icons, reveals an entry and takes a
     tv.select(mut t, 155u64)
     tv.reveal(mut t, 155u64)
     assert tv.visible(155u64) && tv.node_of(155u64) != ovel.core.NO_NODE && !tv.visible(11u64)
-    let pick = ovel.display.with_alpha(theme.accent, 90u32)
-    assert t.bg[tv.node_of(155u64).to_u64()] == pick
+    let mark = tv.mark.to_u64()
+    assert t.bg[mark] == ovel.display.with_alpha(theme.accent, 44u32) && t.y[mark] == t.y[tv.node_of(155u64).to_u64()]
     let before = tv.rows.len()
     tv.set_rect(mut t, 4.0, 2.0, 200.0, 110.0)
     assert tv.rows.len() > before && node_w(t, tv.node_of(155u64)) == 195.0 && node_x(t, tv.node_of(155u64)) == 4.0
@@ -698,9 +700,9 @@ test "surfaces: a grid marks one cell, moves it with the keys and changes size a
     let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 85.0, 90.0, 2u64, 40.0, 101u64)
     let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
     drain(mut g, mut entered, mut left)
-    let k: u64 = 0u64
-    assert g.chosen == 0u64 && t.bg[g.cells[k].to_u64()] == theme.accent
-    assert g.on_key(mut t, g.view(), ovel.input.KEY_RIGHT) && g.chosen == 1u64 && t.bg[g.cells[k].to_u64()] == 0u32
+    let (k, ring) = (0u64, g.halo.to_u64())
+    assert g.chosen == 0u64 && t.bg[ring] == theme.accent && t.x[ring] == t.x[g.cells[k].to_u64()] && t.shown(g.halo)
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_RIGHT) && g.chosen == 1u64 && t.x[ring] == t.x[g.cells[1u64].to_u64()]
     assert g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 3u64
     assert g.on_key(mut t, g.view(), ovel.input.KEY_END) && g.chosen == 100u64 && g.bar.scroll == g.bar.max(t)
     assert g.image_of(100u64) != ovel.core.NO_NODE && g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 100u64

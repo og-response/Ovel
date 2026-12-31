@@ -357,6 +357,7 @@ fn Chat.bind(c: Chat, mut t: ovel.core.Tree, s: Slot, i: u64) {
     let _ = t.set_rect(s.bubble, x, y, l.w, h)
     t.set_bg(s.bubble, if own { theme.accent } else { theme.surface_alt })
     t.set_text(s.text, l.message.text)
+    t.set_fg(s.text, if own { theme.accent_ink() } else { theme.text })
     let _ = t.set_rect(s.text, x + PAD, y + PAD, l.w - 2.0 * PAD, h - 2.0 * PAD)
     let tw = ovel.widgets.text_width(t, l.message.time)
     t.set_text(s.time, l.message.time)

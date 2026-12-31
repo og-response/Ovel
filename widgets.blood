@@ -42,7 +42,7 @@ pub fn button_tone(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     } else if tone == BUTTON_DANGER {
         (theme.danger, theme.text)
     } else {
-        (theme.accent, theme.text)
+        (theme.accent, theme.accent_ink())
     }
     let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, fill, ink)
     t.set_radius(id, theme.radius)
@@ -147,4 +147,24 @@ pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
 pub fn divider(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> WidgetHandle {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, 1.0, theme.border, theme.text)
     WidgetHandle { node_id: id, layer_id: layer }
+}
+
+/// How far a shadow reaches past what casts it, and how far it falls.
+const SHADOW_REACH: f32 = 8.0
+const SHADOW_DROP: f32 = 3.0
+
+/// The soft shadow of a rect, to add before the node that casts it, so that
+/// it lies under it. `NO_NODE`, and no node, for a theme without shadows.
+pub fn shadow(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    if theme.shadow == 0u32 { return ovel.core.NO_NODE }
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.shadow, theme.text)
+    t.set_soft(id, 2.0 * SHADOW_REACH)
+    place_shadow(mut t, id, x, y, w, h)
+    id
+}
+
+/// Put a `shadow` under the rect where it is now.
+pub fn place_shadow(mut t: ovel.core.Tree, id: u32, x: f32, y: f32, w: f32, h: f32) {
+    if id == ovel.core.NO_NODE { return }
+    let _ = t.set_rect(id, x - SHADOW_REACH, y - SHADOW_REACH + SHADOW_DROP, w + 2.0 * SHADOW_REACH, h + 2.0 * SHADOW_REACH)
 }

@@ -19,7 +19,7 @@ struct App {
 
 /// Open the page and run until the user closes it. False when there is no window.
 pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool needs { ovel_window.Native } {
-    let theme = ovel.visual.Theme.crimson()
+    let theme = ovel.visual.Theme.indigo()
     let spec = ovel.host.WindowSpec { width: (PAGE_W * 2.0).to_u32(), height: (PAGE_H * 2.0).to_u32(), clear_rgba: theme.bg, transparent_glass: false }
     let .Some(window) = ovel_window.WindowHost.open(spec, "Ovel gallery") else { return false }
     window.set_min_size(320u32, 200u32)
@@ -54,6 +54,8 @@ priv fn App.tick(mut a: App) {
     let now = std.perf.now_ns()
     let dt = if a.last_ns == 0u64 { 0.0f32 } else { std.f32.min((now - a.last_ns).to_f32() / 1.0e9, 0.05) }
     let moves = a.lively.tick(mut a.window.host.tree, dt)
+    if a.page.tick(mut a.window.host.tree, dt) { moves = true }
+    if a.reading.tick(mut a.window.host.tree, dt) { moves = true }
     if a.deep.tick(mut a.window.host.tree, dt) { moves = true }
     if a.desk.tick(mut a.window.host.tree, dt) { moves = true }
     if a.source.tick(mut a.window.host.tree, dt) { moves = true }
@@ -83,6 +85,8 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
                 _ => {}
             }
             let on = a.window.host.input.hovered
+            a.page.touch.on_hover(a.window.host.tree, on)
+            a.reading.on_hover(a.window.host.tree, on)
             a.lively.on_move(mut a.window.host.tree, on, x, y)
             a.deep.on_move(a.window.host.tree, x, y)
             a.desk.on_move(mut a.window.host.tree, on)
@@ -90,6 +94,8 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
         }
         .PointerLeave => {
             let _ = a.window.host.input.pointer_leave()
+            a.page.touch.on_hover(a.window.host.tree, NONE)
+            a.reading.on_hover(a.window.host.tree, NONE)
             a.lively.on_move(mut a.window.host.tree, NONE, -1.0, -1.0)
             a.deep.on_move(a.window.host.tree, -1.0, -1.0)
             a.desk.on_move(mut a.window.host.tree, NONE)
@@ -104,10 +110,14 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
         }
         .PointerDown { x, y, button, mods, time } => {
             if a.window.host.input.pointer_down(a.window.host.tree, x, y, button, mods, time) is .Some(hit) {
-                if button is .Left { a.press(hit, x, y, mods) }
+                if button is .Left {
+                    a.page.touch.on_press(a.window.host.tree, hit)
+                    a.press(hit, x, y, mods)
+                }
             }
         }
         .PointerUp { x, y, button, .. } => {
+            a.page.touch.on_release()
             a.source.on_drop()
             match a.window.host.input.pointer_up(a.window.host.tree, x, y, button) {
                 .Click(n) => { if button is .Left { a.click(n) } }
@@ -223,6 +233,7 @@ priv fn App.click(mut a: App, n: u32) {
         || a.page.dark.on_click(mut a.window.host.tree, n)
         || a.page.sync.on_click(mut a.window.host.tree, n)
         || a.page.size.on_click(mut a.window.host.tree, n)
+        || a.page.range.on_click(mut a.window.host.tree, n)
         || a.page.tabs.on_click(mut a.window.host.tree, n)
         || a.lively.on_click(mut a.window.host.tree, n)
         || a.deep.on_click(a.window.host.tree, n)
@@ -273,6 +284,7 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
         || a.page.level.on_key(mut a.window.host.tree, focused, key)
         || a.page.size.on_key(mut a.window.host.tree, mut a.window.host.input, key)
         || a.page.tabs.on_key(mut a.window.host.tree, mut a.window.host.input, key)
+        || a.page.range.on_key(mut a.window.host.tree, mut a.window.host.input, key)
 }
 
 priv fn App.type_text(mut a: App, s: str) {
