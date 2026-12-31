@@ -1,0 +1,216 @@
+/// Ovel Loading — a screen that covers another one until it is ready, and
+/// then opens like a blind.
+namespace ovel.loading
+
+/// Tiles along a side of the sign, their size and the gap between them.
+const TILES: u64 = 3u64
+const TILE: f32 = 9.0
+const GAP: f32 = 3.5
+/// Seconds that a wave of turning tiles takes.
+const WAVE: f32 = 1.7
+const SLATS: u64 = 9u64
+/// Seconds until it is open. The words go in the first part of them, and
+/// the last slat starts so much of the rest after the first.
+const OPEN: f32 = 1.15
+const WORDS: f32 = 0.2
+const SPREAD: f32 = 0.45
+const BAR_W: f32 = 90.0
+
+pub struct LoadingScreen {
+    /// The cover, over what is not ready. It takes every press.
+    node: u32
+    words: u32
+    number: u32
+    fill: u32
+    slats: Vec<u32>
+    tiles: Vec<u32>
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    cover: u32
+    accent: u32
+    bar_x: f32
+    bar_y: f32
+    /// How much is done, and how much of that the bar shows.
+    share: f32
+    shown: ovel.visual.Spring
+    percent: i64
+    wave: f32
+    /// Seconds since it began to open, or under 0 while it is closed.
+    since: f32
+    is_open: bool
+    opened: bool
+}
+
+fn ease(t: f32) -> f32 {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// How far slat `i` is open when `t` of the time is over.
+pub fn slat_at(i: u64, t: f32) -> f32 {
+    let k = (t - WORDS) / (1.0 - WORDS)
+    ease((k - i.to_f32() / (SLATS - 1u64).to_f32() * SPREAD) / (1.0 - SPREAD))
+}
+
+fn at_alpha(c: u32, a: f32) -> u32 { ovel.display.with_alpha(c, (255.0 * std.f32.clamp(a, 0.0, 1.0) + 0.5).to_u32()) }
+
+/// A cover over `w` x `h` units at (`x`, `y`). Add it after what it covers.
+pub fn loading_screen(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, x: f32, y: f32, w: f32, h: f32) -> LoadingScreen requires w > BAR_W && h > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.bg, theme.text)
+    let slats = Vec.with_capacity<u32>(SLATS)
+    let zoom = std.f32.max(t.zoom, 1.0)
+    for i in 0..SLATS {
+        // Between whole pixels, so that no slat overlaps the next.
+        let a = (w * i.to_f32() / SLATS.to_f32() * zoom).round() / zoom
+        let b = (w * (i + 1u64).to_f32() / SLATS.to_f32() * zoom).round() / zoom
+        let id = t.add_node(node, ovel.core.KIND_BOX, layer, x + a, y, b - a, h, theme.bg, theme.text)
+        t.set_pose(id, ovel.depth.Pose {})
+        t.set_visible(id, false)
+        slats.push(id)
+    }
+    let words = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let tall = ovel.widgets.text_height(t, 1u64)
+    let side = TILES.to_f32() * TILE + (TILES - 1u64).to_f32() * GAP
+    let top = (y + 0.5 * (h - side - 15.0 - tall - 9.5 - 5.0 - tall)).round()
+    let left = (x + 0.5 * (w - side)).round()
+    let tiles = Vec.with_capacity<u32>(TILES * TILES)
+    for i in 0..TILES * TILES {
+        let id = t.add_node(words, ovel.core.KIND_BOX, layer, left + (i % TILES).to_f32() * (TILE + GAP), top + (i / TILES).to_f32() * (TILE + GAP), TILE, TILE, theme.accent, theme.text)
+        t.set_radius(id, 2.5)
+        t.set_pose(id, ovel.depth.Pose {})
+        tiles.push(id)
+    }
+    let strong = ovel.core.FONT_STRONG
+    let line = top + side + 15.0
+    let _ = ovel.widgets.label_in(mut t, words, layer, theme, strong, label, x + 0.5 * (w - ovel.widgets.face_width(t, strong, label)), line)
+    let (bar_x, bar_y) = ((x + 0.5 * (w - BAR_W)).round(), line + tall + 8.0)
+    let track = t.add_node(words, ovel.core.KIND_BOX, layer, bar_x, bar_y, BAR_W, 1.5, theme.border, theme.text)
+    t.set_radius(track, 0.75)
+    let fill = t.add_node(words, ovel.core.KIND_BOX, layer, bar_x, bar_y, 0.0, 1.5, theme.accent, theme.text)
+    t.set_radius(fill, 0.75)
+    let room = ovel.widgets.text_width(t, "100 %")
+    let number = ovel.widgets.label(mut t, words, layer, theme, "100 %", x + 0.5 * (w - room), bar_y + 6.5).node_id
+    t.set_fg(number, theme.text_muted)
+    let s = LoadingScreen {
+        node, words, number, fill, slats, tiles, x, y, w, h, cover: theme.bg, accent: theme.accent, bar_x, bar_y
+        share: 0.0, shown: ovel.cards.spring(0.0, 0.5, 0.0), percent: -1i64, wave: 0.0, since: -1.0, is_open: false, opened: false
+    }
+    s.turn_tiles(mut t)
+    s.show_share(mut t)
+    s
+}
+
+/// `share` of 1 is ready. All of it opens the cover, and less closes it again.
+pub fn LoadingScreen.set(mut s: LoadingScreen, mut t: ovel.core.Tree, share: f32) {
+    let to = if share.is_nan() { 0.0f32 } else { std.f32.clamp(share, 0.0, 1.0) }
+    if to < s.share {
+        // It starts over: a bar does not run back.
+        s.shown = ovel.cards.spring(to, 0.5, 0.0)
+        if s.is_open || s.since >= 0.0 { s.close(mut t) }
+    }
+    s.share = to
+    s.shown.set_target(to)
+    s.show_share(mut t)
+}
+
+fn LoadingScreen.close(mut s: LoadingScreen, mut t: ovel.core.Tree) {
+    s.since = -1.0
+    s.is_open = false
+    s.opened = false
+    s.wave = 0.0
+    t.set_bg(s.node, s.cover)
+    for id in s.slats { t.set_visible(id, false) }
+    t.set_visible(s.words, true)
+    t.set_opacity(s.words, 1.0)
+    t.set_visible(s.node, true)
+    s.turn_tiles(mut t)
+}
+
+/// True once after the cover is gone.
+pub fn LoadingScreen.take_opened(mut s: LoadingScreen) -> bool {
+    let was = s.opened
+    s.opened = false
+    was
+}
+
+/// True while something moves: until it is open, as long as it is closed.
+pub fn LoadingScreen.tick(mut s: LoadingScreen, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.is_open { return false }
+    let _ = ovel.cards.step(mut s.shown, dt_s, 0.0005)
+    s.show_share(mut t)
+    s.wave = s.wave + dt_s / WAVE
+    if s.wave >= 1.0 { s.wave = s.wave - s.wave.floor() }
+    if s.since < 0.0 {
+        s.turn_tiles(mut t)
+        // The bar is seen full before the cover goes.
+        if s.share >= 1.0 && s.shown.value > 0.995 { s.since = 0.0 }
+        return true
+    }
+    let before = s.since / OPEN
+    s.since = s.since + dt_s
+    s.open_to(mut t, before, std.f32.min(s.since / OPEN, 1.0))
+    !s.is_open
+}
+
+/// Where everything is when `k` of the time to open is over; `before` was
+/// the last one.
+fn LoadingScreen.open_to(mut s: LoadingScreen, mut t: ovel.core.Tree, before: f32, k: f32) {
+    if k <= WORDS {
+        s.turn_tiles(mut t)
+        t.set_opacity(s.words, 1.0 - ease(k / WORDS))
+        return
+    }
+    if k >= 1.0 {
+        s.is_open = true
+        s.opened = true
+        s.since = -1.0
+        t.set_visible(s.node, false)
+        return
+    }
+    if before <= WORDS {
+        // One sheet as long as it is closed, so that no seam is seen.
+        t.set_visible(s.words, false)
+        t.set_bg(s.node, 0u32)
+        for id in s.slats { t.set_visible(id, true) }
+    }
+    for i in 0..SLATS {
+        let open = slat_at(i, k)
+        // The edge that comes nearer catches the light.
+        t.set_pose(s.slats[i], ovel.depth.Pose {
+            turn_y: 88.0 * open
+            z: 30.0 * open
+            eye: 500.0
+            light: 0.3 * (open * 3.1415927).sin()
+            light_x: 0.0
+        })
+        let left = open * open * open
+        t.set_bg(s.slats[i], at_alpha(s.cover, 1.0 - left * left))
+    }
+}
+
+/// A wave of tiles that turn over, one corner after the other.
+fn LoadingScreen.turn_tiles(s: LoadingScreen, mut t: ovel.core.Tree) {
+    for i in 0..TILES * TILES {
+        let start = (i / TILES + i % TILES).to_f32() * 0.11
+        let turn = ease((s.wave - start) / 0.5) * 180.0
+        // A square turned by half a turn looks as before, so the next wave
+        // begins where this one ends.
+        let level = (i + i / TILES) % 2u64 == 0u64
+        t.set_pose(s.tiles[i], ovel.depth.Pose { turn_x: if level { turn } else { 0.0 }, turn_y: if level { 0.0 } else { turn }, eye: 80.0 })
+        t.set_bg(s.tiles[i], at_alpha(s.accent, 0.35 + 0.65 * (turn * 0.017453293).sin()))
+    }
+}
+
+fn LoadingScreen.show_share(mut s: LoadingScreen, mut t: ovel.core.Tree) {
+    let v = std.f32.clamp(s.shown.value, 0.0, 1.0)
+    let _ = t.set_rect(s.fill, s.bar_x, s.bar_y, (BAR_W * v * t.zoom).round() / t.zoom, 1.5)
+    let to = (v * 100.0 + 0.01).floor().to_i64()
+    if to == s.percent { return }
+    s.percent = to
+    let words = "${to} %"
+    let w = ovel.widgets.text_width(t, words)
+    let _ = t.set_rect(s.number, s.x + 0.5 * (s.w - w), s.bar_y + 6.5, w + 1.0, ovel.widgets.text_height(t, 1u64))
+    t.set_text(s.number, words)
+}

@@ -73,10 +73,10 @@ test "style: there is no focus ring round a card that cannot be seen" {
     let id = ovel.widgets.button(mut t, NO, 0u16, th, "Open", 40.0, 16.0).node_id
     let ring = ovel.controls.focus_ring(mut t, th)
     ring.follow(mut t, id)
-    assert t.shown(ring.top)
+    assert t.shown(ring.outer)
     t.set_opacity(id, 0.0)
     ring.follow(mut t, id)
-    assert !t.shown(ring.top)
+    assert !t.shown(ring.outer)
 }
 
 test "style: an edge is a ring in the fill's own shape, and costs no node" {

@@ -1,4 +1,4 @@
-/// The kit on ten pages: a gallery of its components, for a look at them in a
+/// The kit on eleven pages: a gallery of its components, for a look at them in a
 /// font and at a zoom. `main` draws them on the CPU into images, in the
 /// built-in bitmap font and in Inter at zoom 2, or opens them in a window.
 namespace ovel_gallery
@@ -150,10 +150,10 @@ pub fn Fonts.wear(move f: Fonts, mut t: ovel.core.Tree) {
 
 /// The theme of page `page`.
 fn theme_of(page: u32) -> ovel.visual.Theme {
-    if page == 11u32 { ovel.visual.Theme.porcelain() } else { ovel.visual.Theme.graphite() }
+    if page == 12u32 { ovel.visual.Theme.porcelain() } else { ovel.visual.Theme.graphite() }
 }
 
-/// Draw page `page` of 10, or 11 for the seventh in the light theme, at `zoom` with `fonts`.
+/// Draw page `page` of 11, or 12 for the seventh in the light theme, at `zoom` with `fonts`.
 pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.Clock } {
     let theme = theme_of(page)
     let w = (PAGE_W * zoom).to_u32()
@@ -162,7 +162,10 @@ pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.C
     t.set_zoom(zoom)
     fonts.wear(mut t)
     let dl = ovel.render.DrawList.with_capacity(1024u64)
-    if page == 10u32 {
+    if page == 11u32 {
+        let p = build_clear(mut t, mut dl.images, theme, 0u16, 0.0)
+        p.pose(mut t)
+    } else if page == 10u32 {
         let p = build_helper(mut t, theme, 0u16, 0.0)
         p.pose(mut t, mut dl.images)
     } else if page == 9u32 {
@@ -199,7 +202,7 @@ pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.C
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
     // Patch one label (the title, node 1) and encode again.
-    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit for an assistant", "Ovel kit at a glance"][page.to_u64() - 1u64]
+    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit for an assistant", "Ovel kit in glass", "Ovel kit at a glance"][page.to_u64() - 1u64]
     t.set_text(1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
@@ -254,7 +257,7 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 }
 
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm`,
-/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-10` to `dir`, the seventh in the light theme too, (default `.`).
+/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-11` to `dir`, the seventh in the light theme too, (default `.`).
 /// With `--window`, open the pages in a window instead. Both read fonts from
 /// `fonts/`. Font files after that argument draw what those fonts lack:
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
@@ -266,7 +269,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
         if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
         return
     }
-    for (page, name) in [(1u32, "gallery"), (2u32, "gallery-2"), (3u32, "gallery-3"), (4u32, "gallery-4"), (5u32, "gallery-5"), (6u32, "gallery-6"), (7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-10"), (11u32, "gallery-7-light")] {
+    for (page, name) in [(1u32, "gallery"), (2u32, "gallery-2"), (3u32, "gallery-3"), (4u32, "gallery-4"), (5u32, "gallery-5"), (6u32, "gallery-6"), (7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-10"), (11u32, "gallery-11"), (12u32, "gallery-7-light")] {
         let plain = render(page, 1.0, plain_fonts())
         report("${name}, bitmap", plain)
         std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(plain.fb))?
@@ -275,7 +278,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
         report("${name}, Inter", inter)
         std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(inter.fb))?
     }
-    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-10 to ${dir}")
+    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-11 to ${dir}")
 }
 
 /// Inter and JetBrains Mono at the sizes of the pages, `.None` when a file is no font.

@@ -5,7 +5,7 @@
 namespace ovel_vs_organza
 
 const NO_PARENT: u32 = ovel.core.NO_NODE
-const PARTS_TIMED: [str; 37] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text", "dock edge", "sidebar", "chat answer", "chat scroll", "dock tab", "code typed", "code scroll", "diff scroll", "1000 lines compared", "launch bar", "island", "work button", "hold button", "busy card", "drum", "endless row", "before and after", "confetti", "opening card", "decode text", "stream text", "shimmer text", "morph text", "thinking steps", "prompt box", "trail", "ring", "sparks"]
+const PARTS_TIMED: [str; 41] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text", "dock edge", "sidebar", "chat answer", "chat scroll", "dock tab", "code typed", "code scroll", "diff scroll", "1000 lines compared", "launch bar", "island", "work button", "hold button", "busy card", "drum", "endless row", "before and after", "confetti", "opening card", "decode text", "stream text", "shimmer text", "morph text", "thinking steps", "prompt box", "trail", "ring", "sparks", "raised button", "loading screen", "glass, moving under", "glass, text on it"]
 const PART_WARMUP: u64 = 200u64
 const PART_FRAMES: u64 = 800u64
 /// Copies of one component whose memory is taken.

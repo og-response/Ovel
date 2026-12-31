@@ -17,7 +17,30 @@ struct Living {
     trail: ovel.pointer.Trail
     ring: ovel.pointer.Ring
     sparks: ovel.pointer.Sparks
+    raised: ovel.raised.RaisedButton
+    loading: ovel.loading.LoadingScreen
+    glass: Glass
 }
+
+/// A pane of 600x300 pixels with a word on it, over a ball.
+@derive(Copy)
+struct Glass {
+    ball: u32
+    word: u32
+}
+
+fn a_glass(mut t: ovel.core.Tree) -> Glass {
+    let ball = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 40.0, 40.0, 80.0, 80.0, 0xE0A050FFu32, 0u32)
+    t.set_radius(ball, 40.0)
+    let pane = ovel.widgets.glass_card(mut t, 0u32, 0u16, quiet(), 300.0, 150.0).node_id
+    t.move_to(pane, 20.0, 20.0)
+    t.set_blur(pane, 12.0)
+    Glass { ball, word: ovel.widgets.label(mut t, pane, 0u16, quiet(), "0 seconds", 40.0, 40.0).node_id }
+}
+
+fn a_raised(mut t: ovel.core.Tree) -> ovel.raised.RaisedButton { ovel.raised.raised_button(mut t, 0u32, 0u16, quiet(), "Start", 20.0, 20.0) }
+
+fn a_loading(mut t: ovel.core.Tree) -> ovel.loading.LoadingScreen { ovel.loading.loading_screen(mut t, 0u32, 0u16, quiet(), "Opening your files", 0.0, 0.0, 640.0, 400.0) }
 
 fn quiet() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
 
@@ -55,12 +78,15 @@ fn living(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Living {
         trail: if k == 34u64 { ovel.pointer.trail(mut t, 0u16, quiet()) } else { ovel.pointer.trail(mut off, 0u16, quiet()) }
         ring: if k == 35u64 { ovel.pointer.ring(mut t, 0u16, quiet()) } else { ovel.pointer.ring(mut off, 0u16, quiet()) }
         sparks: if k == 36u64 { ovel.pointer.sparks(mut t, 0u16, quiet()) } else { ovel.pointer.sparks(mut off, 0u16, quiet()) }
+        raised: if k == 37u64 { a_raised(mut t) } else { a_raised(mut off) }
+        loading: if k == 38u64 { a_loading(mut t) } else { a_loading(mut off) }
+        glass: if k > 38u64 { a_glass(mut t) } else { a_glass(mut off) }
     }
 }
 
 /// One more of component `k`, for the memory that it takes.
 fn a_living(mut t: ovel.core.Tree, k: u64) {
-    if k == 28u64 { let _ = a_decode(mut t) } else if k == 29u64 { let _ = a_stream(mut t) } else if k == 30u64 { let _ = a_shimmer(mut t) } else if k == 31u64 { let _ = a_morph(mut t) } else if k == 32u64 { let _ = some_steps(mut t) } else if k == 33u64 { let _ = a_prompt(mut t) } else if k == 34u64 { let _ = ovel.pointer.trail(mut t, 0u16, quiet()) } else if k == 35u64 { let _ = ovel.pointer.ring(mut t, 0u16, quiet()) } else { let _ = ovel.pointer.sparks(mut t, 0u16, quiet()) }
+    if k == 28u64 { let _ = a_decode(mut t) } else if k == 29u64 { let _ = a_stream(mut t) } else if k == 30u64 { let _ = a_shimmer(mut t) } else if k == 31u64 { let _ = a_morph(mut t) } else if k == 32u64 { let _ = some_steps(mut t) } else if k == 33u64 { let _ = a_prompt(mut t) } else if k == 34u64 { let _ = ovel.pointer.trail(mut t, 0u16, quiet()) } else if k == 35u64 { let _ = ovel.pointer.ring(mut t, 0u16, quiet()) } else if k == 36u64 { let _ = ovel.pointer.sparks(mut t, 0u16, quiet()) } else if k == 37u64 { let _ = a_raised(mut t) } else if k == 38u64 { let _ = a_loading(mut t) } else { let _ = a_glass(mut t) }
 }
 
 /// Where the pointer is in frame `n`.
@@ -91,6 +117,18 @@ fn Living.step(mut l: Living, mut t: ovel.core.Tree, k: u64, n: u64) {
     } else if k == 35u64 {
         l.ring.on_move(t, 0u32, x, y)
         let _ = l.ring.tick(mut t, dt)
+    } else if k == 37u64 {
+        if n % 40u64 == 0u64 { let _ = l.raised.on_press(t, l.raised.node, 24.0, 24.0) }
+        if n % 40u64 == 20u64 { l.raised.on_release() }
+        let _ = l.raised.tick(mut t, dt)
+    } else if k == 38u64 {
+        if n % 200u64 == 0u64 { l.loading.set(mut t, 0.0) }
+        if n % 200u64 < 100u64 && n % 10u64 == 9u64 { l.loading.set(mut t, (n % 200u64 + 1u64).to_f32() / 100.0) }
+        let _ = l.loading.tick(mut t, dt)
+    } else if k == 39u64 {
+        t.move_to(l.glass.ball, 40.0 + 0.5 * (n % 200u64).to_f32(), 40.0)
+    } else if k == 40u64 {
+        t.set_text(l.glass.word, "${n % 100u64} seconds")
     } else {
         if n % 20u64 == 0u64 { l.sparks.on_press(x, y) }
         let _ = l.sparks.tick(mut t, dt)

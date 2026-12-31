@@ -270,21 +270,44 @@ fn FrameBuffer.draw_pane(mut fb: FrameBuffer, dl: DrawList, i: u64, x: i32, y: i
         let on_edge = ly < edge || ly >= c.h - edge
         let band = std.num.max(if ly < r || ly >= c.h - r { r } else { 0i32 }, edge)
         let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
-        let (even_lanes, even_alpha) = (lanes(even), (even & 255u32).to_u64())
         let off = py.to_u64() * fb.width.to_u64()
+        let (from, to) = (std.num.max(x + band, v.x0), std.num.min(x + c.w - band, v.x1))
+        if from < to { fb.pane_span(off, from, to, x, row, even, shown) }
         for px in v.x0..v.x1 {
+            if px >= from && px < to { continue }
             let lx = px - x
             let (a, b, fx) = frost_place(lx, w)
             let under = ((row[a] * (8u64 - fx) + row[b] * fx + LANES * 32u64) >> 6u32) & (LANES * 255u64)
             let idx = off + px.to_u64()
-            if lx >= band && lx < c.w - band {
-                let out = unlanes(lanes_mix(under, even_lanes, even_alpha))
-                fb.pixels[idx] = if shown == 255u32 { out } else { blend_rgba(fb.pixels[idx], out, shown) }
-                continue
-            }
             let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(lx, ly, c.w, c.h, s)) }
             let cov = (shown * shape_cover(lx, ly, c.w, c.h, s) + 127u32) / 255u32
             if cov > 0u32 { fb.pixels[idx] = blend_rgba(fb.pixels[idx], unlanes(lanes_mix(under, lanes(own), (own & 255u32).to_u64())), cov) }
+        }
+    }
+}
+
+/// Pixels `[from, to)` of a pane's row that begins at `off`, all under one
+/// `ink`. From one pixel to the next the picture changes by the same amount
+/// until the next kept point, so most of them cost one sum.
+fn FrameBuffer.pane_span(mut fb: FrameBuffer, off: u64, from: i32, to: i32, x: i32, row: [u64], ink: u32, shown: u32) {
+    let alpha = (ink & 255u32).to_u64()
+    let (keep, add) = (255u64 - alpha, lanes(ink) * alpha + LANES * 128u64)
+    let mask = LANES * 255u64
+    let px = from
+    while px < to {
+        let (a, b, f) = frost_place(px - x, row.len())
+        // A lane may borrow from the next here, and gives it back in the sum.
+        let step = row[b].wrapping_sub(row[a])
+        let at = (row[a] * 8u64).wrapping_add(step.wrapping_mul(f)).wrapping_add(LANES * 32u64)
+        let many = if px - x < 2i32 { 1i32 } else { ((9u64 - f) / 2u64).to_i32() }
+        let end = std.num.min(px + many, to)
+        while px < end {
+            let mixed = ((at >> 6u32) & mask) * keep + add
+            let out = unlanes((mixed + (((mixed - LANES) >> 8u32) & mask)) >> 8u32)
+            let idx = off + px.to_u64()
+            fb.pixels[idx] = if shown == 255u32 { out } else { blend_rgba(fb.pixels[idx], out, shown) }
+            at = at.wrapping_add(step.wrapping_mul(2u64))
+            px = px + 1i32
         }
     }
 }

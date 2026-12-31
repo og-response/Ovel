@@ -1,4 +1,4 @@
-// Frosted glass: what it shows, and when it blurs again.
+// Frosted glass, the raised button and the loading screen.
 namespace ovel.glass_tests
 
 const NO: u32 = 4294967295u32
@@ -127,4 +127,67 @@ test "glass: in a group, and in a posed card, its tint shows without a blur" {
     t.set_group(card, false)
     let _ = paint(mut t, mut dl, mut fb)
     assert dl.panes[0].on && off(t, fb) == 0u64
+}
+
+test "raised: it goes down on the side that is pressed, comes up off it, and a key dips it" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.raised.raised_button(mut t, NO, 0u16, ovel.visual.Theme.graphite(), "Start", 10.0, 10.0)
+    assert !b.tick(mut t, 0.016) && t.can_focus(b.node)
+    assert !b.on_press(t, NO, 0.0, 0.0) && b.on_press(t, b.face, 10.0 + 0.9 * b.w, 10.0 + 0.5 * b.h)
+    for _ in 0..90u64 { let _ = b.tick(mut t, 0.016) }
+    let .Some(p) = t.pose_of(b.face) else { assert false; return }
+    assert p.dy == 2.75 && p.turn_y > 6.0 && !b.tick(mut t, 0.016)
+    b.on_drag(t, 200.0, 200.0)
+    for _ in 0..90u64 { let _ = b.tick(mut t, 0.016) }
+    let .Some(q) = t.pose_of(b.face) else { assert false; return }
+    assert q.dy == 0.0 && q.turn_y == 0.0
+    b.on_drag(t, 12.0, 12.0)
+    assert b.tick(mut t, 0.016)
+    b.on_release()
+    assert !b.on_key(NO, ovel.input.KEY_ENTER) && b.on_key(b.node, ovel.input.KEY_SPACE)
+    let _ = b.tick(mut t, 0.05)
+    assert b.down.target == 1.0
+    let _ = b.tick(mut t, 0.07)
+    assert b.down.target == 0.0
+    for _ in 0..90u64 { let _ = b.tick(mut t, 0.016) }
+    assert !b.tick(mut t, 0.016)
+}
+
+test "loading: it covers what is under it until all is done, opens once, and can start over" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let below = t.add_node(NO, ovel.core.KIND_BUTTON, 0u16, 0.0, 0.0, 120.0, 100.0, 0x3060A0FFu32, 0u32)
+    let s = ovel.loading.loading_screen(mut t, NO, 0u16, ovel.visual.Theme.graphite(), "Files", 0.0, 0.0, 120.0, 100.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(240u32, 200u32, BG)
+    s.set(mut t, 0.425)
+    for _ in 0..200u64 { assert s.tick(mut t, 0.016) }
+    assert t.text_str(s.number) == "42 %" && std.f32.abs(t.w[s.fill.to_u64()] - 38.5) < 0.6
+    let _ = paint(mut t, mut dl, mut fb)
+    assert off(t, fb) == 0u64 && fb.pixel_at(4u32, 4u32) == ovel.visual.Theme.graphite().bg
+    assert ovel.input.hit_test(t, 5.0, 5.0) != below
+    for round in 0..2u64 {
+        s.set(mut t, 7.0)
+        let steps: u64 = 0u64
+        while s.tick(mut t, 0.016) && steps < 400u64 {
+            if steps % 9u64 == 0u64 {
+                let _ = paint(mut t, mut dl, mut fb)
+                assert off(t, fb) == 0u64
+            }
+            steps = steps + 1u64
+        }
+        assert steps < 400u64 && s.take_opened() && !s.take_opened() && !s.tick(mut t, 0.016)
+        let _ = paint(mut t, mut dl, mut fb)
+        assert off(t, fb) == 0u64 && fb.pixel_at(100u32, 100u32) == 0x3060A0FFu32
+        assert ovel.input.hit_test(t, 5.0, 5.0) == below
+        s.set(mut t, 0.1 * round.to_f32())
+        assert !s.is_open && s.tick(mut t, 0.016) && ovel.input.hit_test(t, 5.0, 5.0) != below
+    }
+}
+
+test "loading: the slats open one after another, and all are open at the end" {
+    for i in 0..9u64 {
+        assert ovel.loading.slat_at(i, 0.2) == 0.0 && ovel.loading.slat_at(i, 1.0) == 1.0
+        assert i == 0u64 || ovel.loading.slat_at(i, 0.6) <= ovel.loading.slat_at(i - 1u64, 0.6)
+    }
 }
