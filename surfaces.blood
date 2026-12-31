@@ -727,68 +727,188 @@ pub fn Table.on_key(mut tb: Table, mut t: ovel.core.Tree, focused: u32, key: u32
     true
 }
 
+// ------------------------------------------------------------------ scrolling
+
+/// The width a scrolling view keeps at its right edge for its thumb.
+const RAIL_W: f32 = 5.0
+const NO_BIND: u64 = 18446744073709551615u64
+
+/// What a scrolling view of many things needs: a view, the layer that scrolls in
+/// it, and a thumb that shows where the view is in its content.
+@derive(Copy, Eq, Show)
+pub struct Scroller {
+    view: u32
+    layer: u16
+    rail: u32
+    thumb: u32
+    content_h: f32
+    /// Whole pixels moved, and the exact offset asked for (see ScrollArea).
+    scroll: f32
+    aim: f32
+}
+
+priv fn scroller(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, bg: u32, x: f32, y: f32, w: f32, h: f32) -> Scroller {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, bg, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.surface_alt, theme.text)
+    t.set_radius(rail, 100.0)
+    let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.text_muted, theme.text)
+    t.set_radius(thumb, 100.0)
+    t.set_visible(rail, false)
+    Scroller { view, layer: inner, rail, thumb, content_h: 0.0, scroll: 0.0, aim: 0.0 }
+}
+
+pub fn Scroller.max(s: Scroller, t: ovel.core.Tree) -> f32 {
+    std.num.max(s.content_h - t.h[s.view.to_u64()], 0.0)
+}
+
+/// Put the rail at the view's right edge and the thumb where the view is.
+priv fn Scroller.place(s: Scroller, mut t: ovel.core.Tree) {
+    let v = s.view.to_u64()
+    let m = s.max(t)
+    t.set_visible(s.rail, m > 0.0)
+    let rh = std.num.max(t.h[v] - 2.0, 0.0)
+    let rx = t.x[v] + t.w[v] - 4.0
+    let ry = t.y[v] + 1.0
+    let _ = t.set_rect(s.rail, rx, ry, 3.0, rh)
+    if m <= 0.0 { return }
+    let th = std.num.min(std.num.max((rh * t.h[v] / s.content_h).floor(), 6.0), rh)
+    let _ = t.set_rect(s.thumb, rx, (ry + (rh - th) * s.scroll / m).floor(), 3.0, th)
+}
+
+/// Move to offset `y`, kept inside the content. Returns whether it moved.
+priv fn Scroller.to(mut s: Scroller, mut t: ovel.core.Tree, y: f32) -> bool {
+    s.aim = std.num.min(std.num.max(y, 0.0), s.max(t))
+    let px = s.aim.floor()
+    if px == s.scroll {
+        s.place(mut t)
+        return false
+    }
+    t.scroll_layer(s.layer, 0.0, px - s.scroll)
+    s.scroll = px
+    s.place(mut t)
+    true
+}
+
+/// The offset that puts the middle of the thumb at window y `py`.
+priv fn Scroller.at_pointer(s: Scroller, t: ovel.core.Tree, py: f32) -> f32 {
+    let r = s.rail.to_u64()
+    let v = t.layer_view(t.layer_ids[r])
+    let th = t.h[s.thumb.to_u64()]
+    let room = t.h[r] - th
+    if room <= 0.0 { return 0.0 }
+    (py + v.dy - t.y[r] - 0.5 * th) / room * s.max(t)
+}
+
+priv fn Scroller.owns(s: Scroller, node: u32) -> bool {
+    node == s.rail || node == s.thumb
+}
+
 // ------------------------------------------------------------------ tree view
 
-/// A hierarchy of rows, indented by depth, given in pre-order. A row with
-/// children has a chevron and a folder; folding it hides its descendants and
-/// moves the rows under it up. Up and Down move the selection, Right opens
-/// or goes in, Left closes or goes to the parent, Space and Enter fold.
+/// How a `TreeView` shows its entries.
+@derive(Copy, Eq, Show)
+pub struct TreeSpec {
+    /// A folder or file icon before each title. The chevrons of entries with
+    /// children stay either way.
+    icons: bool = true
+    /// Branches start closed.
+    closed: bool = false
+}
+
+/// A hierarchy of entries, indented by depth, given in pre-order, such as
+/// the files of a project or the outline of a document. An entry with
+/// children has a chevron; folding it hides its descendants. Only the rows
+/// in view have nodes, so thousands of entries cost as much as a screenful.
+/// A title that does not fit ends with an ellipsis.
+///
+/// The view takes the focus. Up, Down, Home, End and Page Up and Down move
+/// the selection, Right opens or goes in, Left closes or goes to the parent,
+/// Space and Enter fold. After `on_click` or `on_key`, `chosen` is the entry
+/// the user picked, or `count()` when none was: a press on a chevron only
+/// folds. A drag of the thumb scrolls:
+///
+///     if tv.on_thumb(node) { st.capture(node, 0.0) }
+///     // then, for each drag: tv.on_drag(mut t, d.node, d.y)
 pub struct TreeView {
+    bar: Scroller
+    /// The nodes of each row of the ring, and the place in `shown` it has.
     rows: Vec<u32>
     chevrons: Vec<u32>
     icons: Vec<u32>
     labels: Vec<u32>
+    bound: Vec<u64>
+    names: Vec<str>
     depth: Vec<u8>
     open: Vec<bool>
+    /// The entries no closed branch hides, in order.
+    shown: Vec<u64>
+    spec: TreeSpec
     selected: u64
-    x: f32
-    y: f32
-    pick: u32
+    chosen: u64
+    theme: ovel.visual.Theme
+    layer: u16
 }
 
 const INDENT: f32 = 8.0
 
-pub fn tree_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], depths: [u8], x: f32, y: f32, w: f32) -> TreeView {
-    let n = names.len()
+pub fn tree_view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], depths: [u8], x: f32, y: f32, w: f32, h: f32, spec: TreeSpec) -> TreeView requires names.len() == depths.len() {
     let tv = TreeView {
-        rows: Vec.with_capacity<u32>(n)
-        chevrons: Vec.with_capacity<u32>(n)
-        icons: Vec.with_capacity<u32>(n)
-        labels: Vec.with_capacity<u32>(n)
-        depth: Vec.with_capacity<u8>(n)
-        open: Vec.with_capacity<bool>(n)
+        bar: scroller(mut t, parent, layer, theme, theme.surface, x, y, w, h)
+        rows: Vec.new<u32>()
+        chevrons: Vec.new<u32>()
+        icons: Vec.new<u32>()
+        labels: Vec.new<u32>()
+        bound: Vec.new<u64>()
+        names: Vec.new<str>()
+        depth: Vec.new<u8>()
+        open: Vec.new<bool>()
+        shown: Vec.new<u64>()
+        spec
         selected: 0u64
-        x
-        y
-        pick: ovel.display.with_alpha(theme.accent, 90u32)
+        chosen: 0u64
+        theme
+        layer
     }
-    for i in 0..n {
-        let d = depths[i]
-        let kids = i + 1u64 < n && depths[i + 1u64] > d
-        let ix = x + d.to_f32() * INDENT
-        let row = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ROW_H, 0u32, theme.text)
-        let ch = ovel.display.icon(mut t, row, layer, if kids { ovel.icons.CHEVRON_DOWN } else { ovel.icons.DOT }, ix, y, theme.text_muted)
-        t.set_visible(ch, kids)
-        let ic = ovel.display.icon(mut t, row, layer, if kids { ovel.icons.FOLDER } else { ovel.icons.FILE }, ix + 8.0, y, if kids { theme.accent_2 } else { theme.text_muted })
-        let lb = ovel.widgets.label(mut t, row, layer, theme, names[i], ix + 17.0, y)
-        tv.rows.push(row)
-        tv.chevrons.push(ch)
-        tv.icons.push(ic)
-        tv.labels.push(lb.node_id)
-        tv.depth.push(d)
-        tv.open.push(true)
-    }
-    tv.layout(mut t)
-    tv.select(mut t, 0u64)
+    tv.set_items(mut t, names, depths)
     tv
 }
 
-/// Row `i` has children: the next row is deeper.
+/// Show another list of entries, from its top, with its first entry selected.
+/// The view keeps a copy of the names.
+pub fn TreeView.set_items(mut tv: TreeView, mut t: ovel.core.Tree, names: [str], depths: [u8]) requires names.len() == depths.len() {
+    tv.names.clear()
+    tv.depth.clear()
+    tv.open.clear()
+    let n = names.len()
+    for i in 0..n {
+        tv.names.push(names[i].clone())
+        tv.depth.push(depths[i])
+        tv.open.push(!tv.spec.closed)
+    }
+    tv.selected = 0u64
+    tv.chosen = n
+    let _ = tv.bar.to(mut t, 0.0)
+    tv.relist(mut t)
+}
+
+/// The number of entries.
+pub fn TreeView.count(tv: TreeView) -> u64 {
+    tv.depth.len()
+}
+
+/// The view's node: it has the focus, and layout can read its rect.
+pub fn TreeView.view(tv: TreeView) -> u32 {
+    tv.bar.view
+}
+
+/// Entry `i` has children: the next one is deeper.
 pub fn TreeView.has_kids(tv: TreeView, i: u64) -> bool {
     i + 1u64 < tv.depth.len() && tv.depth[i + 1u64] > tv.depth[i]
 }
 
-/// The parent of row `i`, or the row count for a top row.
+/// The parent of entry `i`, or the count for a top entry.
 pub fn TreeView.parent_of(tv: TreeView, i: u64) -> u64 {
     let j = i
     while j > 0u64 {
@@ -798,104 +918,265 @@ pub fn TreeView.parent_of(tv: TreeView, i: u64) -> u64 {
     tv.depth.len()
 }
 
-/// Row `i` shows: every row above it in its chain is open.
+/// Entry `i` is not hidden: every entry above it in its chain is open.
 pub fn TreeView.visible(tv: TreeView, i: u64) -> bool {
-    let p = tv.parent_of(i)
-    while p < tv.depth.len() {
-        if !tv.open[p] { return false }
-        p = tv.parent_of(p)
-    }
-    true
+    tv.place_of(i) is .Some(_)
 }
 
-priv fn TreeView.layout(tv: TreeView, mut t: ovel.core.Tree) {
-    let pen = tv.y
-    for i in 0..tv.rows.len() {
-        let show = tv.visible(i)
-        t.set_visible(tv.rows[i], show)
-        if show {
-            let r = tv.rows[i].to_u64()
-            let dy = pen - t.y[r]
-            if dy != 0.0 {
-                t.move_to(tv.rows[i], t.x[r], pen)
-                let c = tv.chevrons[i].to_u64()
-                t.move_to(tv.chevrons[i], t.x[c], pen)
-                let k = tv.icons[i].to_u64()
-                t.move_to(tv.icons[i], t.x[k], pen)
-                let l = tv.labels[i].to_u64()
-                t.move_to(tv.labels[i], t.x[l], pen)
-            }
-            pen = pen + ROW_H
+/// Where entry `i` is among those shown.
+priv fn TreeView.place_of(tv: TreeView, i: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = tv.shown.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if tv.shown[mid] < i { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < tv.shown.len() && tv.shown[lo] == i { .Some(lo) } else { .None }
+}
+
+/// Find what is shown after the entries or a fold changed, and fill the rows.
+priv fn TreeView.relist(mut tv: TreeView, mut t: ovel.core.Tree) {
+    tv.shown.clear()
+    // Entries deeper than a closed one are hidden.
+    let under: u32 = 256u32
+    for i in 0..tv.depth.len() {
+        let d = tv.depth[i].to_u32()
+        if d > under { continue }
+        under = if tv.open[i] { 256u32 } else { d }
+        tv.shown.push(i)
+    }
+    tv.bar.content_h = tv.shown.len().to_f32() * ROW_H
+    let _ = tv.bar.to(mut t, tv.bar.aim)
+    tv.refill(mut t)
+}
+
+priv fn TreeView.refill(mut tv: TreeView, mut t: ovel.core.Tree) {
+    for k in 0..tv.bound.len() { tv.bound[k] = NO_BIND }
+    tv.grow(mut t)
+    tv.bind(mut t)
+}
+
+/// Add rows until they cover the view. New rows move every entry to another
+/// one, so all are filled again.
+priv fn TreeView.grow(mut tv: TreeView, mut t: ovel.core.Tree) {
+    let need = (t.h[tv.bar.view.to_u64()] / ROW_H).ceil().to_u64() + 1u64
+    if need <= tv.rows.len() { return }
+    for k in 0..tv.bound.len() { tv.bound[k] = NO_BIND }
+    let (layer, inner, theme) = (tv.layer, tv.bar.layer, tv.theme)
+    while tv.rows.len() < need {
+        let row = t.add_node(tv.bar.view, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, ROW_H, 0u32, theme.text)
+        t.set_visible(row, false)
+        tv.chevrons.push(ovel.display.icon(mut t, row, inner, ovel.icons.CHEVRON_DOWN, 0.0, 0.0, theme.text_muted))
+        tv.icons.push(ovel.display.icon(mut t, row, inner, ovel.icons.FILE, 0.0, 0.0, theme.text_muted))
+        tv.labels.push(t.add_node(row, ovel.core.KIND_TEXT, inner, 0.0, 0.0, 1.0, line(), 0u32, theme.text))
+        tv.rows.push(row)
+        tv.bound.push(NO_BIND)
+    }
+}
+
+/// Fill the rows that came into view.
+priv fn TreeView.bind(mut tv: TreeView, mut t: ovel.core.Tree) {
+    let pool = tv.rows.len()
+    let first = (tv.bar.scroll / ROW_H).floor().to_u64()
+    for p in first..first + pool {
+        let k = p % pool
+        if p >= tv.shown.len() {
+            tv.bound[k] = NO_BIND
+            t.set_visible(tv.rows[k], false)
+        } else if tv.bound[k] != p {
+            tv.bound[k] = p
+            tv.fill(mut t, k, p)
         }
     }
 }
 
+priv fn TreeView.fill(tv: TreeView, mut t: ovel.core.Tree, k: u64, p: u64) {
+    let v = tv.bar.view.to_u64()
+    let i = tv.shown[p]
+    let kids = tv.has_kids(i)
+    let w = std.num.max(t.w[v] - RAIL_W, 1.0)
+    let y = t.y[v] + p.to_f32() * ROW_H
+    let lead = if tv.spec.icons { 17.0 } else { 9.0 }
+    // A very deep entry stops indenting while there is still room to read it.
+    let deepest = std.num.max(((w - lead - 40.0) / INDENT).floor(), 0.0)
+    let x = t.x[v] + std.num.min(tv.depth[i].to_f32(), deepest) * INDENT
+    let room = std.num.max(t.x[v] + w - x - lead, 0.0)
+    let row = tv.rows[k]
+    let _ = t.set_rect(row, t.x[v], y, w, ROW_H)
+    t.set_bg(row, if i == tv.selected { tv.pick() } else { 0u32 })
+    let ch = tv.chevrons[k]
+    t.move_to(ch, x, y)
+    ovel.display.set_icon(mut t, ch, if tv.open[i] { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
+    t.set_visible(ch, kids)
+    let ic = tv.icons[k]
+    t.move_to(ic, x + 8.0, y)
+    ovel.display.set_icon(mut t, ic, if kids { ovel.icons.FOLDER } else { ovel.icons.FILE })
+    t.set_fg(ic, if kids { tv.theme.accent_2 } else { tv.theme.text_muted })
+    t.set_visible(ic, tv.spec.icons)
+    let _ = t.set_rect(tv.labels[k], x + lead, y, room, line())
+    t.set_text(tv.labels[k], ovel.widgets.ellipsized(t, tv.names[i], room))
+    t.set_visible(row, true)
+}
+
+priv fn TreeView.pick(tv: TreeView) -> u32 {
+    ovel.display.with_alpha(tv.theme.accent, 90u32)
+}
+
+/// Select entry `i`. It does not scroll to it; `reveal` does.
 pub fn TreeView.select(mut tv: TreeView, mut t: ovel.core.Tree, i: u64) {
-    if i >= tv.rows.len() { return }
-    if tv.selected < tv.rows.len() {
-        t.set_bg(tv.rows[tv.selected], 0u32)
-        t.set_focusable(tv.rows[tv.selected], false)
-    }
+    if i >= tv.count() || i == tv.selected { return }
     tv.selected = i
-    t.set_bg(tv.rows[i], tv.pick)
-    t.set_focusable(tv.rows[i], true)
+    for k in 0..tv.rows.len() {
+        let p = tv.bound[k]
+        if p != NO_BIND { t.set_bg(tv.rows[k], if tv.shown[p] == i { tv.pick() } else { 0u32 }) }
+    }
+}
+
+/// Open the branches above entry `i` and scroll as little as shows it.
+pub fn TreeView.reveal(mut tv: TreeView, mut t: ovel.core.Tree, i: u64) {
+    if i >= tv.count() { return }
+    let up = tv.parent_of(i)
+    let opened = false
+    while up < tv.count() {
+        if !tv.open[up] {
+            tv.open[up] = true
+            opened = true
+        }
+        up = tv.parent_of(up)
+    }
+    if opened { tv.relist(mut t) }
+    if tv.place_of(i) is .Some(p) {
+        let top = p.to_f32() * ROW_H
+        let h = t.h[tv.bar.view.to_u64()]
+        if top < tv.bar.aim { let _ = tv.scroll_to(mut t, top) } else if top + ROW_H > tv.bar.aim + h { let _ = tv.scroll_to(mut t, top + ROW_H - h) }
+    }
 }
 
 pub fn TreeView.set_open(mut tv: TreeView, mut t: ovel.core.Tree, i: u64, on: bool) {
     if !tv.has_kids(i) || tv.open[i] == on { return }
     tv.open[i] = on
-    ovel.display.set_icon(mut t, tv.chevrons[i], if on { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
-    tv.layout(mut t)
+    tv.relist(mut t)
 }
 
-/// The row a node belongs to, or the row count.
-pub fn TreeView.row_of(tv: TreeView, node: u32) -> u64 {
-    let i: u64 = 0u64
-    while i < tv.rows.len() {
-        if node == tv.rows[i] || node == tv.chevrons[i] || node == tv.icons[i] || node == tv.labels[i] { return i }
-        i = i + 1u64
+/// Move and resize the view; the titles are shortened to the new width.
+pub fn TreeView.set_rect(mut tv: TreeView, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if !t.set_rect(tv.bar.view, x, y, w, h) { return }
+    let _ = tv.bar.to(mut t, tv.bar.aim)
+    tv.refill(mut t)
+}
+
+priv fn TreeView.scroll_to(mut tv: TreeView, mut t: ovel.core.Tree, y: f32) -> bool {
+    let moved = tv.bar.to(mut t, y)
+    if moved { tv.bind(mut t) }
+    moved
+}
+
+/// Scroll by `dy` px, kept inside the entries. Returns whether it moved.
+pub fn TreeView.scroll_by(mut tv: TreeView, mut t: ovel.core.Tree, dy: f32) -> bool {
+    tv.scroll_to(mut t, tv.bar.aim + dy)
+}
+
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn TreeView.on_wheel(mut tv: TreeView, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != tv.bar.layer { return false }
+    let was = tv.bar.aim
+    let _ = tv.scroll_by(mut t, w.dy)
+    tv.bar.aim != was
+}
+
+/// `node` is the thumb or its rail.
+pub fn TreeView.on_thumb(tv: TreeView, node: u32) -> bool {
+    tv.bar.owns(node)
+}
+
+/// A drag of the thumb to window y `py`. Whether `node` is the thumb.
+pub fn TreeView.on_drag(mut tv: TreeView, mut t: ovel.core.Tree, node: u32, py: f32) -> bool {
+    if !tv.bar.owns(node) { return false }
+    let _ = tv.scroll_to(mut t, tv.bar.at_pointer(t, py))
+    true
+}
+
+priv fn TreeView.ring_of(tv: TreeView, node: u32) -> u64 {
+    let k: u64 = 0u64
+    while k < tv.rows.len() {
+        if tv.bound[k] != NO_BIND && (node == tv.rows[k] || node == tv.chevrons[k] || node == tv.icons[k] || node == tv.labels[k]) { return k }
+        k = k + 1u64
     }
     tv.rows.len()
 }
 
-/// A click selects its row; on a chevron, or on a selected folder, it folds.
+/// The entry whose row `node` is, or is in; the count for none.
+pub fn TreeView.row_of(tv: TreeView, node: u32) -> u64 {
+    let k = tv.ring_of(node)
+    if k == tv.rows.len() { tv.count() } else { tv.shown[tv.bound[k]] }
+}
+
+/// The row node that shows entry `i`, or `NO_NODE` when it has none.
+pub fn TreeView.node_of(tv: TreeView, i: u64) -> u32 {
+    if tv.place_of(i) is .Some(p) {
+        let k = p % tv.rows.len()
+        if tv.bound[k] == p { return tv.rows[k] }
+    }
+    NO_NODE
+}
+
+/// A click selects and chooses its entry; a press on a selected entry with
+/// children folds it too. A click on a chevron only folds.
 pub fn TreeView.on_click(mut tv: TreeView, mut t: ovel.core.Tree, node: u32) -> bool {
-    let i = tv.row_of(node)
-    if i == tv.rows.len() { return false }
-    if node == tv.chevrons[i] || i == tv.selected { tv.set_open(mut t, i, !tv.open[i]) }
+    let k = tv.ring_of(node)
+    if k == tv.rows.len() { return false }
+    let i = tv.shown[tv.bound[k]]
+    tv.chosen = tv.count()
+    if node == tv.chevrons[k] {
+        tv.set_open(mut t, i, !tv.open[i])
+        return true
+    }
+    if i == tv.selected { tv.set_open(mut t, i, !tv.open[i]) }
     tv.select(mut t, i)
+    tv.chosen = i
     true
 }
 
-pub fn TreeView.on_key(mut tv: TreeView, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
-    let i = tv.row_of(st.focused)
-    let n = tv.rows.len()
-    if i == n { return false }
+pub fn TreeView.on_key(mut tv: TreeView, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != tv.bar.view || tv.count() == 0u64 { return false }
+    // A fold may hide the selection: then the keys go from what hides it.
+    let i = tv.selected
+    while !tv.visible(i) { i = tv.parent_of(i) }
+    let .Some(p) = tv.place_of(i) else { return false }
+    let n = tv.shown.len()
+    let page = std.num.max((t.h[tv.bar.view.to_u64()] / ROW_H).floor().to_u64(), 2u64) - 1u64
     let to = i
+    let choose = true
     if key == ovel.input.KEY_DOWN {
-        let j = i + 1u64
-        while j < n && !tv.visible(j) { j = j + 1u64 }
-        if j < n { to = j }
+        to = tv.shown[std.num.min(p + 1u64, n - 1u64)]
     } else if key == ovel.input.KEY_UP {
-        let j = i
-        while j > 0u64 {
-            j = j - 1u64
-            if tv.visible(j) {
-                to = j
-                break
-            }
-        }
+        to = tv.shown[if p > 0u64 { p - 1u64 } else { 0u64 }]
+    } else if key == ovel.input.KEY_HOME {
+        to = tv.shown[0]
+    } else if key == ovel.input.KEY_END {
+        to = tv.shown[n - 1u64]
+    } else if key == ovel.input.KEY_PAGE_DOWN {
+        to = tv.shown[std.num.min(p + page, n - 1u64)]
+    } else if key == ovel.input.KEY_PAGE_UP {
+        to = tv.shown[if p > page { p - page } else { 0u64 }]
     } else if key == ovel.input.KEY_RIGHT {
-        if tv.has_kids(i) && !tv.open[i] { tv.set_open(mut t, i, true) } else if tv.has_kids(i) { to = i + 1u64 }
+        if tv.has_kids(i) && !tv.open[i] {
+            tv.set_open(mut t, i, true)
+            choose = false
+        } else if tv.has_kids(i) { to = i + 1u64 }
     } else if key == ovel.input.KEY_LEFT {
-        if tv.has_kids(i) && tv.open[i] { tv.set_open(mut t, i, false) } else if tv.parent_of(i) < n { to = tv.parent_of(i) }
+        if tv.has_kids(i) && tv.open[i] {
+            tv.set_open(mut t, i, false)
+            choose = false
+        } else if tv.parent_of(i) < tv.count() { to = tv.parent_of(i) }
     } else if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
         tv.set_open(mut t, i, !tv.open[i])
     } else {
         return false
     }
+    tv.chosen = if choose { to } else { tv.count() }
     tv.select(mut t, to)
-    st.focus(tv.rows[to])
+    tv.reveal(mut t, to)
     true
 }
 

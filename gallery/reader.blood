@@ -1,0 +1,97 @@
+/// The gallery's sixth page: what a reader of documents puts beside the
+/// pages, an outline.
+namespace ovel_gallery
+
+const CHAPTERS: [(u8, str); 38] = [
+    (0u8, "Preface"),
+    (0u8, "1. The loom and what it is made of"),
+    (1u8, "1.1 Frame, beams and the reed"),
+    (1u8, "1.2 Heddles"),
+    (2u8, "Wire and string heddles, and when each of them wears out"),
+    (2u8, "Threading order"),
+    (1u8, "1.3 Shuttles"),
+    (0u8, "2. Preparing the warp"),
+    (1u8, "2.1 Measuring"),
+    (1u8, "2.2 Winding the beam evenly from one side to the other"),
+    (1u8, "2.3 Tying on"),
+    (0u8, "3. Weaves"),
+    (1u8, "3.1 Plain weave"),
+    (1u8, "3.2 Twill"),
+    (2u8, "Balanced twill"),
+    (2u8, "Herringbone"),
+    (1u8, "3.3 Satin"),
+    (0u8, "4. Finishing"),
+    (1u8, "4.1 Washing and fulling"),
+    (1u8, "4.2 Pressing"),
+    (0u8, "5. Mending a broken thread"),
+    (0u8, "6. Patterns"),
+    (1u8, "6.1 Stripes"),
+    (1u8, "6.2 Checks"),
+    (0u8, "Глава 7. Уход за станком и его хранение"),
+    (0u8, "Appendix A. Thread counts"),
+    (0u8, "Appendix B. Knots"),
+    (0u8, "Glossary"),
+    (0u8, "Further reading"),
+    (0u8, "Index"),
+    (0u8, "Notes to chapter one"),
+    (0u8, "Notes to chapter two"),
+    (0u8, "Notes to chapter three"),
+    (0u8, "Notes to chapter four"),
+    (0u8, "Sources of the drawings"),
+    (0u8, "About the author"),
+    (0u8, "About the type"),
+    (0u8, "Colophon"),
+]
+
+/// What of the page reacts to input.
+pub struct Reading {
+    outline: ovel.surfaces.TreeView
+    files: ovel.surfaces.TreeView
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_reading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Reading {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit for reading", 16.0, top + 8.0, theme.accent, theme.warn)
+    let names = Vec.with_capacity<str>(CHAPTERS.len())
+    let depths = Vec.with_capacity<u8>(CHAPTERS.len())
+    for (depth, name) in CHAPTERS {
+        names.push(name.clone())
+        depths.push(depth)
+    }
+    heading(mut t, theme, layer, "Outline", 16.0, top + 26.0)
+    let outline = ovel.surfaces.tree_view(mut t, NONE, layer, theme, names, depths, 16.0, top + 40.0, 170.0, 348.0, ovel.surfaces.TreeSpec { icons: false })
+    heading(mut t, theme, layer, "With icons, closed", 196.0, top + 26.0)
+    let files = ovel.surfaces.tree_view(mut t, NONE, layer, theme, ["drafts", "chapter one.md", "figures", "heddle.png", "warp.png", "notes on the second edition.txt", "final", "weaving.pdf", "cover.png"], [0u8, 1u8, 1u8, 2u8, 2u8, 0u8, 0u8, 1u8, 1u8], 196.0, top + 40.0, 120.0, 110.0, ovel.surfaces.TreeSpec { closed: true })
+    files.set_open(mut t, 0u64, true)
+    Reading { outline, files }
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Reading.pose(mut p: Reading, mut t: ovel.core.Tree) {
+    p.outline.select(mut t, 9u64)
+    p.outline.set_open(mut t, 11u64, false)
+}
+
+/// The node that holds the pointer from this press on, if one does.
+pub fn Reading.on_press(p: Reading, hit: u32) -> Option<(u32, f32)> {
+    if p.outline.on_thumb(hit) || p.files.on_thumb(hit) { return .Some((hit, 0.0)) }
+    .None
+}
+
+/// False when the drag is of nothing here.
+pub fn Reading.on_drag(mut p: Reading, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    p.outline.on_drag(mut t, d.node, d.y) || p.files.on_drag(mut t, d.node, d.y)
+}
+
+pub fn Reading.on_wheel(mut p: Reading, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    p.outline.on_wheel(mut t, w) || p.files.on_wheel(mut t, w)
+}
+
+pub fn Reading.on_click(mut p: Reading, mut t: ovel.core.Tree, n: u32) -> bool {
+    p.outline.on_click(mut t, n) || p.files.on_click(mut t, n)
+}
+
+pub fn Reading.on_key(mut p: Reading, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    p.outline.on_key(mut t, focused, key) || p.files.on_key(mut t, focused, key)
+}

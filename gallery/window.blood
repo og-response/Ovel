@@ -9,6 +9,7 @@ struct App {
     deep: Deep
     desk: Desk
     source: Source
+    reading: Reading
     /// The scroll view that holds the page and fills the window.
     view: ovel.widgets.WidgetHandle
     ring: ovel.controls.FocusRing
@@ -31,8 +32,9 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let deep = build_deep(mut window.host.tree, theme, view.layer_id, 2.0 * PAGE_H)
     let desk = build_desk(mut window.host.tree, theme, view.layer_id, 3.0 * PAGE_H)
     let source = build_source(mut window.host.tree, theme, view.layer_id, 4.0 * PAGE_H)
+    let reading = build_reading(mut window.host.tree, theme, view.layer_id, 5.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
-    let app = App { window, page, lively, deep, desk, source, view, ring, last_ns: 0u64 }
+    let app = App { window, page, lively, deep, desk, source, reading, view, ring, last_ns: 0u64 }
     app.frame()
     loop {
         for e in app.window.poll(true) {
@@ -155,7 +157,7 @@ priv fn App.scroll(mut a: App, dx: f32, dy: f32) {
     let (w, h) = a.window.host.size()
     let (x, y) = a.scrolled()
     let to_x = std.num.max(0.0, std.num.min(x + dx, PAGE_W - w))
-    let to_y = std.num.max(0.0, std.num.min(y + dy, 5.0 * PAGE_H - h))
+    let to_y = std.num.max(0.0, std.num.min(y + dy, 6.0 * PAGE_H - h))
     if to_x != x || to_y != y { a.window.host.tree.scroll_layer(a.view.layer_id, to_x - x, to_y - y) }
 }
 
@@ -185,6 +187,7 @@ priv fn App.press(mut a: App, hit: u32, x: f32, y: f32, mods: u8) {
         if a.lively.on_press(mut a.window.host.tree, hit, focused, x, y, clicks, extend) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.deep.on_press(a.window.host.tree, hit) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.desk.on_press(mut a.window.host.tree, hit, focused, x, y, clicks, extend) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
+        if a.reading.on_press(hit) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         return
     }
     a.window.host.input.capture(held, 0.0)
@@ -199,7 +202,7 @@ priv fn App.drag(mut a: App, d: ovel.input.Drag) {
     } else if d.node == a.page.notes.box_id {
         a.page.notes.on_drag(mut a.window.host.tree, d.x, d.y)
     } else {
-        if !a.source.on_drag(mut a.window.host.tree, d) && !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
+        if !a.reading.on_drag(mut a.window.host.tree, d) && !a.source.on_drag(mut a.window.host.tree, d) && !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
     }
 }
 
@@ -207,7 +210,7 @@ priv fn App.drag(mut a: App, d: ovel.input.Drag) {
 priv fn App.wheel(mut a: App, x: f32, y: f32, dx: f32, dy: f32) {
     let w = ovel.input.wheel(a.window.host.tree, x, y, dx, dy)
     while w is .Some(k) {
-        if a.page.name.on_wheel(mut a.window.host.tree, k) || a.page.notes.on_wheel(mut a.window.host.tree, k) || a.desk.on_wheel(mut a.window.host.tree, k) || a.source.on_wheel(mut a.window.host.tree, k) { return }
+        if a.page.name.on_wheel(mut a.window.host.tree, k) || a.page.notes.on_wheel(mut a.window.host.tree, k) || a.desk.on_wheel(mut a.window.host.tree, k) || a.source.on_wheel(mut a.window.host.tree, k) || a.reading.on_wheel(mut a.window.host.tree, k) { return }
         w = k.outer(a.window.host.tree)
     }
     a.scroll(dx, dy)
@@ -223,6 +226,7 @@ priv fn App.click(mut a: App, n: u32) {
         || a.lively.on_click(mut a.window.host.tree, n)
         || a.deep.on_click(a.window.host.tree, n)
         || a.desk.on_click(mut a.window.host.tree, n)
+        || a.reading.on_click(mut a.window.host.tree, n)
 }
 
 priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
@@ -260,6 +264,7 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
     }
     let _ = r.took()
         || a.deep.on_key(focused, key)
+        || a.reading.on_key(mut a.window.host.tree, focused, key)
         || a.page.wrap.on_key(mut a.window.host.tree, focused, key)
         || a.page.minimap.on_key(mut a.window.host.tree, focused, key)
         || a.page.dark.on_key(mut a.window.host.tree, focused, key)
