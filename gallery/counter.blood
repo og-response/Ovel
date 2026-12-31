@@ -1,0 +1,40 @@
+/// A window with a button that counts, as short as an app with one can be:
+/// `blood run ovel_gallery.counter.main --release`. The README shows it.
+namespace ovel_gallery.counter
+
+pub fn main() {
+    provide { ovel_window.Native } { run() }
+}
+
+fn run() needs { ovel_window.Native } {
+    let theme = ovel.visual.Theme.graphite()
+    let spec = ovel.host.WindowSpec {
+        width: 480u32, height: 240u32, clear_rgba: theme.bg, transparent_glass: false,
+    }
+    let .Some(window) = ovel_window.WindowHost.open(spec, "Hello") else { return }
+    window.host.tree.set_zoom(2.0)
+
+    // The tree is built once and stays.
+    let add = ovel.widgets.button(mut window.host.tree, ovel.core.NO_NODE, 0u16, theme, "Add one", 60.0, 15.0)
+    window.host.tree.move_to(add.node_id, 16.0, 16.0)
+    let sum = ovel.widgets.label(mut window.host.tree, ovel.core.NO_NODE, 0u16, theme, "0", 90.0, 18.0)
+    let count: u64 = 0u64
+
+    let _ = window.frame()
+    loop {
+        for e in window.poll(true) {
+            match e {
+                .CloseRequest => { window.close(); return }
+                .PointerDown { x, y, .. } => {
+                    if ovel.input.hit_test(window.host.tree, x, y) == add.node_id {
+                        // One node changes, so only its pixels are painted.
+                        count = count + 1u64
+                        window.host.tree.set_text(sum.node_id, "${count}")
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = window.frame()
+    }
+}

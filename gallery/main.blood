@@ -244,13 +244,13 @@ fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Font `name` from `fonts/`, with the font files named on the command line
-/// after the first argument as its fallbacks.
+/// after the first argument, or after the folder of `--readme`, as its fallbacks.
 fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let .Some(f) = ovel.font.Font.from_ttf(read("fonts/${name}")?, size_px) else {
         std.sys.Stdio.eprintln("fonts/${name} is not a font")
         return .None
     }
-    let n: u64 = 1u64
+    let n: u64 = if (std.sys.Env.arg(0u64) ?? "") == "--readme" { 2u64 } else { 1u64 }
     while std.sys.Env.arg(n) is .Some(path) {
         let .Some(face) = ovel.ttf.Face.parse(read(path)?) else {
             std.sys.Stdio.eprintln("${path} is not a font with TrueType outlines")
@@ -264,22 +264,24 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm`,
 /// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-13` to `dir`, the seventh in the light theme too, (default `.`).
+/// With `--readme DIR`, draw the pictures of the README, see readme.blood.
 /// With `--window`, open the pages in a window instead. Both read fonts from
 /// `fonts/`. Font files after that argument draw what those fonts lack:
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.sys.Env.arg(0u64) ?? "."
     if dir == "--window" {
-        let .Some(fonts) = page_fonts()? else { return }
+        let .Some(fonts) = page_fonts(1.0)? else { return }
         let opened = provide { ovel_window.Native } { run_window(move fonts) }
         if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
         return
     }
+    if dir == "--readme" { return draw_readme(std.sys.Env.arg(1u64) ?? ".")? }
     for (page, name) in [(1u32, "gallery"), (2u32, "gallery-2"), (3u32, "gallery-3"), (4u32, "gallery-4"), (5u32, "gallery-5"), (6u32, "gallery-6"), (7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-10"), (11u32, "gallery-11"), (12u32, "gallery-12"), (13u32, "gallery-13"), (14u32, "gallery-7-light")] {
         let plain = render(page, 1.0, plain_fonts())
         report("${name}, bitmap", plain)
         std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(plain.fb))?
-        let .Some(fonts) = page_fonts()? else { return }
+        let .Some(fonts) = page_fonts(1.0)? else { return }
         let inter = render(page, 2.0, move fonts)
         report("${name}, Inter", inter)
         std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(inter.fb))?
@@ -287,12 +289,13 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
     std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-13 to ${dir}")
 }
 
-/// Inter and JetBrains Mono at the sizes of the pages, `.None` when a file is no font.
-fn page_fonts() -> Option<Fonts> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
-    let .Some(ui) = font("Inter-Regular.ttf", 13.0)? else { return .None }
-    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return .None }
-    let .Some(strong) = font("Inter-SemiBold.ttf", 13.0)? else { return .None }
-    let .Some(title) = font("Inter-SemiBold.ttf", 22.0)? else { return .None }
+/// Inter and JetBrains Mono at `k` times the sizes the pages have at zoom 2,
+/// `.None` when a file is no font.
+fn page_fonts(k: f32) -> Option<Fonts> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(ui) = font("Inter-Regular.ttf", 13.0 * k)? else { return .None }
+    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 12.0 * k)? else { return .None }
+    let .Some(strong) = font("Inter-SemiBold.ttf", 13.0 * k)? else { return .None }
+    let .Some(title) = font("Inter-SemiBold.ttf", 22.0 * k)? else { return .None }
     .Some(Fonts { ui, mono, strong, title })
 }
 
