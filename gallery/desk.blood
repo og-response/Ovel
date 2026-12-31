@@ -1,0 +1,182 @@
+/// The gallery's fourth page: an app at work, with a sidebar, a dock and a chat.
+namespace ovel_gallery
+
+const CHAT: u64 = 0u64
+const SALES: u64 = 1u64
+const NOTES: u64 = 2u64
+const LOG: u64 = 3u64
+
+/// What of the page reacts to input or moves.
+pub struct Desk {
+    side: ovel.sidebar.Sidebar
+    fold: u32
+    dock: ovel.dock.Dock
+    chat: ovel.chat.Chat
+    field: ovel.controls.TextInput
+    notes: u32
+    /// Where the page begins, and seconds until the next word of an answer; negative for none.
+    top: f32
+    wait: f32
+    words: u64
+}
+
+const ANSWER: [str; 14] = ["Good", " question.", " The", " loom", " writes", " only", " what", " changed,", " so", " a", " long", " chat", " stays", " fast."]
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_desk(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Desk {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit at work", 16.0, top + 8.0, theme.accent, theme.warn)
+    let items = [
+        ovel.sidebar.Item { icon: ovel.icons.HOME, title: "Overview" },
+        ovel.sidebar.Item { icon: ovel.icons.MAIL, title: "Inbox", badge: "12" },
+        ovel.sidebar.Item { icon: ovel.icons.CALENDAR, title: "Calendar" },
+        ovel.sidebar.Item { icon: ovel.icons.STAR, title: "Starred", badge: "3" },
+        ovel.sidebar.Item { icon: ovel.icons.FOLDER, title: "Atelier", section: "Projects" },
+        ovel.sidebar.Item { icon: ovel.icons.GRID, title: "Patterns" },
+        ovel.sidebar.Item { icon: ovel.icons.IMAGE, title: "Swatches", badge: "new" },
+        ovel.sidebar.Item { icon: ovel.icons.USER, title: "People", section: "Team" },
+        ovel.sidebar.Item { icon: ovel.icons.GEAR, title: "Settings" },
+    ]
+    let side = ovel.sidebar.sidebar(mut t, NONE, layer, theme, items, 16.0, top + 44.0, 116.0, PAGE_H - 56.0, 1u64)
+    let fold = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.MENU, 16.0, top + 26.0, false).node
+    let dock = ovel.dock.dock(mut t, NONE, layer, theme, ["Chat", "Sales", "Notes", "Log"], 140.0, top + 26.0, PAGE_W - 156.0, PAGE_H - 38.0, true)
+    let _ = dock.set_layout(mut t, "row 540 (0*) column 480 (1* 2) (3*)")
+
+    let (inside, on) = (dock.body(CHAT), dock.layer_of(CHAT))
+    let chat = ovel.chat.chat(mut t, inside, on, theme, 0.0, 0.0, 200.0, 200.0)
+    t.set_bg(chat.view, theme.surface)
+    let field = ovel.controls.text_input(mut t, inside, on, theme, "Write a message", 6.0, 0.0, 100.0)
+    let _ = ovel.charts.chart(mut t, dock.body(SALES), dock.layer_of(SALES), theme, ["Mon", "Tue", "Wed", "Thu", "Fri"], ["Cloth", "Thread"], [ovel.charts.MARK_BARS, ovel.charts.MARK_LINE], [42.0, 58.0, 35.0, 71.0, 64.0, 30.0, 44.0, 52.0, 48.0, 66.0], "", 6.0, 4.0, 206.0, 138.0)
+    let notes = t.add_node(dock.body(NOTES), ovel.core.KIND_TEXT, dock.layer_of(NOTES), 4.0, 4.0, 10.0, 10.0, 0u32, theme.text)
+    t.set_text(notes, "Drag a tab to a side of another panel, among its tabs, or to an edge of the dock. Drag a gap to move an edge.")
+    for i in 0..7u64 {
+        let line = ["09:58  warp ready", "10:02  pattern 14 loaded", "10:07  shed open", "10:07  weft in", "10:12  12 cm woven", "10:20  thread changed", "10:31  40 cm woven"][i]
+        let id = ovel.widgets.label(mut t, dock.body(LOG), dock.layer_of(LOG), theme, line, 6.0, 6.0 + 14.0 * i.to_f32()).node_id
+        t.set_fg(id, if i == 6u64 { theme.text } else { theme.text_muted })
+    }
+    let p = Desk { side, fold, dock, chat, field, notes, top, wait: -1.0, words: 0u64 }
+    p.fit(mut t)
+    let said = [
+        ("Joseph", "The warp for the grey cloth is ready.", "09:41"),
+        ("", "Thanks. I start it after the blue one.", "09:44"),
+        ("Joseph", "There are 40 m on the beam.", "09:45"),
+        ("Joseph", "That is enough for both shawls and a sample.", "09:45"),
+        ("Ada", "Morning! Is the new pattern on the loom?", "10:02"),
+        ("", "It is. The first 12 cm look good.", "10:12"),
+        ("Ada", "Send me a picture when you can.", "10:13"),
+        ("Ada", "And how is the thread holding up at the edges? It broke twice last week.", "10:13"),
+        ("", "Not once today. I changed the tension a little.", "10:15"),
+        ("Joseph", "The blue one is out of stock until Friday.", "10:24"),
+        ("", "Then I go on with the grey.", "10:31"),
+    ]
+    for (author, text, time) in said { p.chat.push(mut t, ovel.chat.Message { author: author.clone(), text: text.clone(), time: time.clone() }) }
+    p.chat.settle(mut t)
+    p
+}
+
+/// Give what is in the panels the room that these have.
+fn Desk.fit(mut p: Desk, mut t: ovel.core.Tree) {
+    let x = 16.0 + p.side.width_now() + 8.0
+    p.dock.resize(mut t, x, p.top + 26.0, PAGE_W - 16.0 - x, PAGE_H - 38.0)
+    let (w, h) = p.dock.room(t, CHAT)
+    let foot = t.h[p.field.box_id.to_u64()] + 12.0
+    p.field.place(mut t, 6.0, h - foot + 6.0, std.f32.max(w - 12.0, 20.0))
+    p.chat.resize(mut t, 0.0, 0.0, w, std.f32.max(h - foot, 0.0))
+    let (nw, nh) = p.dock.room(t, NOTES)
+    let _ = t.set_rect(p.notes, 4.0, 4.0, std.f32.max(nw - 8.0, 0.0), std.f32.max(nh - 8.0, 0.0))
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Desk.pose(mut p: Desk, mut t: ovel.core.Tree) {
+    p.chat.set_typing(mut t, "Ada is writing")
+    p.chat.settle(mut t)
+    let _ = p.chat.tick(mut t, 0.3)
+}
+
+/// Move what moves by `dt_s`. False when nothing does.
+pub fn Desk.tick(mut p: Desk, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = p.side.tick(mut t, dt_s)
+    p.fit(mut t)
+    if p.wait >= 0.0 {
+        p.wait = p.wait - dt_s
+        if p.wait < 0.0 { p.speak(mut t) }
+    }
+    let b = p.chat.tick(mut t, dt_s)
+    a || b || p.wait >= 0.0
+}
+
+/// The next word of the answer.
+fn Desk.speak(mut p: Desk, mut t: ovel.core.Tree) {
+    if p.words == 0u64 {
+        p.chat.set_typing(mut t, "")
+        p.chat.push(mut t, ovel.chat.Message { author: "Ada", text: "" })
+    }
+    p.chat.append(mut t, ANSWER[p.words])
+    p.words = p.words + 1u64
+    p.wait = if p.words < ANSWER.len() { 0.07 } else { -1.0 }
+}
+
+pub fn Desk.on_move(mut p: Desk, mut t: ovel.core.Tree, hovered: u32) {
+    p.side.on_move(mut t, hovered)
+    p.dock.on_move(mut t, hovered)
+}
+
+/// The node that holds the pointer from this press on, if one does.
+pub fn Desk.on_press(mut p: Desk, mut t: ovel.core.Tree, hit: u32, focused: u32, x: f32, y: f32, clicks: u32, extend: bool) -> Option<(u32, f32)> {
+    if p.field.on_press(mut t, focused, x, y, clicks, extend) { return .Some((p.field.box_id, 0.0)) }
+    p.dock.on_press(hit)
+}
+
+/// False when the drag is of nothing here.
+pub fn Desk.on_drag(mut p: Desk, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    if d.node == p.field.box_id {
+        p.field.on_drag(mut t, d.x, d.y)
+        return true
+    }
+    let did = p.dock.on_drag(mut t, d)
+    p.fit(mut t)
+    did
+}
+
+pub fn Desk.on_drop(mut p: Desk, mut t: ovel.core.Tree, d: ovel.input.Drag) {
+    let _ = p.dock.on_drop(mut t, d)
+    p.fit(mut t)
+}
+
+pub fn Desk.on_wheel(mut p: Desk, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    p.chat.on_wheel(mut t, w) || p.side.on_wheel(mut t, w)
+}
+
+pub fn Desk.on_click(mut p: Desk, mut t: ovel.core.Tree, n: u32) -> bool {
+    if ovel.cards.is_in(t, n, p.fold) {
+        let on = !p.side.folded
+        p.side.fold(mut t, on)
+        return true
+    }
+    let did = p.dock.on_click(mut t, n) || p.side.on_click(mut t, n) || p.chat.on_click(mut t, n)
+    p.fit(mut t)
+    did
+}
+
+pub fn Desk.on_key(mut p: Desk, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if key == ovel.input.KEY_ENTER && st.focused == p.field.box_id {
+        if p.field.ed.len() > 0u64 {
+            p.chat.push(mut t, ovel.chat.Message { text: p.field.content() })
+            p.field.set_content(mut t, "")
+            p.chat.set_typing(mut t, "Ada is writing")
+            p.words = 0u64
+            p.wait = 1.4
+        }
+        return .Done
+    }
+    let r = p.field.on_key(mut t, st.focused, key, mods)
+    if r.took() { return r }
+    if st.focused == p.fold && (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) {
+        let on = !p.side.folded
+        p.side.fold(mut t, on)
+        return .Done
+    }
+    let did = p.dock.on_key(mut t, mut st, key, mods) || p.side.on_key(mut t, mut st, key) || p.chat.on_key(mut t, st.focused, key)
+    p.fit(mut t)
+    if did { .Done } else { .Ignored }
+}

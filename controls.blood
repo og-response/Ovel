@@ -528,6 +528,11 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     ti
 }
 
+/// Give the field another place and width.
+pub fn TextInput.place(mut ti: TextInput, mut t: ovel.core.Tree, x: f32, y: f32, w: f32) {
+    if t.set_rect(ti.box_id, x, y, w, t.h[ti.box_id.to_u64()]) { ti.refresh(mut t) }
+}
+
 /// The current text (allocates; `ed.text` holds the bytes).
 pub fn TextInput.content(ti: TextInput) -> str {
     ti.ed.content()

@@ -1,0 +1,493 @@
+/// Ovel Chat — messages under each other, which stay at the newest one. Once
+/// the user scrolls up they stay where they read, and a button shows how
+/// many came since. A long chat costs as much as a short one: only the
+/// messages in view have nodes, in a ring that scrolling binds again.
+namespace ovel.chat
+
+const NONE: u32 = ovel.core.NO_NODE
+const NO_LINE: u64 = 18446744073709551615u64
+
+const EDGE: f32 = 8.0
+/// The space over a message of another author than the one before, and of the same one.
+const APART: f32 = 7.0
+const JOINED: f32 = 2.0
+const PAD: f32 = 3.0
+/// The side of an author's picture, and the space right of it.
+const FACE: f32 = 16.0
+const BESIDE: f32 = 5.0
+/// The most width of a message, as a share of the chat's.
+const WIDEST: f32 = 0.7
+/// How near the newest message counts as there.
+const NEAR: f32 = 12.0
+const DOT: f32 = 3.0
+
+/// A message. An empty `author` is the user, whose messages are at the right.
+@derive(Eq, Show)
+pub struct Message {
+    author: str = ""
+    text: str
+    /// Such as "10:32"; it is beside the message.
+    time: str = ""
+}
+
+struct Line {
+    message: Message
+    /// The top of what it takes, with the space and the name over it, and its height.
+    y: f32
+    h: f32
+    /// The bubble's width.
+    w: f32
+    /// The first of several by one author, which has the name and the picture.
+    first: bool
+}
+
+@derive(Copy, Eq, Show)
+struct Slot {
+    line: u64
+    bubble: u32
+    text: u32
+    name: u32
+    face: u32
+    time: u32
+}
+
+pub struct Chat {
+    view: u32
+    layer: u16
+    outer: u16
+    lines: Vec<Line>
+    slots: Vec<Slot>
+    /// The lines that have a slot: from the first one to before the last one.
+    from: u64
+    to: u64
+    /// What of the content is at the top of the view.
+    top: ovel.visual.Spring
+    /// Where the content begins, which older messages move up, and where it ends.
+    begin: f32
+    end: f32
+    /// The newest message shows, and goes on to when more come.
+    at_end: bool
+    unread: u64
+    pill: u32
+    who: u32
+    dots: [u32; 3]
+    typing: bool
+    time_s: f32
+    wrap: Vec<ovel.text.WrapLine>
+    theme: ovel.visual.Theme
+}
+
+/// An empty chat. `push` adds messages.
+pub fn chat(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> Chat {
+    let v = ovel.widgets.scroll_view(mut t, parent, layer, theme, w, h)
+    t.move_to(v.node_id, x, y)
+    t.set_focusable(v.node_id, true)
+    let who = ovel.widgets.label(mut t, v.node_id, v.layer_id, theme, "", x, y).node_id
+    t.set_fg(who, theme.text_muted)
+    t.set_visible(who, false)
+    let dots = [NONE, NONE, NONE]
+    for i in 0..3u64 {
+        dots[i] = t.add_node(who, ovel.core.KIND_BOX, v.layer_id, x, y, DOT, DOT, theme.text_muted, theme.text)
+        t.set_radius(dots[i], 0.5 * DOT)
+    }
+    let c = Chat {
+        view: v.node_id
+        layer: v.layer_id
+        outer: layer
+        lines: Vec.new<Line>()
+        slots: Vec.new<Slot>()
+        from: 0u64
+        to: 0u64
+        top: ovel.cards.spring(y, 0.3, 0.0)
+        begin: y
+        end: y
+        at_end: true
+        unread: 0u64
+        pill: NONE
+        who
+        dots
+        typing: false
+        time_s: 0.0
+        wrap: Vec.new<ovel.text.WrapLine>()
+        theme
+    }
+    c.fill_ring(mut t)
+    c
+}
+
+/// Have slots for all the messages that the view can show at once, and the
+/// button above them.
+fn Chat.fill_ring(mut c: Chat, mut t: ovel.core.Tree) {
+    let v = c.view.to_u64()
+    let least = ovel.widgets.text_height(t, 1u64) + 2.0 * PAD + JOINED
+    let n = (t.h[v] / least).to_u64() + 2u64
+    if n <= c.slots.len() && c.pill != NONE { return }
+    c.unbind()
+    let theme = c.theme
+    while c.slots.len() < n {
+        let bubble = t.add_node(c.view, ovel.core.KIND_BOX, c.layer, 0.0, 0.0, 0.0, 0.0, theme.surface_alt, theme.text)
+        t.set_radius(bubble, 6.0)
+        let text = ovel.widgets.label(mut t, bubble, c.layer, theme, "", 0.0, 0.0).node_id
+        let name = ovel.widgets.label(mut t, bubble, c.layer, theme, "", 0.0, 0.0).node_id
+        let face = t.add_node(bubble, ovel.core.KIND_BUTTON, c.layer, 0.0, 0.0, FACE, FACE, theme.accent_2, theme.bg)
+        t.set_radius(face, 0.5 * FACE)
+        t.set_focusable(face, false)
+        let time = ovel.widgets.label(mut t, bubble, c.layer, theme, "", 0.0, 0.0).node_id
+        t.set_fg(name, theme.text_muted)
+        t.set_fg(time, theme.text_muted)
+        t.set_visible(bubble, false)
+        c.slots.push(Slot { line: NO_LINE, bubble, text, name, face, time })
+    }
+    // A taller view got more slots: a new button, above those too.
+    if c.pill != NONE { t.set_visible(c.pill, false) }
+    c.pill = t.add_node(c.view, ovel.core.KIND_BUTTON, c.outer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
+    t.set_radius(c.pill, 8.0)
+    t.set_visible(c.pill, false)
+    c.place_pill(mut t)
+}
+
+// ------------------------------------------------------------------ the messages
+
+pub fn Chat.len(c: Chat) -> u64 { c.lines.len() }
+
+/// How many messages came since the user left the end.
+pub fn Chat.unread_count(c: Chat) -> u64 { c.unread }
+
+/// Whether the newest message shows, or is on its way there.
+pub fn Chat.is_at_end(c: Chat) -> bool { c.at_end }
+
+/// The width of a bubble with `text` and the height of a line in it.
+fn Chat.measure(mut c: Chat, t: ovel.core.Tree, text: [u8], first: bool, own: bool) -> (f32, f32) {
+    let f = ovel.core.FONT_UI
+    let most = (WIDEST * t.w[c.view.to_u64()]).floor()
+    let whole = t.fonts[f].box_w(text)
+    let (w, n) = (std.f32.min(whole, most - 2.0 * PAD), 1u64)
+    // The width of one line says nothing when the text has breaks of its own.
+    let broken = false
+    for b in text { if b == 10u8 { broken = true } }
+    if whole > w || broken {
+        t.fonts[f].wrap_into(text, t.fonts[f].inner_w(w), mut c.wrap)
+        n = c.wrap.len()
+    }
+    let over = if !first { JOINED } else if own { APART } else { APART + ovel.widgets.text_height(t, 1u64) }
+    (w + 2.0 * PAD, over + ovel.widgets.text_height(t, n) + 2.0 * PAD)
+}
+
+/// Add a message at the end. After one of the user's own the chat goes to
+/// its end, wherever it was; else it does when it was there.
+pub fn Chat.push(mut c: Chat, mut t: ovel.core.Tree, move m: Message) {
+    let own = m.author == ""
+    let n = c.lines.len()
+    let first = n == 0u64 || c.lines[n - 1u64].message.author != m.author
+    let (w, h) = c.measure(t, m.text, first, own)
+    c.lines.push(Line { message: m, y: c.end, h, w, first })
+    c.end = c.end + h
+    if own { c.at_end = true }
+    if !c.at_end { c.unread = c.unread + 1u64 }
+    c.follow(mut t)
+}
+
+/// Add to the text of the last message, as an answer that comes word by
+/// word. Nothing happens in an empty chat.
+pub fn Chat.append(mut c: Chat, mut t: ovel.core.Tree, words: str) {
+    if c.lines.len() == 0u64 { return }
+    let i = c.lines.len() - 1u64
+    c.lines[i].message.text.push(words)
+    let (w, h) = c.measure(t, c.lines[i].message.text, c.lines[i].first, c.lines[i].message.author == "")
+    c.end = c.end + h - c.lines[i].h
+    c.lines[i].w = w
+    c.lines[i].h = h
+    for k in 0..c.slots.len() {
+        let s = c.slots[k]
+        if s.line == i { c.slots[k] = Slot { line: NO_LINE, ..s } }
+    }
+    c.follow(mut t)
+}
+
+/// Add `older` messages, the oldest first, before those that are there. What
+/// the user reads stays where it is.
+pub fn Chat.add_older(mut c: Chat, mut t: ovel.core.Tree, older: [Message]) {
+    let n = older.len()
+    if n == 0u64 { return }
+    let had = c.lines.len() > 0u64
+    // The message that was the oldest may go on from the newest of these.
+    if had && c.lines[0].message.author == older[n - 1u64].author {
+        let l = c.measure(t, c.lines[0].message.text, false, c.lines[0].message.author == "")
+        c.lines[0].y = c.lines[0].y + c.lines[0].h - l.1
+        c.lines[0].h = l.1
+        c.lines[0].first = false
+    }
+    let later = Vec.with_capacity<Line>(c.lines.len())
+    for _ in 0..c.lines.len() { later.push(c.lines.pop() catch { std.NotFound { .. } => break }) }
+    let y: f32 = 0.0
+    for i in 0..n {
+        let first = i == 0u64 || older[i].author != older[i - 1u64].author
+        let (w, h) = c.measure(t, older[i].text, first, older[i].author == "")
+        c.lines.push(Line { message: older[i].clone(), y, h, w, first })
+        y = y + h
+    }
+    for _ in 0..later.len() { c.lines.push(later.pop() catch { std.NotFound { .. } => break }) }
+    if had { c.begin = c.lines[n].y - y } else { c.end = c.begin + y }
+    for i in 0..n { c.lines[i].y = c.lines[i].y + c.begin }
+    c.unbind()
+    c.follow(mut t)
+}
+
+/// Have every slot write its message again.
+fn Chat.unbind(mut c: Chat) {
+    for k in 0..c.slots.len() {
+        let s = c.slots[k]
+        c.slots[k] = Slot { line: NO_LINE, ..s }
+    }
+}
+
+/// Take all messages away, for another chat in this place.
+pub fn Chat.clear(mut c: Chat, mut t: ovel.core.Tree) {
+    c.lines.clear()
+    c.unbind()
+    c.begin = t.y[c.view.to_u64()]
+    c.end = c.begin
+    c.at_end = true
+    c.top.value = c.begin
+    c.set_typing(mut t, "")
+}
+
+/// Show who writes, such as "Ada is writing", with dots that move; an empty
+/// text shows nothing.
+pub fn Chat.set_typing(mut c: Chat, mut t: ovel.core.Tree, words: str) {
+    c.typing = words != ""
+    c.time_s = 0.0
+    t.set_text(c.who, words)
+    let i = c.who.to_u64()
+    let _ = t.set_rect(c.who, t.x[i], t.y[i], ovel.widgets.text_width(t, words), t.h[i])
+    t.set_visible(c.who, c.typing)
+    c.follow(mut t)
+}
+
+// ------------------------------------------------------------------ where all is
+
+/// The highest and the lowest the view can be.
+fn Chat.ends(c: Chat, t: ovel.core.Tree) -> (f32, f32) {
+    let more = EDGE + (if c.typing { APART + ovel.widgets.text_height(t, 1u64) } else { 0.0 })
+    (c.begin, std.f32.max(c.end + more - t.h[c.view.to_u64()], c.begin))
+}
+
+/// Something came or grew: go on to the end when the user is there.
+fn Chat.follow(mut c: Chat, mut t: ovel.core.Tree) {
+    let (_, last) = c.ends(t)
+    if c.at_end { c.go(mut t, last) } else { c.show(mut t) }
+}
+
+/// Glide to `y`. What is far away is first brought near.
+fn Chat.go(mut c: Chat, mut t: ovel.core.Tree, y: f32) {
+    let far = 1.5 * t.h[c.view.to_u64()]
+    c.top.set_target(y)
+    c.top.value = std.f32.clamp(c.top.value, y - far, y + far)
+    c.show(mut t)
+}
+
+/// Go to the newest message.
+pub fn Chat.to_end(mut c: Chat, mut t: ovel.core.Tree) {
+    c.at_end = true
+    c.follow(mut t)
+}
+
+/// Be there at once, as when the chat opens.
+pub fn Chat.settle(mut c: Chat, mut t: ovel.core.Tree) {
+    c.top.value = c.top.target
+    c.top.velocity = 0.0
+    c.show(mut t)
+}
+
+/// Move what moves. False when nothing does.
+pub fn Chat.tick(mut c: Chat, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = c.top.value != c.top.target || c.top.velocity != 0.0
+    if moves { moves = ovel.cards.step(mut c.top, dt_s, 0.05) }
+    c.time_s = if c.typing { (c.time_s + dt_s) % 1.2 } else { 0.0 }
+    c.show(mut t)
+    moves || c.typing
+}
+
+/// Scroll the layer to where the view is, and give the messages there slots.
+fn Chat.show(mut c: Chat, mut t: ovel.core.Tree) {
+    let v = c.view.to_u64()
+    if c.at_end { c.unread = 0u64 }
+    // Whole pixels, so that text at rest is sharp.
+    let at = (c.top.value * t.zoom).round() / t.zoom - t.y[v]
+    let by = at - t.layers[c.layer.to_u64()].scroll_y
+    if by != 0.0 { t.scroll_layer(c.layer, 0.0, by) }
+    let (y0, y1) = (c.top.value, c.top.value + t.h[v])
+    // The first line that ends in the view.
+    let (lo, hi) = (0u64, c.lines.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if c.lines[mid].y + c.lines[mid].h <= y0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    c.from = lo
+    while hi < c.lines.len() && c.lines[hi].y < y1 && hi - lo < c.slots.len() { hi = hi + 1u64 }
+    c.to = hi
+    let n = c.slots.len()
+    for k in 0..n {
+        // The one line from `lo` on that this slot can have.
+        let i = lo + (k + n - lo % n) % n
+        let s = c.slots[k]
+        if i >= hi {
+            if s.line != NO_LINE { c.slots[k] = Slot { line: NO_LINE, ..s } }
+            t.set_visible(s.bubble, false)
+        } else if s.line != i {
+            c.slots[k] = Slot { line: i, ..s }
+            c.bind(mut t, s, i)
+        }
+    }
+    if c.typing { c.place_typing(mut t) }
+    c.place_pill(mut t)
+}
+
+fn Chat.bind(c: Chat, mut t: ovel.core.Tree, s: Slot, i: u64) {
+    let v = c.view.to_u64()
+    let one = ovel.widgets.text_height(t, 1u64)
+    let l = c.lines[i]
+    let own = l.message.author == ""
+    let theme = c.theme
+    let named = l.first && !own
+    let over = if !l.first { JOINED } else if own { APART } else { APART + one }
+    let x = if own { t.x[v] + t.w[v] - EDGE - l.w } else { t.x[v] + EDGE + FACE + BESIDE }
+    let y = l.y + over
+    let h = l.h - over
+    let _ = t.set_rect(s.bubble, x, y, l.w, h)
+    t.set_bg(s.bubble, if own { theme.accent } else { theme.surface_alt })
+    t.set_text(s.text, l.message.text)
+    let _ = t.set_rect(s.text, x + PAD, y + PAD, l.w - 2.0 * PAD, h - 2.0 * PAD)
+    let tw = ovel.widgets.text_width(t, l.message.time)
+    t.set_text(s.time, l.message.time)
+    let _ = t.set_rect(s.time, if own { x - 2.0 - tw } else { x + l.w + 2.0 }, y + h - one - 1.0, tw, one)
+    t.set_visible(s.time, l.message.time != "")
+    t.set_visible(s.name, named)
+    t.set_visible(s.face, named)
+    if named {
+        t.set_text(s.name, l.message.author)
+        let _ = t.set_rect(s.name, x, y - one - 1.0, ovel.widgets.text_width(t, l.message.author), one)
+        t.set_text_bytes(s.face, first_letters(l.message.author))
+        t.set_bg(s.face, face_color(l.message.author))
+        t.move_to(s.face, t.x[v] + EDGE, y)
+    }
+    t.set_visible(s.bubble, true)
+}
+
+/// The first letter of a name.
+fn first_letters(name: [u8]) -> [u8] {
+    let e = std.num.min(1u64, name.len())
+    while e < name.len() && !ovel.text.starts_char(name[e]) { e = e + 1u64 }
+    name[0u64..e]
+}
+
+/// Each author has a color of their own.
+fn face_color(name: [u8]) -> u32 {
+    let all = [0xF5B02EFFu32, 0x5CC8A1FFu32, 0x7FB4FFFFu32, 0xE58FC1FFu32, 0xB7A1FFFFu32, 0xF29070FFu32]
+    all[ovel.text.hash_bytes(name) % all.len()]
+}
+
+fn Chat.place_typing(c: Chat, mut t: ovel.core.Tree) {
+    let (x, y) = (t.x[c.view.to_u64()] + EDGE, c.end + APART)
+    let h = ovel.widgets.text_height(t, 1u64)
+    t.move_to(c.who, x + 3.0 * DOT + 8.0, y)
+    for i in 0..3u64 {
+        // Each hops in its turn.
+        let p = (c.time_s - 0.15 * i.to_f32()) / 0.5
+        let up = if p > 0.0 && p < 1.0 { 3.0 * (p * 3.1415927).sin() } else { 0.0 }
+        t.move_to(c.dots[i], x + i.to_f32() * (DOT + 2.0), y + 0.5 * (h - DOT) + 1.0 - up)
+    }
+}
+
+/// The button to the newest message, at the lower right.
+fn Chat.place_pill(c: Chat, mut t: ovel.core.Tree) {
+    t.set_visible(c.pill, !c.at_end)
+    if c.at_end { return }
+    let v = c.view.to_u64()
+    let arrow = ovel.icons.text(ovel.icons.CHEVRON_DOWN)
+    if c.unread > 0u64 { t.set_text(c.pill, "${c.unread} $arrow") } else { t.set_text(c.pill, arrow) }
+    let w = std.f32.max(ovel.widgets.text_width(t, t.text(c.pill)) + 8.0, 18.0)
+    let _ = t.set_rect(c.pill, t.x[v] + t.w[v] - EDGE - w, t.y[v] + t.h[v] - EDGE - 16.0, w, 16.0)
+}
+
+/// Give the chat another place and size.
+pub fn Chat.resize(mut c: Chat, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    let v = c.view.to_u64()
+    let (dy, narrower) = (y - t.y[v], w != t.w[v])
+    // What is at the top of the view stays there.
+    let (at, off) = (c.from, if c.from < c.lines.len() { c.top.value - c.lines[c.from].y } else { 0.0 })
+    if !t.set_rect(c.view, x, y, w, h) { return }
+    c.begin = c.begin + dy
+    let pen = c.begin
+    for i in 0..c.lines.len() {
+        if narrower {
+            let (bw, bh) = c.measure(t, c.lines[i].message.text, c.lines[i].first, c.lines[i].message.author == "")
+            c.lines[i].w = bw
+            c.lines[i].h = bh
+        }
+        c.lines[i].y = pen
+        pen = pen + c.lines[i].h
+    }
+    c.end = pen
+    c.unbind()
+    c.fill_ring(mut t)
+    let (first, last) = c.ends(t)
+    let to = if c.at_end || at >= c.lines.len() { last } else { std.f32.clamp(c.lines[at].y + off, first, last) }
+    c.top.set_target(to)
+    c.settle(mut t)
+}
+
+// ------------------------------------------------------------------ input
+
+/// The user looks for older messages, or there is nothing to scroll: time to
+/// `add_older`, if the app has some.
+pub fn Chat.wants_older(c: Chat, t: ovel.core.Tree) -> bool {
+    c.top.target < c.begin + 0.5 * t.h[c.view.to_u64()]
+}
+
+/// The user moves the view to `y`, at once or in a glide.
+fn Chat.move_to(mut c: Chat, mut t: ovel.core.Tree, y: f32, glide: bool) {
+    let (first, last) = c.ends(t)
+    let to = std.f32.clamp(y, first, last)
+    c.at_end = to >= last - NEAR
+    if !glide {
+        c.top.value = to
+        c.top.velocity = 0.0
+    }
+    c.go(mut t, to)
+}
+
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn Chat.on_wheel(mut c: Chat, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != c.layer { return false }
+    let was = c.top.value
+    c.move_to(mut t, was + w.dy, false)
+    c.top.value != was
+}
+
+/// A press on the button goes to the newest message.
+pub fn Chat.on_click(mut c: Chat, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != c.pill { return false }
+    c.to_end(mut t)
+    true
+}
+
+/// The message whose bubble, or what is on it, `node` is.
+pub fn Chat.message_at(c: Chat, node: u32) -> Option<u64> {
+    for s in c.slots {
+        if s.line != NO_LINE && (node == s.bubble || node == s.text || node == s.name || node == s.face || node == s.time) { return .Some(s.line) }
+    }
+    .None
+}
+
+pub fn Chat.message(c: Chat, i: u64) -> Message { c.lines[i].message.clone() }
+
+/// Up, Down, Page Up, Page Down, Home and End scroll while the chat has the focus.
+pub fn Chat.on_key(mut c: Chat, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.view { return false }
+    let (at, page) = (c.top.target, 0.9 * t.h[c.view.to_u64()])
+    let (first, last) = c.ends(t)
+    let to = if key == ovel.input.KEY_UP { at - 20.0 } else if key == ovel.input.KEY_DOWN { at + 20.0 } else if key == ovel.input.KEY_PAGE_UP { at - page } else if key == ovel.input.KEY_PAGE_DOWN { at + page } else if key == ovel.input.KEY_HOME { first } else if key == ovel.input.KEY_END { last } else { return false }
+    c.move_to(mut t, to, true)
+    true
+}

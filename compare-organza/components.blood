@@ -5,7 +5,7 @@
 namespace ovel_vs_organza
 
 const NO_PARENT: u32 = ovel.core.NO_NODE
-const PARTS_TIMED: [str; 9] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text"]
+const PARTS_TIMED: [str; 14] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text", "dock edge", "sidebar", "chat answer", "chat scroll", "dock tab"]
 const PART_WARMUP: u64 = 200u64
 const PART_FRAMES: u64 = 800u64
 /// Copies of one component whose memory is taken.
@@ -45,6 +45,9 @@ struct Parts {
     flow: ovel.cards.Cards
     tilt: ovel.cards.TiltCard
     lens: ovel.effects.LensText
+    dock: ovel.dock.Dock
+    side: ovel.sidebar.Sidebar
+    chat: ovel.chat.Chat
 }
 
 /// Two series of bars, or of bars and a line.
@@ -98,6 +101,28 @@ fn a_lens(mut t: ovel.core.Tree) -> ovel.effects.LensText {
     ovel.effects.lens_text(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "Point at me", 8.0, 280.0, 3.4)
 }
 
+/// Four panels in three places.
+fn a_dock(mut t: ovel.core.Tree) -> ovel.dock.Dock {
+    let d = ovel.dock.dock(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), ["Files", "Code", "Notes", "Log"], 0.0, 0.0, 400.0, 300.0, true)
+    let _ = d.set_layout(mut t, "row 250 (0*) column 700 (1* 2) (3*)")
+    for i in 0..4u64 { let _ = ovel.widgets.label(mut t, d.body(i), d.layer_of(i), ovel.visual.Theme.crimson(), "a", 0.0, 0.0) }
+    d
+}
+
+fn a_sidebar(mut t: ovel.core.Tree) -> ovel.sidebar.Sidebar {
+    let items = Vec.new<ovel.sidebar.Item>()
+    for i in 0..12u64 { items.push(ovel.sidebar.Item { icon: ovel.icons.HOME, title: "Place $i", badge: if i % 3u64 == 0u64 { "12" } else { "" } }) }
+    ovel.sidebar.sidebar(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), items, 420.0, 0.0, 110.0, 300.0, 0u64)
+}
+
+/// 200 messages of two authors and the user.
+fn a_chat(mut t: ovel.core.Tree) -> ovel.chat.Chat {
+    let c = ovel.chat.chat(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 0.0, 0.0, 300.0, 300.0)
+    for i in 0..200u64 { c.push(mut t, ovel.chat.Message { author: ["Ada", "", "Joseph"][i % 3u64].clone(), text: "Message $i of a chat that goes on for a while and wraps to a second line", time: "10:02" }) }
+    c.settle(mut t)
+    c
+}
+
 /// Frame `n` changes component `k`.
 fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
     if k == 0u64 {
@@ -122,6 +147,22 @@ fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
     } else if k == 8u64 {
         p.lens.on_move(t, 10.0 + (n * 7u64 % 240u64).to_f32() * 0.5, 285.0 + (n * 3u64 % 20u64).to_f32() * 0.5)
         let _ = p.lens.tick(mut t, 1.0 / 60.0)
+    } else if k == 9u64 {
+        let x = 60.0 + (n * 7u64 % 200u64).to_f32()
+        let _ = p.dock.on_drag(mut t, ovel.input.Drag { node: p.dock.grips[0], button: .Left, x0: 0.0, y0: 0.0, x, y: 100.0, dx: 0.0, dy: 0.0, over: NO_PARENT })
+    } else if k == 10u64 {
+        p.side.choose(mut t, n % 12u64)
+        let _ = p.side.tick(mut t, 1.0 / 60.0)
+    } else if k == 11u64 {
+        if n % 40u64 == 0u64 { p.chat.push(mut t, ovel.chat.Message { author: "Ada", text: "" }) }
+        p.chat.append(mut t, "word ")
+        let _ = p.chat.tick(mut t, 1.0 / 60.0)
+    } else if k == 12u64 {
+        // 16 px a frame, up and down again.
+        let _ = p.chat.on_wheel(mut t, ovel.input.Wheel { layer: p.chat.layer, view: p.chat.view, dx: 0.0, dy: if n % 400u64 < 200u64 { -8.0 } else { 8.0 } })
+        let _ = p.chat.tick(mut t, 1.0 / 60.0)
+    } else if k == 13u64 {
+        p.dock.open(mut t, 1u64 + n % 2u64)
     } else {
         if n % 20u64 == 0u64 {
             let to = (p.carousel.page + 1u64) % 3u64
@@ -140,7 +181,7 @@ fn part_memory(k: u64) -> u64 needs { std.sys.Fs } {
     let _ = dl.sync(t)
     let before = std.perf.rss_bytes() ?? 0u64
     for _ in 0..COPIES {
-        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else if k == 8u64 { let _ = a_lens(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
+        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else if k == 8u64 { let _ = a_lens(mut t) } else if k == 9u64 || k == 13u64 { let _ = a_dock(mut t) } else if k == 10u64 { let _ = a_sidebar(mut t) } else if k > 10u64 { let _ = a_chat(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
     }
     let (_, _) = t.commit_frame()
     let _ = dl.sync(t)
@@ -159,9 +200,9 @@ pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails 
     std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame\n")?
     for k in 0..PARTS_TIMED.len() {
         // Cards in depth cost a little where a page scrolls, so they have a page of their own.
-        let (t, u) = (part_stage(), part_stage())
-        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u) }
-        if k < 6u64 { time_part(mut p, mut t, k)? } else { time_part(mut p, mut u, k)? }
+        let (t, u, v, w) = (part_stage(), part_stage(), part_stage(), part_stage())
+        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u), dock: a_dock(mut w), side: a_sidebar(mut w), chat: a_chat(mut v) }
+        if k < 6u64 { time_part(mut p, mut t, k)? } else if k == 11u64 || k == 12u64 { time_part(mut p, mut v, k)? } else if k > 8u64 { time_part(mut p, mut w, k)? } else { time_part(mut p, mut u, k)? }
     }
 }
 

@@ -366,3 +366,33 @@ fn gpu_deep() needs { Native, std.sys.Fs, std.sys.Env } {
     }
     host.close()
 }
+
+test "win: the gallery's fourth page matches the CPU while its panels, messages and sidebar move" { provide { std.sys.Host } { provide { Native } { gpu_desk() } } }
+
+fn gpu_desk() needs { Native, std.sys.Fs, std.sys.Env } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, move mono)
+    let p = ovel_gallery.build_desk(mut t, theme, 0u16, 0.0)
+    let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
+    let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
+    let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+    for step in 0..7u64 {
+        if step == 1u64 { p.pose(mut t) }
+        if step == 2u64 { p.side.fold(mut t, true) }
+        if step == 3u64 { p.dock.split(mut t, 2u64, 3u64, ovel.dock.RIGHT, 0.4) }
+        if step == 4u64 { p.chat.push(mut t, ovel.chat.Message { text: "A message that comes while the rest moves." }) }
+        if step > 1u64 { let _ = p.tick(mut t, 0.05) }
+        assert host.frame(mut t)
+        let gpu = host.read()
+        let cpu = cpu_pixels(t, w, h, theme.bg)
+        let (bad, worst) = diff(gpu, cpu, 3u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
+        assert bad == 0u64
+    }
+    host.close()
+}
