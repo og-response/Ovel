@@ -216,7 +216,7 @@ test "journey: what is behind is a line and what is ahead dashes, both ways" {
     while j.tick(mut t, 0.016) {}
     assert fill(t, j.pieces[23]) == theme().accent && fill(t, j.pieces[24]) == j.rest
     let m = j.mark.to_u64()
-    assert near(t.x[m] + 0.5 * t.w[m], 100.0) && near(t.y[m] + 0.5 * t.h[m], 8.0)
+    assert near(t.x[m] + 0.5 * t.w[m], 100.5) && near(t.y[m] + 0.5 * t.h[m], 8.5)
     // At the top of the bow the plane, which points up in its data, flies level.
     let most: f32 = 0.0
     for k in 0..ovel.path.count(t.text(j.mark)) { if ovel.path.at(t.text(j.mark), k) is .Some(q) { most = std.f32.max(most, q.0) } }
@@ -249,18 +249,20 @@ test "route map: the map goes under the arrow, and only the route is written" {
     // The place on the route is where the arrow is.
     let at = (50.0f32, 47.2f32)
     let v = t.layer_view(m.layer)
-    assert near(m.x - v.dx, at.0) && near(m.y + 50.0 - v.dy, at.1)
-    assert fill(t, m.ahead[1]) == theme().accent && m.way == (0.0, -1.0)
+    let quarter = 0.25 * m.far[m.far.len() - 1u64]
+    assert near(m.x - v.dx, at.0) && near(m.y + 100.0 - quarter - v.dy, at.1)
+    let last = m.ahead.len() - 1u64
+    assert fill(t, m.ahead[0]) == m.past && fill(t, m.ahead[1]) == theme().accent && m.way == (0.0, -1.0)
     let _ = written(mut t)
     m.jump(mut t, 0.3)
     assert written(mut t) <= 2u64
     m.jump(mut t, 0.75)
-    assert fill(t, m.ahead[1]) == m.past && fill(t, m.ahead[2]) == theme().accent && near(m.way.0, 1.0)
+    assert fill(t, m.ahead[1]) == m.past && fill(t, m.ahead[last]) == theme().accent && near(m.way.0, 1.0)
     let v = t.layer_view(m.layer)
-    assert near(m.x + 50.0 - v.dx, at.0) && near(m.y - v.dy, at.1)
+    assert near(m.x + 100.0 - quarter - v.dx, at.0) && near(m.y - v.dy, at.1)
     m.set(0.0)
     while m.tick(mut t, 0.016) {}
-    assert fill(t, m.ahead[1]) == theme().accent && fill(t, m.ahead[2]) == theme().accent
+    assert fill(t, m.ahead[1]) == theme().accent && fill(t, m.ahead[last]) == theme().accent
 }
 
 test "route map: a frame on the way is as one drawn from nothing, and its edges are clean" {
@@ -282,4 +284,44 @@ test "route map: a frame on the way is as one drawn from nothing, and its edges 
         for x in 0u32..200u32 { assert fb.pixel_at(x, 19u32) == BG && fb.pixel_at(x, 140u32) == BG }
         for x in 24u32..176u32 { assert close(fb.pixel_at(x, 20u32), BG) }
     }
+}
+
+test "route map: it goes round a corner evenly, and stays on its street" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let m = ovel.route.route_map(mut t, NO, 0u16, theme(), plan(), 0.0, 10.0, 10.0, 80.0, 60.0)
+    // Sixteen seconds for 200 units, at 60 frames a second.
+    let (way, gone) = (m.way, m.gone)
+    let step = m.far[m.far.len() - 1u64] / 960.0
+    for i in 1..961u64 {
+        m.jump(mut t, i.to_f32() / 960.0)
+        let (dx, dy) = (m.gone.0 - gone.0, m.gone.1 - gone.1)
+        let far = std.f32.sqrt(dx * dx + dy * dy)
+        assert far < 1.02 * step && far > 0.95 * step
+        // Never more than two degrees in a frame, nor back.
+        let turned = way.0 * m.way.1 - way.1 * m.way.0
+        assert turned >= -0.001 && turned < 0.035
+        way = m.way
+        gone = m.gone
+        let (x, y) = (gone.0 + 40.0, gone.1 + 37.2)
+        assert std.f32.min(std.f32.abs(x), std.f32.abs(y)) < 2.1
+    }
+    assert near(way.0, 1.0)
+}
+
+test "journey: a slow plane moves by parts of a pixel" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let j = ovel.route.journey(mut t, NO, 0u16, theme(), ovel.route.PLANE, 0.2, 0.0, 0.0, 200.0, BG)
+    let was: f32 = -1.0
+    for i in 0..200u64 {
+        j.jump(mut t, 0.2 + i.to_f32() * 0.0005)
+        let x = t.x[j.mark.to_u64()] + j.aside.0
+        let exact = 4.0 + 192.0 * j.at.at - 7.0
+        assert x >= was && x <= exact + 0.001 && x > exact - 0.13
+        was = x
+    }
+    let _ = written(mut t)
+    j.jump(mut t, j.at.at)
+    assert written(mut t) == 0u64
 }

@@ -33,7 +33,7 @@ pub struct Trip {
 
 /// The streets of a town that is made up.
 fn town() -> ovel.route.Plan {
-    let p = ovel.route.Plan { parks: Vec.new<(f32, f32, f32, f32)>(), houses: Vec.new<(f32, f32, f32, f32)>(), water: Vec.new<ovel.route.Stroke>(), streets: Vec.new<ovel.route.Stroke>(), route: [(30.0f32, 420.0f32), (30.0, 338.0), (112.0, 338.0), (112.0, 230.0), (176.0, 190.0), (268.0, 190.0), (268.0, 84.0), (352.0, 84.0), (352.0, 24.0)].to_vec() }
+    let p = ovel.route.Plan { parks: Vec.new<(f32, f32, f32, f32)>(), houses: Vec.new<(f32, f32, f32, f32)>(), water: Vec.new<ovel.route.Stroke>(), streets: Vec.new<ovel.route.Stroke>(), route: [(30.0f32, 420.0f32), (30.0, 338.0), (112.0, 338.0), (112.0, 230.0), (169.6, 194.0), (276.0, 194.0), (276.0, 122.0), (358.0, 122.0), (358.0, 24.0)].to_vec() }
     for i in 0..9u64 {
         for k in 0..9u64 {
             let (x, y) = (-122.0 + 82.0 * i.to_f32(), -76.0 + 72.0 * k.to_f32())
@@ -213,7 +213,7 @@ pub fn Trip.tick(mut p: Trip, mut t: ovel.core.Tree, dt_s: f32) -> bool {
     let gone = 0.33 + p.time / 60.0
     gone = gone - gone.floor()
     p.map.jump(mut t, gone)
-    if std.f32.abs(gone - p.way.value()) > 0.004 { p.way.set(gone) }
+    p.way.jump(mut t, gone)
     true
 }
 
