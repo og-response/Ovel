@@ -70,6 +70,7 @@ priv fn App.frame(mut a: App) needs { ovel_window.Native } {
     if caret is .None { caret = a.desk.field.caret_at(a.window.host.tree) }
     if caret is .None { caret = a.source.editor.caret_at(a.window.host.tree) }
     a.window.set_text_caret(caret)
+    a.reading.fill(mut a.window.host.tree, mut a.window.host.draw_list.images)
     let _ = a.window.frame()
 }
 

@@ -733,7 +733,7 @@ pub fn Table.on_key(mut tb: Table, mut t: ovel.core.Tree, focused: u32, key: u32
 const RAIL_W: f32 = 5.0
 const NO_BIND: u64 = 18446744073709551615u64
 
-/// What a scrolling view of many things needs: a view, the layer that scrolls in
+/// What `TreeView` and `VirtualGrid` share: a view, the layer that scrolls in
 /// it, and a thumb that shows where the view is in its content.
 @derive(Copy, Eq, Show)
 pub struct Scroller {
@@ -1258,120 +1258,396 @@ pub fn ScrollArea.on_key(mut a: ScrollArea, mut t: ovel.core.Tree, focused: u32,
 
 // ------------------------------------------------------------------ virtual grid
 
-/// A grid of `count` tiles, `cols` to a row, that keeps nodes only for the
-/// rows in view plus one. The rows sit in a scroll layer; when a row leaves
-/// the top it moves to the bottom and takes the next tiles, so a scroll
-/// writes only the tiles that came into view.
-pub struct VirtualGrid {
-    view: u32
-    layer: u16
-    tiles: Vec<u32>
-    /// Grid row each ring row shows.
-    bound: Vec<u64>
-    cols: u64
-    ring_rows: u64
-    count: u64
-    tile_w: f32
-    tile_h: f32
-    x: f32
-    y: f32
-    /// Whole pixels moved, and the exact offset asked for (see ScrollArea).
-    scroll: f32
-    aim: f32
-    colors: [u32; 6]
-    rebinds: u64
+/// What a `VirtualGrid` tells the app about its cells.
+@derive(Copy, Eq, Show)
+pub enum CellEvent {
+    /// Cell `item` has nodes now: give `image` its picture with
+    /// `Tree.set_image` and `label` its text, now or later.
+    Enter { item: u64, image: u32, label: u32 },
+    /// Cell `item` has no nodes any more: its picture can be dropped.
+    Leave { item: u64 },
 }
 
-pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, cols: u64, count: u64) -> VirtualGrid {
-    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, theme.bg, theme.text)
-    t.set_focusable(view, true)
-    let inner = t.add_scroll_layer(view)
-    let tile_w = (w / cols.to_f32()).floor()
-    let tile_h = tile_w * 0.75
-    let ring_rows = (h / tile_h).ceil().to_u64() + 1u64
+/// A grid of `count` cells, `cols` to a row, that keeps nodes only for the
+/// rows in view, such as the thumbnails of pages. Each cell is a picture with
+/// a label under it, and the app fills them: after whatever scrolls, resizes
+/// or changes the grid, take what happened until there is no more:
+///
+///     while g.next_event() is .Some(e) {
+///         match e {
+///             .Enter { item, image, label } => { /* t.set_image, t.set_text */ }
+///             .Leave { item } => { /* drop the picture of item */ }
+///         }
+///     }
+///
+/// A cell that gets another size leaves and enters again. One cell is chosen
+/// and marked: a click chooses it, and while the view has the focus the arrow
+/// keys, Home, End and Page Up and Down move the choice and scroll to it.
+pub struct VirtualGrid {
+    bar: Scroller
+    /// The nodes of each place of the ring: the cell with the mark, the plate
+    /// that shows while there is no picture, the picture and the label.
+    cells: Vec<u32>
+    plates: Vec<u32>
+    images: Vec<u32>
+    labels: Vec<u32>
+    /// The item each place shows, and whether the app knows.
+    bound: Vec<u64>
+    told: Vec<bool>
+    /// Items that left since the app last asked.
+    gone: Vec<u64>
+    cols: u64
+    count: u64
+    /// The height of a row that `set_row_heights` gave none.
+    cell_h: f32
+    heights: Vec<f32>
+    /// `tops[r]`: where row `r` begins, for `r <= heights.len()`.
+    tops: Vec<f32>
+    /// The shortest row, which sizes the ring.
+    min_h: f32
+    ring_rows: u64
+    chosen: u64
+    theme: ovel.visual.Theme
+    layer: u16
+}
+
+/// The room between a cell's edge and its picture, where the mark shows.
+const CELL_PAD: f32 = 3.0
+
+/// The least height of a row: a sliver of picture and the label.
+pub const CELL_MIN: f32 = 24.0
+
+/// `cell_h` is the height of a cell with its picture and label.
+pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, cols: u64, cell_h: f32, count: u64) -> VirtualGrid requires cols > 0u64 {
+    let ch = std.num.max(cell_h, CELL_MIN)
     let g = VirtualGrid {
-        view
-        layer: inner
-        tiles: Vec.with_capacity<u32>(ring_rows * cols)
-        bound: Vec.with_capacity<u64>(ring_rows)
+        bar: scroller(mut t, parent, layer, theme, theme.bg, x, y, w, h)
+        cells: Vec.new<u32>()
+        plates: Vec.new<u32>()
+        images: Vec.new<u32>()
+        labels: Vec.new<u32>()
+        bound: Vec.new<u64>()
+        told: Vec.new<bool>()
+        gone: Vec.new<u64>()
         cols
-        ring_rows
         count
-        tile_w
-        tile_h
-        x
-        y
-        scroll: 0.0
-        aim: 0.0
-        colors: [theme.accent, theme.accent_2, theme.surface_alt, theme.ok, theme.warn, theme.text_muted]
-        rebinds: 0u64
+        cell_h: ch
+        heights: Vec.new<f32>()
+        tops: Vec.new<f32>()
+        min_h: ch
+        ring_rows: 0u64
+        chosen: 0u64
+        theme
+        layer
     }
-    for r in 0..ring_rows {
-        for c in 0..cols {
-            let tile = t.add_node(view, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, tile_w - 2.0, tile_h - 2.0, theme.surface, theme.text)
-            t.set_radius(tile, theme.radius)
-            // The view takes the focus and the drags; a tile is only drawn.
-            t.set_focusable(tile, false)
-            g.tiles.push(tile)
-        }
-        g.bound.push(r + 1000000u64)
-        g.bind(mut t, r, r)
-    }
+    g.settle(mut t)
     g
+}
+
+/// The view's node: it has the focus, and layout can read its rect.
+pub fn VirtualGrid.view(g: VirtualGrid) -> u32 {
+    g.bar.view
 }
 
 pub fn VirtualGrid.rows(g: VirtualGrid) -> u64 {
     (g.count + g.cols - 1u64) / g.cols
 }
 
-/// Put grid row `row` into ring row `slot`.
-priv fn VirtualGrid.bind(mut g: VirtualGrid, mut t: ovel.core.Tree, slot: u64, row: u64) {
-    if g.bound[slot] == row { return }
-    g.bound[slot] = row
-    g.rebinds = g.rebinds + 1u64
-    for c in 0..g.cols {
-        let id = g.tiles[slot * g.cols + c]
-        let k = row * g.cols + c
-        let real = k < g.count
-        t.set_visible(id, real)
-        if real {
-            t.move_to(id, g.x + c.to_f32() * g.tile_w + 1.0, g.y + row.to_f32() * g.tile_h + 1.0)
-            t.set_text(id, "${k + 1u64}")
-            t.set_bg(id, with_tile_alpha(g.colors[(k * 7u64 % 6u64)]))
+/// The height of row `r`.
+pub fn VirtualGrid.row_h(g: VirtualGrid, r: u64) -> f32 {
+    if r < g.heights.len() { g.heights[r] } else { g.cell_h }
+}
+
+priv fn VirtualGrid.top(g: VirtualGrid, r: u64) -> f32 {
+    let n = g.heights.len()
+    if r <= n && n > 0u64 { return g.tops[r] }
+    let base = if n > 0u64 { g.tops[n] } else { 0.0 }
+    base + (r - n).to_f32() * g.cell_h
+}
+
+/// The row that holds content y `y`.
+priv fn VirtualGrid.row_at(g: VirtualGrid, y: f32) -> u64 {
+    let n = g.heights.len()
+    if n == 0u64 || y >= g.tops[n] {
+        let base = if n > 0u64 { g.tops[n] } else { 0.0 }
+        return n + (std.num.max(y - base, 0.0) / g.cell_h).to_u64()
+    }
+    let lo: u64 = 0u64
+    let hi = n
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if g.tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Fit the ring, the scroll and the cells to what the grid is now.
+priv fn VirtualGrid.settle(mut g: VirtualGrid, mut t: ovel.core.Tree) {
+    g.bar.content_h = g.top(g.rows())
+    let _ = g.bar.to(mut t, g.bar.aim)
+    g.grow(mut t)
+    g.bind(mut t)
+}
+
+priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
+    let need = (t.h[g.bar.view.to_u64()] / g.min_h).floor().to_u64() + 2u64
+    if need <= g.ring_rows { return }
+    // A longer ring puts rows elsewhere, so every cell leaves first.
+    for k in 0..g.cells.len() { g.drop_cell(mut t, k) }
+    let (inner, theme) = (g.bar.layer, g.theme)
+    while g.cells.len() < need * g.cols {
+        let cell = t.add_node(g.bar.view, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
+        t.set_radius(cell, theme.radius)
+        t.set_visible(cell, false)
+        g.plates.push(t.add_node(cell, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, 1.0, theme.surface_alt, theme.text))
+        g.images.push(t.add_node(cell, ovel.core.KIND_IMAGE, inner, 0.0, 0.0, 1.0, 1.0, 0u32, 0xFFFFFFFFu32))
+        // A button centers its text; it is only drawn here.
+        let lb = t.add_node(cell, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, 1.0, line(), 0u32, theme.text)
+        t.set_focusable(lb, false)
+        g.labels.push(lb)
+        g.cells.push(cell)
+        g.bound.push(NO_BIND)
+        g.told.push(false)
+    }
+    g.ring_rows = need
+}
+
+/// Empty place `k` of the ring.
+priv fn VirtualGrid.drop_cell(mut g: VirtualGrid, mut t: ovel.core.Tree, k: u64) {
+    if g.bound[k] == NO_BIND { return }
+    if g.told[k] { g.gone.push(g.bound[k]) }
+    g.bound[k] = NO_BIND
+    g.told[k] = false
+    t.set_visible(g.cells[k], false)
+    t.set_image(g.images[k], ovel.image.NO_IMAGE)
+    t.set_text(g.labels[k], "")
+}
+
+priv fn VirtualGrid.bind(mut g: VirtualGrid, mut t: ovel.core.Tree) {
+    let first = g.row_at(g.bar.scroll)
+    for r in first..first + g.ring_rows {
+        for c in 0..g.cols {
+            let k = (r % g.ring_rows) * g.cols + c
+            let item = r * g.cols + c
+            if item >= g.count { g.drop_cell(mut t, k) } else { g.put(mut t, k, item) }
         }
     }
 }
 
-priv fn with_tile_alpha(c: u32) -> u32 {
-    ovel.display.with_alpha(c, 200u32)
+/// Show `item` in place `k`, where its row and column are.
+priv fn VirtualGrid.put(mut g: VirtualGrid, mut t: ovel.core.Tree, k: u64, item: u64) {
+    let v = g.bar.view.to_u64()
+    let r = item / g.cols
+    let w = std.num.max(((t.w[v] - RAIL_W) / g.cols.to_f32()).floor(), 1.0)
+    let h = g.row_h(r)
+    let x = t.x[v] + (item % g.cols).to_f32() * w
+    let y = t.y[v] + g.top(r)
+    let cell = g.cells[k]
+    let i = cell.to_u64()
+    let same = g.bound[k] == item && t.w[i] == w && t.h[i] == h
+    if same {
+        // Moved as a whole, so a picture's shape stays.
+        let dx = x - t.x[i]
+        let dy = y - t.y[i]
+        if dx != 0.0 || dy != 0.0 {
+            for id in [cell, g.plates[k], g.images[k], g.labels[k]] {
+                let j = id.to_u64()
+                t.move_to(id, t.x[j] + dx, t.y[j] + dy)
+            }
+        }
+        return
+    }
+    g.drop_cell(mut t, k)
+    g.bound[k] = item
+    let (pw, ph) = (std.num.max(w - 2.0 * CELL_PAD, 1.0), std.num.max(h - 2.0 * CELL_PAD - line(), 1.0))
+    let _ = t.set_rect(cell, x, y, w, h)
+    let _ = t.set_rect(g.plates[k], x + CELL_PAD, y + CELL_PAD, pw, ph)
+    let _ = t.set_rect(g.images[k], x + CELL_PAD, y + CELL_PAD, pw, ph)
+    let _ = t.set_rect(g.labels[k], x, y + h - CELL_PAD - line() + 1.0, w, line())
+    t.set_bg(cell, if item == g.chosen { g.theme.accent } else { 0u32 })
+    t.set_visible(cell, true)
 }
 
-pub fn VirtualGrid.max_scroll(g: VirtualGrid, t: ovel.core.Tree) -> f32 {
-    std.num.max(g.rows().to_f32() * g.tile_h - t.h[g.view.to_u64()], 0.0)
+/// The next cell that left or entered, or `.None`. All that left come first.
+pub fn VirtualGrid.next_event(mut g: VirtualGrid) -> Option<CellEvent> {
+    let n = g.gone.len()
+    if n > 0u64 {
+        let item = g.gone[n - 1u64]
+        g.gone.truncate(n - 1u64)
+        return .Some(.Leave { item })
+    }
+    for k in 0..g.cells.len() {
+        if g.bound[k] != NO_BIND && !g.told[k] {
+            g.told[k] = true
+            return .Some(.Enter { item: g.bound[k], image: g.images[k], label: g.labels[k] })
+        }
+    }
+    .None
 }
 
-/// Scroll by `dy` px and bind the rows that came into view. Returns whether it moved.
+/// The place of the ring that shows `item`.
+priv fn VirtualGrid.place_of(g: VirtualGrid, item: u64) -> Option<u64> {
+    if g.ring_rows == 0u64 { return .None }
+    let k = (item / g.cols % g.ring_rows) * g.cols + item % g.cols
+    if g.bound[k] == item { .Some(k) } else { .None }
+}
+
+/// The picture node of `item`, or `NO_NODE` when it has none: a picture
+/// rendered late has nowhere to go then.
+pub fn VirtualGrid.image_of(g: VirtualGrid, item: u64) -> u32 {
+    if g.place_of(item) is .Some(k) { g.images[k] } else { NO_NODE }
+}
+
+/// Give the picture of `item` the shape `w` by `h`, as large as fits in its
+/// cell and centered in it. It holds while the cell has its nodes and size.
+pub fn VirtualGrid.set_shape(g: VirtualGrid, mut t: ovel.core.Tree, item: u64, w: f32, h: f32) requires w > 0.0 && h > 0.0 {
+    let .Some(k) = g.place_of(item) else { return }
+    let c = g.cells[k].to_u64()
+    let (bw, bh) = (std.num.max(t.w[c] - 2.0 * CELL_PAD, 1.0), std.num.max(t.h[c] - 2.0 * CELL_PAD - line(), 1.0))
+    let s = std.num.min(bw / w, bh / h)
+    let (pw, ph) = ((w * s).floor(), (h * s).floor())
+    let x = t.x[c] + CELL_PAD + ((bw - pw) * 0.5).floor()
+    let y = t.y[c] + CELL_PAD + ((bh - ph) * 0.5).floor()
+    let _ = t.set_rect(g.plates[k], x, y, pw, ph)
+    let _ = t.set_rect(g.images[k], x, y, pw, ph)
+}
+
+/// The item whose cell `node` is, or is in; the count for none.
+pub fn VirtualGrid.item_at(g: VirtualGrid, node: u32) -> u64 {
+    let k: u64 = 0u64
+    while k < g.cells.len() {
+        if g.bound[k] != NO_BIND && (node == g.cells[k] || node == g.plates[k] || node == g.images[k] || node == g.labels[k]) { return g.bound[k] }
+        k = k + 1u64
+    }
+    g.count
+}
+
+/// Mark cell `i`; an index past the end marks none. It does not scroll to
+/// it; `reveal` does.
+pub fn VirtualGrid.choose(mut g: VirtualGrid, mut t: ovel.core.Tree, i: u64) {
+    let to = std.num.min(i, g.count)
+    if to == g.chosen { return }
+    if g.place_of(g.chosen) is .Some(k) { t.set_bg(g.cells[k], 0u32) }
+    g.chosen = to
+    if g.place_of(to) is .Some(k) { t.set_bg(g.cells[k], g.theme.accent) }
+}
+
+/// Scroll as little as shows cell `i`.
+pub fn VirtualGrid.reveal(mut g: VirtualGrid, mut t: ovel.core.Tree, i: u64) {
+    if i >= g.count { return }
+    let r = i / g.cols
+    let top = g.top(r)
+    let bottom = top + g.row_h(r)
+    let h = t.h[g.bar.view.to_u64()]
+    if top < g.bar.aim { let _ = g.scroll_to(mut t, top) } else if bottom > g.bar.aim + h { let _ = g.scroll_to(mut t, std.num.min(bottom - h, top)) }
+}
+
+/// Give rows their own heights, `heights[r]` to row `r`; rows past them keep
+/// the grid's. The row at the top of the view stays there.
+pub fn VirtualGrid.set_row_heights(mut g: VirtualGrid, mut t: ovel.core.Tree, heights: [f32]) {
+    let first = g.row_at(g.bar.aim)
+    let into = (g.bar.aim - g.top(first)) / g.row_h(first)
+    g.heights.clear()
+    g.tops.clear()
+    g.min_h = g.cell_h
+    let y: f32 = 0.0
+    let n = std.num.min(heights.len(), g.rows())
+    for r in 0..n {
+        let h = std.num.max(heights[r], CELL_MIN)
+        g.tops.push(y)
+        g.heights.push(h)
+        g.min_h = std.num.min(g.min_h, h)
+        y = y + h
+    }
+    g.tops.push(y)
+    g.bar.content_h = g.top(g.rows())
+    g.bar.aim = g.top(first) + into * g.row_h(first)
+    g.settle(mut t)
+}
+
+/// There are `count` cells now, as when more were found: those there were
+/// stay. For other content under the same numbers, use `reset`.
+pub fn VirtualGrid.set_count(mut g: VirtualGrid, mut t: ovel.core.Tree, count: u64) {
+    if count == g.count { return }
+    let none = g.chosen == g.count
+    g.count = count
+    if none || g.chosen > count { g.chosen = count }
+    let rows = g.rows()
+    if g.heights.len() > rows {
+        g.heights.truncate(rows)
+        g.tops.truncate(rows + 1u64)
+    }
+    g.settle(mut t)
+}
+
+/// Another content, such as another file: every cell leaves, the grid is at
+/// its top with the first cell chosen, and the row heights are forgotten.
+pub fn VirtualGrid.reset(mut g: VirtualGrid, mut t: ovel.core.Tree, count: u64) {
+    for k in 0..g.cells.len() { g.drop_cell(mut t, k) }
+    g.count = count
+    g.chosen = 0u64
+    g.heights.clear()
+    g.tops.clear()
+    g.min_h = g.cell_h
+    g.bar.aim = 0.0
+    g.settle(mut t)
+}
+
+/// Move and resize the view. A new width gives the cells a new size.
+pub fn VirtualGrid.set_rect(mut g: VirtualGrid, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if t.set_rect(g.bar.view, x, y, w, h) { g.settle(mut t) }
+}
+
+priv fn VirtualGrid.scroll_to(mut g: VirtualGrid, mut t: ovel.core.Tree, y: f32) -> bool {
+    let moved = g.bar.to(mut t, y)
+    if moved { g.bind(mut t) }
+    moved
+}
+
+/// Scroll by `dy` px and give the rows that came into view their nodes.
+/// Returns whether it moved.
 pub fn VirtualGrid.scroll_by(mut g: VirtualGrid, mut t: ovel.core.Tree, dy: f32) -> bool {
-    g.aim = std.num.min(std.num.max(g.aim + dy, 0.0), g.max_scroll(t))
-    let to = g.aim.floor()
-    if to == g.scroll { return false }
-    t.scroll_layer(g.layer, 0.0, to - g.scroll)
-    g.scroll = to
-    let first = (to / g.tile_h).floor().to_u64()
-    for r in first..first + g.ring_rows { g.bind(mut t, r % g.ring_rows, r) }
-    true
+    g.scroll_to(mut t, g.bar.aim + dy)
 }
 
 /// Returns whether it moved: at its end the turn is for `Wheel.outer`.
 pub fn VirtualGrid.on_wheel(mut g: VirtualGrid, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
-    if w.layer != g.layer { return false }
-    let was = g.aim
+    if w.layer != g.bar.layer { return false }
+    let was = g.bar.aim
     let _ = g.scroll_by(mut t, w.dy)
-    g.aim != was
+    g.bar.aim != was
+}
+
+/// `node` is the thumb or its rail.
+pub fn VirtualGrid.on_thumb(g: VirtualGrid, node: u32) -> bool {
+    g.bar.owns(node)
+}
+
+/// A drag of the thumb to window y `py`. Whether `node` is the thumb.
+pub fn VirtualGrid.on_drag(mut g: VirtualGrid, mut t: ovel.core.Tree, node: u32, py: f32) -> bool {
+    if !g.bar.owns(node) { return false }
+    let _ = g.scroll_to(mut t, g.bar.at_pointer(t, py))
+    true
+}
+
+/// A click chooses its cell; `chosen` tells which.
+pub fn VirtualGrid.on_click(mut g: VirtualGrid, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = g.item_at(node)
+    if i == g.count { return false }
+    g.choose(mut t, i)
+    true
 }
 
 pub fn VirtualGrid.on_key(mut g: VirtualGrid, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
-    if focused != g.view { return false }
-    if key == ovel.input.KEY_DOWN { let _ = g.scroll_by(mut t, g.tile_h) } else if key == ovel.input.KEY_UP { let _ = g.scroll_by(mut t, -g.tile_h) } else if key == ovel.input.KEY_HOME { let _ = g.scroll_by(mut t, -g.aim) } else if key == ovel.input.KEY_END { let _ = g.scroll_by(mut t, g.max_scroll(t)) } else { return false }
+    if focused != g.bar.view || g.count == 0u64 { return false }
+    let last = g.count - 1u64
+    let at = std.num.min(g.chosen, last)
+    // Rows in a page: those the view holds where it is, at least one.
+    let h = t.h[g.bar.view.to_u64()]
+    let page = std.num.max(g.row_at(g.bar.aim + h) - g.row_at(g.bar.aim), 1u64) * g.cols
+    let to = at
+    if key == ovel.input.KEY_LEFT { if at > 0u64 { to = at - 1u64 } } else if key == ovel.input.KEY_RIGHT { to = std.num.min(at + 1u64, last) } else if key == ovel.input.KEY_UP { if at >= g.cols { to = at - g.cols } } else if key == ovel.input.KEY_DOWN { if at / g.cols < last / g.cols { to = std.num.min(at + g.cols, last) } } else if key == ovel.input.KEY_HOME { to = 0u64 } else if key == ovel.input.KEY_END { to = last } else if key == ovel.input.KEY_PAGE_UP { to = if at >= page { at - page } else { at % g.cols } } else if key == ovel.input.KEY_PAGE_DOWN { to = std.num.min(at + page, last) } else { return false }
+    g.choose(mut t, to)
+    g.reveal(mut t, to)
     true
 }

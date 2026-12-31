@@ -6,6 +6,10 @@ fn node_y(t: ovel.core.Tree, id: u32) -> f32 {
     t.y[id.to_u64()]
 }
 
+fn node_h(t: ovel.core.Tree, id: u32) -> f32 {
+    t.h[id.to_u64()]
+}
+
 fn kit_frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
     let (_, _) = t.commit_frame()
     let written = dl.sync(t)
@@ -639,11 +643,105 @@ test "widgets: a title that does not fit ends with an ellipsis, whole characters
     }
 }
 
+/// Take every event: the items that entered and those that left.
+fn drain(mut g: ovel.surfaces.VirtualGrid, mut entered: Vec<u64>, mut left: Vec<u64>) {
+    entered.clear()
+    left.clear()
+    while g.next_event() is .Some(e) {
+        match e {
+            .Enter { item, .. } => { entered.push(item) }
+            .Leave { item } => { left.push(item) }
+        }
+    }
+}
+
+test "surfaces: a grid tells what enters and leaves, with a height for each row" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 65.0, 100.0, 1u64, 60.0, 500u64)
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 3u64 && entered[0] == 0u64 && left.len() == 0u64
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 0u64 && left.len() == 0u64
+    let nodes = t.len()
+    let first = g.image_of(0u64)
+    t.set_image(first, 7u32)
+    t.set_text(g.labels[0], "i")
+    assert g.scroll_by(mut t, 60.0)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 1u64 && left[0] == 0u64 && entered.len() == 1u64 && entered[0] == 3u64
+    // The place that was taken again is empty.
+    assert t.image_of(g.image_of(3u64)) == ovel.image.NO_IMAGE && g.image_of(0u64) == ovel.core.NO_NODE && t.len() == nodes
+    // A picture's shape, kept while the row only moves.
+    g.set_shape(mut t, 2u64, 1.0, 2.0)
+    let pic = g.image_of(2u64)
+    assert node_w(t, pic) == 21.0 && node_x(t, pic) == 19.0
+    let _ = g.scroll_by(mut t, 1.0)
+    assert node_w(t, pic) == 21.0
+
+    // Rows of their own heights: the row at the top stays at the top.
+    let heights = Vec.new<f32>()
+    for r in 0..500u64 { heights.push(if r % 2u64 == 0u64 { 40.0 } else { 80.0 }) }
+    g.set_row_heights(mut t, heights)
+    assert g.row_h(1u64) == 80.0 && g.bar.content_h == 30000.0 && g.bar.scroll > 39.0 && g.bar.scroll < 45.0
+    drain(mut g, mut entered, mut left)
+    assert node_h(t, t.parents[g.image_of(2u64).to_u64()]) == 40.0 && node_h(t, t.parents[g.image_of(1u64).to_u64()]) == 80.0
+    g.reveal(mut t, 401u64)
+    drain(mut g, mut entered, mut left)
+    assert g.image_of(401u64) != ovel.core.NO_NODE && entered.len() > 0u64 && left.len() > 0u64
+}
+
+test "surfaces: a grid marks one cell, moves it with the keys and changes size and count" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 85.0, 90.0, 2u64, 40.0, 101u64)
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
+    let k: u64 = 0u64
+    assert g.chosen == 0u64 && t.bg[g.cells[k].to_u64()] == theme.accent
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_RIGHT) && g.chosen == 1u64 && t.bg[g.cells[k].to_u64()] == 0u32
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 3u64
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_END) && g.chosen == 100u64 && g.bar.scroll == g.bar.max(t)
+    assert g.image_of(100u64) != ovel.core.NO_NODE && g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 100u64
+    drain(mut g, mut entered, mut left)
+    assert g.on_click(mut t, g.image_of(99u64)) && g.chosen == 99u64
+    assert !g.on_click(mut t, g.view()) && !g.on_key(mut t, g.image_of(99u64), ovel.input.KEY_UP)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(220u32, 220u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+
+    // A wider view: each cell shown leaves and enters at its new size.
+    g.set_rect(mut t, 0.0, 0.0, 125.0, 90.0)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == entered.len() && entered.len() > 0u64
+    // A taller one: more rows, a longer ring.
+    let rows = g.ring_rows
+    g.set_rect(mut t, 0.0, 0.0, 125.0, 210.0)
+    drain(mut g, mut entered, mut left)
+    assert g.ring_rows > rows && g.image_of(100u64) != ovel.core.NO_NODE
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    g.set_count(mut t, 3u64)
+    drain(mut g, mut entered, mut left)
+    assert g.rows() == 2u64 && g.chosen == 3u64 && g.bar.scroll == 0.0 && left.len() > 0u64
+    g.set_count(mut t, 8u64)
+    drain(mut g, mut entered, mut left)
+    assert g.chosen == 8u64 && entered.len() == 5u64 && left.len() == 0u64
+    g.reset(mut t, 4u64)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 8u64 && entered.len() == 4u64 && g.chosen == 0u64
+    g.reset(mut t, 0u64)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 4u64 && entered.len() == 0u64 && !g.on_key(mut t, g.view(), ovel.input.KEY_DOWN)
+}
+
 test "surfaces: a scroll area and a virtual grid scroll by their layers" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(256u64)
     let a = ovel.surfaces.scroll_area(mut t, ovel.core.NO_NODE, 0u16, theme, "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.", 0.0, 0.0, 60.0, 30.0)
-    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 125.0, 90.0, 4u64, 30.0, 1000u64)
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(220u32, 100u32, 0x000000FF)
     let _ = kit_frame(mut t, mut dl, mut fb)
@@ -653,17 +751,19 @@ test "surfaces: a scroll area and a virtual grid scroll by their layers" {
     assert !a.scroll_by(mut t, -50.0) || a.scroll == 0.0
     assert a.on_key(mut t, a.view, ovel.input.KEY_END) && a.scroll == a.max_scroll(t)
 
-    assert g.rows() == 250u64 && g.tiles.len() == g.ring_rows * 4u64
-    let before = g.rebinds
+    assert g.rows() == 250u64 && g.cells.len() == g.ring_rows * 4u64
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
     assert g.scroll_by(mut t, 10.0)
-    assert g.rebinds == before
-    assert g.scroll_by(mut t, g.tile_h)
-    assert g.rebinds == before + 1u64
-    assert g.on_key(mut t, g.view, ovel.input.KEY_END) && g.scroll == g.max_scroll(t)
-    let last = g.tiles[((g.rows() - 1u64) % g.ring_rows) * 4u64 + 3u64]
-    assert t.text_str(last) == "1000"
-    // The view takes the focus; a tile is only drawn.
-    assert t.can_focus(g.view) && !t.can_focus(g.tiles[0])
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 0u64
+    assert g.scroll_by(mut t, 30.0)
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 4u64 && left.len() == 4u64
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_END) && g.bar.scroll == g.bar.max(t)
+    // The view takes the focus; a cell and its label are only drawn.
+    let k: u64 = 0u64
+    assert t.can_focus(g.view()) && !t.can_focus(g.cells[k]) && !t.can_focus(g.labels[k])
 }
 
 test "surfaces: parts of a pixel add up to a scroll both ways" {
@@ -678,9 +778,9 @@ test "surfaces: parts of a pixel add up to a scroll both ways" {
     for _k in 0u64..4u64 { let _ = a.scroll_by(mut t, -0.5) }
     assert a.scroll == 2.0
     assert a.on_key(mut t, a.view, ovel.input.KEY_HOME) && a.scroll == 0.0
-    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 125.0, 90.0, 4u64, 30.0, 1000u64)
     for _k in 0u64..4u64 { let _ = g.scroll_by(mut t, 0.25) }
-    assert g.scroll == 1.0
+    assert g.bar.scroll == 1.0
 }
 
 // ------------------------------------------------------------------ pointer, wheel, clipboard, words, composition

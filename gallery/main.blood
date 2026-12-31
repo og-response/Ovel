@@ -128,7 +128,7 @@ pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.fon
     let dl = ovel.render.DrawList.with_capacity(1024u64)
     if page == 6u32 {
         let p = build_reading(mut t, theme, 0u16, 0.0)
-        p.pose(mut t)
+        p.pose(mut t, mut dl.images)
     } else if page == 2u32 {
         let p = build_lively(mut t, theme, 0u16, 0.0)
         p.pose(mut t)
