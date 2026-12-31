@@ -1,0 +1,72 @@
+/// The parts of an app's window, for `--components`: with the same changes as
+/// in the program that times Organza's.
+namespace ovel_vs_organza
+
+const FIRST_FRAMED: u64 = 51u64
+
+struct Framed {
+    who: ovel.fields.MultiSelect
+    time: ovel.fields.TimeField
+    keys: ovel.fields.ShortcutField
+    panes: ovel.bars.Panes
+    page: ovel.settings.Settings
+}
+
+fn a_who(mut t: ovel.core.Tree) -> ovel.fields.MultiSelect { ovel.fields.multi_select(mut t, 0u32, 0u16, quiet(), "Add", ["Rust", "Go", "Swift", "Zig", "Blood", "Kotlin"], [0u64, 2], 8.0, 8.0, 140.0) }
+
+fn a_time(mut t: ovel.core.Tree) -> ovel.fields.TimeField { ovel.fields.time_field(mut t, 0u32, 0u16, quiet(), 0i32, ovel.fields.TimeSpec {}, 8.0, 8.0) }
+
+fn some_keys(mut t: ovel.core.Tree) -> ovel.fields.ShortcutField { ovel.fields.shortcut_field(mut t, 0u32, 0u16, quiet(), "Meta", 8.0, 8.0, 100.0) }
+
+fn some_panes(mut t: ovel.core.Tree) -> ovel.bars.Panes {
+    let p = ovel.bars.panes(mut t, 0u32, 0u16, quiet(), false, 100.0, 40.0, 8.0, 8.0, 400.0, 300.0)
+    for i in 0..20u64 {
+        let y = 10.0 + 14.0 * i.to_f32()
+        let _ = ovel.widgets.label(mut t, p.first, p.first_layer, quiet(), "a file", 12.0, y)
+        let _ = ovel.widgets.label(mut t, p.second, p.second_layer, quiet(), "a line of it", 118.0, y)
+    }
+    p
+}
+
+fn a_page(mut t: ovel.core.Tree) -> ovel.settings.Settings {
+    let pages = [ovel.sidebar.Item { icon: 0u32, title: "General" }, ovel.sidebar.Item { icon: 0u32, title: "Look" }]
+    let list = Vec.new<ovel.settings.Setting>()
+    for i in 0..16u64 { list.push(ovel.settings.Setting { page: i / 8u64, group: if i % 8u64 < 4u64 { "First" } else { "Second" }, title: "Setting ${i}", hint: "What it does" }) }
+    let s = ovel.settings.settings(mut t, 0u32, 0u16, quiet(), pages, list, 110.0, 8.0, 8.0, 400.0, 300.0)
+    for i in 0..16u64 { let _ = ovel.controls.switch(mut t, s.row(i), s.row_layer(i), quiet(), s.control_x(26.0), s.control_y(i) - 7.0, i % 2u64 == 0u64) }
+    s
+}
+
+fn framed(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Framed {
+    Framed {
+        who: if k == 51u64 { a_who(mut t) } else { a_who(mut off) }
+        time: if k == 52u64 { a_time(mut t) } else { a_time(mut off) }
+        keys: if k == 53u64 { some_keys(mut t) } else { some_keys(mut off) }
+        panes: if k == 54u64 { some_panes(mut t) } else { some_panes(mut off) }
+        page: if k == 55u64 { a_page(mut t) } else { a_page(mut off) }
+    }
+}
+
+fn a_framed(mut t: ovel.core.Tree, k: u64) {
+    if k == 51u64 { let _ = a_who(mut t) } else if k == 52u64 { let _ = a_time(mut t) } else if k == 53u64 { let _ = some_keys(mut t) } else if k == 54u64 { let _ = some_panes(mut t) } else { let _ = a_page(mut t) }
+}
+
+fn Framed.step(mut s: Framed, mut t: ovel.core.Tree, k: u64, n: u64) {
+    let dt: f32 = 1.0 / 60.0
+    let turn = n % 20u64 == 0u64
+    let odd = n / 20u64 % 2u64 == 1u64
+    if k == 51u64 {
+        if turn && odd { s.who.set(mut t, [0u64, 2, 3, 4]) }
+        if turn && !odd { s.who.set(mut t, [2u64, 3]) }
+        let _ = s.who.tick(mut t, dt)
+    } else if k == 52u64 {
+        s.time.set(mut t, (n * 60u64 % 86400u64).to_i32())
+    } else if k == 53u64 {
+        if turn { s.keys.set(mut t, 97u32 + (n / 20u64 % 26u64).to_u32(), if odd { ovel.input.MOD_CTRL } else { ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT }) }
+    } else if k == 54u64 {
+        s.panes.set(mut t, 60.0 + (n * 3u64 % 200u64).to_f32())
+    } else {
+        if turn { s.page.open(mut t, n / 20u64 % 2u64) }
+        let _ = s.page.tick(mut t, dt)
+    }
+}

@@ -54,7 +54,10 @@ It combines:
 - **A key and a blind (`raised.blood`, `loading.blood`)**: `raised_button` stands out of the page, goes down on the side that is pressed and springs back. `loading_screen` covers what is not ready with a wave of tiles and a bar, and opens like a blind when its share reaches 1.
 - **Small things of a day (`glance.blood`)**: `countdown` rolls only the digits that change, writes nothing between two seconds and says once that it ended; `day_strip` slides a pill along days of a real calendar; `pick_bars` has bars with names of which one is picked; `dot_columns` shows weeks as columns of dots, which are drawn once and only covered; `avatar_group` lays round faces over each other and counts the rest; `eyes` look at the pointer and blink.
 - **Around a sound (`player.blood`)**: `waveform` shows and seeks the place in a sound, and while it plays writes only the bars at that place; `play_button` turns its triangle into two bars; `round_toggle` stays pressed; `pulse_line` is written on all the time, and fades before its head.
-- **On the way (`route.blood`)**: `journey` is a bow with a mark that leans as it goes; `route_map` follows a route over parks, houses, water and streets. Its streets are a scroll layer, so on the way one offset changes and the route's own line is written, however large the map is.
+- **On the way (`route.blood`)**: `journey` is a bow with a mark that leans as it goes; `route_map` follows a route over parks, houses, water and streets. The route bends at its corners, and the arrow turns with it, evenly at any speed. Its streets are a scroll layer, so on the way one offset changes and the route's own line is written, however large the map is.
+- **Fields that know what goes in (`fields.blood`)**: `time_field` fills hour, minute and second (or AM and PM) from digits, steps a part with the arrows, takes a pasted `9:30 pm`, and stays between its limits; `shortcut_field` waits for the keys and shows them as caps; `multi_select` finds options as one types, shows the chosen ones as tags that glide to their places, and grows with them.
+- **What a window is made of (`bars.blood`)**: `toolbar`, whose tools and other controls share the arrow keys; `status_bar`; `description_list`, names with their values; and `panes`, two of them for any contents with a grip between. What is in a pane is on its own scroll layer, so a drag writes the panes and the grip alone, however much is in them.
+- **Settings (`settings.blood`)**: `settings` has its pages in a sidebar, groups of settings with a title, a hint and any control, and a search over all pages. A setting moves with two writes, and its control stays as it was made.
 - **Moving backgrounds (`backdrop.blood`)**: `backdrop` puts one of twelve behind anything: `SATIN`, `BOREALIS`, `BLOOM`, `POND`, `SKYLIGHT`, `DRIFT`, `MERCURY`, `TERRAIN`, `STRINGS`, `DUNE`, `LAGOON` or `MOSAIC`. A `Look` holds its colors, scale, strength, speed and detail, and nine of them answer to the pointer. Each is worked out on the CPU, eight points at a time, into a picture that one image node shows; the soft ones at few points and stretched. `tick` makes a new picture at most `fps` times a second (30), and none out of view.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
@@ -80,7 +83,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws twelve pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws thirteen pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -235,7 +238,7 @@ The small things of a day came last: medians of three rounds, with the same Orga
 
 | A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
 |---|---:|---:|---:|---:|---:|---:|
-| a map, 376x180, that follows a route | **0.3** | 2.7 | **11** | 18 | **417** | 1,676 |
+| a map, 376x180, that follows a route | **0.4** | 2.7 | 19 | **18** | **318** | 1,676 |
 | the place in a waveform | **0.5** | 2.5 | 15 | **13** | **1** | 249 |
 | 49 columns of dots | **0.8** | 7.1 | 62 | **25** | **1** | 774 |
 | a countdown whose digits roll | **0.4** | 1.4 | **4** | 51 | **9** | 190 |
@@ -247,6 +250,18 @@ The small things of a day came last: medians of three rounds, with the same Orga
 | a pulse line of 110 values | 6.2 | **2.9** | 20 | **6** | **62** | 296 |
 
 Ovel's frame is the longer one where it draws a new shape each time (the sign, the plane) or colors text and lines one by one; what that saves is the drawing.
+
+The parts of a window, measured the same way:
+
+| A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
+|---|---:|---:|---:|---:|---:|---:|
+| two panes of 20 lines, dragged | **0.4** | 26.2 | **28** | 52 | **202** | 850 |
+| another time in a time field | **0.5** | 2.3 | **3** | 14 | **1** | 215 |
+| another shortcut, every 20 frames | **0.08** | 0.15 | **3** | 7 | **0.03** | 1.5 |
+| 16 settings, another page every 20 frames | **0.6** | 1.2 | **67** | 165 | 11 | **1.5** |
+| tags that change every 20 frames | 3.4 | **0.2** | 19 | **16** | 5.8 | **1.4** |
+
+In the last three most frames change nothing in Organza, so its medians are those of a still frame; in Ovel the tags and the mark of the open page glide there. In the slowest twentieth of the frames, where something does change, the settings take Ovel 14 µs or more and Organza 45, and the tags 7 and 12.
 
 Organza's voice ball is a shader, so its cost is all in the drawing; Ovel works the picture out on the CPU, 30 times a second at most, and none while the ball is idle.
 

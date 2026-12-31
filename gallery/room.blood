@@ -1,0 +1,289 @@
+/// The thirteenth page: what the window of an app is made of. Its settings
+/// with a search, fields for a time, a shortcut and several of many, and a
+/// window with a toolbar, two panes and a status bar.
+namespace ovel_gallery
+
+pub struct Room {
+    page: ovel.settings.Settings
+    switches: Vec<ovel.controls.Switch>
+    looks: ovel.pickers.Segmented
+    size: ovel.controls.Slider
+    from: ovel.fields.TimeField
+    to: ovel.fields.TimeField
+    keys: Vec<ovel.fields.ShortcutField>
+    about: ovel.bars.DescriptionList
+    who: ovel.fields.MultiSelect
+    bar: ovel.bars.Toolbar
+    styles: [u32; 3]
+    panes: ovel.bars.Panes
+    status: ovel.bars.StatusBar
+    notes: Vec<u32>
+    mark: u32
+    title: u32
+    body: u32
+    note: u64
+}
+
+const HUT_NOTES: [str; 5] = ["Hut at dawn", "Packing list", "Trail closures", "Bread, twice", "Letters"]
+const HUT_WORDS: [str; 5] = [
+    "Frost on the inside of the window. The kettle took eleven minutes, and nobody minded.",
+    "Rope, stove, two spoons. The good map, not the pretty one. Socks, then more socks.",
+    "North ridge until May. The lake path is open, but the bridge is out, so go round by the mill.",
+    "First loaf flat. Second loaf left overnight by the stove, and that is the whole secret.",
+    "One to Ada about the thread. One to the hut warden, with thanks and the missing spoon."
+]
+const HUT_FRIENDS: [str; 8] = ["Ada Keller", "Mika Jonsson", "Sol Okafor", "Lena Torres", "Ravi Bose", "Else Nygaard", "Dario Vitale", "June Park"]
+
+pub fn build_room(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Room {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    page_title(mut t, theme, layer, "Ovel kit in a window", top)
+
+    let places = [
+        ovel.sidebar.Item { icon: ovel.icons.GEAR, title: "General" },
+        ovel.sidebar.Item { icon: ovel.icons.SUN, title: "Appearance" },
+        ovel.sidebar.Item { icon: ovel.icons.BELL, title: "Alerts" },
+        ovel.sidebar.Item { icon: ovel.icons.LOCK, title: "Privacy" }
+    ]
+    let list = [
+        ovel.settings.Setting { page: 0u64, group: "Startup", title: "Open at login", hint: "Quietly, in the menu bar", keywords: "autostart boot" },
+        ovel.settings.Setting { page: 0u64, group: "Startup", title: "Restore the last window" },
+        ovel.settings.Setting { page: 0u64, group: "Shortcuts", title: "New note", hint: "From any app", keywords: "keyboard hotkey" },
+        ovel.settings.Setting { page: 0u64, group: "Shortcuts", title: "Search everywhere", keywords: "keyboard hotkey" },
+        ovel.settings.Setting { page: 0u64, group: "Quiet hours", title: "From", hint: "No sounds, no banners", keywords: "time night silence" },
+        ovel.settings.Setting { page: 0u64, group: "Quiet hours", title: "Until", keywords: "time morning silence" },
+        ovel.settings.Setting { page: 1u64, group: "Look", title: "Tone", keywords: "dark light theme" },
+        ovel.settings.Setting { page: 1u64, group: "Look", title: "Text size", hint: "In all windows", keywords: "font zoom" },
+        ovel.settings.Setting { page: 1u64, group: "Look", title: "Calm motion", keywords: "animation" },
+        ovel.settings.Setting { page: 2u64, group: "Sounds", title: "Sound for a mention", keywords: "ring noise" },
+        ovel.settings.Setting { page: 2u64, group: "Sounds", title: "Sound for the rest", keywords: "ring noise" },
+        ovel.settings.Setting { page: 3u64, group: "", title: "Lock after a pause", hint: "Five minutes without a key" },
+        ovel.settings.Setting { page: 3u64, group: "", title: "Send crash reports", hint: "Without what you wrote" }
+    ]
+    let _ = ovel.widgets.shadow(mut t, NONE, layer, theme, 16.0, top + 34.0, 366.0, 350.0)
+    let page = ovel.settings.settings(mut t, NONE, layer, theme, places, list, 104.0, 16.0, top + 34.0, 366.0, 350.0)
+    let switches = Vec.new<ovel.controls.Switch>()
+    for (i, on) in [(0u64, true), (1u64, false), (8u64, true), (9u64, true), (10u64, false), (11u64, true), (12u64, false)] {
+        let s = ovel.controls.switch(mut t, page.row(i), page.row_layer(i), theme, page.control_x(26.0), page.control_y(i) - 7.0, on)
+        t.move_to(s.track, page.control_x(t.w[s.track.to_u64()]), page.control_y(i) - 0.5 * t.h[s.track.to_u64()])
+        s.animate()
+        s.set(mut t, on)
+        switches.push(move s)
+    }
+    let keys = Vec.new<ovel.fields.ShortcutField>()
+    for (i, key, mods) in [(2u64, 110u32, ovel.input.MOD_CTRL | ovel.input.MOD_ALT), (3u64, 32u32, ovel.input.MOD_CTRL)] {
+        let f = ovel.fields.shortcut_field(mut t, page.row(i), page.row_layer(i), theme, "Meta", page.control_x(100.0), page.control_y(i) - 0.5 * ovel.fields.FIELD_H, 100.0)
+        f.set(mut t, key, mods)
+        keys.push(move f)
+    }
+    let half = ovel.fields.TimeSpec { twelve: true }
+    let tw = ovel.fields.time_width(t, half)
+    let from = ovel.fields.time_field(mut t, page.row(4u64), page.row_layer(4u64), theme, 81000i32, half, page.control_x(tw), page.control_y(4u64) - 0.5 * ovel.fields.FIELD_H)
+    let to = ovel.fields.time_field(mut t, page.row(5u64), page.row_layer(5u64), theme, 25200i32, half, page.control_x(tw), page.control_y(5u64) - 0.5 * ovel.fields.FIELD_H)
+    let looks = ovel.pickers.segmented_wide(mut t, page.row(6u64), page.row_layer(6u64), theme, ["Dark", "Light"], page.control_x(90.0), page.control_y(6u64) - 7.5, 90.0, 0u64)
+    looks.animate()
+    let size = ovel.controls.slider(mut t, page.row(7u64), page.row_layer(7u64), theme, page.control_x(90.0), page.control_y(7u64) - 4.0, 90.0, 0.4)
+
+    // A window with notes.
+    let (x, y) = (392.0f32, top + 178.0)
+    let app = ovel.dashboard.card(mut t, NONE, layer, theme, x, y, 232.0, 206.0).body
+    let bar = ovel.bars.toolbar(mut t, app, layer, theme, x + 0.5, y + 0.5, 231.0)
+    t.set_radius(bar.node, 2.0 * theme.radius)
+    let _ = bar.tool(mut t, ovel.icons.PLUS, "New")
+    bar.divider(mut t)
+    let styles = [bar.tool(mut t, ovel.icons.STAR, ""), bar.tool(mut t, ovel.icons.LOCK, ""), bar.tool(mut t, ovel.icons.LINK, "")]
+    bar.set_on(mut t, styles[0], true)
+    bar.to_right()
+    let _ = bar.tool(mut t, ovel.icons.MORE, "")
+    let _ = bar.tool(mut t, ovel.icons.TRASH, "")
+    let high = 206.0 - 1.0 - ovel.bars.TOOLBAR_H - ovel.bars.STATUS_H
+    let panes = ovel.bars.panes(mut t, app, layer, theme, false, 84.0, 50.0, x + 0.5, y + 0.5 + ovel.bars.TOOLBAR_H, 231.0, high)
+    let (a, al, b, bl) = (panes.first, panes.first_layer, panes.second, panes.second_layer)
+    let py = y + ovel.bars.TOOLBAR_H + 5.0
+    let mark = t.add_node(a, ovel.core.KIND_BOX, al, x + 4.5, py, 75.0, 17.0, ovel.display.with_alpha(theme.text, 28u32), theme.text)
+    t.set_radius(mark, theme.radius)
+    let notes = Vec.new<u32>()
+    for i in 0..5u64 {
+        let row = t.add_node(a, ovel.core.KIND_BOX, al, x + 4.5, py + 18.0 * i.to_f32(), 174.0, 17.0, 0u32, theme.text)
+        let _ = ovel.widgets.label(mut t, row, al, theme, HUT_NOTES[i], x + 9.5, py + 18.0 * i.to_f32() + 0.5 * (17.0 - ovel.widgets.text_height(t, 1u64)))
+        notes.push(row)
+    }
+    let title = ovel.widgets.label_in(mut t, b, bl, theme, ovel.core.FONT_TITLE, HUT_NOTES[0], x + 95.0, py + 1.0).node_id
+    let body = ovel.widgets.text_block(mut t, b, bl, theme, HUT_WORDS[0], 128.0, 110.0).node_id
+    t.set_bg(body, 0u32)
+    t.move_to(body, x + 95.0, py + 24.0)
+    let status = ovel.bars.status_bar(mut t, app, layer, theme, ["Saved", "15 words"], ["English", "5 notes"], x + 0.5, y + 205.5 - ovel.bars.STATUS_H, 231.0)
+    t.set_radius(status.node, 2.0 * theme.radius)
+
+    // What is known of the open note, and who reads it. Its list opens over the window.
+    let c = ovel.dashboard.card(mut t, NONE, layer, theme, x, top + 34.0, 232.0, 134.0).body
+    let _ = ovel.widgets.label_in(mut t, c, layer, theme, ovel.core.FONT_STRONG, "About this note", x + 10.0, top + 41.0)
+    let about = ovel.bars.description_list(mut t, c, layer, theme, [("Written", "30 December, 6:40"), ("Place", "Finse hut, 1,222 m"), ("Shared with", "3 people")], x + 10.0, top + 58.0, 212.0)
+    let who = ovel.fields.multi_select(mut t, c, layer, theme, "Add a person", HUT_FRIENDS, [0u64, 2, 5], x + 10.0, top + 112.0, 212.0)
+    let r = Room { page, switches, looks, size, from, to, keys, about, who, bar, styles, panes, status, notes, mark, title, body, note: 0u64 }
+    r.open_note(mut t, 0u64)
+    r
+}
+
+fn Room.open_note(mut r: Room, mut t: ovel.core.Tree, i: u64) {
+    r.note = i
+    t.move_to(r.mark, t.x[r.mark.to_u64()], t.y[r.notes[i].to_u64()])
+    t.set_text(r.title, HUT_NOTES[i])
+    let k = r.title.to_u64()
+    let _ = t.set_rect(r.title, t.x[k], t.y[k], 130.0, t.h[k])
+    t.set_text(r.body, HUT_WORDS[i])
+    let n: u64 = 1u64
+    for b in std.bytes.of_str(HUT_WORDS[i]) { if b == 32u8 { n = n + 1u64 } }
+    r.status.set_left(mut t, 1u64, "${n} words")
+}
+
+/// The page in the middle of things, for an image of it.
+pub fn Room.pose(mut r: Room, mut t: ovel.core.Tree) {
+    r.from.show_focus(mut t, r.from.node)
+    r.from.on_key(mut t, r.from.node, ovel.input.KEY_RIGHT, 0u8)
+    r.keys[1].on_click(mut t, r.keys[1].node)
+    for _ in 0..60u64 { let _ = r.tick(mut t, 0.0166) }
+}
+
+pub fn Room.tick(mut r: Room, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = r.page.tick(mut t, dt_s)
+    for i in 0..r.switches.len() { if r.switches[i].tick(mut t, dt_s) { moves = true } }
+    for i in 0..r.keys.len() { if r.keys[i].tick(mut t, dt_s) { moves = true } }
+    if r.looks.tick(mut t, dt_s) { moves = true }
+    if r.from.tick(mut t, dt_s) { moves = true }
+    if r.to.tick(mut t, dt_s) { moves = true }
+    if r.who.tick(mut t, dt_s) { moves = true }
+    if r.bar.tick(mut t, dt_s) { moves = true }
+    if r.panes.tick(mut t, dt_s) { moves = true }
+    moves
+}
+
+pub fn Room.on_move(mut r: Room, mut t: ovel.core.Tree, on: u32) {
+    r.page.side.on_move(mut t, on)
+    r.who.on_hover(mut t, on)
+    r.bar.touch.on_hover(t, on)
+    r.panes.on_hover(on)
+}
+
+pub fn Room.on_press(mut r: Room, mut t: ovel.core.Tree, mut st: ovel.input.InputState, hit: u32, x: f32, y: f32, mods: u8) -> bool {
+    let extend = (mods & ovel.input.MOD_SHIFT) != 0u8
+    r.bar.touch.on_press(t, hit)
+    if r.who.on_press(mut t, hit) {
+        st.focus(r.who.field.box_id)
+        if ovel.cards.is_in(t, hit, r.who.field.box_id) {
+            r.who.field.show_focus(mut t, st.focused)
+            let _ = r.who.field.on_press(mut t, st.focused, x, y, st.clicks, extend)
+            st.capture(r.who.field.box_id, 0.0)
+        }
+        r.count(mut t)
+        return true
+    }
+    if r.panes.on_press(mut t, hit, st.clicks) {
+        st.capture(r.panes.grip, 2.0)
+        r.fit_mark(mut t)
+        return true
+    }
+    if r.size.on_press(mut t, hit, x) {
+        st.capture(r.size.area, 0.0)
+        return true
+    }
+    if r.page.search.on_press(mut t, st.focused, x, y, st.clicks, extend) {
+        st.capture(r.page.search.box_id, 0.0)
+        return true
+    }
+    r.from.on_press(mut t, hit, x) || r.to.on_press(mut t, hit, x)
+}
+
+pub fn Room.on_release(mut r: Room) {
+    r.bar.touch.on_release()
+    r.panes.on_release()
+}
+
+pub fn Room.on_drag(mut r: Room, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    if d.node == r.panes.grip {
+        let v = t.layer_view(t.layer_ids[d.node.to_u64()])
+        r.panes.drag_to(mut t, d.x + v.dx, d.y + v.dy)
+        r.fit_mark(mut t)
+    } else if d.node == r.size.area {
+        r.size.drag_to(mut t, d.x)
+    } else if d.node == r.page.search.box_id {
+        r.page.search.on_drag(mut t, d.x, d.y)
+    } else if d.node == r.who.field.box_id {
+        r.who.field.on_drag(mut t, d.x, d.y)
+    } else {
+        return false
+    }
+    true
+}
+
+/// The mark of the open note and its words are as wide as their panes let them.
+fn Room.fit_mark(r: Room, mut t: ovel.core.Tree) {
+    let k = r.mark.to_u64()
+    let _ = t.set_rect(r.mark, t.x[k], t.y[k], r.panes.size - 9.0, 17.0)
+    let b = r.body.to_u64()
+    let _ = t.set_rect(r.body, t.x[b], t.y[b], r.panes.w - r.panes.size - 19.0, t.h[b])
+}
+
+/// The words beside the people that were chosen.
+fn Room.count(mut r: Room, mut t: ovel.core.Tree) {
+    if !r.who.take_changed() { return }
+    let n = r.who.chosen.len()
+    r.about.set(mut t, 2u64, if n == 0u64 { "Nobody" } else if n == 1u64 { "1 person" } else { "${n} people" })
+}
+
+pub fn Room.on_click(mut r: Room, mut t: ovel.core.Tree, n: u32) -> bool {
+    for i in 0..r.switches.len() { if r.switches[i].on_click(mut t, n) { return true } }
+    for i in 0..r.keys.len() { if r.keys[i].on_click(mut t, n) { return true } }
+    for i in 0..r.notes.len() {
+        if n != NONE && ovel.cards.is_in(t, n, r.notes[i]) {
+            r.open_note(mut t, i)
+            return true
+        }
+    }
+    let k = r.bar.tool_of(n)
+    for s in r.styles {
+        if k != s { continue }
+        let on = (t.bg[s.to_u64()] & 255u32) > 0u32
+        for b in r.bar.tools { if b.node == s { on = b.on } }
+        r.bar.set_on(mut t, s, !on)
+        return true
+    }
+    r.looks.on_click(mut t, n) || r.page.on_click(mut t, n)
+}
+
+/// Keys that text fields and a waiting shortcut take before the page does.
+pub fn Room.on_field_key(mut r: Room, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    for i in 0..r.keys.len() { if r.keys[i].on_key(mut t, focused, key, mods) { return .Done } }
+    if r.from.on_key(mut t, focused, key, mods) || r.to.on_key(mut t, focused, key, mods) { return .Done }
+    let a = r.who.on_key(mut t, focused, key, mods)
+    if a.took() {
+        r.count(mut t)
+        return a
+    }
+    r.page.on_field_key(mut t, focused, key, mods)
+}
+
+pub fn Room.on_key(mut r: Room, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let on = st.focused
+    for i in 0..r.switches.len() { if r.switches[i].on_key(mut t, on, key) { return true } }
+    if r.panes.on_key(mut t, on, key) {
+        r.fit_mark(mut t)
+        return true
+    }
+    r.size.on_key(mut t, on, key) || r.looks.on_key(mut t, mut st, key) || r.page.on_key(mut t, mut st, key) || r.bar.on_key(t, mut st, key)
+}
+
+pub fn Room.on_text(mut r: Room, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    r.page.on_text(mut t, focused, s) || r.who.on_text(mut t, focused, s) || r.from.on_text(mut t, focused, s) || r.to.on_text(mut t, focused, s)
+}
+
+pub fn Room.on_wheel(mut r: Room, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    r.page.search.on_wheel(mut t, w) || r.who.field.on_wheel(mut t, w) || r.page.on_wheel(mut t, w)
+}
+
+pub fn Room.show_focus(mut r: Room, mut t: ovel.core.Tree, focused: u32) {
+    r.page.search.show_focus(mut t, focused)
+    r.who.show_focus(mut t, focused)
+    r.from.show_focus(mut t, focused)
+    r.to.show_focus(mut t, focused)
+    for i in 0..r.keys.len() { r.keys[i].show_focus(mut t, focused) }
+}

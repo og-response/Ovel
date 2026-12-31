@@ -1,0 +1,365 @@
+/// Ovel Bars — what a window is made of: a toolbar over its content, a
+/// status bar under it, panes with a grip between them, and a list of names
+/// with their values.
+namespace ovel.bars
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// The text's color, `a` of 255 strong.
+fn faint(theme: ovel.visual.Theme, a: u32) -> u32 { (theme.text & 0xFFFFFF00u32) | a }
+
+// ------------------------------------------------------------------ toolbar
+
+pub const TOOLBAR_H: f32 = 26.0
+const TOOL: f32 = 18.0
+const AROUND: f32 = 4.0
+
+@derive(Copy, Eq, Show)
+struct Tool {
+    node: u32
+    icon: u32
+    words: u32
+    on: bool
+}
+
+/// A bar of tools over what they work on. Tools go in from the left, and
+/// after `to_right` from the right. Other controls may stand in it too: ask
+/// for `room`, and add them with the bar as their parent. Left, Right, Home
+/// and End move the focus between all of them, and stop at the ends.
+pub struct Toolbar {
+    node: u32
+    layer: u16
+    touch: ovel.motion.Touch
+    tools: Vec<Tool>
+    /// Where the next tool begins at the left, and ends at the right.
+    pen: f32
+    end: f32
+    from_right: bool
+    theme: ovel.visual.Theme
+}
+
+pub fn toolbar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> Toolbar {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, TOOLBAR_H, theme.surface, theme.text)
+    let _ = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + TOOLBAR_H - 0.5, w, 0.5, theme.border, theme.text)
+    Toolbar { node, layer, touch: ovel.motion.touch(theme), tools: Vec.new<Tool>(), pen: x + AROUND, end: x + w - AROUND, from_right: false, theme }
+}
+
+/// What is added from now on stands at the right, the first one outermost.
+pub fn Toolbar.to_right(mut b: Toolbar) { b.from_right = true }
+
+/// Keep `w` px free for a control and return where it begins.
+pub fn Toolbar.room(mut b: Toolbar, w: f32) -> f32 {
+    if b.from_right {
+        b.end = b.end - w - 2.0
+        return b.end + 2.0
+    }
+    b.pen = b.pen + w + 2.0
+    b.pen - w - 2.0
+}
+
+/// A line between two groups of tools.
+pub fn Toolbar.divider(mut b: Toolbar, mut t: ovel.core.Tree) {
+    let y = t.y[b.node.to_u64()]
+    let x = b.room(5.0)
+    let _ = t.add_node(b.node, ovel.core.KIND_BOX, b.layer, x + 2.0, y + 7.0, 0.5, TOOLBAR_H - 14.0, b.theme.border, b.theme.text)
+}
+
+/// Add a tool with an icon of `ovel.icons` (0 for none), words, or both.
+/// The node is for the app to compare a click with.
+pub fn Toolbar.tool(mut b: Toolbar, mut t: ovel.core.Tree, icon: u32, words: str) -> u32 {
+    let y = t.y[b.node.to_u64()] + 0.5 * (TOOLBAR_H - TOOL)
+    let ww = if words == "" { 0.0 } else { ovel.widgets.text_width(t, words) }
+    let has_icon = icon != 0u32
+    let w = if words == "" { TOOL } else { ww + 10.0 + (if has_icon { 12.0 } else { 0.0 }) }
+    let x = b.room(w)
+    let node = t.add_node(b.node, ovel.core.KIND_BOX, b.layer, x, y, w, TOOL, 0u32, b.theme.text)
+    t.set_radius(node, b.theme.radius)
+    t.set_focusable(node, true)
+    let shown = if has_icon { ovel.display.smooth_icon(mut t, node, b.layer, icon, x + (if words == "" { 4.5 } else { 5.0 }), y + 4.5, 9.0, b.theme.text_muted) } else { NO_NODE }
+    let label = if words == "" { NO_NODE } else { ovel.widgets.label(mut t, node, b.layer, b.theme, words, x + w - 5.0 - ww, y + 0.5 * (TOOL - ovel.widgets.text_height(t, 1u64))).node_id }
+    b.touch.add(t, node)
+    b.tools.push(Tool { node, icon: shown, words: label, on: false })
+    node
+}
+
+/// Show that a tool is on, such as Bold.
+pub fn Toolbar.set_on(mut b: Toolbar, mut t: ovel.core.Tree, node: u32, on: bool) {
+    for i in 0..b.tools.len() {
+        let k = b.tools[i]
+        if k.node != node || k.on == on { continue }
+        t.set_bg(node, if on { faint(b.theme, 30u32) } else { 0u32 })
+        if k.icon != NO_NODE { t.set_fg(k.icon, if on { b.theme.text } else { b.theme.text_muted }) }
+        b.tools[i] = Tool { on, ..k }
+    }
+}
+
+/// The tool that `node` is, or is in; `NO_NODE` for none.
+pub fn Toolbar.tool_of(b: Toolbar, node: u32) -> u32 {
+    for k in b.tools { if node != NO_NODE && (node == k.node || node == k.icon || node == k.words) { return k.node } }
+    NO_NODE
+}
+
+/// Tell it a press with `touch.on_press`, and the pointer with `touch.on_hover`.
+pub fn Toolbar.tick(mut b: Toolbar, mut t: ovel.core.Tree, dt_s: f32) -> bool { b.touch.tick(mut t, dt_s) }
+
+/// Offer it a key after the control with the focus, which may use the arrows.
+pub fn Toolbar.on_key(b: Toolbar, t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let (left, right) = (key == ovel.input.KEY_LEFT, key == ovel.input.KEY_RIGHT)
+    let (home, end) = (key == ovel.input.KEY_HOME, key == ovel.input.KEY_END)
+    if !(left || right || home || end) || st.focused == NO_NODE || !ovel.cards.is_in(t, st.focused, b.node) { return false }
+    // In the order they stand, which is not that in which they were added.
+    let from = t.x[st.focused.to_u64()]
+    let best = NO_NODE
+    for id in b.node + 1u32..t.len().to_u32() {
+        if id == st.focused || !t.can_focus(id) || !ovel.cards.is_in(t, id, b.node) { continue }
+        let x = t.x[id.to_u64()]
+        if (left && x >= from) || (right && x <= from) || (home && x > from) || (end && x < from) { continue }
+        let was = if best == NO_NODE { x } else { t.x[best.to_u64()] }
+        if best == NO_NODE || (if left || end { x > was } else { x < was }) { best = id }
+    }
+    if best != NO_NODE { st.focus(best) }
+    true
+}
+
+// ------------------------------------------------------------------ status bar
+
+pub const STATUS_H: f32 = 14.0
+
+/// Small quiet words under the content of a window.
+pub struct StatusBar {
+    node: u32
+    layer: u16
+    left: Vec<u32>
+    right: Vec<u32>
+    theme: ovel.visual.Theme
+}
+
+/// `left` stand one after the other, and `right` do up to the right edge.
+pub fn status_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, left: [str], right: [str], x: f32, y: f32, w: f32) -> StatusBar {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, STATUS_H, theme.surface, theme.text)
+    let _ = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, 0.5, theme.border, theme.text)
+    let s = StatusBar { node, layer, left: Vec.new<u32>(), right: Vec.new<u32>(), theme }
+    for k in left { s.left.push(s.word(mut t, k)) }
+    for k in right { s.right.push(s.word(mut t, k)) }
+    s.arrange(mut t)
+    s
+}
+
+fn StatusBar.word(s: StatusBar, mut t: ovel.core.Tree, words: str) -> u32 {
+    let y = t.y[s.node.to_u64()] + 0.5 * (STATUS_H - ovel.widgets.text_height(t, 1u64))
+    let id = ovel.widgets.label(mut t, s.node, s.layer, s.theme, words, t.x[s.node.to_u64()], y).node_id
+    t.set_fg(id, s.theme.text_muted)
+    id
+}
+
+/// Put the words where they belong. Only those that move are written.
+fn StatusBar.arrange(s: StatusBar, mut t: ovel.core.Tree) {
+    let k = s.node.to_u64()
+    let x = t.x[k] + 6.0
+    for id in s.left {
+        let i = id.to_u64()
+        let w = ovel.widgets.text_width(t, t.text_str(id))
+        let _ = t.set_rect(id, x, t.y[i], w, t.h[i])
+        if w > 0.0 { x = x + w + 7.0 }
+    }
+    x = t.x[k] + t.w[k] - 6.0
+    for n in 0..s.right.len() {
+        let id = s.right[s.right.len() - 1u64 - n]
+        let i = id.to_u64()
+        let w = ovel.widgets.text_width(t, t.text_str(id))
+        let _ = t.set_rect(id, x - w, t.y[i], w, t.h[i])
+        if w > 0.0 { x = x - w - 7.0 }
+    }
+}
+
+/// Say something else at the left; the words after it make room.
+pub fn StatusBar.set_left(s: StatusBar, mut t: ovel.core.Tree, i: u64, words: str) requires i < s.left.len() {
+    if t.text_str(s.left[i]) == words { return }
+    t.set_text(s.left[i], words)
+    s.arrange(mut t)
+}
+
+pub fn StatusBar.set_right(s: StatusBar, mut t: ovel.core.Tree, i: u64, words: str) requires i < s.right.len() {
+    if t.text_str(s.right[i]) == words { return }
+    t.set_text(s.right[i], words)
+    s.arrange(mut t)
+}
+
+// ------------------------------------------------------------------ names and values
+
+/// Names with their values, which stand under each other right of the
+/// longest name. A long value goes on under itself.
+pub struct DescriptionList {
+    names: Vec<u32>
+    values: Vec<u32>
+    /// Where the values begin, and how wide they may be.
+    left: f32
+    room: f32
+    top: f32
+    /// How high the list is.
+    height: f32
+}
+
+const BESIDE: f32 = 12.0
+const UNDER: f32 = 5.0
+
+pub fn description_list(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, rows: [(str, str)], x: f32, y: f32, w: f32) -> DescriptionList {
+    let widest: f32 = 0.0
+    for (name, _) in rows { widest = std.f32.max(widest, ovel.widgets.text_width(t, name)) }
+    let left = x + widest + BESIDE
+    let d = DescriptionList { names: Vec.new<u32>(), values: Vec.new<u32>(), left, room: std.f32.max(x + w - left, 1.0), top: y, height: 0.0 }
+    for (name, value) in rows {
+        let a = ovel.widgets.label(mut t, parent, layer, theme, name, x, y).node_id
+        t.set_fg(a, theme.text_muted)
+        let b = t.add_node(parent, ovel.core.KIND_TEXT, layer, left, y, d.room, 1.0, 0u32, theme.text)
+        t.set_text(b, value)
+        d.names.push(a)
+        d.values.push(b)
+    }
+    d.arrange(mut t)
+    d
+}
+
+fn DescriptionList.arrange(mut d: DescriptionList, mut t: ovel.core.Tree) {
+    let y = d.top
+    for i in 0..d.values.len() {
+        let lines = std.num.max(ovel.widgets.wrapped_lines(t, t.text(d.values[i]), d.room), 1u64)
+        let h = ovel.widgets.text_height(t, lines)
+        t.move_to(d.names[i], t.x[d.names[i].to_u64()], y)
+        let _ = t.set_rect(d.values[i], d.left, y, d.room, h)
+        y = y + h + UNDER
+    }
+    d.height = std.f32.max(y - UNDER - d.top, 0.0)
+}
+
+/// Give row `i` another value; the rows under it make room for its lines.
+pub fn DescriptionList.set(mut d: DescriptionList, mut t: ovel.core.Tree, i: u64, value: str) requires i < d.values.len() {
+    if t.text_str(d.values[i]) == value { return }
+    t.set_text(d.values[i], value)
+    d.arrange(mut t)
+}
+
+// ------------------------------------------------------------------ panes
+
+const GRIP: f32 = 5.0
+
+/// Two panes for any contents, beside or under each other, with a grip
+/// between them. Add what is in a pane with `first` or `second` as its parent
+/// and on that pane's layer, as if the panes stood as they were made: a drag
+/// writes the panes and the grip, and none of what is in them.
+pub struct Panes {
+    first: u32
+    second: u32
+    first_layer: u16
+    second_layer: u16
+    grip: u32
+    line: u32
+    down: bool
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// How much the first one has now, and had at first.
+    size: f32
+    start: f32
+    least: f32
+    held: bool
+    over: bool
+    glow: ovel.motion.Glide
+    dull: u32
+    lit: u32
+}
+
+/// The first pane has `size` px, and each keeps at least `least`. With
+/// `down` the second one is under the first.
+pub fn panes(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, down: bool, size: f32, least: f32, x: f32, y: f32, w: f32, h: f32) -> Panes requires 2.0 * least + GRIP <= (if down { h } else { w }) {
+    let first = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let first_layer = t.add_scroll_layer(first)
+    let second = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let second_layer = t.add_scroll_layer(second)
+    let grip = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(grip, true)
+    let line = t.add_node(grip, ovel.core.KIND_BOX, layer, x, y, 0.5, 0.5, theme.border, theme.text)
+    let p = Panes { first, second, first_layer, second_layer, grip, line, down, x, y, w, h, size: 0.0, start: 0.0, least, held: false, over: false, glow: ovel.motion.glide(0.0, 0.15), dull: theme.border, lit: theme.accent_2 }
+    p.start = p.fit(size)
+    p.size = p.start
+    p.arrange(mut t)
+    p
+}
+
+/// Where the second pane begins now, across the grip.
+fn Panes.fit(p: Panes, size: f32) -> f32 {
+    let whole = if p.down { p.h } else { p.w }
+    if size > p.least { std.f32.min(size, whole - GRIP - p.least).round() } else { p.least }
+}
+
+fn Panes.arrange(p: Panes, mut t: ovel.core.Tree) {
+    let at = p.size + GRIP
+    // The line is half a unit wide, and two while it is lit.
+    let wide = 0.5 + 0.5 * (p.glow.at * 2.0 + 0.5).floor()
+    let mid = p.size + 0.5 * (GRIP - wide)
+    if p.down {
+        let _ = t.set_rect(p.first, p.x, p.y, p.w, p.size)
+        let _ = t.set_rect(p.second, p.x, p.y + at, p.w, p.h - at)
+        let _ = t.set_rect(p.grip, p.x, p.y + p.size, p.w, GRIP)
+        let _ = t.set_rect(p.line, p.x, p.y + mid, p.w, wide)
+    } else {
+        let _ = t.set_rect(p.first, p.x, p.y, p.size, p.h)
+        let _ = t.set_rect(p.second, p.x + at, p.y, p.w - at, p.h)
+        let _ = t.set_rect(p.grip, p.x + p.size, p.y, GRIP, p.h)
+        let _ = t.set_rect(p.line, p.x + mid, p.y, wide, p.h)
+    }
+}
+
+pub fn Panes.set(mut p: Panes, mut t: ovel.core.Tree, size: f32) {
+    let to = p.fit(size)
+    let by = p.size - to
+    if by == 0.0 { return }
+    p.size = to
+    t.scroll_layer(p.second_layer, if p.down { 0.0 } else { by }, if p.down { by } else { 0.0 })
+    p.arrange(mut t)
+}
+
+pub fn Panes.owns_grip(p: Panes, node: u32) -> bool { node == p.grip || node == p.line }
+
+/// A press on the grip begins a drag, and a double one gives the first size back.
+pub fn Panes.on_press(mut p: Panes, mut t: ovel.core.Tree, node: u32, clicks: u32) -> bool {
+    if !p.owns_grip(node) { return false }
+    p.held = true
+    p.light()
+    if clicks % 2u32 == 0u32 { p.set(mut t, p.start) }
+    true
+}
+
+/// Bring the middle of the grip to a point of the panes' own layer.
+pub fn Panes.drag_to(mut p: Panes, mut t: ovel.core.Tree, px: f32, py: f32) { p.set(mut t, (if p.down { py - p.y } else { px - p.x }) - 0.5 * GRIP) }
+
+pub fn Panes.on_release(mut p: Panes) {
+    p.held = false
+    p.light()
+}
+
+pub fn Panes.on_hover(mut p: Panes, node: u32) {
+    p.over = p.owns_grip(node)
+    p.light()
+}
+
+fn Panes.light(mut p: Panes) { p.glow.go(if p.held || p.over { 1.0 } else { 0.0 }) }
+
+/// The arrows move the grip, Home and End take it to its ends, and Enter back.
+pub fn Panes.on_key(mut p: Panes, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != p.grip { return false }
+    let (less, more) = if p.down { (ovel.input.KEY_UP, ovel.input.KEY_DOWN) } else { (ovel.input.KEY_LEFT, ovel.input.KEY_RIGHT) }
+    let to = if key == less { p.size - 8.0 } else if key == more { p.size + 8.0 } else if key == ovel.input.KEY_HOME { p.least } else if key == ovel.input.KEY_END { 1.0e9 } else if key == ovel.input.KEY_ENTER { p.start } else { return false }
+    p.set(mut t, to)
+    true
+}
+
+/// The line of the grip lights up. True while it does.
+pub fn Panes.tick(mut p: Panes, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if p.glow.rests() { return false }
+    let moves = p.glow.step(dt_s)
+    t.set_bg(p.line, ovel.render.lerp_rgba(p.dull, p.lit, (255.0 * p.glow.at + 0.5).to_u32()))
+    p.arrange(mut t)
+    moves
+}

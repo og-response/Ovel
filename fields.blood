@@ -1,0 +1,894 @@
+/// Ovel Fields — fields that know what goes into them: a time of the day, a
+/// keyboard shortcut, and several of many options.
+namespace ovel.fields
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// How tall a field is.
+pub const FIELD_H: f32 = 18.0
+
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+/// The box of a field, which takes the focus.
+fn frame(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(id, theme.radius + 1.0)
+    t.set_edge(id, theme.border)
+    t.set_focusable(id, true)
+    id
+}
+
+/// Where a line of text begins in a field at `y`.
+fn text_top(t: ovel.core.Tree, y: f32) -> f32 { y + 0.5 * (FIELD_H - ovel.widgets.text_height(t, 1u64)) }
+
+// ------------------------------------------------------------------ time
+
+/// The seconds of a day, less one: 23:59:59.
+pub const LAST: i32 = 86399i32
+const HOUR: u8 = 0u8
+const MINUTE: u8 = 1u8
+const SECOND: u8 = 2u8
+const HALF: u8 = 3u8
+
+/// How a time field shows a time, and the times it takes, in seconds since midnight.
+@derive(Copy, Eq, Show)
+pub struct TimeSpec {
+    /// Hours from 12 to 11 twice, with AM or PM after them.
+    twelve: bool = false
+    seconds: bool = false
+    first: i32 = 0i32
+    last: i32 = 86399i32
+}
+
+/// A field for a time of the day, as `09:30`, or `--:--` while there is
+/// none. Digits fill the hour and go on to the minute; Left, Right and a
+/// press go to a part; Up, Down and the arrows step it; Backspace empties it.
+pub struct TimeField {
+    node: u32
+    /// Behind the part that is typed now.
+    bed: u32
+    bed_x: ovel.motion.Glide
+    /// The parts that show, their text nodes and where each has its middle.
+    parts: Vec<u8>
+    texts: Vec<u32>
+    mids: Vec<f32>
+    cell: f32
+    up: u32
+    down: u32
+    up_icon: u32
+    down_icon: u32
+    spec: TimeSpec
+    /// The number of each of the four parts, below 0 where there is none.
+    draft: [i32; 4]
+    at: u64
+    /// The part has one digit and may get another.
+    begun: bool
+    touched: bool
+    focused: bool
+    /// The time, in seconds since midnight, or -1.
+    value: i32
+    changed: bool
+    ink: u32
+    muted: u32
+}
+
+const COLON: f32 = 4.0
+
+fn time_cell(t: ovel.core.Tree) -> f32 { std.f32.max(ovel.widgets.text_width(t, "00"), ovel.widgets.text_width(t, "PM")) + 3.0 }
+
+/// How wide a time field is.
+pub fn time_width(t: ovel.core.Tree, spec: TimeSpec) -> f32 {
+    let n = 2.0 + (if spec.seconds { 1.0 } else { 0.0 }) + (if spec.twelve { 1.0 } else { 0.0 })
+    (22.0 + n * time_cell(t) + (n - 1.0) * COLON).ceil()
+}
+
+/// A field that shows `value`, in seconds since midnight, or nothing below 0.
+pub fn time_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, value: i32, spec: TimeSpec, x: f32, y: f32) -> TimeField requires spec.first <= spec.last {
+    let cell = time_cell(t)
+    let colon = COLON
+    let parts = [HOUR, MINUTE].to_vec()
+    if spec.seconds { parts.push(SECOND) }
+    if spec.twelve { parts.push(HALF) }
+    let w = time_width(t, spec)
+    let node = frame(mut t, parent, layer, theme, x, y, w)
+    let bed = t.add_node(node, ovel.core.KIND_BOX, layer, x + 4.0, y + 2.5, cell, FIELD_H - 5.0, 0u32, theme.text)
+    t.set_radius(bed, std.f32.max(theme.radius - 1.0, 0.0))
+    let f = TimeField { node, bed, bed_x: ovel.motion.glide(x + 4.0, 0.16), parts, texts: Vec.new<u32>(), mids: Vec.new<f32>(), cell, up: 0u32, down: 0u32, up_icon: 0u32, down_icon: 0u32, spec, draft: [-1i32, -1, -1, -1], at: 0u64, begun: false, touched: false, focused: false, value: -1i32, changed: false, ink: theme.text, muted: theme.text_muted }
+    let top = text_top(t, y)
+    let pen = x + 4.0
+    for i in 0..f.parts.len() {
+        if i > 0u64 {
+            if f.parts[i] != HALF {
+                let c = ovel.widgets.text_width(t, ":")
+                let id = ovel.widgets.label(mut t, node, layer, theme, ":", pen + 0.5 * (colon - c), top - 0.5).node_id
+                t.set_fg(id, theme.text_muted)
+            }
+            pen = pen + colon
+        }
+        f.texts.push(ovel.widgets.label(mut t, node, layer, theme, "00", pen, top).node_id)
+        f.mids.push(pen + 0.5 * cell)
+        pen = pen + cell
+    }
+    let ax = x + w - 14.0
+    f.up = t.add_node(node, ovel.core.KIND_BOX, layer, ax, y + 1.5, 12.0, 0.5 * FIELD_H - 1.5, 0u32, theme.text)
+    f.down = t.add_node(node, ovel.core.KIND_BOX, layer, ax, y + 0.5 * FIELD_H, 12.0, 0.5 * FIELD_H - 1.5, 0u32, theme.text)
+    t.set_radius(f.up, 2.0)
+    t.set_radius(f.down, 2.0)
+    f.up_icon = ovel.display.smooth_icon(mut t, f.up, layer, ovel.icons.CHEVRON_UP, ax + 2.5, y + 2.0, 7.0, theme.text_muted)
+    f.down_icon = ovel.display.smooth_icon(mut t, f.down, layer, ovel.icons.CHEVRON_DOWN, ax + 2.5, y + FIELD_H - 9.0, 7.0, theme.text_muted)
+    f.set(mut t, value)
+    f
+}
+
+/// Show `value`, in seconds since midnight, or nothing below 0.
+pub fn TimeField.set(mut f: TimeField, mut t: ovel.core.Tree, value: i32) {
+    f.value = if value < 0i32 { -1i32 } else { std.num.min(value, LAST) }
+    f.draft = f.draft_of(f.value)
+    f.begun = false
+    f.touched = false
+    f.write(mut t)
+}
+
+/// True once after the user gave another time, or emptied it: see `value`.
+pub fn TimeField.take_changed(mut f: TimeField) -> bool {
+    let c = f.changed
+    f.changed = false
+    c
+}
+
+fn TimeField.draft_of(f: TimeField, v: i32) -> [i32; 4] {
+    if v < 0i32 { return [-1i32, -1, -1, -1] }
+    let h = v / 3600i32
+    [if f.spec.twelve { (h + 11i32) % 12i32 + 1i32 } else { h }, v / 60i32 % 60i32, v % 60i32, h / 12i32]
+}
+
+/// The seconds that the parts say, or -1 while one is empty.
+fn TimeField.seconds_of(f: TimeField, d: [i32; 4]) -> i32 {
+    for p in f.parts { if d[p.to_u64()] < 0i32 { return -1i32 } }
+    let h = if f.spec.twelve { d[0] % 12i32 + 12i32 * d[3] } else { d[0] }
+    h * 3600i32 + d[1] * 60i32 + (if f.spec.seconds { d[2] } else { 0i32 })
+}
+
+fn TimeField.range(f: TimeField, p: u8) -> (i32, i32) {
+    if p == HOUR { return if f.spec.twelve { (1i32, 12i32) } else { (0i32, 23i32) } }
+    if p == HALF { (0i32, 1i32) } else { (0i32, 59i32) }
+}
+
+fn TimeField.fit(f: TimeField, v: i32) -> i32 { std.num.clamp(v, f.spec.first, f.spec.last) }
+
+fn TimeField.write(mut f: TimeField, mut t: ovel.core.Tree) {
+    for i in 0..f.parts.len() {
+        let n = f.draft[f.parts[i].to_u64()]
+        let words = if n < 0i32 { "--" } else if f.parts[i] == HALF { if n == 0i32 { "AM" } else { "PM" } } else { "${n / 10i32}${n % 10i32}" }
+        if t.text_str(f.texts[i]) != words {
+            t.set_text(f.texts[i], words)
+        }
+        let w = ovel.widgets.text_width(t, words)
+        let k = f.texts[i].to_u64()
+        let _ = t.set_rect(f.texts[i], f.mids[i] - 0.5 * w, t.y[k], w, t.h[k])
+        t.set_fg(f.texts[i], if n < 0i32 { f.muted } else { f.ink })
+    }
+    t.set_bg(f.bed, if f.focused { ovel.display.with_alpha(f.ink, 44u32) } else { 0u32 })
+    let to = f.mids[f.at] - 0.5 * f.cell
+    if f.focused { f.bed_x.go(to) } else { f.bed_x.jump(to) }
+    t.move_to(f.bed, f.bed_x.at, t.y[f.bed.to_u64()])
+}
+
+/// The bed slides to its part. True while it does.
+pub fn TimeField.tick(mut f: TimeField, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if f.bed_x.rests() { return false }
+    let moves = f.bed_x.step(dt_s)
+    t.move_to(f.bed, f.bed_x.at, t.y[f.bed.to_u64()])
+    moves
+}
+
+/// Take what is typed for the value. While it is outside of the times the
+/// field takes, that waits until the user is `done`.
+fn TimeField.tell(mut f: TimeField, mut t: ovel.core.Tree, done: bool) {
+    let v = f.seconds_of(f.draft)
+    if done && f.touched && v >= 0i32 {
+        v = f.fit(v)
+        f.draft = f.draft_of(v)
+    }
+    if f.touched && !f.begun && (done || v < 0i32 || f.fit(v) == v) && v != f.value {
+        f.value = v
+        f.changed = true
+    }
+    if done { f.touched = false }
+    f.write(mut t)
+}
+
+/// A part with one digit has all that it gets: a lone 0 of twelve hours is 12.
+fn TimeField.end_part(mut f: TimeField) {
+    let p = f.parts[f.at]
+    if f.begun && f.draft[p.to_u64()] < f.range(p).0 { f.draft[p.to_u64()] = 12i32 }
+    f.begun = false
+}
+
+fn TimeField.go(mut f: TimeField, mut t: ovel.core.Tree, to: u64) {
+    f.end_part()
+    f.at = std.num.min(to, f.parts.len() - 1u64)
+    f.tell(mut t, false)
+}
+
+fn TimeField.next(mut f: TimeField, mut t: ovel.core.Tree) { f.go(mut t, f.at + 1u64) }
+
+fn TimeField.digit(mut f: TimeField, mut t: ovel.core.Tree, d: i32) {
+    let p = f.parts[f.at]
+    if p == HALF { return }
+    let (least, most) = f.range(p)
+    let was = f.draft[p.to_u64()]
+    if f.begun {
+        let both = was * 10i32 + d
+        if both < least || both > most {
+            // The digit is of the next part, as the 3 of 9:30 in one go.
+            if f.at + 1u64 < f.parts.len() && f.parts[f.at + 1u64] != HALF {
+                f.next(mut t)
+                f.digit(mut t, d)
+                return
+            }
+            f.begun = false
+        } else {
+            f.draft[p.to_u64()] = both
+            f.touched = true
+            f.begun = false
+            f.next(mut t)
+            return
+        }
+    }
+    f.draft[p.to_u64()] = d
+    f.touched = true
+    f.begun = d * 10i32 <= most
+    if f.begun { f.tell(mut t, false) } else { f.next(mut t) }
+}
+
+/// Typed or pasted text; a whole time may be pasted, as `9:30 pm` or `0930`.
+pub fn TimeField.on_text(mut f: TimeField, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != f.node { return false }
+    let b = std.bytes.of_str(s)
+    if b.len() > 2u64 {
+        let v = f.parse(b)
+        if v >= 0i32 {
+            f.begun = false
+            f.touched = true
+            f.draft = f.draft_of(f.fit(v))
+            f.tell(mut t, false)
+        }
+        return true
+    }
+    for c in b {
+        let k = lower(c)
+        if c >= 48u8 && c <= 57u8 {
+            f.digit(mut t, (c - 48u8).to_i32())
+        } else if f.spec.twelve && (k == 97u8 || k == 112u8) {
+            f.end_part()
+            f.at = f.parts.len() - 1u64
+            f.draft[3] = if k == 97u8 { 0i32 } else { 1i32 }
+            f.touched = true
+            f.tell(mut t, false)
+        } else if (c == 58u8 || c == 46u8 || c == 32u8 || c == 44u8) && f.draft[f.parts[f.at].to_u64()] >= 0i32 {
+            f.next(mut t)
+        }
+    }
+    true
+}
+
+/// The time that `b` says, or -1.
+fn TimeField.parse(f: TimeField, b: [u8]) -> i32 {
+    let numbers = Vec.new<i32>()
+    let digits = Vec.new<u64>()
+    let half = -1i32
+    let in_number = false
+    for i in 0..b.len() {
+        let c = lower(b[i])
+        if c >= 48u8 && c <= 57u8 {
+            if !in_number {
+                numbers.push(0i32)
+                digits.push(0u64)
+            }
+            let k = numbers.len() - 1u64
+            // More digits than a time has are none.
+            if digits[k] == 6u64 { return -1i32 }
+            numbers[k] = numbers[k] * 10i32 + (c - 48u8).to_i32()
+            digits[k] = digits[k] + 1u64
+            in_number = true
+            continue
+        }
+        in_number = false
+        // Of the letters after the time the first one says which half.
+        if half < 0i32 && numbers.len() > 0u64 && (c == 97u8 || c == 112u8) { half = if c == 97u8 { 0i32 } else { 1i32 } }
+    }
+    if numbers.len() == 0u64 { return -1i32 }
+    let (h, m, s) = (numbers[0], 0i32, 0i32)
+    if numbers.len() == 1u64 {
+        if digits[0] > 4u64 {
+            s = h % 100i32
+            h = h / 100i32
+        }
+        if digits[0] > 2u64 {
+            m = h % 100i32
+            h = h / 100i32
+        }
+    } else {
+        m = numbers[1]
+        if numbers.len() > 2u64 { s = numbers[2] }
+    }
+    if half >= 0i32 && h >= 1i32 && h <= 12i32 { h = h % 12i32 + 12i32 * half }
+    if h > 23i32 || m > 59i32 || s > 59i32 { return -1i32 }
+    h * 3600i32 + m * 60i32 + (if f.spec.seconds { s } else { 0i32 })
+}
+
+/// Step the part up or down, round its ends.
+fn TimeField.step(mut f: TimeField, mut t: ovel.core.Tree, up: bool) {
+    f.end_part()
+    let p = f.parts[f.at]
+    let (least, most) = f.range(p)
+    let was = f.draft[p.to_u64()]
+    let now = if was < 0i32 { if up { least } else { most } } else if up { if was >= most { least } else { was + 1i32 } } else if was <= least { most } else { was - 1i32 }
+    f.draft[p.to_u64()] = now
+    // 11 is before 12, which begins the other half.
+    if f.spec.twelve && p == HOUR && f.draft[3] >= 0i32 && ((was == 11i32 && now == 12i32) || (was == 12i32 && now == 11i32)) { f.draft[3] = 1i32 - f.draft[3] }
+    let v = f.seconds_of(f.draft)
+    if v >= 0i32 { f.draft = f.draft_of(f.fit(v)) }
+    f.touched = true
+    f.tell(mut t, false)
+}
+
+pub fn TimeField.on_key(mut f: TimeField, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    if focused != f.node || mods != 0u8 { return false }
+    if key == ovel.input.KEY_LEFT {
+        f.go(mut t, if f.at > 0u64 { f.at - 1u64 } else { 0u64 })
+    } else if key == ovel.input.KEY_RIGHT {
+        f.next(mut t)
+    } else if key == ovel.input.KEY_HOME {
+        f.go(mut t, 0u64)
+    } else if key == ovel.input.KEY_END {
+        f.go(mut t, f.parts.len())
+    } else if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN {
+        f.step(mut t, key == ovel.input.KEY_UP)
+    } else if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        let p = f.parts[f.at].to_u64()
+        f.begun = false
+        if f.draft[p] < 0i32 {
+            f.go(mut t, if f.at > 0u64 { f.at - 1u64 } else { 0u64 })
+            return true
+        }
+        f.draft[p] = -1i32
+        f.touched = true
+        f.tell(mut t, false)
+    } else if key == ovel.input.KEY_ENTER {
+        f.end_part()
+        f.tell(mut t, true)
+    } else {
+        return false
+    }
+    true
+}
+
+/// A press on an arrow steps, and one on a part goes to it. `px` is on the screen.
+pub fn TimeField.on_press(mut f: TimeField, mut t: ovel.core.Tree, hit: u32, px: f32) -> bool {
+    if !ovel.cards.is_in(t, hit, f.node) { return false }
+    f.show_focus(mut t, f.node)
+    if hit == f.up || hit == f.up_icon || hit == f.down || hit == f.down_icon {
+        f.step(mut t, hit == f.up || hit == f.up_icon)
+        return true
+    }
+    let x = px + t.layer_view(t.layer_ids[f.node.to_u64()]).dx
+    let to: u64 = 0u64
+    for i in 0..f.mids.len() { if x >= f.mids[i] - 0.5 * f.cell - 1.5 { to = i } }
+    f.go(mut t, to)
+    true
+}
+
+/// Tell it where the focus is: one that leaves ends the typing.
+pub fn TimeField.show_focus(mut f: TimeField, mut t: ovel.core.Tree, focused: u32) {
+    let on = focused == f.node
+    if on == f.focused { return }
+    f.focused = on
+    if !on {
+        f.end_part()
+        f.at = 0u64
+    }
+    f.tell(mut t, !on)
+}
+
+// ------------------------------------------------------------------ shortcut
+
+/// The most keys of a shortcut: four that are held, and one.
+const CAPS: u64 = 5u64
+
+/// A field that shows a shortcut as keys, and takes another one from the
+/// keyboard. A press, Enter or Space has it wait for the keys. Escape leaves
+/// the shortcut as it was; Backspace, Delete and the cross take it away.
+pub struct ShortcutField {
+    node: u32
+    caps: Vec<u32>
+    label: u32
+    cross: u32
+    cross_icon: u32
+    /// The key, 0 for no shortcut, and the `MOD_` bits held with it.
+    key: u32
+    mods: u8
+    waits: bool
+    changed: bool
+    /// What the key beside the space bar is called.
+    meta: str
+    empty: str
+    time: f32
+    edge: u32
+    lit: u32
+}
+
+pub fn shortcut_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, meta: str, x: f32, y: f32, w: f32) -> ShortcutField {
+    let node = frame(mut t, parent, layer, theme, x, y, w)
+    let label = ovel.widgets.label(mut t, node, layer, theme, "Press the keys", x + 6.0, text_top(t, y)).node_id
+    t.set_fg(label, theme.text_muted)
+    let caps = Vec.with_capacity<u32>(CAPS)
+    for _ in 0..CAPS {
+        let c = t.add_node(node, ovel.core.KIND_BUTTON, layer, x, y + 3.0, 0.0, FIELD_H - 6.0, mix(theme.surface_alt, theme.text, 0.1), theme.text)
+        t.set_radius(c, std.f32.max(theme.radius - 1.0, 0.0))
+        t.set_sheen(c, theme.sheen)
+        t.set_focusable(c, false)
+        caps.push(c)
+    }
+    let cross = t.add_node(node, ovel.core.KIND_BOX, layer, x + w - 15.0, y + 3.0, 12.0, 12.0, 0u32, theme.text)
+    t.set_radius(cross, 3.0)
+    let cross_icon = ovel.display.smooth_icon(mut t, cross, layer, ovel.icons.CLOSE, x + w - 12.5, y + 5.5, 7.0, theme.text_muted)
+    let f = ShortcutField { node, caps, label, cross, cross_icon, key: 0u32, mods: 0u8, waits: false, changed: false, meta: meta.clone(), empty: "No shortcut", time: 0.0, edge: theme.border, lit: theme.accent_2 }
+    f.draw(mut t)
+    f
+}
+
+/// What the key `key` is called.
+fn key_name(key: u32) -> str {
+    if key >= ovel.input.KEY_F1 && key < ovel.input.KEY_F1 + 12u32 { return "F${key - ovel.input.KEY_F1 + 1u32}" }
+    for (k, name) in [(ovel.input.KEY_SPACE, "Space"), (ovel.input.KEY_ENTER, "Enter"), (ovel.input.KEY_TAB, "Tab"), (ovel.input.KEY_ESCAPE, "Esc"), (ovel.input.KEY_BACKSPACE, "Backspace"), (ovel.input.KEY_DELETE, "Delete"), (ovel.input.KEY_INSERT, "Insert"), (ovel.input.KEY_LEFT, "Left"), (ovel.input.KEY_RIGHT, "Right"), (ovel.input.KEY_UP, "Up"), (ovel.input.KEY_DOWN, "Down"), (ovel.input.KEY_HOME, "Home"), (ovel.input.KEY_END, "End"), (ovel.input.KEY_PAGE_UP, "PgUp"), (ovel.input.KEY_PAGE_DOWN, "PgDn")] {
+        if k == key { return name.clone() }
+    }
+    let out = ""
+    std.text.push_char(mut out, std.text.Char.check(if key >= 97u32 && key <= 122u32 { key - 32u32 } else { key }) ?? std.text.Char(63u32))
+    out
+}
+
+/// With a key that types nothing, or one of the F keys: a letter alone is typed.
+fn is_shortcut(key: u32, mods: u8) -> bool {
+    (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_ALT | ovel.input.MOD_META)) != 0u8 || (key >= ovel.input.KEY_F1 && key < ovel.input.KEY_F1 + 12u32)
+}
+
+fn ShortcutField.draw(mut f: ShortcutField, mut t: ovel.core.Tree) {
+    let is_set = f.key != 0u32 && !f.waits
+    let names = Vec.new<str>()
+    if is_set {
+        for (bit, name) in [(ovel.input.MOD_CTRL, "Ctrl"), (ovel.input.MOD_ALT, "Alt"), (ovel.input.MOD_SHIFT, "Shift")] { if (f.mods & bit) != 0u8 { names.push(name.clone()) } }
+        if (f.mods & ovel.input.MOD_META) != 0u8 { names.push(f.meta.clone()) }
+        names.push(key_name(f.key))
+    }
+    let k = f.node.to_u64()
+    let pen = t.x[k] + 4.0
+    for i in 0..CAPS {
+        let c = f.caps[i].to_u64()
+        t.set_visible(f.caps[i], i < names.len())
+        if i >= names.len() { continue }
+        let w = std.f32.max(ovel.widgets.text_width(t, names[i]) + 6.0, FIELD_H - 6.0)
+        t.set_text(f.caps[i], names[i])
+        let _ = t.set_rect(f.caps[i], pen, t.y[c], w, t.h[c])
+        pen = pen + w + 2.0
+    }
+    t.set_visible(f.label, !is_set)
+    if !is_set {
+        let words = if f.waits { "Press the keys" } else { f.empty.clone() }
+        t.set_text(f.label, words)
+        let l = f.label.to_u64()
+        let _ = t.set_rect(f.label, t.x[l], t.y[l], ovel.widgets.text_width(t, words), t.h[l])
+    }
+    t.set_visible(f.cross, is_set)
+    if !f.waits { t.set_edge(f.node, f.edge) }
+}
+
+/// Show another shortcut; `key` 0 for none.
+pub fn ShortcutField.set(mut f: ShortcutField, mut t: ovel.core.Tree, key: u32, mods: u8) {
+    f.key = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+    f.mods = if key == 0u32 { 0u8 } else { mods }
+    f.waits = false
+    f.draw(mut t)
+}
+
+pub fn ShortcutField.take_changed(mut f: ShortcutField) -> bool {
+    let c = f.changed
+    f.changed = false
+    c
+}
+
+fn ShortcutField.take(mut f: ShortcutField, mut t: ovel.core.Tree, key: u32, mods: u8) {
+    let (k, m) = (f.key, f.mods)
+    f.set(mut t, key, mods)
+    if f.key != k || f.mods != m { f.changed = true }
+}
+
+fn ShortcutField.wait(mut f: ShortcutField, mut t: ovel.core.Tree, on: bool) {
+    if f.waits == on { return }
+    f.waits = on
+    f.time = 0.0
+    f.draw(mut t)
+}
+
+/// While it waits its edge glows and fades. True then.
+pub fn ShortcutField.tick(mut f: ShortcutField, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !f.waits { return false }
+    f.time = f.time + dt_s
+    if f.time > 1.6 { f.time = f.time - 1.6 }
+    let k = 0.6 - 0.4 * std.f32.cos(f.time / 1.6 * ovel.path.TURN)
+    t.set_edge(f.node, ovel.display.with_alpha(f.lit, (255.0 * k).to_u32()))
+    true
+}
+
+pub fn ShortcutField.on_click(mut f: ShortcutField, mut t: ovel.core.Tree, node: u32) -> bool {
+    if !ovel.cards.is_in(t, node, f.node) { return false }
+    if node == f.cross || node == f.cross_icon { f.take(mut t, 0u32, 0u8) } else { f.wait(mut t, true) }
+    true
+}
+
+/// Offer it a key before any other part of the app, which may have that shortcut.
+pub fn ShortcutField.on_key(mut f: ShortcutField, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    if focused != f.node { return false }
+    let plain = mods == 0u8
+    if plain && (key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE) {
+        f.take(mut t, 0u32, 0u8)
+        return true
+    }
+    if !f.waits {
+        if !plain || (key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE) { return false }
+        f.wait(mut t, true)
+        return true
+    }
+    if plain && key == ovel.input.KEY_ESCAPE {
+        f.wait(mut t, false)
+        return true
+    }
+    if is_shortcut(key, mods) {
+        f.take(mut t, key, mods)
+        return true
+    }
+    // Tab leaves the field, and other keys wait for one that is held.
+    key != ovel.input.KEY_TAB
+}
+
+/// A focus that leaves ends the wait.
+pub fn ShortcutField.show_focus(mut f: ShortcutField, mut t: ovel.core.Tree, focused: u32) { if focused != f.node { f.wait(mut t, false) } }
+
+// ------------------------------------------------------------------ several of many
+
+const TAG_H: f32 = 13.0
+const TAG_GAP: f32 = 2.5
+/// The least room for what is typed.
+const TYPED: f32 = 34.0
+/// The most rows of the list.
+const ROWS: u64 = 8u64
+const TAG_S: f32 = 0.18
+
+@derive(Copy)
+struct Tag {
+    node: u32
+    label: u32
+    cross: u32
+    w: f32
+    x: ovel.motion.Glide
+    y: ovel.motion.Glide
+    on: bool
+}
+
+/// A field that takes several of many options and shows each as a tag. Text
+/// finds options in the list under it; Enter or a press adds the marked one
+/// or takes it away; Backspace takes the last tag. The field grows with its
+/// tags. Create it last among what it opens over.
+pub struct MultiSelect {
+    node: u32
+    field: ovel.controls.TextInput
+    options: Vec<str>
+    tags: Vec<Tag>
+    /// The options that are chosen, in the order they were.
+    chosen: Vec<u64>
+    popup: ovel.pickers.ListPopup
+    checks: Vec<u32>
+    /// The options that the text finds, and the first of them that shows.
+    found: Vec<u64>
+    first: u64
+    hot: u64
+    high: ovel.motion.Glide
+    changed: bool
+    w: f32
+}
+
+pub fn multi_select(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, options: [str], chosen: [u64], x: f32, y: f32, w: f32) -> MultiSelect requires options.len() > 0u64 && w > 2.0 * TYPED {
+    let node = frame(mut t, parent, layer, theme, x, y, w)
+    t.set_focusable(node, false)
+    let tags = Vec.with_capacity<Tag>(options.len())
+    let words = Vec.with_capacity<str>(options.len())
+    let line = ovel.widgets.text_height(t, 1u64)
+    let most = w - 2.0 * TAG_GAP - 14.0
+    for o in options {
+        let name = ovel.widgets.ellipsized(t, o, most - 16.0)
+        let tw = ovel.widgets.text_width(t, name)
+        let tag = t.add_node(node, ovel.core.KIND_BOX, layer, x + TAG_GAP, y + TAG_GAP, tw + 16.0, TAG_H, mix(theme.surface_alt, theme.text, 0.12), theme.text)
+        t.set_radius(tag, std.f32.max(theme.radius - 0.5, 0.0))
+        t.set_sheen(tag, theme.sheen)
+        let label = ovel.widgets.label(mut t, tag, layer, theme, name, x + TAG_GAP + 4.0, y + TAG_GAP + 0.5 * (TAG_H - line)).node_id
+        let cross = ovel.display.smooth_icon(mut t, tag, layer, ovel.icons.CLOSE, x + TAG_GAP + tw + 6.0, y + TAG_GAP + 3.0, 7.0, theme.text_muted)
+        t.set_visible(tag, false)
+        tags.push(Tag { node: tag, label, cross, w: tw + 16.0, x: ovel.motion.glide(0.0, TAG_S), y: ovel.motion.glide(0.0, TAG_S), on: false })
+        words.push(o.clone())
+    }
+    let field = ovel.controls.text_input(mut t, node, layer, theme, placeholder, x, y, TYPED)
+    t.set_bg(field.box_id, 0u32)
+    t.set_edge(field.box_id, 0u32)
+    let _ = ovel.display.smooth_icon(mut t, node, layer, ovel.icons.CHEVRON_DOWN, x + w - 12.0, y + 5.0, 8.0, theme.text_muted)
+    let rows = std.num.min(options.len(), ROWS)
+    let popup = ovel.pickers.list_popup(mut t, NO_NODE, layer, theme, x, y + FIELD_H + 3.0, w, rows)
+    let checks = Vec.with_capacity<u32>(rows)
+    for r in popup.rows {
+        let k = r.to_u64()
+        let c = ovel.display.smooth_icon(mut t, r, layer, ovel.icons.CHECK, t.x[k] + t.w[k] - 11.0, t.y[k] + 0.5 * (t.h[k] - 7.0), 7.0, theme.accent)
+        t.set_visible(c, false)
+        checks.push(c)
+    }
+    let m = MultiSelect { node, field, options: words, tags, chosen: Vec.new<u64>(), popup, checks, found: Vec.new<u64>(), first: 0u64, hot: 0u64, high: ovel.motion.glide(FIELD_H, TAG_S), changed: false, w }
+    for i in chosen { if i < m.options.len() && !m.chosen.contains(i) { m.chosen.push(i) } }
+    m.arrange(mut t, true)
+    m
+}
+
+/// Give each tag and the text their places: at once, or gliding there.
+fn MultiSelect.arrange(mut m: MultiSelect, mut t: ovel.core.Tree, at_once: bool) {
+    let k = m.node.to_u64()
+    let right = m.w - 14.0
+    let (px, py) = (TAG_GAP, TAG_GAP)
+    for i in 0..m.tags.len() {
+        if m.tags[i].on && !m.chosen.contains(i) {
+            t.set_visible(m.tags[i].node, false)
+            m.tags[i] = Tag { on: false, ..m.tags[i] }
+        }
+    }
+    for i in m.chosen {
+        let g = m.tags[i]
+        if px > TAG_GAP && px + g.w > right {
+            px = TAG_GAP
+            py = py + TAG_H + TAG_GAP
+        }
+        if !g.on || at_once {
+            g.x.jump(px)
+            g.y.jump(py)
+            t.set_visible(g.node, true)
+            g.on = true
+        } else {
+            g.x.go(px)
+            g.y.go(py)
+        }
+        m.tags[i] = g
+        m.put_tag(mut t, i)
+        px = px + g.w + TAG_GAP
+    }
+    if px > TAG_GAP && px + TYPED > right {
+        px = TAG_GAP
+        py = py + TAG_H + TAG_GAP
+    }
+    let fh = t.h[m.field.box_id.to_u64()]
+    m.field.place(mut t, t.x[k] + px + (if px > TAG_GAP { 0.0 } else { 2.0 }), t.y[k] + py + 0.5 * (TAG_H - fh), right - px)
+    let high = py + TAG_H + TAG_GAP
+    if at_once { m.high.jump(high) } else { m.high.go(high) }
+    m.grow(mut t)
+}
+
+fn MultiSelect.put_tag(m: MultiSelect, mut t: ovel.core.Tree, i: u64) {
+    let (g, k) = (m.tags[i], m.node.to_u64())
+    let n = g.node.to_u64()
+    let (dx, dy) = (t.x[k] + g.x.at - t.x[n], t.y[k] + g.y.at - t.y[n])
+    if dx == 0.0 && dy == 0.0 { return }
+    for id in [g.node, g.label, g.cross] { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) }
+}
+
+/// The box is as high as it is now, and the open list is under it.
+fn MultiSelect.grow(m: MultiSelect, mut t: ovel.core.Tree) {
+    let k = m.node.to_u64()
+    let _ = t.set_rect(m.node, t.x[k], t.y[k], m.w, m.high.at)
+    if !m.popup.open { return }
+    let f = m.popup.frame.to_u64()
+    let dy = t.y[k] + m.high.at + 2.0 - t.y[f]
+    let dx = t.x[k] - 1.0 - t.x[f]
+    if dy == 0.0 && dx == 0.0 { return }
+    // The shadow, the frame, the rows and their checks follow one another.
+    let last = m.checks[m.checks.len() - 1u64]
+    for id in m.popup.shadow..last + 1u32 { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) }
+}
+
+/// The tags and the box glide. True while one does.
+pub fn MultiSelect.tick(mut m: MultiSelect, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in m.chosen {
+        let g = m.tags[i]
+        if g.x.rests() && g.y.rests() { continue }
+        let a = g.x.step(dt_s)
+        let b = g.y.step(dt_s)
+        moves = moves || a || b
+        m.tags[i] = g
+        m.put_tag(mut t, i)
+    }
+    if !m.high.rests() {
+        moves = m.high.step(dt_s) || moves
+        m.grow(mut t)
+    }
+    moves
+}
+
+/// How high it is with the tags it has, for what the app puts under it.
+pub fn MultiSelect.height(m: MultiSelect) -> f32 { m.high.goal }
+
+pub fn MultiSelect.take_changed(mut m: MultiSelect) -> bool {
+    let c = m.changed
+    m.changed = false
+    c
+}
+
+/// Choose these, in this order.
+pub fn MultiSelect.set(mut m: MultiSelect, mut t: ovel.core.Tree, chosen: [u64]) {
+    m.chosen.clear()
+    for i in chosen { if i < m.options.len() && !m.chosen.contains(i) { m.chosen.push(i) } }
+    m.arrange(mut t, false)
+    m.rows(mut t)
+}
+
+/// Add option `i`, or take it away.
+pub fn MultiSelect.toggle(mut m: MultiSelect, mut t: ovel.core.Tree, i: u64) {
+    if i >= m.options.len() { return }
+    let at: u64 = 0u64
+    while at < m.chosen.len() && m.chosen[at] != i { at = at + 1u64 }
+    if at < m.chosen.len() { let _ = m.chosen.remove(at) ?? 0u64 } else { m.chosen.push(i) }
+    m.changed = true
+    m.arrange(mut t, false)
+    m.rows(mut t)
+}
+
+/// What the text finds: options that begin with it, then the others that have it.
+fn MultiSelect.find(mut m: MultiSelect, mut t: ovel.core.Tree) {
+    let q = m.field.content()
+    m.found.clear()
+    for first in [true, false] {
+        for i in 0..m.options.len() {
+            if ovel.pickers.contains_ci(m.options[i], q) && begins(m.options[i], q) == first { m.found.push(i) }
+        }
+    }
+    m.first = 0u64
+    m.hot = 0u64
+    m.rows(mut t)
+}
+
+fn begins(s: str, q: str) -> bool {
+    let (a, b) = (std.bytes.of_str(s), std.bytes.of_str(q))
+    if b.len() > a.len() { return false }
+    for i in 0..b.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+/// Write the rows of the open list.
+fn MultiSelect.rows(mut m: MultiSelect, mut t: ovel.core.Tree) {
+    if !m.popup.open { return }
+    let n = std.num.min(m.found.len() - m.first, m.popup.rows.len())
+    m.popup.show_rows(mut t, n)
+    for r in 0..n {
+        let i = m.found[m.first + r]
+        t.set_text(m.popup.rows[r], m.options[i])
+        t.set_visible(m.checks[r], m.chosen.contains(i))
+    }
+    m.popup.set_hot(mut t, if n > 0u64 { m.hot - m.first } else { m.popup.rows.len() })
+}
+
+pub fn MultiSelect.set_open(mut m: MultiSelect, mut t: ovel.core.Tree, on: bool) {
+    if on == m.popup.open { return }
+    m.popup.set_open(mut t, on)
+    if !on { return }
+    m.grow(mut t)
+    m.find(mut t)
+}
+
+fn MultiSelect.forget(mut m: MultiSelect, mut t: ovel.core.Tree) {
+    if m.field.content() == "" { return }
+    m.field.set_content(mut t, "")
+    if m.popup.open { m.find(mut t) }
+}
+
+fn MultiSelect.go(mut m: MultiSelect, mut t: ovel.core.Tree, to: u64) {
+    m.hot = to
+    let rows = m.popup.rows.len()
+    if to < m.first { m.first = to }
+    if to >= m.first + rows { m.first = to + 1u64 - rows }
+    m.rows(mut t)
+}
+
+/// The list row or its check that `node` is; their count for none.
+fn MultiSelect.row_of(m: MultiSelect, node: u32) -> u64 {
+    let r = m.popup.row_of(node)
+    if r < m.popup.rows.len() { return r }
+    for i in 0..m.checks.len() { if m.checks[i] == node { return i } }
+    m.popup.rows.len()
+}
+
+pub fn MultiSelect.on_hover(mut m: MultiSelect, mut t: ovel.core.Tree, node: u32) {
+    let r = m.row_of(node)
+    if m.popup.open && r < m.popup.rows.len() && m.first + r != m.hot { m.go(mut t, m.first + r) }
+}
+
+/// A press on the field opens its list, on a row or a cross changes a
+/// choice, and anywhere else closes the list. Where it is true the focus
+/// goes to, or stays at, `field.box_id`.
+pub fn MultiSelect.on_press(mut m: MultiSelect, mut t: ovel.core.Tree, hit: u32) -> bool {
+    let r = m.row_of(hit)
+    if m.popup.open && r < m.popup.rows.len() {
+        m.toggle(mut t, m.found[m.first + r])
+        return true
+    }
+    if !ovel.cards.is_in(t, hit, m.node) {
+        m.set_open(mut t, false)
+        return false
+    }
+    for i in m.chosen {
+        if m.tags[i].cross == hit {
+            m.toggle(mut t, i)
+            return true
+        }
+    }
+    m.set_open(mut t, true)
+    true
+}
+
+pub fn MultiSelect.on_text(mut m: MultiSelect, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if !m.field.on_text(mut t, focused, s) { return false }
+    if m.popup.open { m.find(mut t) } else { m.set_open(mut t, true) }
+    true
+}
+
+pub fn MultiSelect.on_key(mut m: MultiSelect, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != m.field.box_id { return .Ignored }
+    let empty = m.field.content() == ""
+    if key == ovel.input.KEY_BACKSPACE && empty && m.chosen.len() > 0u64 {
+        m.toggle(mut t, m.chosen[m.chosen.len() - 1u64])
+        return .Done
+    }
+    if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_UP {
+        if !m.popup.open {
+            m.set_open(mut t, true)
+        } else if m.found.len() > 0u64 {
+            let n = m.found.len()
+            m.go(mut t, if key == ovel.input.KEY_DOWN { (m.hot + 1u64) % n } else { (m.hot + n - 1u64) % n })
+        }
+        return .Done
+    }
+    if m.popup.open && key == ovel.input.KEY_ESCAPE {
+        m.set_open(mut t, false)
+        m.forget(mut t)
+        return .Done
+    }
+    if m.popup.open && key == ovel.input.KEY_ENTER {
+        if m.found.len() > 0u64 {
+            let i = m.found[m.hot]
+            m.toggle(mut t, i)
+            m.forget(mut t)
+        }
+        return .Done
+    }
+    let was = m.field.content()
+    let r = m.field.on_key(mut t, focused, key, mods)
+    if m.field.content() != was {
+        if m.popup.open { m.find(mut t) } else { m.set_open(mut t, true) }
+    }
+    r
+}
+
+/// A focus that leaves closes the list and empties what was typed.
+pub fn MultiSelect.show_focus(mut m: MultiSelect, mut t: ovel.core.Tree, focused: u32) {
+    m.field.show_focus(mut t, focused)
+    if focused == m.field.box_id { return }
+    m.set_open(mut t, false)
+    m.forget(mut t)
+}
