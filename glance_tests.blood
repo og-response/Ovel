@@ -316,7 +316,7 @@ test "journey: a slow plane moves by parts of a pixel" {
     let was: f32 = -1.0
     for i in 0..200u64 {
         j.jump(mut t, 0.2 + i.to_f32() * 0.0005)
-        let x = t.x[j.mark.to_u64()] + j.aside.0
+        let x = t.x[j.mark.to_u64()]
         let exact = 4.0 + 192.0 * j.at.at - 7.0
         assert x >= was && x <= exact + 0.001 && x > exact - 0.13
         was = x

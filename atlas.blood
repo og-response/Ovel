@@ -26,9 +26,21 @@ struct PathSlot {
     /// Texels it may use, at least its mask's size.
     room_w: u32
     room_h: u32
-    /// Hash of the shape, its size and its place between pixels.
+    /// Hash of the shape, its size and its place between pixels, and of the
+    /// shape alone.
     look: u64
+    shape: u64
+    /// Where the mask is that it shows: in its room, or a kept one.
+    at: (u32, u32)
+    /// How many masks were kept for it, unmarked as it is.
+    made: u32
 }
+
+/// The largest side of a mask that is kept after its node shows another.
+const KEPT_SIDE: u32 = 32u32
+/// Most masks kept for a node whose shape only moves: more would be one that
+/// changes on its way too, and never comes back to them.
+const KEPT_MOST: u32 = 24u32
 
 /// A path's room is rounded up to this many texels each way, so a shape that
 /// grows a little stays where it is.
@@ -112,7 +124,7 @@ pub fn Atlas.new() -> Atlas {
 
 /// Bytes the atlas holds: its texture, plus its slot table.
 pub fn Atlas.bytes_used(a: Atlas) -> u64 {
-    a.pixels.len() + a.slots.len() * 32u64 + a.paths.len() * 32u64
+    a.pixels.len() + a.slots.len() * 32u64 + a.paths.len() * 64u64
 }
 
 /// Forget every glyph and start again at the starting size.
@@ -332,26 +344,65 @@ fn Atlas.copy_mask(mut a: Atlas, x: u32, y: u32) {
 
 /// The texel where the `w` x `h` mask of node `node`'s path `b` starts, at
 /// `scale` pixels a unit with its origin at pixel (`ox`, `oy`) of the mask.
-/// It is rasterized when it changed, in the room the node has if it fits.
+/// It is rasterized when it changed, in the room the node has if it fits. A
+/// small shape that only moves, or that `Path.comes_back` marked, gets a
+/// mask for each quarter pixel, which stay and which all nodes share.
 /// `.None` when the atlas has no room for it.
 pub fn Atlas.path(mut a: Atlas, node: u32, b: [u8], scale: f32, ox: f32, oy: f32, w: u32, h: u32) -> Option<(u32, u32)> {
-    let look = ovel.text.hash_bytes(b)
-    for v in [std.f32.to_bits(scale), std.f32.to_bits(ox), std.f32.to_bits(oy), w, h] {
-        look = (look ^ v.to_u64()).wrapping_mul(1099511628211u64)
-    }
+    let shape = ovel.text.hash_bytes(b)
+    let look = path_look(shape, scale, ox, oy, w, h)
     let had = a.paths.get_cloned(node)
-    if had is .Some(s) && s.look == look { return .Some((s.x, s.y)) }
-    let slot = PathSlot { x: 0u32, y: 0u32, room_w: 0u32, room_h: 0u32, look }
-    if had is .Some(s) { slot = PathSlot { look, ..s } }
+    if had is .Some(s) && s.look == look { return .Some(s.at) }
+    let slot = PathSlot { x: 0u32, y: 0u32, room_w: 0u32, room_h: 0u32, look, shape, at: (0u32, 0u32), made: 0u32 }
+    let moved = false
+    if had is .Some(s) {
+        moved = s.shape == shape
+        slot = PathSlot { look, shape, ..s }
+    }
+    let marked = ovel.path.is_marked(b)
+    if w <= KEPT_SIDE && h <= KEPT_SIDE && (marked || (moved && slot.made < KEPT_MOST)) {
+        let (gen, many) = (a.gen, a.slots.len())
+        let .Some(at) = a.kept(b, shape, scale, (4.0 * ox).round() / 4.0, (4.0 * oy).round() / 4.0, w, h) else { return .None }
+        slot.at = at
+        if !marked && a.slots.len() > many { slot.made = slot.made + 1u32 }
+        // Its own room went with the rest when the atlas started over.
+        if a.gen != gen { slot = PathSlot { room_w: 0u32, room_h: 0u32, ..slot } }
+        a.paths.insert(node, slot)
+        return .Some(at)
+    }
     if slot.room_w < w || slot.room_h < h {
         let rw = (std.num.max(w, slot.room_w) + PATH_STEP - 1u32) / PATH_STEP * PATH_STEP
         let rh = (std.num.max(h, slot.room_h) + PATH_STEP - 1u32) / PATH_STEP * PATH_STEP
         let .Some((x, y)) = a.place(rw, rh) else { return .None }
-        slot = PathSlot { x, y, room_w: rw, room_h: rh, look }
+        slot = PathSlot { x, y, room_w: rw, room_h: rh, ..slot }
     }
-    let at = slot.y.to_u64() * a.w.to_u64() + slot.x.to_u64()
-    a.raster.path(b, scale, ox, oy, w.to_u64(), h.to_u64(), mut a.pixels, at, a.w.to_u64())
-    a.mark(slot.x, slot.y, w, h)
+    slot.at = (slot.x, slot.y)
+    a.draw_path(b, scale, ox, oy, w, h, slot.at)
     a.paths.insert(node, slot)
-    .Some((slot.x, slot.y))
+    .Some(slot.at)
+}
+
+fn path_look(shape: u64, scale: f32, ox: f32, oy: f32, w: u32, h: u32) -> u64 {
+    let look = shape
+    for v in [std.f32.to_bits(scale), std.f32.to_bits(ox), std.f32.to_bits(oy), w, h] {
+        look = (look ^ v.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    look
+}
+
+fn Atlas.draw_path(mut a: Atlas, b: [u8], scale: f32, ox: f32, oy: f32, w: u32, h: u32, to: (u32, u32)) {
+    let at = to.1.to_u64() * a.w.to_u64() + to.0.to_u64()
+    a.raster.path(b, scale, ox, oy, w.to_u64(), h.to_u64(), mut a.pixels, at, a.w.to_u64())
+    a.mark(to.0, to.1, w, h)
+}
+
+/// The mask of a path that stays in the atlas, rasterized the first time.
+fn Atlas.kept(mut a: Atlas, b: [u8], shape: u64, scale: f32, ox: f32, oy: f32, w: u32, h: u32) -> Option<(u32, u32)> {
+    // The two highest bits set: no key of a glyph, a letter or an icon has both.
+    let key = (3u64 << 62u32) | (path_look(shape, scale, ox, oy, w, h) >> 2u32)
+    if a.slots.get_cloned(key) is .Some(s) { return .Some((s.x, s.y)) }
+    let .Some(at) = a.place(w, h) else { return .None }
+    a.draw_path(b, scale, ox, oy, w, h, at)
+    a.slots.insert(key, Slot { x: at.0, y: at.1, w, h, left: 0i32, top: 0i32 })
+    .Some(at)
 }

@@ -345,6 +345,8 @@ pub fn PromptBox.on_key(mut p: PromptBox, mut t: ovel.core.Tree, focused: u32, k
 /// the height of the title's row, and the seconds a step takes to come, its
 /// mark to be drawn and the list to fold.
 const MARK: f32 = 9.0
+/// Places of the turning mark in a turn: less than half a pixel apart.
+const TURNS: u32 = 128u32
 const BESIDE: f32 = 6.0
 const APART: f32 = 6.0
 const HEAD: f32 = 19.0
@@ -381,6 +383,8 @@ pub struct ThinkingSteps {
     layer: u16
     spinner: u32
     arc: ovel.path.Path
+    /// The place that it is drawn at, of `TURNS`; that many before it was.
+    step: u32
     /// Those of earlier thoughts wait at the end to be used again.
     steps: Vec<Step>
     count: u64
@@ -412,7 +416,7 @@ pub fn thinking_steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ove
     t.set_visible(spinner, false)
     let light = ovel.living.shimmer(mut t, clock, theme.text_muted, theme.text)
     light.set(mut t, false)
-    let s = ThinkingSteps { head, title: name, clock, arrow, view, layer: inner, spinner, arc: ovel.path.Path.new(), steps: Vec.new<Step>(), count: 0u64, light, open: true, going: true, fold: ovel.motion.glide(0.0, FOLD_S), seconds: 0.0, x, y, w, theme }
+    let s = ThinkingSteps { head, title: name, clock, arrow, view, layer: inner, spinner, arc: ovel.path.Path.new(), step: TURNS, steps: Vec.new<Step>(), count: 0u64, light, open: true, going: true, fold: ovel.motion.glide(0.0, FOLD_S), seconds: 0.0, x, y, w, theme }
     s.place_clock(mut t)
     s
 }
@@ -594,12 +598,17 @@ pub fn ThinkingSteps.settle(mut s: ThinkingSteps, mut t: ovel.core.Tree) {
 fn ThinkingSteps.turn(mut s: ThinkingSteps, mut t: ovel.core.Tree) {
     let n = s.count
     if n == 0u64 || !s.open { return }
-    let at = 0.9 * s.seconds
-    at = at - at.floor()
-    s.arc.clear()
     let (c, r) = (0.5 * MARK, 0.5 * MARK - 0.5)
-    s.arc.sector(c, c, r - 1.0, r, at, at + 0.7)
-    t.set_path(s.spinner, s.arc)
+    let at = 0.9 * s.seconds
+    let step = ((at - at.floor()) * TURNS.to_f32()).to_u32() % TURNS
+    if step != s.step {
+        s.step = step
+        s.arc.clear()
+        s.arc.comes_back()
+        let from = step.to_f32() / TURNS.to_f32()
+        s.arc.sector(c, c, r - 1.0, r, from, from + 0.7)
+        t.set_path(s.spinner, s.arc)
+    }
     let d = s.steps[n - 1u64].disc.to_u64()
     t.move_to(s.spinner, t.x[d] + 0.5 * t.w[d] - c, t.y[d] + 0.5 * t.h[d] - c)
 }

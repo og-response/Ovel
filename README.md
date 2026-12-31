@@ -30,7 +30,7 @@ It combines:
 - **Dashboard (`dashboard.blood`)**: `card` with a soft shadow, `ring` (progress with the percent), `dial` (ticks and a value, turned by hand or keys), `counter` (a large number), `sparkline` (line over a filled area), `period_switch` and `levels` (upright sliders). A new value glides in; `tick` says whether it still moves, and a resting card costs nothing.
 - **Pickers (`pickers.blood`)**: controls that choose a value: `icon_button` (plain or toggle), `segmented`, `number_field`, `steps`, `pager` (with gaps between page numbers), `select`, `menu` (with shortcuts, separators, off commands in grey and danger ones in the danger color), `combobox` (filters as you type), command `palette` (ranked by `fuzzy_score`), `calendar` and `date_picker`. `on_click` takes the node a press ended on, `on_key` the focused node and a key; both say whether they used it, and the two with a text field pass its clipboard requests on. A menu's highlight follows the pointer, Up and Down skip what cannot run, Home and End go to the ends, and a letter goes to the next command that starts with it; `Menu.open_within` opens it at the pointer for a context menu, to the left of or above the point where it would cross the window's edge. Every list that opens over the page, a menu's, a select's or a combobox's, casts a soft shadow that takes no press.
 - **Surfaces (`surfaces.blood`)**: pieces that hold content and move it: `accordion`, `dialog` (modal, Escape cancels), `drawer` (slides in a scroll layer), `toaster` (fades each toast as a group), `popover`, `split_pane`, `table` (sorts by a column, numbers as numbers; a drag of a column's right edge sets its width, at least `COL_MIN`, and the columns to its right follow), `tree_view` (the outline of a document or a tree of files: only the rows in view have nodes, so thousands of entries cost a screenful; long titles end with an ellipsis), `scroll_area` and `virtual_grid` (a ring of cells that the app fills, such as page thumbnails: it says which cells enter and leave, each row can have its own height, and one cell is chosen). They lean on what the core does cheaply: a hidden node hides its subtree, a scroll layer moves its content in O(1), and a group fades as one layer.
-- **Paths and gradients (`path.blood`)**: `ovel.path.Path` holds the corners of a shape (`point`, `close`) or makes one: a `stroke`, a `star`, a `sector` of a ring, or any shape SVG path data draws. `svg(d, view_w, view_h, w, h, stroke)` reads M, L, H, V, C, S, Q, T, A and Z, absolute and relative, a command repeating while numbers follow it (it stops at the first thing it cannot read and keeps what came before), and fits the view box to a box `w` by `h` units from the node's corner: scaled evenly and centered, as SVG does. A `stroke` of 0 fills by the nonzero rule; a wider one draws the lines that wide in the view's units, with round ends and joins. `Shape` builds the same in code (`move_to`, `line_to`, `quad_to`, `cubic_to`, `arc_to` with one of four `Arc` ways, `circle`, `close`) for `Path.shape`. Curves and round joins become corners within 0.03 of a unit; a stroke is one outline round each line, so its edge is covered once, and strokes that cross in one path add up. The fit is made when the path is set: a node that changes size needs its path again. A `KIND_PATH` node draws it in its text color, smooth at any zoom, from a mask in the glyph atlas: one 32-byte instance. A shape that changes is drawn again over its old mask, so an animated one takes no more room. `Tree.set_gradient` runs a box's fill, or a text's letters, from one color to another, left to right; a box keeps its rounded corners.
+- **Paths and gradients (`path.blood`)**: `ovel.path.Path` holds the corners of a shape (`point`, `close`) or makes one: a `stroke`, a `star`, a `sector` of a ring, or any shape SVG path data draws. `svg(d, view_w, view_h, w, h, stroke)` reads M, L, H, V, C, S, Q, T, A and Z, absolute and relative, a command repeating while numbers follow it (it stops at the first thing it cannot read and keeps what came before), and fits the view box to a box `w` by `h` units from the node's corner: scaled evenly and centered, as SVG does. A `stroke` of 0 fills by the nonzero rule; a wider one draws the lines that wide in the view's units, with round ends and joins. `Shape` builds the same in code (`move_to`, `line_to`, `quad_to`, `cubic_to`, `arc_to` with one of four `Arc` ways, `circle`, `close`) for `Path.shape`. Curves and round joins become corners within 0.03 of a unit; a stroke is one outline round each line, so its edge is covered once, and strokes that cross in one path add up. The fit is made when the path is set: a node that changes size needs its path again. A `KIND_PATH` node draws it in its text color, smooth at any zoom, from a mask in the glyph atlas: one 32-byte instance. A shape that changes is drawn again over its old mask, so an animated one takes no more room. Two kinds of shape up to 32 pixels a side keep their masks instead, one for each quarter of a pixel: one that only moves (24 masks at most), and one that `comes_back` marked, for the few steps of a mark that turns. `Tree.set_gradient` runs a box's fill, or a text's letters, from one color to another, left to right; a box keeps its rounded corners.
 - **Lines (`Tree.set_line`, `Tree.set_slope`, `Tree.set_box`)**: a `KIND_LINE` node is a straight stroke with round ends, or the fill on one side of a line. The shader and the CPU work out its coverage from the two ends, so it needs no mask: one that moves every frame costs one instance. The width is at most 15 pixels.
 - **Charts (`charts.blood`)**: `chart` draws series of bars, lines and areas over one axis that ends at round numbers, with a legend, and shows the values of a place under the pointer or by the arrow keys; `ring_chart` cuts a ring into shares with a list beside it. New values write only what looks different and allocate nothing.
 - **Color (`color.blood`)**: `color_panel`, with an area for saturation and brightness, a strip of hues, a field for the code and ready colors; `Hsv`, `hex` and `from_hex` on their own.
@@ -212,7 +212,7 @@ These came later: medians of five rounds, with Organza at commit `80090b4`, and 
 | a drum that turns | **1.6** | 5.4 | **6** | 47 | **104** | 320 |
 | 12 items of an endless row | **0.5** | 4.8 | **24** | 75 | **40** | 257 |
 | the line between two pictures | **0.7** | 2.9 | **4** | 13 | **94** | 1,063 |
-| 150 pieces of confetti | 23.8 | **9.6** | | | **473** | 852 |
+| 150 pieces of confetti | 16.7 | **9.6** | | | **315** | 852 |
 | a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
 
 What is around an assistant, text that lives and what follows the pointer came after those: medians of three rounds, with Organza at commit `192d214`:
@@ -223,11 +223,11 @@ What is around an assistant, text that lives and what follows the pointer came a
 | a light that runs over a line | **1.5** | 4.7 | **2** | 13 | **11** | 210 |
 | a line whose letters are found out | **0.4** | 2.8 | **3** | 7 | | |
 | a line that turns into another | **2.7** | 4.7 | **4** | 15 | **29** | 370 |
-| three thinking steps | 4.8 | **3.7** | **8** | 26 | **18** | 178 |
+| three thinking steps | **1.9** | 3.8 | **8** | 26 | **7** | 178 |
 | a prompt box while the assistant works | **6.4** | 52.6 | **16** | 32 | **22** | 8,007 |
-| the trail behind the pointer | 4.5 | **2.8** | **6** | 6 | **70** | 661 |
+| the trail behind the pointer | **2.7** | 2.8 | **5** | 6 | **46** | 661 |
 | the ring around the pointer | **0.3** | 0.8 | **0.4** | 7 | **20** | 287 |
-| sparks of a click | 3.0 | **0.8** | **6** | 6 | **49** | 431 |
+| sparks of a click | 1.6 | **0.9** | **5** | 6 | **37** | 431 |
 | a raised button that is pressed | **0.3** | 2.1 | **3** | 11 | **245** | 1,341 |
 | a loading screen, 1280x800, that opens | **2.8** | 4.9 | **15** | 52 | **152** | 638 |
 | a ball under 600x300 pixels of glass | **0.2** | 0.5 | **2** | 12 | **1,523** | 2,620 |
@@ -238,18 +238,20 @@ The small things of a day came last: medians of three rounds, with the same Orga
 
 | A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
 |---|---:|---:|---:|---:|---:|---:|
-| a map, 376x180, that follows a route | **0.4** | 2.7 | 19 | **18** | **318** | 1,676 |
-| the place in a waveform | **0.5** | 2.5 | 15 | **13** | **1** | 249 |
-| 49 columns of dots | **0.8** | 7.1 | 62 | **25** | **1** | 774 |
+| a map, 376x180, that follows a route | **0.5** | 2.8 | 23 | **18** | **318** | 1,676 |
+| the place in a waveform | **0.4** | 2.6 | 14 | **13** | **1** | 249 |
+| 49 columns of dots | **1.2** | 7.2 | 61 | **25** | **1** | 774 |
 | a countdown whose digits roll | **0.4** | 1.4 | **4** | 51 | **9** | 190 |
 | eyes that follow the pointer | **0.4** | 0.6 | **2** | 4 | **0.03** | 193 |
-| 7 bars of which another is picked | 0.6 | **0.5** | **7** | 37 | **14** | 699 |
-| a strip of 7 days | 1.1 | **0.5** | **7** | 51 | **21** | 172 |
-| a journey | 3.9 | **3.1** | **17** | 19 | **15** | 556 |
-| a button that plays and pauses | 2.1 | **0.4** | **5** | 7 | **38** | 215 |
-| a pulse line of 110 values | 6.2 | **2.9** | 20 | **6** | **62** | 296 |
+| 7 bars of which another is picked | **0.4** | 0.6 | **6** | 37 | **10** | 699 |
+| a strip of 7 days | 0.6 | **0.5** | **7** | 51 | **13** | 172 |
+| a journey | 4.0 | **3.2** | **14** | 19 | **14** | 556 |
+| a button that plays and pauses | **0.38** | 0.42 | **1** | 7 | **5** | 215 |
+| a pulse line of 110 values | **1.7** | 2.9 | 16 | **6** | **58** | 296 |
 
-Ovel's frame is the longer one where it draws a new shape each time (the sign, the plane) or colors text and lines one by one; what that saves is the drawing.
+The journey stays the longer one in Ovel: its plane is drawn anew in each frame, as it turns while it moves. The strip is even: what counts there is one frame in twenty, in which Organza takes 5.5 µs and Ovel never more than 0.8.
+
+The rows of the thinking steps, the trail, the sparks, the bars, the days, the journey, the button, the pulse line and the tags were measured again on 2026-12-31 after work on them: medians of 25 rounds in turn with Organza on one core, their drawing in Organza as before. A box or a line that moves is now compared and written on a shorter way, text that only fades keeps its glyphs, a small icon that moves keeps a mask for each quarter of a pixel, and a mark that goes through the same few shapes (`Path.comes_back`) has each drawn once.
 
 The parts of a window, measured the same way:
 
@@ -258,14 +260,14 @@ The parts of a window, measured the same way:
 | two panes of 20 lines, dragged | **0.4** | 26.2 | **28** | 52 | **202** | 850 |
 | another time in a time field | **0.5** | 2.3 | **3** | 14 | **1** | 215 |
 | another shortcut, every 20 frames | **0.08** | 0.15 | **3** | 7 | **0.03** | 1.5 |
-| 16 settings, another page every 20 frames | **0.6** | 1.2 | **67** | 165 | 11 | **1.5** |
-| tags that change every 20 frames | 3.4 | **0.2** | 19 | **16** | 5.8 | **1.4** |
+| 16 settings, another page every 20 frames | **0.5** | 1.2 | **64** | 165 | 14 | **1.5** |
+| tags that change every 20 frames | 1.1 | **0.2** | 17 | **16** | 5.9 | **1.4** |
 
-In the last three most frames change nothing in Organza, so its medians are those of a still frame; in Ovel the tags and the mark of the open page glide there. In the slowest twentieth of the frames, where something does change, the settings take Ovel 14 µs or more and Organza 45, and the tags 7 and 12.
+In the last three most frames change nothing in Organza, so its medians are those of a still frame; in Ovel the tags and the mark of the open page glide there. In the slowest twentieth of the frames, where something does change, the settings take Ovel 14 µs or more and Organza 45, and the tags 4 and 12. Over all frames the tags take Ovel 0.95 µs and Organza 1.1, and the settings 1.4 and 3.5.
 
 Organza's voice ball is a shader, so its cost is all in the drawing; Ovel works the picture out on the CPU, 30 times a second at most, and none while the ball is idle.
 
-Ovel is slower where each frame changes everything (confetti, the trail, sparks: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
+Ovel is slower where each frame changes everything (confetti, sparks: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
 
 The look that these ten have since then, with an edge, a shadow and light on their tops, takes the same time a frame to within 0.13 µs, and has their drawing take up to a third longer: 1.87 ms after 1.45 for the launch bar, 0.57 after 0.43 for the island, on another machine than the table's.
 

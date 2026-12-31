@@ -45,8 +45,6 @@ pub struct Journey {
     at: ovel.motion.Glide
     /// How steep the mark was drawn; 2 before it was.
     lean: f32
-    /// The part of a pixel that it was drawn aside, in quarters.
-    aside: (f32, f32)
     /// Pieces that the mark has passed.
     lit: u64
     x: f32
@@ -62,7 +60,7 @@ pub struct Journey {
 pub fn journey(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, mark: str, value: f32, x: f32, y: f32, w: f32, behind: u32) -> Journey requires w > 2.0 * SIDE {
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, JOURNEY_H, 0u32, theme.text)
     let rest = mix(theme.surface, theme.text_muted, 0.6)
-    let j = Journey { node, pieces: Vec.with_capacity<u32>(PIECES), tip: 0u32, disc: 0u32, mark: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), at: ovel.motion.glide(clamp01(value), 0.5), lean: 2.0, aside: (0.0, 0.0), lit: 0u64, x, y, w, line: theme.accent, rest }
+    let j = Journey { node, pieces: Vec.with_capacity<u32>(PIECES), tip: 0u32, disc: 0u32, mark: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), at: ovel.motion.glide(clamp01(value), 0.5), lean: 2.0, lit: 0u64, x, y, w, line: theme.accent, rest }
     for k in 0..PIECES {
         let id = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, j.ahead(k), 0u32)
         let (ax, ay) = j.place(k.to_f32() / PIECES.to_f32())
@@ -132,19 +130,16 @@ fn Journey.paint(mut j: Journey, mut t: ovel.core.Tree) {
         t.set_bg(j.tip, 0u32)
     }
     t.move_to(j.disc, x - 0.5 * MARK - 1.5, y - 0.5 * MARK - 1.5)
-    // A node is on whole pixels. The shape makes up for the rest, so that a
-    // slow mark glides and does not step.
-    let z = t.zoom
-    let (px, py) = ((x - 0.5 * MARK) * z, (y - 0.5 * MARK) * z)
-    let aside = ((4.0 * (px - px.floor())).floor() * 0.25 / z, (4.0 * (py - py.floor())).floor() * 0.25 / z)
-    t.move_to(j.mark, px.floor() / z, py.floor() / z)
+    // To a quarter of a pixel, where the shape has a mask: a slow mark glides
+    // and does not step.
+    let q = 4.0 * t.zoom
+    t.move_to(j.mark, ((x - 0.5 * MARK) * q).floor() / q, ((y - 0.5 * MARK) * q).floor() / q)
     let (dx, dy) = (j.w - 2.0 * SIDE, 4.0 * (2.0 * j.at.at - 1.0) * (JOURNEY_H - SIDE - TOP))
     let long = std.f32.sqrt(dx * dx + dy * dy)
     // The sine of a degree: a smaller turn than that does not show.
-    if std.f32.abs(dy / long - j.lean) > 0.017 || aside.0 != j.aside.0 || aside.1 != j.aside.1 {
+    if std.f32.abs(dy / long - j.lean) > 0.017 {
         j.lean = dy / long
-        j.aside = aside
-        turn(j.shape, 0.5 * MARK, dx / long, dy / long, aside, mut j.turned)
+        turn(j.shape, 0.5 * MARK, dx / long, dy / long, (0.0, 0.0), mut j.turned)
         t.set_path(j.mark, j.turned)
     }
 }

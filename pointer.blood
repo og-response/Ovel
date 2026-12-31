@@ -276,7 +276,6 @@ struct Click {
     y: f32
     /// Seconds ago; `FLY_S` or more when it is over.
     age: f32
-    seed: u32
 }
 
 /// Sparks that fly from each click, with one ripple.
@@ -286,17 +285,22 @@ pub struct Sparks {
     clicks: Vec<Click>
     count: u32
     colors: [u32; 2]
+    /// For each spark its direction and how far it gets.
+    ways: Vec<(f32, f32, f32)>
 }
 
 pub fn sparks(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Sparks {
-    let s = Sparks { nodes: Vec.with_capacity<u32>(CLICKS * (SPARKS + 1u64)), clicks: Vec.with_capacity<Click>(CLICKS), count: 0u32, colors: [theme.accent_2, theme.accent] }
+    let s = Sparks { nodes: Vec.with_capacity<u32>(CLICKS * (SPARKS + 1u64)), clicks: Vec.with_capacity<Click>(CLICKS), count: 0u32, colors: [theme.accent_2, theme.accent], ways: Vec.with_capacity<(f32, f32, f32)>(CLICKS * SPARKS) }
     for _ in 0..CLICKS {
-        s.clicks.push(Click { x: 0.0, y: 0.0, age: FLY_S, seed: 0u32 })
+        s.clicks.push(Click { x: 0.0, y: 0.0, age: FLY_S })
         let ripple = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
         t.set_paint_only(ripple, true)
         t.set_edge(ripple, 0u32)
         s.nodes.push(ripple)
-        for _ in 0..SPARKS { s.nodes.push(t.add_node(NO_NODE, ovel.core.KIND_LINE, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)) }
+        for _ in 0..SPARKS {
+            s.nodes.push(t.add_node(NO_NODE, ovel.core.KIND_LINE, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text))
+            s.ways.push((0.0, 0.0, 0.0))
+        }
     }
     s
 }
@@ -305,7 +309,13 @@ pub fn sparks(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Sp
 pub fn Sparks.on_press(mut s: Sparks, x: f32, y: f32) {
     let k = (s.count.to_u64()) % CLICKS
     s.count = s.count + 1u32
-    s.clicks[k] = Click { x, y, age: 0.0, seed: s.count }
+    s.clicks[k] = Click { x, y, age: 0.0 }
+    for i in 0..SPARKS {
+        let dice = s.count * 97u32 + i.to_u32() * 7u32
+        let turn = (i.to_f32() + 0.7 * (chance(dice) - 0.5)) / SPARKS.to_f32()
+        let (dx, dy) = ovel.path.on_circle(0.0, 0.0, 1.0, turn)
+        s.ways[k * SPARKS + i] = (dx, dy, FAR * (0.65 + 0.5 * chance(dice + 1u32)))
+    }
 }
 
 /// From 0 to 1, by chance.
@@ -350,15 +360,14 @@ fn Sparks.draw(s: Sparks, mut t: ovel.core.Tree, k: u64) {
     t.set_box(s.nodes[first], c.x - r, c.y - r, 2.0 * r, 2.0 * r)
     t.set_radius(s.nodes[first], r)
     t.set_edge(s.nodes[first], faint(s.colors[0], 0.35 * (1.0 - part(p, 0.1, 0.8))))
+    // Its end sets off later than its tip, and catches up with it.
+    let (end, tip) = (ovel.motion.ease_out(part(p, 0.18, 1.0)), ovel.motion.ease_out(p))
+    let thick = 1.2 * (1.0 - p).sqrt()
     for i in 0..SPARKS {
-        let dice = c.seed * 97u32 + i.to_u32() * 7u32
-        let turn = (i.to_f32() + 0.7 * (chance(dice) - 0.5)) / SPARKS.to_f32()
-        let far = FAR * (0.65 + 0.5 * chance(dice + 1u32))
-        // Its end sets off later than its tip, and catches up with it.
-        let (ax, ay) = ovel.path.on_circle(c.x, c.y, 3.0 + far * ovel.motion.ease_out(part(p, 0.18, 1.0)), turn)
-        let (bx, by) = ovel.path.on_circle(c.x, c.y, 3.0 + far * ovel.motion.ease_out(p), turn)
+        let (dx, dy, far) = s.ways[k * SPARKS + i]
+        let (a, b) = (3.0 + far * end, 3.0 + far * tip)
         let id = s.nodes[first + 1u64 + i]
-        t.set_line(id, ax, ay, bx, by, 1.2 * (1.0 - p).sqrt())
+        t.set_line(id, c.x + dx * a, c.y + dy * a, c.x + dx * b, c.y + dy * b, thick)
         t.set_bg(id, s.colors[i % 2u64])
     }
 }
