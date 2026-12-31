@@ -17,6 +17,9 @@ pub const CMD_GROUP_END: u8 = 6u8
 /// One glyph of a TrueType font: a `w x h` coverage mask at atlas texel
 /// `(glyph >> 16, glyph & 0xFFFF)`, tinted with `color`.
 pub const CMD_ATLAS: u8 = 7u8
+/// The image `glyph` names in `DrawList.images`, stretched over the rect.
+/// Only the alpha of `color` counts.
+pub const CMD_IMAGE: u8 = 8u8
 
 /// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
 /// whose shader picks the fill by instance kind, so a text row on its
@@ -43,7 +46,8 @@ pub struct DrawCmd {
     h: i32
     color: u32
     color_end: u32
-    /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`; for
+    /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`,
+    /// image id for `CMD_IMAGE`; for
     /// `CMD_RECT`, its shape: the corner radius in pixels shifted by
     /// `SHAPE_RADIUS_SHIFT`, or the soft edge's width in the low bits; 0 for
     /// other kinds.
@@ -226,6 +230,8 @@ pub struct DrawList {
     /// copies to its instance buffer. At most `MAX_UPLOADS` spans; they may
     /// reach past the buffer's end after it shrank.
     uploads: Vec<Span>
+    /// What `KIND_IMAGE` nodes show. The app adds and removes images here.
+    images: ovel.image.Images
     /// Glyph masks of the tree's TrueType fonts.
     atlas: ovel.atlas.Atlas
     /// `atlas.gen` and `Tree.fonts_gen` at the last layout.
@@ -298,6 +304,7 @@ pub fn DrawList.new() -> DrawList {
         patched_nodes: 0u64
         appended_nodes: 0u64
         uploads: Vec.with_capacity<Span>(MAX_UPLOADS + 1u64)
+        images: ovel.image.Images.new()
         atlas: ovel.atlas.Atlas.new()
         atlas_gen: 0u64
         fonts_gen: 0u64
@@ -341,7 +348,7 @@ pub fn DrawList.bytes_used(dl: DrawList) -> u64 {
     dl.cmds.len() * 40u64 + dl.batches.len() * 12u64 + dl.drawn.len() * 44u64 + dl.first.len() * 23u64 + dl.grp.len() * 22u64
 }
 
-/// Forget everything, damage history included: the next update repaints all.
+/// Forget everything but the images, damage history included: the next update repaints all.
 pub fn DrawList.clear(mut dl: DrawList) {
     dl.cmds.clear()
     dl.batches.clear()
@@ -944,11 +951,16 @@ pub fn DrawList.wants_frame(dl: DrawList) -> bool {
     dl.retry_due
 }
 
+/// What node `i` keeps as its text is text: not a path or an image's id.
+fn is_letters(t: ovel.core.Tree, i: u64) -> bool {
+    t.kinds[i] != ovel.core.KIND_PATH && t.kinds[i] != ovel.core.KIND_IMAGE
+}
+
 /// Glyph slots node `i`'s text can need, found without the atlas: on the
 /// lines its box shows, one per character that is not a space.
 fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
-    // A path is one mask.
-    if t.kinds[i] == ovel.core.KIND_PATH { return 1u64 }
+    // A path is one mask, and an image one rect.
+    if !is_letters(t, i) { return 1u64 }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         // Bitmap text takes nothing from the atlas: lay it out as shown.
@@ -1040,7 +1052,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     // A text that changed once tends to change again: its run gets spare
     // slots at the next layout, so a longer text then fits in place.
-    if glyphs > 0u64 && dl.slack[i] == 0u32 && t.kinds[i] != ovel.core.KIND_PATH {
+    if glyphs > 0u64 && dl.slack[i] == 0u32 && is_letters(t, i) {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         dl.due[i] = true
     }
@@ -1417,6 +1429,10 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
         dl.emit_path(t, i, ink)
         return
     }
+    if t.kinds[i] == ovel.core.KIND_IMAGE {
+        dl.emit_image(t, i, ink)
+        return
+    }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         dl.emit_bitmap_text(t, i, ink)
@@ -1443,6 +1459,14 @@ fn DrawList.emit_path(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
         glyph: (ax << 16u32) | ay
         group: dl.tag_of(t, i)
     })
+}
+
+/// Node `i`'s image as one instance over its rect.
+fn DrawList.emit_image(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let (x, y, w, h) = px_rect(t, i)
+    if w <= 0i32 || h <= 0i32 { return }
+    let glyph = t.image_of(i.to_u32())
+    dl.scratch.push(DrawCmd { kind: CMD_IMAGE, layer_id: t.layer_ids[i], x, y, w, h, color: ink, color_end: ink, glyph, group: dl.tag_of(t, i) })
 }
 
 /// Color the letters just laid out from `from` at the leftmost to `to` at
@@ -1679,6 +1703,8 @@ pub struct FrameBuffer {
     busy: Vec<bool>
     /// Groups open while rasterizing, in the order they opened.
     open: Vec<GroupFrame>
+    /// Scratch for `draw_image`: where each column falls on the image.
+    across: Vec<u32>
 }
 
 /// An open group while rasterizing: its node, the group it composites
@@ -1701,6 +1727,7 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         layers: Vec.new<u32>()
         busy: Vec.new<bool>()
         open: Vec.new<GroupFrame>()
+        across: Vec.new<u32>()
     }
 }
 
@@ -1986,6 +2013,47 @@ pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, at
     }
 }
 
+/// Draw image instance `c` with its top-left corner at (`x`, `y`).
+pub fn FrameBuffer.draw_image(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, images: ovel.image.Images, clip: Clip) {
+    let alpha = c.color & 255u32
+    if alpha == 0u32 { return }
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    let .Some(slot) = images.find(c.glyph) else { return }
+    let (w, h) = (c.w.to_u32(), c.h.to_u32())
+    let stride = fb.width.to_u64()
+    let n = (v.x1 - v.x0).to_u64()
+    let left = (v.x0 - x).to_u32()
+    fb.across.clear()
+    for k in 0..n { fb.across.push(ovel.image.place(left + k.to_u32(), w, images.list[slot].w)) }
+    // Neighbours a whole pixel apart: the rows are copies of the image's.
+    let first = fb.across[0u64]
+    let straight = (first & 255u32) == 0u32 && fb.across[n - 1u64] == first + (n.to_u32() - 1u32) * 256u32
+    let py = v.y0
+    while py < v.y1 {
+        let to = py.to_u64() * stride + v.x0.to_u64()
+        let down = ovel.image.place((py - y).to_u32(), h, images.list[slot].h)
+        if straight && (down & 255u32) == 0u32 && alpha == 255u32 && images.list[slot].opaque {
+            let from = (down >> 8u32).to_u64() * images.list[slot].w.to_u64() + (first >> 8u32).to_u64()
+            let _ = std.slice.copy_from(mut fb.pixels[to..to + n], images.list[slot].pixels[from..from + n])
+        } else {
+            let (top, low, fy) = images.list[slot].rows(down)
+            image_row(top, low, fy, alpha, fb.across, mut fb.pixels[to..to + n])
+        }
+        py = py + 1i32
+    }
+}
+
+/// One row of an image, mixed from two of its rows at the places `across`.
+@overflow(wrap)
+fn image_row(top: [u32], low: [u32], fy: u32, alpha: u32, across: [u32], mut out: [u32]) {
+    for k in 0..out.len() {
+        let src = ovel.image.color_at(top, low, fy, across[k])
+        let a = ((src & 255u32) * alpha + 127u32) / 255u32
+        if a > 0u32 { out[k] = if a >= 255u32 { src } else { blend_rgba(out[k], src, a) } }
+    }
+}
+
 /// A layer view in pixels: offset and clip. Float-to-int stops at the type's
 /// limits, so an unclipped edge stays huge.
 fn view_pixels(v: ovel.core.LayerView) -> (i32, i32, Clip) {
@@ -2064,6 +2132,8 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
                         fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
                     } else if c.kind == CMD_ATLAS {
                         fb.draw_mask(x, y, c, dl.atlas, clip)
+                    } else if c.kind == CMD_IMAGE {
+                        fb.draw_image(x, y, c, dl.images, clip)
                     } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                         fb.fill_shape(x, y, c, clip)
                     } else {
@@ -2094,6 +2164,8 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
                 fb.draw_glyph_cell(c.x - dx, c.y - dy, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
             } else if c.kind == CMD_ATLAS {
                 fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
+            } else if c.kind == CMD_IMAGE {
+                fb.draw_image(c.x - dx, c.y - dy, c, dl.images, clip)
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                 fb.fill_shape(c.x - dx, c.y - dy, c, clip)
             } else {
@@ -2102,7 +2174,7 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
         } else if fb.open[k - 1u64].alpha > 0u32 {
             let f = fb.open[k - 1u64]
             let drawn = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }.intersect(clip)
-            fb.layer_draw(f.plane, c, drawn, c.x - dx, c.y - dy, dl.atlas)
+            fb.layer_draw(f.plane, c, drawn, c.x - dx, c.y - dy, dl.atlas, dl.images)
             fb.open[k - 1u64] = GroupFrame { area: f.area.union(drawn), ..f }
         }
         i = i + 1u64
@@ -2112,7 +2184,7 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
 /// Draw instance `c` at screen (`x`, `y`) into layer `plane`, inside `v`
 /// (its rect already cut to the clip). Layer pixels keep their alpha, so
 /// translucent instances blend with straight-alpha "over".
-fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, x: i32, y: i32, atlas: ovel.atlas.Atlas) {
+fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, x: i32, y: i32, atlas: ovel.atlas.Atlas, images: ovel.image.Images) {
     let w = v.intersect(fb.bounds())
     if w.is_empty() { return }
     let alpha = c.color & 255u32
@@ -2122,6 +2194,8 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
     let cell = std.num.max(c.w / ovel.font.GLYPH_W, 1i32)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
+    let slot = if c.kind == CMD_IMAGE { images.find(c.glyph) } else { Option<u64>.None }
+    if c.kind == CMD_IMAGE && slot is .None { return }
     let py = w.y0
     while py < w.y1 {
         let px = w.x0
@@ -2145,6 +2219,16 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 if a > 0u32 {
                     let d = fb.layers[idx]
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
+                }
+            } else if slot is .Some(s) {
+                let across = ovel.image.place((px - x).to_u32(), c.w.to_u32(), images.list[s].w)
+                let down = ovel.image.place((py - y).to_u32(), c.h.to_u32(), images.list[s].h)
+                let (top, low, fy) = images.list[s].rows(down)
+                let src = ovel.image.color_at(top, low, fy, across)
+                let a = ((src & 255u32) * alpha + 127u32) / 255u32
+                if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = blend_over(d, src, a, d & 255u32)
                 }
             } else if c.kind != CMD_GLYPH || (cell == 1i32 && ovel.font.lit(bits, px - x, py - y)) || (cell > 1i32 && ovel.font.lit(bits, (px - x) / cell, (py - y) / cell)) {
                 let d = fb.layers[idx]

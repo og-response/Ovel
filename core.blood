@@ -11,6 +11,8 @@ pub const KIND_GLASS: u8 = 4u8
 pub const KIND_CANVAS: u8 = 5u8
 /// A shape from `set_path`, drawn in the node's text color.
 pub const KIND_PATH: u8 = 6u8
+/// The image from `set_image`, over the node's rect.
+pub const KIND_IMAGE: u8 = 7u8
 
 /// Node state bitflags (1 byte).
 pub const FLAG_DIRTY: u8 = 1u8
@@ -336,6 +338,21 @@ pub fn Tree.is_gradient(t: Tree, i: u64) -> bool {
 /// node's text, in the same arena.
 pub fn Tree.set_path(mut t: Tree, id: u32, p: ovel.path.Path) {
     t.set_text_bytes(id, p.bytes)
+}
+
+/// Show image `image` of the renderer's `DrawList.images` in a `KIND_IMAGE`
+/// node, or nothing for `ovel.image.NO_IMAGE`. The image fills the node; one
+/// as large as the node in pixels is drawn as it is. Only the alpha of the
+/// node's text color counts. The id takes the place of the node's text.
+pub fn Tree.set_image(mut t: Tree, id: u32, image: u32) {
+    t.set_text_bytes(id, [(image >> 24u32).to_u8(), ((image >> 16u32) & 255u32).to_u8(), ((image >> 8u32) & 255u32).to_u8(), (image & 255u32).to_u8()])
+}
+
+/// The image a node names, `ovel.image.NO_IMAGE` when it names none.
+pub fn Tree.image_of(t: Tree, id: u32) -> u32 {
+    let b = t.text(id)
+    if t.kinds[id.to_u64()] != KIND_IMAGE || b.len() != 4u64 { return ovel.image.NO_IMAGE }
+    std.bytes.load_u32_be(b, 0u64)
 }
 
 pub fn Tree.add_layer(mut t: Tree) -> u16 {
