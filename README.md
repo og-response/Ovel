@@ -52,6 +52,9 @@ It combines:
 - **Around the pointer (`pointer.blood`)**: `trail`, `ring`, which goes round the button, tab or field the pointer is on, and `sparks` for a click. They are paint: `Tree.set_paint_only` lets the pointer through to what is below.
 - **Frosted glass (`glass.blood`)**: `Tree.set_blur(id, reach)` blurs what is behind a glass node, whose fill is then its tint, with round corners, light and an edge like a box's; `widgets.glass_card` is one in the theme's look. The blurred picture is kept at a quarter of the size, and made again only when something behind the pane changes: text that ticks on it, or a new tint, costs no blur. The CPU and Direct3D 11 take the same whole-number steps.
 - **A key and a blind (`raised.blood`, `loading.blood`)**: `raised_button` stands out of the page, goes down on the side that is pressed and springs back. `loading_screen` covers what is not ready with a wave of tiles and a bar, and opens like a blind when its share reaches 1.
+- **Small things of a day (`glance.blood`)**: `countdown` rolls only the digits that change, writes nothing between two seconds and says once that it ended; `day_strip` slides a pill along days of a real calendar; `pick_bars` has bars with names of which one is picked; `dot_columns` shows weeks as columns of dots, which are drawn once and only covered; `avatar_group` lays round faces over each other and counts the rest; `eyes` look at the pointer and blink.
+- **Around a sound (`player.blood`)**: `waveform` shows and seeks the place in a sound, and while it plays writes only the bars at that place; `play_button` turns its triangle into two bars; `round_toggle` stays pressed; `pulse_line` is written on all the time, and fades before its head.
+- **On the way (`route.blood`)**: `journey` is a bow with a mark that leans as it goes; `route_map` follows a route over parks, houses, water and streets. Its streets are a scroll layer, so on the way one offset changes and the route's own line is written, however large the map is.
 - **Moving backgrounds (`backdrop.blood`)**: `backdrop` puts one of twelve behind anything: `SATIN`, `BOREALIS`, `BLOOM`, `POND`, `SKYLIGHT`, `DRIFT`, `MERCURY`, `TERRAIN`, `STRINGS`, `DUNE`, `LAGOON` or `MOSAIC`. A `Look` holds its colors, scale, strength, speed and detail, and nine of them answer to the pointer. Each is worked out on the CPU, eight points at a time, into a picture that one image node shows; the soft ones at few points and stretched. `tick` makes a new picture at most `fps` times a second (30), and none out of view.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
@@ -77,7 +80,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws eleven pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws twelve pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -227,6 +230,23 @@ What is around an assistant, text that lives and what follows the pointer came a
 | a ball under 600x300 pixels of glass | **0.2** | 0.5 | **2** | 12 | **1,523** | 2,620 |
 | a text that ticks on that glass | **0.4** | 0.7 | **2** | 12 | **25** | 2,571 |
 | the voice ball, 220x220 pixels | 1,026 | **0.4** | | | **183** | 1,528 |
+
+The small things of a day came last: medians of three rounds, with the same Organza:
+
+| A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
+|---|---:|---:|---:|---:|---:|---:|
+| a map, 376x180, that follows a route | **0.3** | 2.7 | **11** | 18 | **417** | 1,676 |
+| the place in a waveform | **0.5** | 2.5 | 15 | **13** | **1** | 249 |
+| 49 columns of dots | **0.8** | 7.1 | 62 | **25** | **1** | 774 |
+| a countdown whose digits roll | **0.4** | 1.4 | **4** | 51 | **9** | 190 |
+| eyes that follow the pointer | **0.4** | 0.6 | **2** | 4 | **0.03** | 193 |
+| 7 bars of which another is picked | 0.6 | **0.5** | **7** | 37 | **14** | 699 |
+| a strip of 7 days | 1.1 | **0.5** | **7** | 51 | **21** | 172 |
+| a journey | 3.9 | **3.1** | **17** | 19 | **15** | 556 |
+| a button that plays and pauses | 2.1 | **0.4** | **5** | 7 | **38** | 215 |
+| a pulse line of 110 values | 6.2 | **2.9** | 20 | **6** | **62** | 296 |
+
+Ovel's frame is the longer one where it draws a new shape each time (the sign, the plane) or colors text and lines one by one; what that saves is the drawing.
 
 Organza's voice ball is a shader, so its cost is all in the drawing; Ovel works the picture out on the CPU, 30 times a second at most, and none while the ball is idle.
 

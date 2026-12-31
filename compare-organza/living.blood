@@ -20,6 +20,7 @@ struct Living {
     raised: ovel.raised.RaisedButton
     loading: ovel.loading.LoadingScreen
     glass: Glass
+    small: Small
 }
 
 /// A pane of 600x300 pixels with a word on it, over a ball.
@@ -80,13 +81,14 @@ fn living(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Living {
         sparks: if k == 36u64 { ovel.pointer.sparks(mut t, 0u16, quiet()) } else { ovel.pointer.sparks(mut off, 0u16, quiet()) }
         raised: if k == 37u64 { a_raised(mut t) } else { a_raised(mut off) }
         loading: if k == 38u64 { a_loading(mut t) } else { a_loading(mut off) }
-        glass: if k > 38u64 { a_glass(mut t) } else { a_glass(mut off) }
+        small: small(mut t, mut off, k)
+        glass: if k == 39u64 || k == 40u64 { a_glass(mut t) } else { a_glass(mut off) }
     }
 }
 
 /// One more of component `k`, for the memory that it takes.
 fn a_living(mut t: ovel.core.Tree, k: u64) {
-    if k == 28u64 { let _ = a_decode(mut t) } else if k == 29u64 { let _ = a_stream(mut t) } else if k == 30u64 { let _ = a_shimmer(mut t) } else if k == 31u64 { let _ = a_morph(mut t) } else if k == 32u64 { let _ = some_steps(mut t) } else if k == 33u64 { let _ = a_prompt(mut t) } else if k == 34u64 { let _ = ovel.pointer.trail(mut t, 0u16, quiet()) } else if k == 35u64 { let _ = ovel.pointer.ring(mut t, 0u16, quiet()) } else if k == 36u64 { let _ = ovel.pointer.sparks(mut t, 0u16, quiet()) } else if k == 37u64 { let _ = a_raised(mut t) } else if k == 38u64 { let _ = a_loading(mut t) } else { let _ = a_glass(mut t) }
+    if k >= FIRST_SMALL { a_small(mut t, k) } else if k == 28u64 { let _ = a_decode(mut t) } else if k == 29u64 { let _ = a_stream(mut t) } else if k == 30u64 { let _ = a_shimmer(mut t) } else if k == 31u64 { let _ = a_morph(mut t) } else if k == 32u64 { let _ = some_steps(mut t) } else if k == 33u64 { let _ = a_prompt(mut t) } else if k == 34u64 { let _ = ovel.pointer.trail(mut t, 0u16, quiet()) } else if k == 35u64 { let _ = ovel.pointer.ring(mut t, 0u16, quiet()) } else if k == 36u64 { let _ = ovel.pointer.sparks(mut t, 0u16, quiet()) } else if k == 37u64 { let _ = a_raised(mut t) } else if k == 38u64 { let _ = a_loading(mut t) } else { let _ = a_glass(mut t) }
 }
 
 /// Where the pointer is in frame `n`.
@@ -95,7 +97,9 @@ fn around(n: u64) -> (f32, f32) { ovel.path.on_circle(320.0, 200.0, 100.0, (n % 
 fn Living.step(mut l: Living, mut t: ovel.core.Tree, k: u64, n: u64) {
     let dt: f32 = 1.0 / 60.0
     let (x, y) = around(n)
-    if k == 28u64 {
+    if k >= FIRST_SMALL {
+        l.small.step(mut t, k, n)
+    } else if k == 28u64 {
         if n % 60u64 == 0u64 { l.decode.set(mut t, ["Signal is found now", "Welcome back, Ada B"][n / 60u64 % 2u64]) }
         let _ = l.decode.tick(mut t, dt)
     } else if k == 29u64 {

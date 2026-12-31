@@ -1,0 +1,333 @@
+/// Ovel Route — ways from one place to another: a bow with a mark that is on
+/// it, and a small map that follows a route.
+namespace ovel.route
+
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+/// Write `from` into `out`, turned about (`mid`, `mid`) so that what points
+/// up points along (`dx`, `dy`), which is one long.
+fn turn(from: ovel.path.Path, mid: f32, dx: f32, dy: f32, mut out: ovel.path.Path) {
+    out.clear()
+    for k in 0..ovel.path.count(from.bytes) {
+        match ovel.path.at(from.bytes, k) {
+            .Some(p) => {
+                let (x, y) = (p.0 - mid, p.1 - mid)
+                out.point(mid - y * dx - x * dy, mid - y * dy + x * dx)
+            }
+            .None => { out.close() }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ journey
+
+/// How tall a journey is.
+pub const JOURNEY_H: f32 = 30.0
+const TOP: f32 = 8.0
+const SIDE: f32 = 4.0
+const PIECES: u64 = 48u64
+const MARK: f32 = 14.0
+
+/// A plane that flies up, on a square of 24, for the mark of a journey.
+pub const PLANE: str = "M12 2C11.2 2 10.5 2.9 10.5 4.2V9L3 14V16L10.5 13.6V18.6L8.5 20.2V21.6L12 20.6L15.5 21.6V20.2L13.5 18.6V13.6L21 16V14L13.5 9V4.2C13.5 2.9 12.8 2 12 2Z"
+
+/// A way as a bow: what is behind the mark is a line, what is ahead dashes.
+pub struct Journey {
+    node: u32
+    pieces: Vec<u32>
+    tip: u32
+    disc: u32
+    mark: u32
+    shape: ovel.path.Path
+    turned: ovel.path.Path
+    at: ovel.motion.Glide
+    /// How steep the mark was drawn; 2 before it was.
+    lean: f32
+    /// Pieces that the mark has passed.
+    lit: u64
+    x: f32
+    y: f32
+    w: f32
+    line: u32
+    rest: u32
+}
+
+/// A journey `w` wide with its mark at `value` of 0 to 1. `mark` is SVG path
+/// data on a square of 24 that points up, as `PLANE`; `behind` is what the
+/// journey is on.
+pub fn journey(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, mark: str, value: f32, x: f32, y: f32, w: f32, behind: u32) -> Journey requires w > 2.0 * SIDE {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, JOURNEY_H, 0u32, theme.text)
+    let rest = mix(theme.surface, theme.text_muted, 0.6)
+    let j = Journey { node, pieces: Vec.with_capacity<u32>(PIECES), tip: 0u32, disc: 0u32, mark: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), at: ovel.motion.glide(clamp01(value), 0.5), lean: 2.0, lit: 0u64, x, y, w, line: theme.accent, rest }
+    for k in 0..PIECES {
+        let id = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, j.ahead(k), 0u32)
+        let (ax, ay) = j.place(k.to_f32() / PIECES.to_f32())
+        let (bx, by) = j.place((k + 1u64).to_f32() / PIECES.to_f32())
+        t.set_line(id, ax, ay, bx, by, 1.0)
+        j.pieces.push(id)
+    }
+    j.tip = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, 0u32)
+    for end in [0.0f32, 1.0] {
+        let (ex, ey) = j.place(end)
+        let dot = t.add_node(node, ovel.core.KIND_BOX, layer, ex - 2.5, ey - 2.5, 5.0, 5.0, if end == 0.0 { theme.accent } else { behind }, theme.text)
+        t.set_radius(dot, 100.0)
+        if end == 1.0 { t.set_edge(dot, theme.accent) }
+    }
+    j.disc = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, MARK + 3.0, MARK + 3.0, behind, theme.text)
+    t.set_radius(j.disc, 100.0)
+    j.shape.svg(mark, 24.0, 24.0, MARK, MARK, 0.0)
+    j.mark = t.add_node(node, ovel.core.KIND_PATH, layer, x, y, MARK, MARK, 0u32, theme.accent)
+    j.paint(mut t)
+    j
+}
+
+fn Journey.ahead(j: Journey, k: u64) -> u32 { if k % 2u64 == 0u64 { j.rest } else { 0u32 } }
+
+/// The point that is `at` of the way.
+fn Journey.place(j: Journey, at: f32) -> (f32, f32) {
+    let u = 2.0 * at - 1.0
+    (j.x + SIDE + (j.w - 2.0 * SIDE) * at, j.y + TOP + (JOURNEY_H - SIDE - TOP) * u * u)
+}
+
+/// Go to `value`, 0 to 1.
+pub fn Journey.set(mut j: Journey, value: f32) { j.at.go(clamp01(value)) }
+
+pub fn Journey.value(j: Journey) -> f32 { j.at.goal }
+
+pub fn Journey.tick(mut j: Journey, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if j.at.rests() { return false }
+    let moves = j.at.step(dt_s)
+    j.paint(mut t)
+    moves
+}
+
+fn Journey.paint(mut j: Journey, mut t: ovel.core.Tree) {
+    let exact = j.at.at * PIECES.to_f32()
+    let full = std.num.min(exact.floor().to_u64(), PIECES)
+    while j.lit < full {
+        t.set_bg(j.pieces[j.lit], j.line)
+        j.lit = j.lit + 1u64
+    }
+    while j.lit > full {
+        j.lit = j.lit - 1u64
+        t.set_bg(j.pieces[j.lit], j.ahead(j.lit))
+    }
+    let (x, y) = j.place(j.at.at)
+    if exact > full.to_f32() {
+        let (ax, ay) = j.place(full.to_f32() / PIECES.to_f32())
+        t.set_line(j.tip, ax, ay, x, y, 1.0)
+        t.set_bg(j.tip, j.line)
+    } else {
+        t.set_bg(j.tip, 0u32)
+    }
+    t.move_to(j.disc, x - 0.5 * MARK - 1.5, y - 0.5 * MARK - 1.5)
+    t.move_to(j.mark, x - 0.5 * MARK, y - 0.5 * MARK)
+    let (dx, dy) = (j.w - 2.0 * SIDE, 4.0 * (2.0 * j.at.at - 1.0) * (JOURNEY_H - SIDE - TOP))
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    // The sine of a degree: a smaller turn than that does not show.
+    if std.f32.abs(dy / long - j.lean) > 0.017 {
+        j.lean = dy / long
+        turn(j.shape, 0.5 * MARK, dx / long, dy / long, mut j.turned)
+        t.set_path(j.mark, j.turned)
+    }
+}
+
+// ------------------------------------------------------------------ route map
+
+/// Points that a line goes through, `width` units wide.
+pub struct Stroke {
+    points: Vec<(f32, f32)>
+    width: f32
+}
+
+/// What a map shows, in units from a corner of its own.
+pub struct Plan {
+    /// Each a corner, a width and a height.
+    parks: Vec<(f32, f32, f32, f32)>
+    houses: Vec<(f32, f32, f32, f32)>
+    water: Vec<Stroke>
+    streets: Vec<Stroke>
+    route: Vec<(f32, f32)>
+}
+
+const WAY: f32 = 3.5
+/// Where on the map the place is, from its top.
+const LOW: f32 = 0.62
+const FADE: f32 = 13.0
+const ARROW: f32 = 7.0
+/// A line has at most this many pixels; a wider one is lines side by side.
+const WIDEST: f32 = 14.0
+
+/// A small map that follows a route. The map is a scroll layer: on the way
+/// it moves as a whole, and only the route's own lines are written.
+pub struct RouteMap {
+    view: u32
+    /// The layer of the streets, and how far it is scrolled.
+    layer: u16
+    gone: (f32, f32)
+    route: Vec<(f32, f32)>
+    /// The length of the route up to each of its points.
+    far: Vec<f32>
+    ahead: Vec<u32>
+    /// The part of the current line that is behind.
+    tip: u32
+    arrow: u32
+    shape: ovel.path.Path
+    turned: ovel.path.Path
+    way: (f32, f32)
+    at: ovel.motion.Glide
+    passed: u64
+    line: u32
+    past: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+/// A map of `plan`, `w` x `h`, at `value` of its route. Its edges fade into
+/// `theme.surface`.
+pub fn route_map(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, plan: Plan, value: f32, x: f32, y: f32, w: f32, h: f32) -> RouteMap requires plan.route.len() >= 2u64 && w > 0.0 && h > 0.0 {
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    let still = t.add_scroll_layer(view)
+    let inner = t.add_node(view, ovel.core.KIND_BOX, still, x, y, w, h, 0u32, theme.text)
+    let ground = t.add_scroll_layer(inner)
+    let (street, park, house, water) = (mix(theme.surface, theme.text_muted, 0.27), mix(theme.surface, theme.ok, 0.17), mix(theme.surface, theme.text_muted, 0.09), mix(theme.surface, 0x5B93C9FFu32, 0.22))
+    patches(mut t, inner, ground, plan.houses, x, y, house, 2.0)
+    patches(mut t, inner, ground, plan.parks, x, y, park, 4.0)
+    for s in plan.water { draw(mut t, inner, ground, s, x, y, water) }
+    for s in plan.streets { draw(mut t, inner, ground, s, x, y, street) }
+    let m = RouteMap { view, layer: ground, gone: (0.0, 0.0), route: plan.route.clone(), far: Vec.with_capacity<f32>(plan.route.len()), ahead: Vec.with_capacity<u32>(plan.route.len()), tip: 0u32, arrow: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), way: (0.0, 0.0), at: ovel.motion.glide(clamp01(value), 0.6), passed: 0u64, line: theme.accent, past: mix(theme.surface, theme.accent, 0.36), x, y, w, h }
+    let far: f32 = 0.0
+    for i in 0..m.route.len() {
+        let (bx, by) = m.route[i]
+        if i > 0u64 {
+            let (ax, ay) = m.route[i - 1u64]
+            far = far + std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+            let id = t.add_node(inner, ovel.core.KIND_LINE, ground, x, y, 0.0, 0.0, theme.accent, 0u32)
+            t.set_line(id, x + ax, y + ay, x + bx, y + by, WAY)
+            m.ahead.push(id)
+        }
+        m.far.push(far)
+    }
+    m.tip = t.add_node(inner, ovel.core.KIND_LINE, ground, x, y, 0.0, 0.0, 0u32, 0u32)
+    let (ex, ey) = m.route[m.route.len() - 1u64]
+    for (r, ink) in [(4.0f32, theme.accent), (1.75, theme.surface)] {
+        let dot = t.add_node(inner, ovel.core.KIND_BOX, ground, x + ex - r, y + ey - r, 2.0 * r, 2.0 * r, ink, theme.text)
+        t.set_radius(dot, 100.0)
+    }
+    // A soft box over each edge is full on the edge and nothing `FADE` inside.
+    for (bx, by, bw, bh) in [(x - FADE, y - FADE, w + 2.0 * FADE, 2.0 * FADE), (x - FADE, y + h - FADE, w + 2.0 * FADE, 2.0 * FADE), (x - FADE, y - FADE, 2.0 * FADE, h + 2.0 * FADE), (x + w - FADE, y - FADE, 2.0 * FADE, h + 2.0 * FADE)] {
+        let soft = t.add_node(view, ovel.core.KIND_BOX, still, bx, by, bw, bh, theme.surface, theme.text)
+        t.set_soft(soft, FADE)
+    }
+    let (cx, cy) = (x + 0.5 * w, y + LOW * h)
+    for (r, ink) in [(11.0f32, ovel.display.with_alpha(theme.accent, 40u32)), (7.0, theme.accent)] {
+        let dot = t.add_node(view, ovel.core.KIND_BOX, still, cx - r, cy - r, 2.0 * r, 2.0 * r, ink, theme.text)
+        t.set_radius(dot, 100.0)
+    }
+    let a = ARROW
+    m.shape.point(0.5 * a, 0.02 * a)
+    m.shape.point(0.12 * a, 0.9 * a)
+    m.shape.point(0.5 * a, 0.7 * a)
+    m.shape.point(0.88 * a, 0.9 * a)
+    m.shape.close()
+    m.arrow = t.add_node(view, ovel.core.KIND_PATH, still, cx - 0.5 * a, cy - 0.5 * a, a, a, 0u32, theme.accent_ink())
+    m.paint(mut t)
+    m
+}
+
+fn patches(mut t: ovel.core.Tree, parent: u32, layer: u16, list: [(f32, f32, f32, f32)], x: f32, y: f32, ink: u32, r: f32) {
+    for b in list {
+        let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x + b.0, y + b.1, b.2, b.3, ink, 0u32)
+        t.set_radius(id, r)
+    }
+}
+
+/// A line through the points of `s`, from (`x`, `y`) on.
+fn draw(mut t: ovel.core.Tree, parent: u32, layer: u16, s: Stroke, x: f32, y: f32, ink: u32) {
+    let most = WIDEST / t.zoom
+    let n = if s.width > most { ((s.width - most) / (0.7 * most)).ceil().to_u64() + 1u64 } else { 1u64 }
+    let thick = std.f32.min(s.width, most)
+    for i in 1..s.points.len() {
+        let ((ax, ay), (bx, by)) = (s.points[i - 1u64], s.points[i])
+        let long = std.f32.max(std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)), 0.001)
+        for k in 0..n {
+            let aside = if n > 1u64 { (s.width - thick) * (k.to_f32() / (n - 1u64).to_f32() - 0.5) } else { 0.0 }
+            let (nx, ny) = (-(by - ay) / long * aside, (bx - ax) / long * aside)
+            let id = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, ink, 0u32)
+            t.set_line(id, x + ax + nx, y + ay + ny, x + bx + nx, y + by + ny, thick)
+        }
+    }
+}
+
+/// The line of the route that is `at` of its length, the point there, and
+/// the way the line goes.
+fn RouteMap.along(m: RouteMap, at: f32) -> (u64, (f32, f32), (f32, f32)) {
+    let n = m.route.len()
+    let left = clamp01(at) * m.far[n - 1u64]
+    let i: u64 = 0u64
+    while i + 2u64 < n && m.far[i + 1u64] <= left { i = i + 1u64 }
+    let ((ax, ay), (bx, by)) = (m.route[i], m.route[i + 1u64])
+    let long = m.far[i + 1u64] - m.far[i]
+    if long <= 0.0 { return (i, (ax, ay), (0.0, 0.0)) }
+    let k = std.f32.min((left - m.far[i]) / long, 1.0)
+    (i, (ax + (bx - ax) * k, ay + (by - ay) * k), ((bx - ax) / long, (by - ay) / long))
+}
+
+/// The way around the place that is `at` of the route: it turns before a
+/// corner and goes on turning after it.
+fn RouteMap.heading(m: RouteMap, at: f32) -> (f32, f32) {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    for i in 0..7u64 {
+        let (_, _, way) = m.along(at + (i.to_f32() - 3.0) * 0.01)
+        x = x + way.0
+        y = y + way.1
+    }
+    let long = std.f32.sqrt(x * x + y * y)
+    if long > 0.001 { (x / long, y / long) } else { (0.0, -1.0) }
+}
+
+/// Go to `value` of the route, 0 to 1.
+pub fn RouteMap.set(mut m: RouteMap, value: f32) { m.at.go(clamp01(value)) }
+
+/// Be at `value` at once, as while the app moves it.
+pub fn RouteMap.jump(mut m: RouteMap, mut t: ovel.core.Tree, value: f32) {
+    m.at.jump(clamp01(value))
+    m.paint(mut t)
+}
+
+pub fn RouteMap.value(m: RouteMap) -> f32 { m.at.goal }
+
+pub fn RouteMap.tick(mut m: RouteMap, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if m.at.rests() { return false }
+    let moves = m.at.step(dt_s)
+    m.paint(mut t)
+    moves
+}
+
+fn RouteMap.paint(mut m: RouteMap, mut t: ovel.core.Tree) {
+    let (i, here, _) = m.along(m.at.at)
+    let to = (here.0 - 0.5 * m.w, here.1 - LOW * m.h)
+    t.scroll_layer(m.layer, to.0 - m.gone.0, to.1 - m.gone.1)
+    m.gone = to
+    while m.passed < i {
+        t.set_bg(m.ahead[m.passed], m.past)
+        m.passed = m.passed + 1u64
+    }
+    while m.passed > i {
+        m.passed = m.passed - 1u64
+        t.set_bg(m.ahead[m.passed], m.line)
+    }
+    let from = m.route[i]
+    t.set_line(m.tip, m.x + from.0, m.y + from.1, m.x + here.0, m.y + here.1, WAY)
+    t.set_bg(m.tip, m.past)
+    let way = m.heading(m.at.at)
+    if std.f32.abs(way.0 - m.way.0) + std.f32.abs(way.1 - m.way.1) > 0.01 {
+        m.way = way
+        turn(m.shape, 0.5 * ARROW, way.0, way.1, mut m.turned)
+        t.set_path(m.arrow, m.turned)
+    }
+}

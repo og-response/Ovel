@@ -1,0 +1,285 @@
+// The small things of glance.blood, player.blood and route.blood.
+namespace ovel.glance_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x15161AFFu32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn ink(t: ovel.core.Tree, id: u32) -> u32 { t.fg[id.to_u64()] }
+
+fn fill(t: ovel.core.Tree, id: u32) -> u32 { t.bg[id.to_u64()] }
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+fn digits(t: ovel.core.Tree, c: ovel.glance.Countdown) -> str {
+    let out = Vec.new<u8>()
+    for d in c.digits { out.push(t.text(d.now)[0]) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "countdown: it counts down, rolls only the digits that change, and ends once" {
+    let t = ovel.core.Tree.new()
+    let c = ovel.glance.countdown(mut t, NO, 0u16, theme(), 3661.0, [], 0.0, 0.0, 2.0)
+    assert digits(t, c) == "010101"
+    let _ = written(mut t)
+    // Nothing is written while the second is the same.
+    assert c.tick(mut t, 0.5) && digits(t, c) == "010101" && written(mut t) == 0u64
+    assert c.tick(mut t, 0.6) && digits(t, c) == "010100"
+    assert written(mut t) == 2u64
+    for _ in 0..40u64 { let _ = c.tick(mut t, 0.01) }
+    let d = c.digits[5]
+    assert t.y[d.now.to_u64()] == c.base && ink(t, d.now) == theme().text && (ink(t, d.was) & 255u32) == 0u32
+    c.set(mut t, 1.0)
+    assert digits(t, c) == "000001" && !c.take_ended()
+    let _ = c.tick(mut t, 0.99)
+    assert digits(t, c) == "000001" && !c.take_ended()
+    let _ = c.tick(mut t, 0.02)
+    assert digits(t, c) == "000000" && c.take_ended() && !c.take_ended()
+    assert !c.tick(mut t, 1.0) && !c.take_ended()
+}
+
+test "countdown: long, wrong and empty times stay in their boxes" {
+    let t = ovel.core.Tree.new()
+    let c = ovel.glance.countdown(mut t, NO, 0u16, theme(), 1.0e12, ["h", "m", "s"], 0.0, 0.0, 1.0)
+    assert digits(t, c) == "9995959"
+    c.set(mut t, 0.0f64 / 0.0)
+    assert digits(t, c) == "0000000" && !c.take_ended()
+    let two = ovel.glance.countdown(mut t, NO, 0u16, theme(), -4.0, [], 0.0, 0.0, 1.0)
+    two.set(mut t, 720000.0)
+    assert digits(t, two) == "990000"
+}
+
+test "day strip: its dates go over the end of a year, and the pill slides" {
+    let t = ovel.core.Tree.new()
+    let s = ovel.glance.day_strip(mut t, NO, 0u16, theme(), 2027u32, 12u32, 30u32, 5u64, 0u64, 1u64, 10.0, 0.0, 150.0)
+    assert s.date(1u64) == (2027u32, 12u32, 31u32) && s.date(2u64) == (2028u32, 1u32, 1u32) && s.date(4u64) == (2028u32, 1u32, 3u32)
+    assert t.text_str(s.days[2].name) == "Sat" && t.text_str(s.days[2].number) == "1"
+    assert s.days[0].dot == NO && s.days[1].dot != NO
+    assert s.on_click(mut t, s.days[3].number) && s.chosen == 3u64
+    assert t.x[s.pill.to_u64()] == 10.0
+    for _ in 0..60u64 { let _ = s.tick(mut t, 0.016) }
+    assert near(t.x[s.pill.to_u64()], 100.0) && !s.tick(mut t, 0.016)
+    assert ink(t, s.days[3].number) == theme().accent_ink() && ink(t, s.days[0].number) == theme().text
+    // The keys go round, and take the focus along.
+    let st = ovel.input.InputState.new()
+    assert !s.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    st.focus(s.days[3].cell)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && s.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    assert s.chosen == 0u64 && st.focused == s.days[0].cell && t.can_focus(st.focused) && !t.can_focus(s.days[3].cell)
+    assert !s.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+}
+
+test "pick bars: the tallest fills the height, and the picked one is lit" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.glance.pick_bars(mut t, NO, 0u16, theme(), ["a", "b", "c"], [2.0, 4.0, 0.0f32 / 0.0], 1u64, 0.0, 0.0, 90.0, 60.0)
+    let (one, two, three) = (b.bars[0].bar.to_u64(), b.bars[1].bar.to_u64(), b.bars[2].bar.to_u64())
+    assert near(t.h[two], b.room) && near(t.y[two], 0.0) && t.h[one] < t.h[two] && near(t.h[three], 3.0)
+    assert near(t.y[one] + t.h[one], b.foot) && t.bg[two] == theme().accent
+    assert b.on_click(mut t, b.bars[0].name) && b.chosen == 0u64
+    b.set_values([3.0, 1.0, 1.0])
+    for _ in 0..60u64 { let _ = b.tick(mut t, 0.016) }
+    assert near(t.h[one], b.room) && t.bg[one] == theme().accent && t.bg[two] == b.rest
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "dot columns: a column shows as many dots as it is high, behind one box" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let before = t.len()
+    let d = ovel.glance.dot_columns(mut t, NO, 0u16, theme(), [0.0, 1.0, 0.5], 1u64, 2u64, 0.0, 0.0, 10.5, 35.0, BG)
+    // The first, the marked and the last columns are a shape each.
+    assert t.len() == before + 6u64 && d.rows == 10u64
+    assert d.columns[0].shown == 1u64 && d.columns[1].shown == 10u64
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(21u32, 70u32, BG)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    // The first column has its dot at the foot and nothing over it.
+    assert fb.pixel_at(3u32, 66u32) != BG && fb.pixel_at(3u32, 59u32) == BG
+    assert fb.pixel_at(10u32, 66u32) == theme().accent && fb.pixel_at(10u32, 3u32) == theme().accent && fb.pixel_at(10u32, 7u32) == BG
+    d.set([1.0, 0.0, 0.5])
+    for _ in 0..60u64 { let _ = d.tick(mut t, 0.016) }
+    assert d.columns[0].shown == 10u64 && d.columns[1].shown == 1u64
+}
+
+test "avatar group: who is left out is counted, and a face goes up under the pointer" {
+    let t = ovel.core.Tree.new()
+    let g = ovel.glance.avatar_group(mut t, NO, 0u16, theme(), ["A", "B", "C", "D"], [0xD9B88CFFu32, 0x8FB3C9FF, 0xC98F8FFF, 0x9DBE9BFF], 2u64, 0.0, 10.0, 20.0, BG)
+    assert g.people.len() == 3u64 && t.text_str(g.people[2].face) == "+2"
+    let hit = ovel.input.hit_test(t, 18.0, 20.0)
+    assert g.person_at(hit) == 1u64
+    g.on_hover(hit)
+    for _ in 0..20u64 { let _ = g.tick(mut t, 0.016) }
+    assert near(t.y[g.people[1].rim.to_u64()], 7.5) && t.y[g.people[0].rim.to_u64()] == 10.0
+    // It stays up with the pointer at its foot.
+    assert g.person_at(ovel.input.hit_test(t, 18.0, 29.5)) == 1u64
+    g.on_hover(NO)
+    for _ in 0..20u64 { let _ = g.tick(mut t, 0.016) }
+    assert t.y[g.people[1].rim.to_u64()] == 10.0
+}
+
+test "eyes: they look to the pointer, blink and rest" {
+    let t = ovel.core.Tree.new()
+    let e = ovel.glance.eyes(mut t, NO, 0u16, 100.0, 100.0, 12.0, 0xFFFFFFFFu32, 0x000000FFu32)
+    let (white, pupil) = (e.parts[0].to_u64(), e.parts[1].to_u64())
+    let mid = t.x[pupil]
+    e.look_at(t, 0.0, 106.0)
+    for _ in 0..200u64 { let _ = e.tick(mut t, 0.016) }
+    assert t.x[pupil] < mid - 1.0 && t.x[pupil] >= t.x[white] && t.h[white] == 12.0
+    e.blink_once()
+    let least: f32 = 12.0
+    for _ in 0..30u64 {
+        let _ = e.tick(mut t, 0.01)
+        least = std.f32.min(least, t.h[white])
+        assert t.y[pupil] >= t.y[white] - 0.01 && t.y[pupil] + t.h[pupil] <= t.y[white] + t.h[white] + 0.01
+    }
+    assert least < 3.0 && t.h[white] == 12.0 && !e.tick(mut t, 0.01)
+    let _ = written(mut t)
+    let _ = e.tick(mut t, 0.01)
+    assert written(mut t) == 0u64
+}
+
+test "waveform: playing writes the bars at the place only, and a drag seeks" {
+    let t = ovel.core.Tree.new()
+    let v = ovel.player.waveform(mut t, NO, 0u16, theme(), [0.2, 1.0, 0.4, 0.0f32 / 0.0], 0.5, 10.0, 0.0, 100.0, 20.0)
+    let n = v.bars.len()
+    assert n == 40u64 && fill(t, v.bars[0]) == theme().accent && fill(t, v.bars[39]) == v.rest
+    assert t.h[v.bars[12].to_u64()] > t.h[v.bars[2].to_u64()]
+    let _ = written(mut t)
+    v.play_to(mut t, 0.51)
+    let w = written(mut t)
+    assert w > 0u64 && w < 9u64
+    v.drag_to(mut t, 10.0 + 0.25 * t.w[v.node.to_u64()])
+    assert near(v.value(), 0.25) && fill(t, v.bars[15]) == v.rest && fill(t, v.bars[5]) == theme().accent
+    assert v.on_key(v.node, ovel.input.KEY_END) && v.value() == 1.0
+    for _ in 0..40u64 { let _ = v.tick(mut t, 0.016) }
+    assert fill(t, v.bars[39]) == theme().accent && v.owns(t, v.bars[3])
+    // As painted from nothing.
+    let u = ovel.player.waveform(mut t, NO, 0u16, theme(), [0.2, 1.0, 0.4, 0.0], 1.0, 10.0, 0.0, 100.0, 20.0)
+    for i in 0..n { assert t.h[u.bars[i].to_u64()] == t.h[v.bars[i].to_u64()] && fill(t, u.bars[i]) == fill(t, v.bars[i]) }
+}
+
+test "play button and round toggle: click and keys turn them, and they come to rest" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.player.play_button(mut t, NO, 0u16, theme(), 0.0, 0.0, 22.0, false)
+    let before = t.text(b.sign).to_vec()
+    assert b.on_click(b.sign) && b.on && b.on_key(b.node, ovel.input.KEY_SPACE) && !b.on && b.on_key(b.node, ovel.input.KEY_ENTER) && b.on
+    assert !b.on_key(NO, ovel.input.KEY_SPACE) && !b.on_key(b.node, ovel.input.KEY_LEFT)
+    while b.tick(mut t, 0.016) {}
+    assert t.text(b.sign) != before
+    b.set(false)
+    while b.tick(mut t, 0.016) {}
+    assert t.text(b.sign) == before
+    let r = ovel.player.round_toggle(mut t, NO, 0u16, theme(), ovel.icons.HEART, 0.0, 0.0, 26.0, false)
+    let w = t.w[r.icon.to_u64()]
+    assert r.on_click(r.icon) && r.on
+    let _ = r.tick(mut t, 0.001)
+    assert t.w[r.icon.to_u64()] < 0.8 * w
+    let steps: u64 = 0u64
+    while r.tick(mut t, 0.016) { steps = steps + 1u64 }
+    assert steps < 90u64 && t.w[r.icon.to_u64()] == w && fill(t, r.node) == theme().accent && ink(t, r.icon) == theme().accent_ink()
+}
+
+test "pulse line: the newest is bright, the oldest is gone, and a gap stays one" {
+    let t = ovel.core.Tree.new()
+    let p = ovel.player.pulse_line(mut t, NO, 0u16, theme(), 20u64, 0.0, 2.0, 0.0, 0.0, 100.0, 30.0)
+    p.push(mut t, 1.0)
+    for l in p.lines { assert fill(t, l) == 0u32 }
+    for _ in 0..24u64 { p.push(mut t, 1.0) }
+    // The head is at value 4; the line to it is lit and the next one is cut.
+    assert p.next == 5u64 && fill(t, p.lines[3]) == theme().accent && fill(t, p.lines[4]) == 0u32
+    assert fill(t, p.lines[8]) != 0u32 && fill(t, p.lines[8]) != theme().accent
+    p.push(mut t, 0.0f32 / 0.0)
+    p.push(mut t, 9.0)
+    assert fill(t, p.lines[4]) == 0u32 && fill(t, p.lines[5]) == 0u32
+    let dot = p.dot.to_u64()
+    assert t.y[dot] >= 0.0 && t.y[dot] < 5.0
+}
+
+test "journey: what is behind is a line and what is ahead dashes, both ways" {
+    let t = ovel.core.Tree.new()
+    let j = ovel.route.journey(mut t, NO, 0u16, theme(), ovel.route.PLANE, 0.0, 0.0, 0.0, 200.0, BG)
+    let bare = Vec.new<u32>()
+    for p in j.pieces { bare.push(fill(t, p)) }
+    assert bare[0] == j.rest && bare[1] == 0u32
+    j.set(0.5)
+    while j.tick(mut t, 0.016) {}
+    assert fill(t, j.pieces[23]) == theme().accent && fill(t, j.pieces[24]) == j.rest
+    let m = j.mark.to_u64()
+    assert near(t.x[m] + 0.5 * t.w[m], 100.0) && near(t.y[m] + 0.5 * t.h[m], 8.0)
+    // At the top of the bow the plane, which points up in its data, flies level.
+    let most: f32 = 0.0
+    for k in 0..ovel.path.count(t.text(j.mark)) { if ovel.path.at(t.text(j.mark), k) is .Some(q) { most = std.f32.max(most, q.0) } }
+    assert most > 12.5
+    j.set(0.0f32 / 0.0)
+    while j.tick(mut t, 0.016) {}
+    for i in 0..bare.len() { assert fill(t, j.pieces[i]) == bare[i] }
+}
+
+/// No channel is more than 5 of 255 off.
+fn close(a: u32, b: u32) -> bool {
+    for k in [8u32, 16, 24] { if std.f32.abs(((a >> k) & 255u32).to_f32() - ((b >> k) & 255u32).to_f32()) > 5.0 { return false } }
+    true
+}
+
+fn plan() -> ovel.route.Plan {
+    ovel.route.Plan {
+        parks: [(10.0f32, 10.0f32, 20.0f32, 20.0f32)].to_vec()
+        houses: [(40.0f32, 10.0f32, 20.0f32, 20.0f32)].to_vec()
+        water: [ovel.route.Stroke { points: [(0.0f32, 60.0f32), (100.0, 60.0)].to_vec(), width: 20.0 }].to_vec()
+        streets: [ovel.route.Stroke { points: [(0.0f32, 40.0f32), (100.0, 40.0)].to_vec(), width: 3.0 }].to_vec()
+        route: [(0.0f32, 100.0f32), (0.0, 100.0), (0.0, 0.0), (100.0, 0.0)].to_vec()
+    }
+}
+
+test "route map: the map goes under the arrow, and only the route is written" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let m = ovel.route.route_map(mut t, NO, 0u16, theme(), plan(), 0.25, 10.0, 10.0, 80.0, 60.0)
+    // The place on the route is where the arrow is.
+    let at = (50.0f32, 47.2f32)
+    let v = t.layer_view(m.layer)
+    assert near(m.x - v.dx, at.0) && near(m.y + 50.0 - v.dy, at.1)
+    assert fill(t, m.ahead[1]) == theme().accent && m.way == (0.0, -1.0)
+    let _ = written(mut t)
+    m.jump(mut t, 0.3)
+    assert written(mut t) <= 2u64
+    m.jump(mut t, 0.75)
+    assert fill(t, m.ahead[1]) == m.past && fill(t, m.ahead[2]) == theme().accent && near(m.way.0, 1.0)
+    let v = t.layer_view(m.layer)
+    assert near(m.x + 50.0 - v.dx, at.0) && near(m.y - v.dy, at.1)
+    m.set(0.0)
+    while m.tick(mut t, 0.016) {}
+    assert fill(t, m.ahead[1]) == theme().accent && fill(t, m.ahead[2]) == theme().accent
+}
+
+test "route map: a frame on the way is as one drawn from nothing, and its edges are clean" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let m = ovel.route.route_map(mut t, NO, 0u16, theme(), plan(), 0.1, 10.0, 10.0, 80.0, 60.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 160u32, BG)
+    for k in 0..8u64 {
+        m.jump(mut t, 0.1 + 0.11 * k.to_f32())
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BG)
+        let fresh = ovel.render.DrawList.new()
+        let _ = fresh.sync(t)
+        let all = ovel.render.FrameBuffer.new(200u32, 160u32, BG)
+        ovel.render.rasterize(fresh, mut all)
+        assert ovel.render.diff_pixels(all, fb) == 0u64
+        for x in 0u32..200u32 { assert fb.pixel_at(x, 19u32) == BG && fb.pixel_at(x, 140u32) == BG }
+        for x in 24u32..176u32 { assert close(fb.pixel_at(x, 20u32), BG) }
+    }
+}
