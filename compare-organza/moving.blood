@@ -54,6 +54,7 @@ fn a_row(mut t: ovel.core.Tree) -> ovel.reel.EndlessRow {
 
 fn a_photo(mut t: ovel.core.Tree) -> ovel.reel.BeforeAfter {
     let b = ovel.reel.before_after(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 390.0, 90.0, 240.0, 160.0, 0.5)
+    b.cover(mut t)
     t.set_bg(b.before, 0x808080FFu32)
     t.set_bg(b.after, 0xF97316FFu32)
     b
