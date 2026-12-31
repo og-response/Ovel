@@ -1,0 +1,406 @@
+// Markdown shown as nodes: `ovel.markdown`.
+namespace ovel
+
+const MD_DOC: str = "# Title\n\nA paragraph that\nruns on two lines.\n\n- one\n- two\n  - deeper\n3. three\n\n> quoted\n> again\n\n```blood\nfn main() {\n\n\tlet x = 1\n}\n```\n\n| Name | Size |\n|------|-----:|\n| a    | 1    |\n| **b** | 22  |\n\n---\n\n###### small\nlast **bold** and `code`."
+
+fn md_kinds(src: str) -> Vec<u8> {
+    let blocks = Vec.new<ovel.markdown.Block>()
+    ovel.markdown.parse(src, 0u64, mut blocks)
+    let out = Vec.new<u8>()
+    for b in blocks { out.push(b.kind) }
+    out
+}
+
+test "markdown: blocks are headings, paragraphs, items, quotes, code, tables and rules" {
+    let blocks = Vec.new<ovel.markdown.Block>()
+    let src: [u8] = MD_DOC
+    ovel.markdown.parse(src, 0u64, mut blocks)
+    let kinds = Vec.new<u8>()
+    for b in blocks { kinds.push(b.kind) }
+    assert kinds == [ovel.markdown.MD_HEADING, ovel.markdown.MD_PARAGRAPH, ovel.markdown.MD_ITEM, ovel.markdown.MD_ITEM, ovel.markdown.MD_ITEM, ovel.markdown.MD_ITEM,
+        ovel.markdown.MD_QUOTE, ovel.markdown.MD_CODE, ovel.markdown.MD_TABLE, ovel.markdown.MD_RULE, ovel.markdown.MD_HEADING, ovel.markdown.MD_PARAGRAPH]
+    assert blocks[0u64].level == 1u8 && blocks[10u64].level == 6u8
+    // Items: a bullet, a deeper one, a number.
+    assert blocks[2u64].num == 0u32 && blocks[4u64].level == 1u8 && blocks[5u64].num == 3u32 && blocks[5u64].level == 0u8
+    // The code block keeps its blank line, up to and with its closing fence.
+    let code = blocks[7u64]
+    assert md_eq(src[code.lo.to_u64()..code.hi.to_u64()], "```blood\nfn main() {\n\n\tlet x = 1\n}\n```\n")
+    // Blocks lie in order and never overlap.
+    for k in 1..blocks.len() { assert blocks[k].lo >= blocks[k - 1u64].hi }
+    // A blank line ends a paragraph; a line after one starts the next.
+    assert md_kinds("a\nb\n\nc") == [ovel.markdown.MD_PARAGRAPH, ovel.markdown.MD_PARAGRAPH]
+    // Rows with pipes are a paragraph until their row of dashes comes.
+    assert md_kinds("| a | b |") == [ovel.markdown.MD_PARAGRAPH]
+    assert md_kinds("| a | b |\n|---|---|") == [ovel.markdown.MD_TABLE]
+    assert md_kinds("text\n| a |\n|---|\n| 1 |") == [ovel.markdown.MD_PARAGRAPH, ovel.markdown.MD_TABLE]
+    assert md_kinds("a | b\nnext line") == [ovel.markdown.MD_PARAGRAPH]
+    // A line that is no block joins the item or quote before it.
+    assert md_kinds("- a\n  more\n> q\nlazy") == [ovel.markdown.MD_ITEM, ovel.markdown.MD_QUOTE]
+    // Not headings, items or rules.
+    assert md_kinds("#nope\n-nope\n1.nope\n--") == [ovel.markdown.MD_PARAGRAPH]
+    assert md_kinds("####### seven") == [ovel.markdown.MD_PARAGRAPH]
+    // A fence left open runs to the end, as a reply that streams in has it.
+    assert md_kinds("```\ncode\n\n# not a heading") == [ovel.markdown.MD_CODE]
+    assert md_kinds("") == []
+}
+
+fn md_eq(v: [u8], s: str) -> bool {
+    let b: [u8] = s
+    v == b
+}
+
+fn md_ink(at: u32, color: u32, bg: u32, style: u8) -> ovel.core.Ink {
+    ovel.core.Ink { at, color, bg, style }
+}
+
+test "markdown: spans make bold, italic, struck, code and linked parts, and their marks go" {
+    let c = ovel.markdown.colors_on(ovel.visual.Theme.graphite())
+    let (text, inks) = (Vec.new<u8>(), Vec.new<ovel.core.Ink>())
+    let src: [u8] = "**bold** *it* `code` ~~gone~~ [link](http://x) snake_case 2 * 3 \\*lit\\*"
+    let b = ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: src.len().to_u32() }
+    ovel.markdown.block_text(src, b, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "bold it code gone link snake_case 2 * 3 *lit*")
+    let (bold, italic, strike, under) = (ovel.core.STYLE_BOLD, ovel.core.STYLE_ITALIC, ovel.core.STYLE_STRIKE, ovel.core.STYLE_UNDERLINE)
+    assert inks == [md_ink(0u32, 0u32, 0u32, bold), md_ink(4u32, 0u32, 0u32, 0u8), md_ink(5u32, 0u32, 0u32, italic), md_ink(7u32, 0u32, 0u32, 0u8),
+        md_ink(8u32, 0u32, c.code_bg, 0u8), md_ink(12u32, 0u32, 0u32, 0u8), md_ink(13u32, 0u32, 0u32, strike), md_ink(17u32, 0u32, 0u32, 0u8),
+        md_ink(18u32, c.link, 0u32, under), md_ink(22u32, 0u32, 0u32, 0u8)]
+    // `__` and `_` at a word's edge, spans in spans, and a link's text styled.
+    let nested: [u8] = "__a _b_ c__ [**x**](u)"
+    ovel.markdown.block_text(nested, ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: nested.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "a b c x")
+    assert inks == [md_ink(0u32, 0u32, 0u32, bold), md_ink(2u32, 0u32, 0u32, bold | italic), md_ink(3u32, 0u32, 0u32, bold), md_ink(5u32, 0u32, 0u32, 0u8),
+        md_ink(6u32, c.link, 0u32, under | bold), md_ink(7u32, 0u32, 0u32, 0u8)]
+    // Code keeps what is in it, a space on each side of it taken off.
+    let spaced: [u8] = "a ` b ` c `` x`y ``"
+    ovel.markdown.block_text(spaced, ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: spaced.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "a b c x`y") && inks.len() == 4u64 && inks[0u64].at == 2u32 && inks[1u64].at == 3u32 && inks[2u64].at == 6u32
+    // A span goes on over a line break in its block.
+    let across: [u8] = "**one\ntwo** three"
+    ovel.markdown.block_text(across, ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: across.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "one two three") && inks == [md_ink(0u32, 0u32, 0u32, bold), md_ink(7u32, 0u32, 0u32, 0u8)]
+    // A span still open at the end stays open, as a reply streams in.
+    let open: [u8] = "so **bol"
+    ovel.markdown.block_text(open, ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: open.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "so bol") && inks == [md_ink(3u32, 0u32, 0u32, bold)]
+    // A heading: its `#`s go, and every part is in its base style.
+    let head: [u8] = "## Use `x` now"
+    ovel.markdown.block_text(head, ovel.markdown.Block { kind: ovel.markdown.MD_HEADING, level: 2u8, lo: 0u32, hi: head.len().to_u32() }, c, bold, mut text, mut inks)
+    assert md_eq(text, "Use x now") && inks == [md_ink(0u32, 0u32, 0u32, bold), md_ink(4u32, 0u32, c.code_bg, bold), md_ink(5u32, 0u32, 0u32, bold)]
+    let closed: [u8] = "### Done ###  "
+    ovel.markdown.block_text(closed, ovel.markdown.Block { kind: ovel.markdown.MD_HEADING, level: 3u8, lo: 0u32, hi: closed.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "Done")
+    let kept: [u8] = "# C#"
+    ovel.markdown.block_text(kept, ovel.markdown.Block { kind: ovel.markdown.MD_HEADING, level: 1u8, lo: 0u32, hi: kept.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "C#")
+    // Quote and item marks go, and a block's lines join with a space.
+    let quote: [u8] = "> one\n> two"
+    ovel.markdown.block_text(quote, ovel.markdown.Block { kind: ovel.markdown.MD_QUOTE, lo: 0u32, hi: quote.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "one two") && inks.len() == 0u64
+    let item: [u8] = "12. first\n    second"
+    ovel.markdown.block_text(item, ovel.markdown.Block { kind: ovel.markdown.MD_ITEM, num: 12u32, lo: 0u32, hi: item.len().to_u32() }, c, 0u8, mut text, mut inks)
+    assert md_eq(text, "first second")
+}
+
+test "markdown: a code block keeps its lines, tabs as spaces, in the colors of its language" {
+    let c = ovel.markdown.colors_on(ovel.visual.Theme.graphite())
+    let (text, inks) = (Vec.new<u8>(), Vec.new<ovel.core.Ink>())
+    let src: [u8] = "```blood\nfn main() {\n\n\tlet s = \"hi\"\n}\n```\nafter"
+    let blocks = Vec.new<ovel.markdown.Block>()
+    ovel.markdown.parse(src, 0u64, mut blocks)
+    ovel.markdown.code_text(src, blocks[0u64], c, mut text, mut inks)
+    assert md_eq(text, "fn main() {\n\n    let s = \"hi\"\n}")
+    // `fn` and `let` are keywords, the string a string, where the text has them.
+    let found = (false, false, false)
+    for k in inks {
+        if k.at == 0u32 && k.color == c.code.keyword { found.0 = true }
+        if k.at == 17u32 && k.color == c.code.keyword { found.1 = true }
+        if k.at == 25u32 && k.color == c.code.string { found.2 = true }
+    }
+    assert found.0 && found.1 && found.2
+    // Without a language, or still open, it is plain text to its end.
+    let open: [u8] = "~~~\nplain\n# text"
+    blocks.clear()
+    ovel.markdown.parse(open, 0u64, mut blocks)
+    ovel.markdown.code_text(open, blocks[0u64], c, mut text, mut inks)
+    assert md_eq(text, "plain\n# text") && inks.len() == 0u64
+}
+
+/// A hash of what each shown node under `root` draws and where, sorted.
+fn md_state(t: ovel.core.Tree, root: u32) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..t.kinds.len() {
+        if (t.flags[i] & ovel.core.FLAG_VISIBLE) == 0u8 { continue }
+        let p = t.parents[i]
+        let under = p == root || (p != ovel.core.NO_NODE && t.parents[p.to_u64()] == root)
+        if !under { continue }
+        let h = 1469598103934665603u64
+        for v in [t.x[i].to_bits().to_u64(), t.y[i].to_bits().to_u64(), t.w[i].to_bits().to_u64(), t.h[i].to_bits().to_u64(), t.kinds[i].to_u64(), t.fg[i].to_u64(), t.bg[i].to_u64(), t.text_size(i).to_bits().to_u64(), t.font_of(i), (if p == root { 1u64 } else { 2u64 })] {
+            h = (h ^ v).wrapping_mul(1099511628211u64)
+        }
+        if t.kinds[i] == ovel.core.KIND_TEXT {
+            for b in t.text(i.to_u32()) { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
+            for k in t.inks(i.to_u32()) { h = (h ^ ((k.at.to_u64() << 40u64) ^ (k.color.to_u64() << 8u64) ^ (k.bg.to_u64() << 20u64) ^ k.style.to_u64())).wrapping_mul(1099511628211u64) }
+        }
+        out.push(h)
+    }
+    out.sort()
+    out
+}
+
+/// The shown text node under `root` whose text is `s`.
+fn md_find(t: ovel.core.Tree, root: u32, s: str) -> u64 {
+    let want: [u8] = s
+    for i in 0..t.kinds.len() {
+        if (t.flags[i] & ovel.core.FLAG_VISIBLE) == 0u8 || t.kinds[i] != ovel.core.KIND_TEXT { continue }
+        let p = t.parents[i]
+        if (p == root || (p != ovel.core.NO_NODE && t.parents[p.to_u64()] == root)) && t.text(i.to_u32()) == want { return i }
+    }
+    assert false
+    0u64
+}
+
+fn md_page() -> (ovel.core.Tree, u32) {
+    let t = ovel.core.Tree.new()
+    let theme = ovel.visual.Theme.graphite()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 400.0, 600.0, theme.bg, theme.text)
+    (t, root)
+}
+
+test "markdown: the view stacks its blocks, sizes headings, indents items and draws code on a fill" {
+    let (t, root) = md_page()
+    let theme = ovel.visual.Theme.graphite()
+    let m = ovel.markdown.view(mut t, root, 0u16, theme, 10.0, 10.0, 300.0)
+    m.set(mut t, MD_DOC)
+    let v = m.node()
+    assert m.blocks().len() == 12u64 && m.built() == 12u64
+    assert t.y[v.to_u64()] == 10.0 && t.h[v.to_u64()] == m.height() && m.height() > 100.0
+    // The heading is larger and bold, as the tree has no strong font.
+    let title = md_find(t, v, "Title")
+    assert t.text_size(title) == 1.75 && t.inks(title.to_u32())[0u64].style == ovel.core.STYLE_BOLD
+    assert t.text_size(md_find(t, v, "small")) == 0.9 && t.fg[md_find(t, v, "small")] == theme.text_muted
+    // Blocks follow each other down the view, a gap apart.
+    let para = md_find(t, v, "A paragraph that runs on two lines.")
+    assert t.y[para] == t.y[title] + t.h[title] + ovel.markdown.GAP && t.x[para] == 10.0 && t.w[para] == 300.0
+    let one = md_find(t, v, "one")
+    let two = md_find(t, v, "two")
+    let deeper = md_find(t, v, "deeper")
+    assert t.y[two] == t.y[one] + t.h[one] + ovel.markdown.ITEM_GAP && t.x[deeper] > t.x[one] && t.x[two] == t.x[one]
+    // Each item has its marker in the margin.
+    let bullet = md_find(t, v, "•")
+    assert t.y[bullet] == t.y[one] && t.x[bullet] < t.x[one]
+    let _ = md_find(t, v, "–")
+    let _ = md_find(t, v, "3.")
+    // A quote is muted, with a bar at its left.
+    let quoted = md_find(t, v, "quoted again")
+    assert t.fg[quoted] == theme.text_muted && t.x[quoted] > 10.0
+    // Code is mono, on a fill of its own, its tab four spaces.
+    let code = md_find(t, v, "fn main() {\n\n    let x = 1\n}")
+    let fill = t.parents[code].to_u64()
+    assert t.font_of(code) == ovel.core.FONT_MONO && t.bg[fill] == theme.surface_alt && t.x[fill] == 10.0 && t.w[fill] == 300.0
+    assert t.y[code] > t.y[fill] && t.y[code] + t.h[code] < t.y[fill] + t.h[fill]
+    // A table: a column as wide as its widest cell, the header bold.
+    let (name, size, a, b, n22) = (md_find(t, v, "Name"), md_find(t, v, "Size"), md_find(t, v, "a"), md_find(t, v, "b"), md_find(t, v, "22"))
+    assert t.x[a] == t.x[name] && t.x[size] == t.x[n22] && t.x[size] > t.x[name] + t.w[name]
+    assert t.y[a] > t.y[name] && t.y[b] > t.y[a] && t.inks(name.to_u32())[0u64].style == ovel.core.STYLE_BOLD && t.inks(b.to_u32())[0u64].style == ovel.core.STYLE_BOLD
+    assert t.inks(a.to_u32()).len() == 0u64
+    // The last paragraph: bold and code parts in one node.
+    let last = md_find(t, v, "last bold and code.")
+    assert t.inks(last.to_u32()).len() == 4u64 && t.y[last] + t.h[last] == 10.0 + m.height()
+}
+
+test "markdown: a text that streams in, in chunks of any size, ends as the whole text set at once" {
+    let src: [u8] = MD_DOC
+    let (whole, root) = md_page()
+    let theme = ovel.visual.Theme.graphite()
+    let m = ovel.markdown.view(mut whole, root, 0u16, theme, 10.0, 10.0, 300.0)
+    m.set(mut whole, src)
+    let want = md_state(whole, m.node())
+    for chunk in [1u64, 2u64, 3u64, 7u64, 16u64, 64u64] {
+        let (t, r) = md_page()
+        let s = ovel.markdown.view(mut t, r, 0u16, theme, 10.0, 10.0, 300.0)
+        let at = 0u64
+        while at < src.len() {
+            let e = std.num.min(at + chunk, src.len())
+            let n = std.num.max(s.blocks().len(), 1u64)
+            s.append(mut t, src[at..e])
+            // Only the last block and those it became are made again.
+            assert s.built() + n <= s.blocks().len() + 1u64
+            at = e
+        }
+        assert s.blocks() == m.blocks() && s.height() == m.height()
+        assert md_state(t, s.node()) == want
+    }
+}
+
+test "markdown: only changed blocks are made again, the rest move, and nodes are kept for later" {
+    let (t, root) = md_page()
+    let theme = ovel.visual.Theme.graphite()
+    let m = ovel.markdown.view(mut t, root, 0u16, theme, 10.0, 10.0, 200.0)
+    // More room above a heading than between paragraphs.
+    m.set(mut t, "a\n\n## b")
+    let (pa, hb) = (md_find(t, m.node(), "a"), md_find(t, m.node(), "b"))
+    assert t.y[hb] == t.y[pa] + t.h[pa] + ovel.markdown.HEADING_GAP
+    m.set(mut t, "# T\n\nfirst\n\nsecond")
+    assert m.built() == 3u64
+    let second = md_find(t, m.node(), "second")
+    let y = t.y[second]
+    // Adding to the last block makes only it again.
+    m.append(mut t, " more")
+    assert m.built() == 1u64 && t.y[md_find(t, m.node(), "second more")] == y
+    // A middle block that grows to two lines pushes the next one down.
+    m.set(mut t, "# T\n\nfirst that is long enough to wrap in this narrow view\n\nsecond more")
+    assert m.built() == 1u64 && t.y[md_find(t, m.node(), "second more")] > y
+    // The same text again makes nothing; a move keeps every node.
+    m.set(mut t, "# T\n\nfirst that is long enough to wrap in this narrow view\n\nsecond more")
+    assert m.built() == 0u64
+    let before = t.x[md_find(t, m.node(), "second more")]
+    m.resize(mut t, 30.0, 10.0, 200.0)
+    assert m.built() == 0u64 && t.x[md_find(t, m.node(), "second more")] == before + 20.0
+    // A new width wraps anew: every block is made again.
+    m.resize(mut t, 30.0, 10.0, 260.0)
+    assert m.built() == 3u64
+    // Nodes of blocks that went are used by the blocks that come.
+    m.set(mut t, MD_DOC)
+    let count = t.kinds.len()
+    m.set(mut t, "x")
+    assert m.blocks().len() == 1u64 && t.h[m.node().to_u64()] == m.height()
+    m.set(mut t, MD_DOC)
+    assert t.kinds.len() == count
+    // A view narrower than an item's margin lays out without a negative width.
+    m.resize(mut t, 30.0, 10.0, 6.0)
+    for i in 0..t.kinds.len() { assert t.w[i] >= 0.0 }
+    m.set(mut t, "")
+    assert m.blocks().len() == 0u64 && m.height() == 0.0 && md_state(t, m.node()).len() == 0u64
+}
+
+fn md_glyphs(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList) -> Vec<ovel.render.DrawCmd> {
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let out = Vec.new<ovel.render.DrawCmd>()
+    for c in dl.cmds {
+        if (c.kind == ovel.render.CMD_ATLAS || c.kind == ovel.render.CMD_GLYPH) && c.w > 0i32 { out.push(c) }
+    }
+    out
+}
+
+test "markdown: headings draw in the strong font when the tree has one, larger than the text" { provide { std.sys.Host } { md_strong() } }
+
+fn md_strong() needs { std.sys.Fs } {
+    let (t, root) = md_page()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let .Some(strong) = ovel.font.Font.from_ttf(test_font_bytes("Inter-SemiBold.ttf"), 13.0) else { assert false; return }
+    let .Some(title) = ovel.font.Font.from_ttf(test_font_bytes("Inter-SemiBold.ttf"), 22.0) else { assert false; return }
+    t.set_heading_fonts(move strong, move title)
+    let theme = ovel.visual.Theme.graphite()
+    let m = ovel.markdown.view(mut t, root, 0u16, theme, 4.0, 4.0, 300.0)
+    m.set(mut t, "# Hi\n\nHi")
+    let head = md_find(t, m.node(), "Hi")
+    assert t.font_of(head) == ovel.core.FONT_STRONG && t.inks(head.to_u32()).len() == 0u64
+    let dl = ovel.render.DrawList.new()
+    let g = md_glyphs(mut t, mut dl)
+    assert g.len() == 4u64
+    // The heading's H is taller than the text's, and every glyph fits its box.
+    assert g[0u64].h > g[2u64].h + 4i32
+    let v = m.node().to_u64()
+    for c in g { assert c.y >= (t.y[v] * 2.0).to_i32() && c.y + c.h <= ((t.y[v] + m.height()) * 2.0).round().to_i32() }
+}
+
+test "markdown: a table keeps an escaped pipe in its cell and shrinks its columns to the view" {
+    let (t, root) = md_page()
+    let theme = ovel.visual.Theme.graphite()
+    let m = ovel.markdown.view(mut t, root, 0u16, theme, 10.0, 10.0, 300.0)
+    m.set(mut t, "| x | y |\n|---|---|\n| a \\| b | c |")
+    let v = m.node()
+    let (ab, cc) = (md_find(t, v, "a | b"), md_find(t, v, "c"))
+    assert t.x[cc] > t.x[ab]
+    // Wider than the view: the columns shrink in proportion, the cells wrap.
+    m.set(mut t, "| a long header cell | another long header cell |\n|---|---|\n| some words that go on | more words that go on |")
+    let (h1, h2) = (md_find(t, v, "a long header cell"), md_find(t, v, "another long header cell"))
+    assert t.x[h2] + t.w[h2] <= 10.0 + 300.0 + 0.001 && t.x[h1] < t.x[h2]
+    m.resize(mut t, 10.0, 10.0, 120.0)
+    let (n1, n2) = (md_find(t, v, "a long header cell"), md_find(t, v, "another long header cell"))
+    assert t.x[n2] + t.w[n2] <= 10.0 + 120.0 + 0.001 && t.h[n2] > ovel.widgets.text_height(t, 1u64)
+}
+
+test "markdown: a line that streams in ends in the block the whole text puts it in, at any split" {
+    let theme = ovel.visual.Theme.graphite()
+    let cases: [str] = ["Some text\n**Note:** more", "The value rose by\n1.5 percent", "Some text\n#hashtag here", "- item\n-x continues", "> quote\n1.5 lazy", "p\n| b |\n|-x", "a | b\n|-x\nc", "| h |\n|---|\n| r |\n-x | y"]
+    for text in cases {
+        let src: [u8] = text
+        let (whole, root) = md_page()
+        let m = ovel.markdown.view(mut whole, root, 0u16, theme, 10.0, 10.0, 300.0)
+        m.set(mut whole, src)
+        let want = md_state(whole, m.node())
+        for cut in 1..src.len() {
+            let (t, r) = md_page()
+            let s = ovel.markdown.view(mut t, r, 0u16, theme, 10.0, 10.0, 300.0)
+            s.append(mut t, src[0u64..cut])
+            s.append(mut t, src[cut..src.len()])
+            assert s.blocks() == m.blocks() && md_state(t, s.node()) == want
+        }
+        let (t, r) = md_page()
+        let s = ovel.markdown.view(mut t, r, 0u16, theme, 10.0, 10.0, 300.0)
+        for i in 0..src.len() { s.append(mut t, src[i..i + 1u64]) }
+        assert s.blocks() == m.blocks() && md_state(t, s.node()) == want
+    }
+}
+
+test "markdown: a code block ends only at a fence like the one that opened it, and code spans hold their brackets" {
+    // Markdown shown in a code block, with its own fence inside.
+    let nested = md_kinds("````md\n```py\nx = 1\n```\n````\nafter")
+    assert nested.len() == 2u64 && nested[0u64] == ovel.markdown.MD_CODE && nested[1u64] == ovel.markdown.MD_PARAGRAPH
+    let other = md_kinds("```\n~~~\nstill code\n```")
+    assert other.len() == 1u64 && other[0u64] == ovel.markdown.MD_CODE
+    let named = md_kinds("```\n```py\n```  \nafter")
+    assert named.len() == 2u64 && named[1u64] == ovel.markdown.MD_PARAGRAPH
+    let c = ovel.markdown.colors_on(ovel.visual.Theme.graphite())
+    let (out, inks) = (Vec.new<u8>(), Vec.new<ovel.core.Ink>())
+    let src: [u8] = "````md\n```py\nx = 1\n```\n````"
+    let blocks = Vec.new<ovel.markdown.Block>()
+    ovel.markdown.parse(src, 0u64, mut blocks)
+    ovel.markdown.code_text(src, blocks[0u64], c, mut out, mut inks)
+    assert md_eq(out, "```py\nx = 1\n```")
+    // A `]` in a code span is code: no link.
+    let link: [u8] = "[`a](b)` and the rest"
+    let b = ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: link.len().to_u32() }
+    ovel.markdown.block_text(link, b, c, 0u8, mut out, mut inks)
+    assert md_eq(out, "[a](b) and the rest")
+    for k in inks { assert k.color != c.link }
+    // Nor one after a backslash; the link after it is one.
+    let esc: [u8] = "[a\\](b) [c](d)"
+    let eb = ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: esc.len().to_u32() }
+    ovel.markdown.block_text(esc, eb, c, 0u8, mut out, mut inks)
+    assert md_eq(out, "[a](b) c")
+    assert inks.len() == 2u64 && inks[0u64].at == 7u32 && inks[0u64].color == c.link && inks[1u64].at == 8u32
+    // An image in a link shows its text, linked; an address keeps its
+    // parentheses in pairs.
+    let badge: [u8] = "[![badge](img.svg)](https://x) after [Foo](https://w/Foo_(bar)) end"
+    let bb = ovel.markdown.Block { kind: ovel.markdown.MD_PARAGRAPH, lo: 0u32, hi: badge.len().to_u32() }
+    ovel.markdown.block_text(badge, bb, c, 0u8, mut out, mut inks)
+    assert md_eq(out, "badge after Foo end")
+    assert inks.len() == 4u64 && inks[0u64].at == 0u32 && inks[0u64].color == c.link && inks[1u64].at == 5u32
+    assert inks[2u64].at == 12u32 && inks[2u64].color == c.link && inks[3u64].at == 15u32
+}
+
+test "markdown: a table's header cells draw over its fill, also on nodes kept from before" {
+    let theme = ovel.visual.Theme.graphite()
+    let table: [u8] = "| Name | Size |\n|---|---|\n| a | 1 |"
+    for way in 0..2u64 {
+        let (t, root) = md_page()
+        let m = ovel.markdown.view(mut t, root, 0u16, theme, 10.0, 10.0, 300.0)
+        if way == 0u64 {
+            m.append(mut t, table[0u64..15u64])
+            m.append(mut t, table[15u64..table.len()])
+        } else {
+            m.set(mut t, "x")
+            m.set(mut t, table)
+        }
+        let (name, size) = (md_find(t, m.node(), "Name"), md_find(t, m.node(), "Size"))
+        let fill = 0u64
+        for i in 0..t.kinds.len() {
+            if (t.flags[i] & ovel.core.FLAG_VISIBLE) != 0u8 && t.kinds[i] == ovel.core.KIND_BOX && t.bg[i] == m.colors.head_bg { fill = i }
+        }
+        assert fill > 0u64 && name > fill && size > fill
+    }
+}

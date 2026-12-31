@@ -1,0 +1,956 @@
+// Markdown shown as nodes: headings, paragraphs, lists, quotes, code in
+// colors, tables and rules, with bold, italic, struck, linked and code
+// spans in them. A text that streams in lays out only its last block again.
+namespace ovel.markdown
+
+/// What a block of Markdown is.
+pub const MD_PARAGRAPH: u8 = 0u8
+pub const MD_HEADING: u8 = 1u8
+pub const MD_CODE: u8 = 2u8
+pub const MD_ITEM: u8 = 3u8
+pub const MD_QUOTE: u8 = 4u8
+pub const MD_TABLE: u8 = 5u8
+pub const MD_RULE: u8 = 6u8
+/// No block: a line after a blank one joins none.
+const NO_KIND: u8 = 255u8
+
+/// One block of a Markdown text: its bytes `[lo, hi)`, line breaks and
+/// markers included, and what it is. `level` is a heading's 1 to 6 or an
+/// item's depth from 0; `num` is an ordered item's number, 0 for a bullet.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    kind: u8
+    level: u8 = 0u8
+    num: u32 = 0u32
+    lo: u32
+    hi: u32
+}
+
+// ------------------------------------------------------------------ blocks
+
+/// Where the line from `at` ends: its newline, or the end of the text.
+fn line_end(b: [u8], at: u64) -> u64 {
+    let e = at
+    while e < b.len() && b[e] != 10u8 { e = e + 1u64 }
+    e
+}
+
+/// The first byte of line `[at, e)` that is not a space or a tab, and the
+/// columns before it, a tab taking the rest of four.
+fn first_char(b: [u8], at: u64, e: u64) -> (u64, u64) {
+    let (s, col) = (at, 0u64)
+    while s < e && (b[s] == 32u8 || b[s] == 9u8) {
+        col = if b[s] == 9u8 { col + 4u64 - col % 4u64 } else { col + 1u64 }
+        s = s + 1u64
+    }
+    (s, col)
+}
+
+fn is_blank(b: [u8], s: u64, e: u64) -> bool {
+    s == e || (s + 1u64 == e && b[s] == 13u8)
+}
+
+/// The fence a line opens with at `s`: its character and how many, three
+/// or more backticks or tildes; (0, 0) for none.
+fn fence_of(b: [u8], s: u64, e: u64) -> (u8, u64) {
+    if s >= e || (b[s] != 96u8 && b[s] != 126u8) { return (0u8, 0u64) }
+    let n = 0u64
+    while s + n < e && b[s + n] == b[s] { n = n + 1u64 }
+    if n >= 3u64 { (b[s], n) } else { (0u8, 0u64) }
+}
+
+/// Whether the line at `s` closes a code block whose fence was `n` of `c`:
+/// as many of them or more, then nothing but spaces. A shorter fence, or
+/// one with a language, is a line of the code.
+fn closes(b: [u8], s: u64, e: u64, c: u8, n: u64) -> bool {
+    let (fc, count) = fence_of(b, s, e)
+    if fc != c || count < n { return false }
+    for i in (s + count)..e {
+        if b[i] != 32u8 && b[i] != 9u8 && b[i] != 13u8 { return false }
+    }
+    true
+}
+
+/// 1 to 6 for a heading line, `#` to `######` then a space or nothing; else 0.
+fn heading_level(b: [u8], s: u64, e: u64) -> u8 {
+    let n = 0u64
+    while s + n < e && b[s + n] == 35u8 && n < 7u64 { n = n + 1u64 }
+    if n == 0u64 || n > 6u64 { return 0u8 }
+    if s + n == e || b[s + n] == 32u8 || b[s + n] == 13u8 { n.to_u8() } else { 0u8 }
+}
+
+/// Three or more of one of `-`, `*`, `_`, and nothing else but spaces.
+fn is_rule(b: [u8], s: u64, e: u64) -> bool {
+    let c = b[s]
+    if c != 45u8 && c != 42u8 && c != 95u8 { return false }
+    let n = 0u64
+    for i in s..e {
+        if b[i] == c { n = n + 1u64 } else if b[i] != 32u8 && b[i] != 13u8 { return false }
+    }
+    n >= 3u64
+}
+
+/// A list item's marker at `s`: where its text starts and its number, 0 for
+/// a bullet (`-`, `*`, `+`); `.None` when the line has none.
+fn item_marker(b: [u8], s: u64, e: u64) -> Option<(u64, u32)> {
+    let c = b[s]
+    if c == 45u8 || c == 42u8 || c == 43u8 {
+        if s + 1u64 == e || b[s + 1u64] == 32u8 { return .Some((std.num.min(s + 2u64, e), 0u32)) }
+        return .None
+    }
+    let (i, num) = (s, 0u32)
+    while i < e && i < s + 9u64 && b[i] >= 48u8 && b[i] <= 57u8 {
+        num = num * 10u32 + (b[i] - 48u8).to_u32()
+        i = i + 1u64
+    }
+    if i == s || i >= e || (b[i] != 46u8 && b[i] != 41u8) { return .None }
+    if i + 1u64 == e || b[i + 1u64] == 32u8 { .Some((std.num.min(i + 2u64, e), std.num.max(num, 1u32))) } else { .None }
+}
+
+fn has_pipe(b: [u8], s: u64, e: u64) -> bool {
+    for i in s..e { if b[i] == 124u8 { return true } }
+    false
+}
+
+/// A table's second row: pipes, dashes, colons and spaces, a dash at least.
+fn is_separator(b: [u8], s: u64, e: u64) -> bool {
+    let (dash, pipe) = (false, false)
+    for i in s..e {
+        let c = b[i]
+        if c == 45u8 { dash = true } else if c == 124u8 { pipe = true } else if c != 58u8 && c != 32u8 && c != 13u8 && c != 9u8 { return false }
+    }
+    dash && pipe
+}
+
+/// The blocks of `src` from byte `from`, a line's start, on, added to `out`.
+/// A blank line ends a paragraph, quote, item or table. A line that is no
+/// other block joins the paragraph, item or quote before it. A table needs
+/// its row of dashes, so its first row is a paragraph until that arrives.
+pub fn parse(src: [u8], from: u64, mut out: Vec<Block>) {
+    let n = src.len()
+    let at = from
+    let open = NO_KIND
+    let fenced = false
+    let (fence_c, fence_n) = (0u8, 0u64)
+    while at < n {
+        let e = line_end(src, at)
+        let next = if e < n { e + 1u64 } else { n }
+        let (s, ind) = first_char(src, at, e)
+        let top = ind < 4u64
+        if fenced {
+            grow_last(mut out, next)
+            if top && closes(src, s, e, fence_c, fence_n) { fenced = false }
+        } else if is_blank(src, s, e) {
+            open = NO_KIND
+        } else if top && fence_of(src, s, e).1 > 0u64 {
+            out.push(Block { kind: MD_CODE, lo: at.to_u32(), hi: next.to_u32() })
+            let (fc, count) = fence_of(src, s, e)
+            fence_c = fc
+            fence_n = count
+            fenced = true
+            open = NO_KIND
+        } else if top && heading_level(src, s, e) > 0u8 {
+            out.push(Block { kind: MD_HEADING, level: heading_level(src, s, e), lo: at.to_u32(), hi: next.to_u32() })
+            open = NO_KIND
+        } else if top && is_rule(src, s, e) {
+            out.push(Block { kind: MD_RULE, lo: at.to_u32(), hi: next.to_u32() })
+            open = NO_KIND
+        } else if src[s] == 62u8 {
+            if open == MD_QUOTE { grow_last(mut out, next) } else { out.push(Block { kind: MD_QUOTE, lo: at.to_u32(), hi: next.to_u32() }) }
+            open = MD_QUOTE
+        } else if item_marker(src, s, e) is .Some((_, num)) {
+            out.push(Block { kind: MD_ITEM, level: std.num.min(ind / 2u64, 8u64).to_u8(), num, lo: at.to_u32(), hi: next.to_u32() })
+            open = MD_ITEM
+        } else if open == MD_TABLE && has_pipe(src, s, e) {
+            grow_last(mut out, next)
+        } else if has_pipe(src, s, e) && next < n && is_separator(src, next, line_end(src, next)) {
+            let after = line_end(src, next)
+            let past = if after < n { after + 1u64 } else { n }
+            out.push(Block { kind: MD_TABLE, lo: at.to_u32(), hi: past.to_u32() })
+            open = MD_TABLE
+            at = past
+            continue
+        } else if open == MD_PARAGRAPH || open == MD_ITEM || open == MD_QUOTE {
+            grow_last(mut out, next)
+        } else {
+            out.push(Block { kind: MD_PARAGRAPH, lo: at.to_u32(), hi: next.to_u32() })
+            open = MD_PARAGRAPH
+        }
+        at = next
+    }
+}
+
+/// Make the last block end at `hi`.
+fn grow_last(mut v: Vec<Block>, hi: u64) {
+    let k = v.len() - 1u64
+    v[k] = Block { hi: hi.to_u32(), ..v[k] }
+}
+
+// ------------------------------------------------------------------ spans
+
+/// The colors a Markdown view draws in.
+@derive(Copy, Eq, Show)
+pub struct Colors {
+    text: u32
+    muted: u32
+    link: u32
+    code_bg: u32
+    rule: u32
+    head_bg: u32
+    code: ovel.code.CodeColors
+}
+
+/// The colors for Markdown on `theme`.
+pub fn colors_on(theme: ovel.visual.Theme) -> Colors {
+    Colors {
+        text: theme.text
+        muted: theme.text_muted
+        link: theme.accent
+        code_bg: theme.surface_alt
+        rule: theme.border
+        head_bg: theme.surface_alt
+        code: ovel.code.colors_on(theme)
+    }
+}
+
+/// Which spans are open where the text has got to.
+@derive(Copy)
+struct Spans {
+    bold: bool
+    italic: bool
+    strike: bool
+    /// In a link's text, up to its `]`, and the `)` its address ends at.
+    link: bool
+    label_end: u64
+    url_end: u64
+}
+
+fn no_spans() -> Spans {
+    Spans { bold: false, italic: false, strike: false, link: false, label_end: 0u64, url_end: 0u64 }
+}
+
+fn is_word(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c >= 128u8
+}
+
+fn is_punct(c: u8) -> bool {
+    (c >= 33u8 && c <= 47u8) || (c >= 58u8 && c <= 64u8) || (c >= 91u8 && c <= 96u8) || (c >= 123u8 && c <= 126u8)
+}
+
+/// Start an ink at the end of `out` for what is open, unless the last one
+/// already is that.
+fn mark(st: Spans, code: bool, c: Colors, base: u8, out: [u8], mut inks: Vec<ovel.core.Ink>) {
+    let style = base | (if st.bold { ovel.core.STYLE_BOLD } else { 0u8 }) | (if st.italic { ovel.core.STYLE_ITALIC } else { 0u8 })
+        | (if st.strike { ovel.core.STYLE_STRIKE } else { 0u8 }) | (if st.link { ovel.core.STYLE_UNDERLINE } else { 0u8 })
+    let color = if st.link { c.link } else { 0u32 }
+    let bg = if code { c.code_bg } else { 0u32 }
+    let ink = ovel.core.Ink { at: out.len().to_u32(), color, bg, style }
+    let n = inks.len()
+    if n == 0u64 {
+        if color != 0u32 || bg != 0u32 || style != 0u8 { inks.push(ink) }
+        return
+    }
+    let last = inks[n - 1u64]
+    if last.color == color && last.bg == bg && last.style == style { return }
+    if last.at == ink.at { inks[n - 1u64] = ink } else { inks.push(ink) }
+}
+
+/// Toggle a span on a `*`, `_` or `~` marker of `run` bytes at `i`: one
+/// that opens needs text after it, and one that closes text before it, and
+/// `_` only counts at a word's edge, so `snake_case` and `2 * 3` stay as they are.
+fn flanked(b: [u8], i: u64, run: u64, lo: u64, hi: u64, open: bool) -> bool {
+    let before = if i > lo { b[i - 1u64] } else { 32u8 }
+    let after = if i + run < hi { b[i + run] } else { 32u8 }
+    let ok = if open { after != 32u8 && after != 13u8 } else { before != 32u8 }
+    if !ok { return false }
+    if b[i] == 95u8 { return if open { !is_word(before) } else { !is_word(after) } }
+    true
+}
+
+/// The text of `src[lo..hi]` as shown, its markers left out, added to
+/// `out`, and the inks of its styled parts to `inks`, every part in `base`
+/// too. `**` and `__` make bold, `*` and `_` italic, `~~` strikes through,
+/// backticks make code, `[text](address)` a link and `\` shows the next
+/// mark as it is. A span still open at the end stays open, as a text that
+/// streams in shows its bold before the closing `**` arrives.
+fn spans_into(src: [u8], lo: u64, hi: u64, c: Colors, base: u8, mut st: Spans, mut out: Vec<u8>, mut inks: Vec<ovel.core.Ink>) {
+    let i = lo
+    while i < hi {
+        let ch = src[i]
+        if st.link && i >= st.label_end {
+            st.link = false
+            mark(st, false, c, base, out, mut inks)
+            i = std.num.max(i, st.url_end + 1u64)
+            continue
+        }
+        if ch == 13u8 { i = i + 1u64; continue }
+        if ch == 92u8 && i + 1u64 < hi && is_punct(src[i + 1u64]) {
+            out.push(src[i + 1u64])
+            i = i + 2u64
+            continue
+        }
+        if ch == 96u8 {
+            let (run, end) = code_end(src, i, hi)
+            let (a, z) = (i + run, end)
+            if z > a + 1u64 && src[a] == 32u8 && src[z - 1u64] == 32u8 { a = a + 1u64; z = z - 1u64 }
+            mark(st, true, c, base, out, mut inks)
+            for k in a..z { out.push(src[k]) }
+            mark(st, false, c, base, out, mut inks)
+            i = std.num.min(end + run, hi)
+            continue
+        }
+        if (ch == 42u8 || ch == 95u8) && i + 1u64 < hi && src[i + 1u64] == ch && flanked(src, i, 2u64, lo, hi, !st.bold) {
+            st.bold = !st.bold
+            mark(st, false, c, base, out, mut inks)
+            i = i + 2u64
+            continue
+        }
+        if (ch == 42u8 || ch == 95u8) && flanked(src, i, 1u64, lo, hi, !st.italic) {
+            st.italic = !st.italic
+            mark(st, false, c, base, out, mut inks)
+            i = i + 1u64
+            continue
+        }
+        if ch == 126u8 && i + 1u64 < hi && src[i + 1u64] == 126u8 && flanked(src, i, 2u64, lo, hi, !st.strike) {
+            st.strike = !st.strike
+            mark(st, false, c, base, out, mut inks)
+            i = i + 2u64
+            continue
+        }
+        // An image in a link's text shows its own text.
+        if st.link && ch == 33u8 && i + 1u64 < hi && src[i + 1u64] == 91u8 {
+            if link_ends(src, i + 1u64, hi) is .Some((alt_end, image_end)) {
+                for k in (i + 2u64)..alt_end { out.push(src[k]) }
+                i = image_end + 1u64
+                continue
+            }
+        }
+        // An image shows its text as a link does.
+        let at = if ch == 33u8 && i + 1u64 < hi && src[i + 1u64] == 91u8 { i + 1u64 } else { i }
+        if !st.link && src[at] == 91u8 {
+            if link_ends(src, at, hi) is .Some((label_end, url_end)) {
+                st.link = true
+                st.label_end = label_end
+                st.url_end = url_end
+                mark(st, false, c, base, out, mut inks)
+                i = at + 1u64
+                continue
+            }
+        }
+        out.push(ch)
+        i = i + 1u64
+    }
+}
+
+/// The backtick run at `i`, and where a run of as many ends the code span
+/// it opens: `hi` when none does, as the span is still streaming in.
+fn code_end(b: [u8], i: u64, hi: u64) -> (u64, u64) {
+    let run = 0u64
+    while i + run < hi && b[i + run] == 96u8 { run = run + 1u64 }
+    let j = i + run
+    while j < hi {
+        if b[j] == 96u8 {
+            let k = 0u64
+            while j + k < hi && b[j + k] == 96u8 { k = k + 1u64 }
+            if k == run { return (run, j) }
+            j = j + k
+        } else {
+            j = j + 1u64
+        }
+    }
+    (run, hi)
+}
+
+/// A link at `[`: the `]` of its text and the `)` after its address. A `]`
+/// in a code span or after a `\` does not end the text. A link's text holds
+/// no other `[` but an image's, so no link holds another; its address may
+/// hold parentheses in pairs.
+fn link_ends(b: [u8], at: u64, hi: u64) -> Option<(u64, u64)> {
+    let j = at + 1u64
+    while j < hi && b[j] != 93u8 {
+        if b[j] == 91u8 {
+            if b[j - 1u64] != 33u8 { return .None }
+            let .Some((_, image_end)) = link_ends(b, j, hi) else { return .None }
+            j = image_end + 1u64
+        } else if b[j] == 92u8 && j + 1u64 < hi && is_punct(b[j + 1u64]) {
+            j = j + 2u64
+        } else if b[j] == 96u8 {
+            let (run, end) = code_end(b, j, hi)
+            if end >= hi { return .None }
+            j = end + run
+        } else {
+            j = j + 1u64
+        }
+    }
+    if j + 1u64 >= hi || b[j + 1u64] != 40u8 { return .None }
+    let (k, depth) = (j + 2u64, 0u64)
+    while k < hi && (b[k] != 41u8 || depth > 0u64) {
+        if b[k] == 40u8 { depth = depth + 1u64 } else if b[k] == 41u8 { depth = depth - 1u64 }
+        k = k + 1u64
+    }
+    if k < hi { .Some((j, k)) } else { .None }
+}
+
+/// The text a block shows and its inks, its lines joined by spaces: for a
+/// heading without its `#`s, for a quote without its `>`s, for an item
+/// without its marker.
+pub fn block_text(src: [u8], b: Block, c: Colors, base: u8, mut out: Vec<u8>, mut inks: Vec<ovel.core.Ink>) {
+    out.clear()
+    inks.clear()
+    if base != 0u8 { inks.push(ovel.core.Ink { at: 0u32, color: 0u32, style: base }) }
+    let st = no_spans()
+    let at = b.lo.to_u64()
+    let hi = b.hi.to_u64()
+    let first = true
+    while at < hi {
+        let e = std.num.min(line_end(src, at), hi)
+        let (s, _) = first_char(src, at, e)
+        if b.kind == MD_HEADING && first {
+            while s < e && src[s] == 35u8 { s = s + 1u64 }
+        } else if b.kind == MD_QUOTE && s < e && src[s] == 62u8 {
+            s = s + 1u64
+        } else if b.kind == MD_ITEM && first {
+            if item_marker(src, s, e) is .Some((text, _)) { s = text }
+        }
+        while s < e && src[s] == 32u8 { s = s + 1u64 }
+        let z = e
+        while z > s && (src[z - 1u64] == 32u8 || src[z - 1u64] == 13u8) { z = z - 1u64 }
+        // A heading's closing `#`s go too, when a space comes before them.
+        if b.kind == MD_HEADING && first {
+            let hz = z
+            while hz > s && src[hz - 1u64] == 35u8 { hz = hz - 1u64 }
+            if hz < z && (hz == s || src[hz - 1u64] == 32u8) {
+                z = hz
+                while z > s && src[z - 1u64] == 32u8 { z = z - 1u64 }
+            }
+        }
+        if z > s {
+            if out.len() > 0u64 { out.push(32u8) }
+            spans_into(src, s, z, c, base, mut st, mut out, mut inks)
+        }
+        first = false
+        at = e + 1u64
+    }
+}
+
+/// A code block's text, its fences left out and tabs made spaces, its lines
+/// joined by newlines, and the inks of its words in the language its fence
+/// names.
+pub fn code_text(src: [u8], b: Block, c: Colors, mut out: Vec<u8>, mut inks: Vec<ovel.core.Ink>) {
+    out.clear()
+    inks.clear()
+    let lo = b.lo.to_u64()
+    let hi = b.hi.to_u64()
+    let e0 = std.num.min(line_end(src, lo), hi)
+    let (s0, _) = first_char(src, lo, e0)
+    let (fc, count) = fence_of(src, s0, e0)
+    let l = s0 + count
+    while l < e0 && src[l] == 32u8 { l = l + 1u64 }
+    let lz = l
+    while lz < e0 && src[lz] != 32u8 && src[lz] != 13u8 { lz = lz + 1u64 }
+    let syn = ovel.code.syntax(std.text.from_utf8_lossy(src[l..lz]))
+    let (line, parts, part_inks) = (Vec.new<u8>(), Vec.new<ovel.code.Part>(), Vec.new<ovel.core.Ink>())
+    let open = 0u8
+    let at = std.num.min(e0 + 1u64, hi)
+    let lines = 0u64
+    while at < hi {
+        let e = std.num.min(line_end(src, at), hi)
+        let (s, ind) = first_char(src, at, e)
+        if ind < 4u64 && closes(src, s, e, fc, count) { break }
+        let z = e
+        if z > at && src[z - 1u64] == 13u8 { z = z - 1u64 }
+        if lines > 0u64 { out.push(10u8) }
+        parts.clear()
+        open = syn.line(src[at..z], open, mut parts)
+        ovel.code.inks_of(src[at..z], parts, c.code, 4u64, mut part_inks)
+        let off = out.len().to_u32()
+        for k in part_inks { inks.push(ovel.core.Ink { at: k.at + off, ..k }) }
+        ovel.code.draw_line(src[at..z], 4u64, mut line)
+        for x in line { out.push(x) }
+        lines = lines + 1u64
+        at = e + 1u64
+    }
+}
+
+/// The cells of table row `[at, e)`, each without its pipes and the spaces
+/// around it, as byte ranges; a `\|` stays in its cell.
+fn cells_of(b: [u8], at: u64, e: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let (s, _) = first_char(b, at, e)
+    let z = e
+    while z > s && (b[z - 1u64] == 32u8 || b[z - 1u64] == 13u8) { z = z - 1u64 }
+    if s < z && b[s] == 124u8 { s = s + 1u64 }
+    if z > s && b[z - 1u64] == 124u8 && (z < s + 2u64 || b[z - 2u64] != 92u8) { z = z - 1u64 }
+    let start = s
+    let i = s
+    while i <= z {
+        if i == z || (b[i] == 124u8 && (i == s || b[i - 1u64] != 92u8)) {
+            let (a, y) = (start, i)
+            while a < y && b[a] == 32u8 { a = a + 1u64 }
+            while y > a && b[y - 1u64] == 32u8 { y = y - 1u64 }
+            out.push((a, y))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+// ------------------------------------------------------------------ the view
+
+/// Room between blocks, in units: less between items of a list, more
+/// above a heading.
+pub const GAP: f32 = 4.0
+pub const ITEM_GAP: f32 = 1.0
+pub const HEADING_GAP: f32 = 8.0
+/// A code block's inset and corner, in units.
+const CODE_PAD: f32 = 4.0
+const CODE_RADIUS: f32 = 3.0
+/// How far an item moves in for each level, and a quote's bar and inset.
+const INDENT: f32 = 10.0
+const BAR: f32 = 2.0
+/// A table cell's inset, and the line under a row.
+const CELL_PAD: f32 = 3.0
+const ROW_LINE: f32 = 1.0
+
+/// How many times the font's size each heading level is drawn.
+const HEADING_SIZES: [f32; 6] = [1.75, 1.45, 1.2, 1.05, 1.0, 0.9]
+
+/// A block on screen: what it shows, a hash of its bytes, its nodes, its
+/// top and height, and for a table the width of each column and the height
+/// of each row.
+struct Shown {
+    b: Block
+    hash: u64
+    nodes: Vec<u32>
+    y: f32
+    h: f32
+    cols: Vec<f32>
+    rows: Vec<f32>
+}
+
+/// A Markdown text as nodes under `root`, from the top of the view down,
+/// `w` units wide. The nodes of a block that goes away are hidden and kept
+/// for the blocks that come later.
+pub struct MarkdownView {
+    root: u32
+    layer: u16
+    x: f32
+    y: f32
+    w: f32
+    colors: Colors
+    src: Vec<u8>
+    blocks: Vec<Block>
+    shown: Vec<Shown>
+    free_text: Vec<u32>
+    free_box: Vec<u32>
+    /// Code blocks: a fill with its text as its child, so the text draws on it.
+    free_code: Vec<(u32, u32)>
+    /// Reused for each block's text, inks, wrapped lines and table cells.
+    text: Vec<u8>
+    inks: Vec<ovel.core.Ink>
+    lines: Vec<ovel.text.WrapLine>
+    cells: Vec<(u64, u64)>
+    height: f32
+    /// Blocks the last change made nodes for: the rest kept theirs.
+    built: u64
+}
+
+/// An empty view at (`x`, `y`), `w` units wide, under `parent` in `layer`.
+pub fn view(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> MarkdownView {
+    let root = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, 0.0, 0u32, theme.text)
+    MarkdownView {
+        root
+        layer
+        x
+        y
+        w
+        colors: colors_on(theme)
+        src: Vec.new<u8>()
+        blocks: Vec.new<Block>()
+        shown: Vec.new<Shown>()
+        free_text: Vec.new<u32>()
+        free_box: Vec.new<u32>()
+        free_code: Vec.new<(u32, u32)>()
+        text: Vec.new<u8>()
+        inks: Vec.new<ovel.core.Ink>()
+        lines: Vec.new<ovel.text.WrapLine>()
+        cells: Vec.new<(u64, u64)>()
+        height: 0.0
+        built: 0u64
+    }
+}
+
+/// The view's own node: all it shows lies under it.
+pub fn MarkdownView.node(m: MarkdownView) -> u32 {
+    m.root
+}
+
+/// Height of all it shows, in units.
+pub fn MarkdownView.height(m: MarkdownView) -> f32 {
+    m.height
+}
+
+/// The blocks of the text.
+pub fn MarkdownView.blocks(m: MarkdownView) -> [Block] {
+    m.blocks[0u64..m.blocks.len()]
+}
+
+/// Blocks the last change made nodes for; the others kept theirs.
+pub fn MarkdownView.built(m: MarkdownView) -> u64 {
+    m.built
+}
+
+/// Show `src` in place of the text before. A block whose bytes did not
+/// change keeps its nodes, and only moves if one above it grew or shrank.
+pub fn MarkdownView.set(mut m: MarkdownView, mut t: ovel.core.Tree, src: [u8]) {
+    m.src.clear()
+    for b in src { m.src.push(b) }
+    m.blocks.clear()
+    parse(m.src, 0u64, mut m.blocks)
+    m.lay_out(mut t, 0u64)
+}
+
+/// Add `chunk` to the end of the text, as a reply streams in. Only the last
+/// block is read again, and the one before it while the last one may still
+/// be a line of it; only they and the blocks after them are laid out. The
+/// block is read whole, so append what came in during a frame at once.
+pub fn MarkdownView.append(mut m: MarkdownView, mut t: ovel.core.Tree, chunk: [u8]) {
+    let old = m.src.len()
+    for b in chunk { m.src.push(b) }
+    let n = m.blocks.len()
+    let from = if n > 0u64 { n - 1u64 } else { 0u64 }
+    // A block whose first line, or whose row of dashes, was not whole yet
+    // may be a line of the paragraph, item, quote or table before it.
+    // A blank line between them keeps them apart.
+    if from > 0u64 && takes_lines(m.blocks[from - 1u64].kind) && m.blocks[from - 1u64].hi == m.blocks[from].lo && breaks(m.src, m.blocks[from].lo.to_u64(), old) <= 1u64 { from = from - 1u64 }
+    let at = if n > 0u64 { m.blocks[from].lo.to_u64() } else { 0u64 }
+    m.blocks.truncate(from)
+    parse(m.src, at, mut m.blocks)
+    m.lay_out(mut t, from)
+}
+
+/// Whether a block of `kind` can take the lines after it.
+fn takes_lines(kind: u8) -> bool {
+    kind == MD_PARAGRAPH || kind == MD_ITEM || kind == MD_QUOTE || kind == MD_TABLE
+}
+
+/// Line breaks in `[lo, hi)`.
+fn breaks(b: [u8], lo: u64, hi: u64) -> u64 {
+    let n = 0u64
+    for i in lo..hi {
+        if b[i] == 10u8 { n = n + 1u64 }
+    }
+    n
+}
+
+/// Lay the view out again at (`x`, `y`), `w` units wide. A new width
+/// wraps every line anew, so every block is made again.
+pub fn MarkdownView.resize(mut m: MarkdownView, mut t: ovel.core.Tree, x: f32, y: f32, w: f32) {
+    if w != m.w {
+        while m.shown.len() > 0u64 { m.drop_last(mut t) }
+    }
+    m.x = x
+    m.y = y
+    m.w = w
+    m.lay_out(mut t, 0u64)
+}
+
+/// Show the blocks from `from` on: keep the nodes of one that shows the
+/// same bytes, else make them again, and place each below the one before.
+fn MarkdownView.lay_out(mut m: MarkdownView, mut t: ovel.core.Tree, from: u64) {
+    m.built = 0u64
+    while m.shown.len() > m.blocks.len() { m.drop_last(mut t) }
+    let y = if from == 0u64 || from > m.shown.len() { m.y } else { m.shown[from - 1u64].y + m.shown[from - 1u64].h }
+    let start = if from > m.shown.len() { 0u64 } else { from }
+    for k in start..m.blocks.len() {
+        let b = m.blocks[k]
+        if k > 0u64 { y = y + gap_above(m.blocks[k - 1u64].kind, b.kind) }
+        let hash = block_hash(m.src, b)
+        let same = k < m.shown.len() && m.shown[k].b.kind == b.kind && m.shown[k].b.level == b.level && m.shown[k].b.num == b.num && m.shown[k].hash == hash
+        if !same {
+            if k < m.shown.len() {
+                m.release(mut t, k)
+            } else {
+                m.shown.push(Shown { b, hash, nodes: Vec.new<u32>(), y, h: 0.0, cols: Vec.new<f32>(), rows: Vec.new<f32>() })
+            }
+            m.shown[k].hash = hash
+            m.shown[k].b = b
+            m.build(mut t, k)
+            m.built = m.built + 1u64
+        }
+        m.shown[k].b = b
+        m.shown[k].y = y
+        m.place(mut t, k)
+        y = y + m.shown[k].h
+    }
+    m.height = if m.shown.len() == 0u64 { 0.0 } else { y - m.y }
+    let _ = t.set_rect(m.root, m.x, m.y, m.w, m.height)
+}
+
+fn gap_above(before: u8, kind: u8) -> f32 {
+    if kind == MD_HEADING { return HEADING_GAP }
+    if kind == MD_ITEM && before == MD_ITEM { ITEM_GAP } else { GAP }
+}
+
+fn block_hash(src: [u8], b: Block) -> u64 {
+    let h = 1469598103934665603u64
+    for i in b.lo.to_u64()..b.hi.to_u64() { h = (h ^ src[i].to_u64()).wrapping_mul(1099511628211u64) }
+    h
+}
+
+/// Hide the nodes of shown block `k` and keep them for later blocks.
+fn MarkdownView.release(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) {
+    let code = m.shown[k].b.kind == MD_CODE
+    let n = m.shown[k].nodes.len()
+    let i = 0u64
+    while i < n {
+        let id = m.shown[k].nodes[i]
+        t.set_visible(id, false)
+        if code {
+            let text = m.shown[k].nodes[i + 1u64]
+            t.set_visible(text, false)
+            m.free_code.push((id, text))
+            i = i + 2u64
+            continue
+        }
+        if t.kinds[id.to_u64()] == ovel.core.KIND_BOX { m.free_box.push(id) } else { m.free_text.push(id) }
+        i = i + 1u64
+    }
+    m.shown[k].nodes.clear()
+    m.shown[k].cols.clear()
+    m.shown[k].rows.clear()
+    m.shown[k].h = 0.0
+}
+
+fn MarkdownView.drop_last(mut m: MarkdownView, mut t: ovel.core.Tree) {
+    m.release(mut t, m.shown.len() - 1u64)
+    m.shown.truncate(m.shown.len() - 1u64)
+}
+
+/// A text node of block `k`, kept or new, shown, in the text's plain look.
+fn MarkdownView.text_node(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) -> u32 {
+    m.text_node_over(mut t, k, 0u32)
+}
+
+/// A text node of block `k` that draws over node `under`, as nodes draw in
+/// the order of their ids: a kept one above it, else a new one.
+fn MarkdownView.text_node_over(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64, under: u32) -> u32 {
+    let j = m.free_text.len()
+    while j > 0u64 && m.free_text[j - 1u64] <= under { j = j - 1u64 }
+    let id = if j == 0u64 {
+        t.add_node(m.root, ovel.core.KIND_TEXT, m.layer, m.x, m.y, 0.0, 0.0, 0u32, m.colors.text)
+    } else {
+        let id = m.free_text[j - 1u64]
+        m.free_text[j - 1u64] = m.free_text[m.free_text.len() - 1u64]
+        m.free_text.truncate(m.free_text.len() - 1u64)
+        id
+    }
+    t.set_visible(id, true)
+    t.set_fg(id, m.colors.text)
+    t.set_mono(id, false)
+    t.set_face(id, ovel.core.FONT_UI)
+    t.set_text_size(id, 1.0)
+    m.shown[k].nodes.push(id)
+    id
+}
+
+/// A filled box of block `k`, kept or new, shown.
+fn MarkdownView.box_node(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64, color: u32) -> u32 {
+    let id = m.free_box.pop() catch { std.NotFound { .. } => t.add_node(m.root, ovel.core.KIND_BOX, m.layer, m.x, m.y, 0.0, 0.0, color, 0u32) }
+    t.set_visible(id, true)
+    t.set_bg(id, color)
+    m.shown[k].nodes.push(id)
+    id
+}
+
+/// Height of `text` wrapped in a box `w` units wide in font `f`, `k` times its size.
+fn MarkdownView.text_h(mut m: MarkdownView, t: ovel.core.Tree, f: u64, w: f32, k: f32) -> f32 {
+    let font = t.fonts[f]
+    font.wrap_into(m.text, font.inner_w(w) / font.size_for(k), mut m.lines)
+    font.box_h_at(m.lines.len(), k)
+}
+
+/// How far the text of block `b` moves in from the view's left edge.
+fn inset_of(t: ovel.core.Tree, b: Block) -> f32 {
+    if b.kind == MD_ITEM { return b.level.to_f32() * INDENT + ovel.widgets.text_width(t, "00.") }
+    if b.kind == MD_QUOTE { return INDENT }
+    0.0
+}
+
+/// Make the nodes of shown block `k` and work out its height.
+fn MarkdownView.build(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) {
+    let b = m.shown[k].b
+    let c = m.colors
+    if b.kind == MD_RULE {
+        let _ = m.box_node(mut t, k, c.rule)
+        m.shown[k].h = GAP
+        return
+    }
+    if b.kind == MD_CODE {
+        let (fill, text) = m.free_code.pop() catch {
+            std.NotFound { .. } => {
+                let fill = t.add_node(m.root, ovel.core.KIND_BOX, m.layer, m.x, m.y, 0.0, 0.0, c.code_bg, 0u32)
+                t.set_radius(fill, CODE_RADIUS)
+                (fill, t.add_node(fill, ovel.core.KIND_TEXT, m.layer, m.x, m.y, 0.0, 0.0, 0u32, c.text))
+            }
+        }
+        t.set_visible(fill, true)
+        t.set_visible(text, true)
+        t.set_mono(text, true)
+        code_text(m.src, b, c, mut m.text, mut m.inks)
+        t.set_text_bytes(text, m.text)
+        t.set_inks(text, m.inks)
+        m.shown[k].nodes.push(fill)
+        m.shown[k].nodes.push(text)
+        m.shown[k].h = m.text_h(t, ovel.core.FONT_MONO, std.f32.max(m.w - 2.0 * CODE_PAD, 0.0), 1.0) + 2.0 * CODE_PAD
+        return
+    }
+    if b.kind == MD_TABLE {
+        m.build_table(mut t, k)
+        return
+    }
+    // A heading is in the tree's strong font when it has one, else in bold.
+    let strong = b.kind == MD_HEADING && t.fonts.len() > ovel.core.FONT_STRONG
+    let level = std.num.max(std.num.min(b.level, 6u8), 1u8).to_u64()
+    let base = if b.kind == MD_HEADING && !strong { ovel.core.STYLE_BOLD } else { 0u8 }
+    let size = if b.kind == MD_HEADING { HEADING_SIZES[level - 1u64] } else { 1.0 }
+    block_text(m.src, b, c, base, mut m.text, mut m.inks)
+    let text = m.text_node(mut t, k)
+    if strong { t.set_face(text, ovel.core.FONT_STRONG) }
+    t.set_fg(text, if b.kind == MD_QUOTE || (b.kind == MD_HEADING && level == 6u64) { c.muted } else { c.text })
+    t.set_text_bytes(text, m.text)
+    t.set_inks(text, m.inks)
+    t.set_text_size(text, size)
+    let font = if strong { ovel.core.FONT_STRONG } else { ovel.core.FONT_UI }
+    m.shown[k].h = m.text_h(t, font, std.f32.max(m.w - inset_of(t, b), 0.0), size)
+    if b.kind == MD_ITEM {
+        let marker = m.text_node(mut t, k)
+        t.set_inks(marker, [])
+        if b.num == 0u32 { t.set_text(marker, if b.level % 2u8 == 0u8 { "•" } else { "–" }) } else { t.set_text(marker, "${b.num}.") }
+        t.set_fg(marker, c.muted)
+    } else if b.kind == MD_QUOTE {
+        let _ = m.box_node(mut t, k, c.rule)
+    }
+}
+
+/// Put the nodes of shown block `k` at its top.
+fn MarkdownView.place(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) {
+    let b = m.shown[k].b
+    let (x, y, w, h) = (m.x, m.shown[k].y, m.w, m.shown[k].h)
+    if b.kind == MD_RULE {
+        let _ = t.set_rect(m.shown[k].nodes[0u64], x, y + 0.5 * GAP - 0.5, w, 1.0)
+    } else if b.kind == MD_CODE {
+        let _ = t.set_rect(m.shown[k].nodes[0u64], x, y, w, h)
+        let _ = t.set_rect(m.shown[k].nodes[1u64], x + CODE_PAD, y + CODE_PAD, std.f32.max(w - 2.0 * CODE_PAD, 0.0), h - 2.0 * CODE_PAD)
+    } else if b.kind == MD_TABLE {
+        m.place_table(mut t, k)
+    } else {
+        let inset = inset_of(t, b)
+        let _ = t.set_rect(m.shown[k].nodes[0u64], x + inset, y, std.f32.max(w - inset, 0.0), h)
+        if b.kind == MD_ITEM {
+            let mx = b.level.to_f32() * INDENT
+            let _ = t.set_rect(m.shown[k].nodes[1u64], x + mx, y, inset - mx, ovel.widgets.text_height(t, 1u64))
+        } else if b.kind == MD_QUOTE {
+            let _ = t.set_rect(m.shown[k].nodes[1u64], x, y, BAR, h)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tables
+
+/// The rows of table block `b`, each line's bytes, its row of dashes left out.
+fn rows_of(src: [u8], b: Block, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let at = b.lo.to_u64()
+    let hi = b.hi.to_u64()
+    let line = 0u64
+    while at < hi {
+        let e = std.num.min(line_end(src, at), hi)
+        if line != 1u64 { out.push((at, e)) }
+        line = line + 1u64
+        at = e + 1u64
+    }
+}
+
+/// The text and inks of cell `j` of the row in `m.cells`, the header's bold.
+fn MarkdownView.cell_text(mut m: MarkdownView, j: u64, head: bool) {
+    if j >= m.cells.len() {
+        m.text.clear()
+        m.inks.clear()
+        return
+    }
+    let cell = Block { kind: MD_PARAGRAPH, lo: m.cells[j].0.to_u32(), hi: m.cells[j].1.to_u32() }
+    block_text(m.src, cell, m.colors, if head { ovel.core.STYLE_BOLD } else { 0u8 }, mut m.text, mut m.inks)
+}
+
+/// Make a table's nodes: a fill behind the header, a text node per cell and
+/// a line under each row but the last. A column is as wide as its widest
+/// cell; when that makes the table wider than the view, every column
+/// shrinks in proportion and its cells wrap.
+fn MarkdownView.build_table(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) {
+    let b = m.shown[k].b
+    let rows = Vec.new<(u64, u64)>()
+    rows_of(m.src, b, mut rows)
+    cells_of(m.src, rows[0u64].0, rows[0u64].1, mut m.cells)
+    let cols = std.num.max(m.cells.len(), 1u64)
+    for _ in 0..cols { m.shown[k].cols.push(0.0) }
+    for ri in 0..rows.len() {
+        cells_of(m.src, rows[ri].0, rows[ri].1, mut m.cells)
+        for j in 0..cols {
+            m.cell_text(j, ri == 0u64)
+            m.shown[k].cols[j] = std.f32.max(m.shown[k].cols[j], ovel.widgets.text_width(t, m.text) + 2.0 * CELL_PAD)
+        }
+    }
+    let total = 0.0
+    for v in m.shown[k].cols { total = total + v }
+    if total > m.w {
+        for j in 0..cols { m.shown[k].cols[j] = m.shown[k].cols[j] * m.w / total }
+    }
+    let head = m.box_node(mut t, k, m.colors.head_bg)
+    let h = 0.0
+    for ri in 0..rows.len() {
+        cells_of(m.src, rows[ri].0, rows[ri].1, mut m.cells)
+        let row_h = ovel.widgets.text_height(t, 1u64)
+        for j in 0..cols {
+            m.cell_text(j, ri == 0u64)
+            let text = if ri == 0u64 { m.text_node_over(mut t, k, head) } else { m.text_node(mut t, k) }
+            t.set_text_bytes(text, m.text)
+            t.set_inks(text, m.inks)
+            row_h = std.f32.max(row_h, m.text_h(t, ovel.core.FONT_UI, std.f32.max(m.shown[k].cols[j] - 2.0 * CELL_PAD, 0.0), 1.0))
+        }
+        if ri + 1u64 < rows.len() {
+            let _ = m.box_node(mut t, k, m.colors.rule)
+            h = h + ROW_LINE
+        }
+        m.shown[k].rows.push(row_h)
+        h = h + row_h
+    }
+    m.shown[k].h = h
+}
+
+/// Put a table's nodes at its top, in the order `build_table` made them.
+fn MarkdownView.place_table(mut m: MarkdownView, mut t: ovel.core.Tree, k: u64) {
+    let cols = m.shown[k].cols.len()
+    let total = 0.0
+    for v in m.shown[k].cols { total = total + v }
+    let y = m.shown[k].y
+    let _ = t.set_rect(m.shown[k].nodes[0u64], m.x, y, total, m.shown[k].rows[0u64])
+    let at = 1u64
+    let n = m.shown[k].rows.len()
+    for ri in 0..n {
+        let row_h = m.shown[k].rows[ri]
+        let x = m.x
+        for j in 0..cols {
+            let cw = m.shown[k].cols[j]
+            let _ = t.set_rect(m.shown[k].nodes[at], x + CELL_PAD, y, std.f32.max(cw - 2.0 * CELL_PAD, 0.0), row_h)
+            x = x + cw
+            at = at + 1u64
+        }
+        y = y + row_h
+        if ri + 1u64 < n {
+            let _ = t.set_rect(m.shown[k].nodes[at], m.x, y, total, ROW_LINE)
+            at = at + 1u64
+            y = y + ROW_LINE
+        }
+    }
+}
