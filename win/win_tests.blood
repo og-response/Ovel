@@ -588,3 +588,27 @@ fn gpu_images_in_depth() needs { Native, std.sys.Env } {
     }
     host.close()
 }
+
+test "win: the gallery's cards match the CPU, dark and light, at zoom 1 and 2" { provide { std.sys.Host } { provide { Native } { gpu_cards() } } }
+
+fn gpu_cards() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    for theme in [ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight()] {
+        for zoom in [1.0f32, 2.0f32] {
+            let t = ovel.core.Tree.new()
+            t.set_zoom(zoom)
+            let page = ovel_gallery.build_board(mut t, theme, 0u16, 0.0)
+            page.pose(mut t)
+            let w = (ovel_gallery.PAGE_W * zoom).to_u32()
+            let h = (ovel_gallery.PAGE_H * zoom).to_u32()
+            let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+            assert host.frame(mut t)
+            let gpu = host.read()
+            let cpu = cpu_pixels(t, w, h, theme.bg)
+            let (bad, worst) = diff(gpu, cpu, 2u32)
+            if bad != 0u64 { let _ = dbg("zoom ${zoom}: ${bad} pixels differ, by up to ${worst}, first ${first_off(gpu, cpu, w)}") }
+            assert bad == 0u64
+            host.close()
+        }
+    }
+}

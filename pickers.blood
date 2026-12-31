@@ -38,6 +38,8 @@ pub struct IconButton {
     pressed: bool
     on_bg: u32
     off_bg: u32
+    on_ink: u32
+    ink: u32
 }
 
 pub const ICON_BUTTON: f32 = 15.0
@@ -46,12 +48,13 @@ pub fn icon_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let node = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, ICON_BUTTON, ICON_BUTTON, theme.surface_alt, theme.text)
     t.set_radius(node, theme.radius)
     let icon_id = ovel.display.icon(mut t, node, layer, code, x + 3.0, y + 2.0, theme.text)
-    IconButton { node, icon_id, toggle, pressed: false, on_bg: theme.accent, off_bg: theme.surface_alt }
+    IconButton { node, icon_id, toggle, pressed: false, on_bg: theme.accent, off_bg: theme.surface_alt, on_ink: theme.accent_ink(), ink: theme.text }
 }
 
 pub fn IconButton.set_pressed(mut b: IconButton, mut t: ovel.core.Tree, on: bool) {
     b.pressed = on
     t.set_bg(b.node, if on { b.on_bg } else { b.off_bg })
+    t.set_fg(b.icon_id, if on { b.on_ink } else { b.ink })
 }
 
 priv fn IconButton.press(mut b: IconButton, mut t: ovel.core.Tree) {
@@ -78,40 +81,89 @@ pub struct Segmented {
     track: u32
     segs: Vec<u32>
     selected: u64
-    on_bg: u32
     on_ink: u32
     off_ink: u32
+    /// The fill under the chosen segment, and its left edge from the
+    /// track's and its width.
+    pill: u32
+    left: ovel.motion.Glide
+    width: ovel.motion.Glide
+    smooth: bool
 }
 
 pub fn segmented(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, selected: u64) -> Segmented {
+    segmented_wide(mut t, parent, layer, theme, names, x, y, 0.0, selected)
+}
+
+/// A segmented control `w` wide whose segments share it equally; with `w` 0
+/// each is as wide as its name.
+pub fn segmented_wide(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, w: f32, selected: u64) -> Segmented {
     let n = names.len()
+    let each = if w > 0.0 && n > 0u64 { (w - 2.0) / n.to_f32() } else { 0.0 }
     let total: f32 = 2.0
-    for i in 0..n { total = total + ovel.widgets.text_width(t, names[i]) + 8.0 }
+    for i in 0..n { total = total + (if each > 0.0 { each } else { ovel.widgets.text_width(t, names[i]) + 8.0 }) }
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, FIELD_H + 2.0, theme.surface_alt, theme.text)
     t.set_radius(track, theme.radius)
-    let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_bg: theme.accent, on_ink: theme.text, off_ink: theme.text_muted }
+    let pill = t.add_node(track, ovel.core.KIND_BOX, layer, x + 1.0, y + 1.0, 0.0, FIELD_H, theme.accent, theme.text)
+    t.set_radius(pill, theme.radius)
+    let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_ink: theme.accent_ink(), off_ink: theme.text_muted, pill, left: ovel.motion.glide(0.0, 0.24), width: ovel.motion.glide(0.0, 0.24), smooth: false }
     let pen = x + 1.0
     for i in 0..n {
-        let w = ovel.widgets.text_width(t, names[i]) + 8.0
-        let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, w, FIELD_H, 0u32, theme.text_muted)
+        let wide = if each > 0.0 { each } else { ovel.widgets.text_width(t, names[i]) + 8.0 }
+        let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, wide, FIELD_H, 0u32, theme.text_muted)
         t.set_radius(id, theme.radius)
         t.set_text(id, names[i])
         g.segs.push(id)
-        pen = pen + w
+        pen = pen + wide
     }
     g.select(mut t, selected)
     g
 }
 
+/// Choose segment `i`; an index past the end changes nothing.
 pub fn Segmented.select(mut g: Segmented, mut t: ovel.core.Tree, i: u64) {
     if i >= g.segs.len() { return }
-    if g.selected < g.segs.len() {
-        t.set_bg(g.segs[g.selected], 0u32)
-        t.set_fg(g.segs[g.selected], g.off_ink)
+    let s = g.segs[i].to_u64()
+    let left = t.x[s] - t.x[g.track.to_u64()]
+    // The first choice has nowhere to slide from.
+    if g.smooth && g.selected < g.segs.len() {
+        g.left.go(left)
+        g.width.go(t.w[s])
+    } else {
+        g.left.jump(left)
+        g.width.jump(t.w[s])
     }
-    t.set_bg(g.segs[i], g.on_bg)
-    t.set_fg(g.segs[i], g.on_ink)
     g.selected = i
+    g.paint(mut t)
+}
+
+/// Put the pill where it is now, and give each name the ink of how much of
+/// the pill is under it.
+priv fn Segmented.paint(g: Segmented, mut t: ovel.core.Tree) {
+    let k = g.track.to_u64()
+    let x = t.x[k] + g.left.at
+    let w = g.width.at
+    let _ = t.set_rect(g.pill, x, t.y[k] + 1.0, w, FIELD_H)
+    for id in g.segs {
+        let s = id.to_u64()
+        let under = std.f32.min(x + w, t.x[s] + t.w[s]) - std.f32.max(x, t.x[s])
+        let share = std.f32.clamp(under / std.f32.max(t.w[s], 1.0), 0.0, 1.0)
+        t.set_fg(id, ovel.render.lerp_rgba(g.off_ink, g.on_ink, (share * 255.0 + 0.5).to_u32()))
+    }
+}
+
+/// From now on the pill slides to the chosen segment: call `tick`.
+pub fn Segmented.animate(mut g: Segmented) {
+    g.smooth = true
+}
+
+/// Slide the pill. True while it still moves.
+pub fn Segmented.tick(mut g: Segmented, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if g.left.rests() && g.width.rests() { return false }
+    let a = g.left.step(dt_s)
+    let b = g.width.step(dt_s)
+    g.paint(mut t)
+    a || b
 }
 
 pub fn Segmented.on_click(mut g: Segmented, mut t: ovel.core.Tree, node: u32) -> bool {
@@ -210,6 +262,7 @@ pub struct Steps {
     labels: Vec<u32>
     current: u64
     accent: u32
+    on_ink: u32
     idle: u32
     ink: u32
     muted: u32
@@ -223,6 +276,7 @@ pub fn steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         labels: Vec.with_capacity<u32>(n)
         current: n + 1u64
         accent: theme.accent
+        on_ink: theme.accent_ink()
         idle: theme.surface_alt
         ink: theme.text
         muted: theme.text_muted
@@ -251,11 +305,11 @@ pub fn Steps.set(mut s: Steps, mut t: ovel.core.Tree, current: u64) {
         let m = s.marks[i]
         if i < current {
             t.set_bg(m, s.accent)
-            t.set_fg(m, s.ink)
+            t.set_fg(m, s.on_ink)
             t.set_text(m, ovel.icons.text(ovel.icons.CHECK))
         } else if i == current {
             t.set_bg(m, s.accent)
-            t.set_fg(m, s.ink)
+            t.set_fg(m, s.on_ink)
             t.set_text(m, "${i + 1u64}")
         } else {
             t.set_bg(m, s.idle)
@@ -279,6 +333,7 @@ pub struct Pager {
     page: u64
     pages: u64
     on_bg: u32
+    on_ink: u32
     off_bg: u32
     ink: u32
     muted: u32
@@ -308,6 +363,7 @@ pub fn pager(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         page: 0u64
         pages
         on_bg: theme.accent
+        on_ink: theme.accent_ink()
         off_bg: 0u32
         ink: theme.text
         muted: theme.text_muted
@@ -338,7 +394,7 @@ pub fn Pager.set(mut g: Pager, mut t: ovel.core.Tree, page: u64) {
         t.set_text(id, if real { "${v}" } else { "\u{2026}" })
         t.set_focusable(id, real && v != p)
         t.set_bg(id, if v == p { g.on_bg } else { g.off_bg })
-        t.set_fg(id, if v == p { g.ink } else { g.muted })
+        t.set_fg(id, if v == p { g.on_ink } else { g.muted })
     }
     t.set_fg(g.prev, if p > 1u64 { g.ink } else { g.muted })
     t.set_fg(g.next, if p < g.pages { g.ink } else { g.muted })
@@ -393,7 +449,7 @@ pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
     t.set_radius(frame, theme.radius + 1.0)
     let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * ROW_H + 2.0, theme.surface, theme.text)
     t.set_radius(panel, theme.radius)
-    let p = ListPopup { shadow, frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.accent, open: false }
+    let p = ListPopup { shadow, frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.hot(), open: false }
     for i in 0..rows {
         p.rows.push(t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0 + i.to_f32() * ROW_H, w - 2.0, ROW_H, 0u32, theme.text))
     }
@@ -1042,6 +1098,7 @@ pub struct Calendar {
     /// Grid index of the month's first day.
     first: u32
     on_bg: u32
+    on_ink: u32
     ink: u32
     muted: u32
 }
@@ -1069,7 +1126,7 @@ pub fn calendar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
         t.set_focusable(h, false)
         t.set_text(h, WEEKDAYS[d])
     }
-    let c = Calendar { panel, title, prev, next, cells: Vec.with_capacity<u32>(42u64), year: 0u32, month: 1u32, day: 0u32, first: 0u32, on_bg: theme.accent, ink: theme.text, muted: theme.text_muted }
+    let c = Calendar { panel, title, prev, next, cells: Vec.with_capacity<u32>(42u64), year: 0u32, month: 1u32, day: 0u32, first: 0u32, on_bg: theme.accent, on_ink: theme.accent_ink(), ink: theme.text, muted: theme.text_muted }
     let cy = hy + ROW_H
     for k in 0..42 {
         let col = (k % 7u64).to_f32()
@@ -1090,6 +1147,7 @@ pub fn Calendar.show(mut c: Calendar, mut t: ovel.core.Tree, year: u32, month: u
     if c.day > 0u32 && !refill {
         let old = c.cells[(c.first + c.day - 1u32).to_u64()]
         t.set_bg(old, 0u32)
+        t.set_fg(old, c.ink)
         t.set_focusable(old, false)
     }
     c.year = year
@@ -1114,6 +1172,7 @@ pub fn Calendar.show(mut c: Calendar, mut t: ovel.core.Tree, year: u32, month: u
     }
     let cur = c.cells[(c.first + c.day - 1u32).to_u64()]
     t.set_bg(cur, c.on_bg)
+    t.set_fg(cur, c.on_ink)
     t.set_focusable(cur, true)
 }
 
@@ -1275,4 +1334,9 @@ pub fn DatePicker.on_key(mut p: DatePicker, mut t: ovel.core.Tree, mut st: ovel.
         return true
     }
     p.cal.on_key(mut t, mut st, key)
+}
+
+/// Let the segments answer the pointer through `touch`.
+pub fn Segmented.add_touch(g: Segmented, t: ovel.core.Tree, mut touch: ovel.motion.Touch) {
+    for id in g.segs { touch.add(t, id) }
 }

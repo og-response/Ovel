@@ -1,0 +1,161 @@
+/// The gallery's seventh page: cards that show one thing at a glance, and the
+/// controls of a room on one more.
+namespace ovel_gallery
+
+/// Readers a day over the last 7, 14 and 30 days.
+const WEEK: [f32; 7] = [120.0, 190.0, 90.0, 150.0, 260.0, 170.0, 290.0]
+const FORTNIGHT: [f32; 14] = [160.0, 200.0, 250.0, 150.0, 140.0, 150.0, 130.0, 240.0, 280.0, 300.0, 380.0, 310.0, 330.0, 270.0]
+const MONTH: [f32; 30] = [220.0, 260.0, 210.0, 215.0, 225.0, 190.0, 230.0, 245.0, 250.0, 248.0, 330.0, 340.0, 345.0, 360.0, 420.0, 390.0, 398.0, 405.0, 395.0, 380.0, 372.0, 392.0, 420.0, 455.0, 430.0, 440.0, 462.0, 470.0, 466.0, 474.0]
+
+/// What of the page reacts to input.
+pub struct Board {
+    disk: ovel.dashboard.Ring
+    clean: u32
+    kitchen: ovel.dashboard.Dial
+    readers: ovel.dashboard.Counter
+    line: ovel.dashboard.Sparkline
+    period: ovel.pickers.Segmented
+    levels: ovel.dashboard.Levels
+    lamp: ovel.controls.Switch
+    fan: ovel.controls.Switch
+    views: ovel.controls.Tabs
+    touch: ovel.motion.Touch
+}
+
+/// Words in the muted ink on a card.
+fn note(mut t: ovel.core.Tree, theme: ovel.visual.Theme, parent: u32, layer: u16, s: str, x: f32, y: f32) {
+    let id = ovel.widgets.label(mut t, parent, layer, theme, s, x, y).node_id
+    t.set_fg(id, theme.text_muted)
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_board(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Board {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.label(mut t, NONE, layer, theme, "Ovel kit at a glance", 16.0, top + 10.0)
+
+    let a = ovel.dashboard.card(mut t, NONE, layer, theme, 16.0, top + 34.0, 190.0, 100.0).body
+    let disk = ovel.dashboard.ring(mut t, a, layer, theme, 32.0, top + 51.0, 66.0, 0.38)
+    let _ = ovel.widgets.label(mut t, a, layer, theme, "Disk", 116.0, top + 62.0)
+    let clean = ovel.widgets.button_tone(mut t, a, layer, theme, "Clean up", 62.0, 19.0, ovel.widgets.BUTTON_SECONDARY).node_id
+    t.move_to(clean, 116.0, top + 82.0)
+
+    let b = ovel.dashboard.card(mut t, NONE, layer, theme, 222.0, top + 34.0, 180.0, 178.0).body
+    let kitchen = ovel.dashboard.dial(mut t, b, layer, theme, 241.0, top + 52.0, 142.0, 16.0, 28.0, 21.0, "\u{00b0}", "Kitchen")
+
+    let c = ovel.dashboard.card(mut t, NONE, layer, theme, 418.0, top + 34.0, 206.0, 178.0).body
+    note(mut t, theme, c, layer, "Readers", 432.0, top + 46.0)
+    let readers = ovel.dashboard.counter(mut t, c, layer, theme, 432.0, top + 76.0, 2.2, 1270i64)
+    let gain = ovel.widgets.badge(mut t, c, layer, theme, "+12.5%", 570.0, top + 46.0).node_id
+    t.set_bg(gain, ovel.render.lerp_rgba(theme.surface, theme.ok, 60u32))
+    t.set_fg(gain, theme.text)
+    let line = ovel.dashboard.sparkline(mut t, c, layer, theme, 432.0, top + 86.0, 178.0, 84.0, 48u64, WEEK)
+    let period = ovel.dashboard.period_switch(mut t, c, layer, theme, ["7 days", "14 days", "30 days"], 432.0, top + 184.0, 178.0, 0u64)
+
+    let d = ovel.dashboard.card(mut t, NONE, layer, theme, 16.0, top + 150.0, 190.0, 178.0).body
+    let levels = ovel.dashboard.levels(mut t, d, layer, theme, [ovel.icons.MOON, ovel.icons.SUN], [0.62, 0.8], 59.0, top + 166.0, 40.0, 146.0, 24.0)
+
+    let e = ovel.dashboard.card(mut t, NONE, layer, theme, 222.0, top + 228.0, 402.0, 100.0).body
+    let views = ovel.controls.tabs(mut t, e, layer, theme, ["Living room", "Bedroom", "Office"], 238.0, top + 238.0, 0u64)
+    let _ = ovel.widgets.label(mut t, e, layer, theme, "Floor lamp", 244.0, top + 272.0)
+    let lamp = ovel.controls.switch(mut t, e, layer, theme, 370.0, top + 270.0, true)
+    let _ = ovel.widgets.label(mut t, e, layer, theme, "Ceiling fan", 244.0, top + 298.0)
+    let fan = ovel.controls.switch(mut t, e, layer, theme, 370.0, top + 296.0, false)
+    note(mut t, theme, e, layer, "Evening scene from 19:00,", 440.0, top + 272.0)
+    note(mut t, theme, e, layer, "dimmed to a third.", 440.0, top + 287.0)
+
+    views.animate()
+    lamp.animate()
+    fan.animate()
+    let touch = ovel.motion.touch(theme)
+    for id in [clean, lamp.track, fan.track] { touch.add(t, id) }
+    views.add_touch(t, mut touch)
+    period.add_touch(t, mut touch)
+    Board { disk, clean, kitchen, readers, line, period, levels, lamp, fan, views, touch }
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Board.pose(mut p: Board, mut t: ovel.core.Tree) {
+    p.show(mut t, 2u64)
+    let _ = p.tick(mut t, 10.0)
+}
+
+/// Show the readers of the chosen period.
+fn Board.show(mut p: Board, mut t: ovel.core.Tree, i: u64) {
+    p.period.select(mut t, i)
+    if i == 0u64 {
+        p.line.set(WEEK)
+        p.readers.set(1270i64)
+    } else if i == 1u64 {
+        p.line.set(FORTNIGHT)
+        p.readers.set(2875i64)
+    } else {
+        p.line.set(MONTH)
+        p.readers.set(6310i64)
+    }
+}
+
+/// True while something on the page moves.
+pub fn Board.tick(mut p: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = p.disk.tick(mut t, dt_s)
+    if p.kitchen.tick(mut t, dt_s) { moves = true }
+    if p.readers.tick(mut t, dt_s) { moves = true }
+    if p.line.tick(mut t, dt_s) { moves = true }
+    if p.period.tick(mut t, dt_s) { moves = true }
+    if p.levels.tick(mut t, dt_s) { moves = true }
+    if p.lamp.tick(mut t, dt_s) { moves = true }
+    if p.fan.tick(mut t, dt_s) { moves = true }
+    if p.views.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if p.touch.tick(mut t, dt_s) { moves = true }
+    moves
+}
+
+pub fn Board.on_hover(mut p: Board, t: ovel.core.Tree, node: u32) {
+    p.touch.on_hover(t, node)
+}
+
+/// A press; returns the node that holds the pointer from now on, if one does.
+pub fn Board.on_press(mut p: Board, mut t: ovel.core.Tree, hit: u32, x: f32, y: f32) -> Option<(u32, f32)> {
+    p.touch.on_press(t, hit)
+    if p.levels.drag_to(mut t, hit, y) { return .Some((hit, 0.0)) }
+    if p.kitchen.owns(t, hit) {
+        p.kitchen.drag_to(mut t, x, y)
+        return .Some((hit, 0.0))
+    }
+    .None
+}
+
+pub fn Board.on_release(mut p: Board) {
+    p.touch.on_release()
+}
+
+/// False when the drag is of nothing here.
+pub fn Board.on_drag(mut p: Board, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    if p.levels.drag_to(mut t, d.node, d.y) { return true }
+    if !p.kitchen.owns(t, d.node) { return false }
+    p.kitchen.drag_to(mut t, d.x, d.y)
+    true
+}
+
+pub fn Board.on_click(mut p: Board, mut t: ovel.core.Tree, n: u32) -> bool {
+    if n == p.clean {
+        p.disk.set(if p.disk.value() > 0.3 { 0.21 } else { 0.86 })
+        return true
+    }
+    let was = p.period.selected
+    if p.period.on_click(mut t, n) {
+        if p.period.selected != was { p.show(mut t, p.period.selected) }
+        return true
+    }
+    p.lamp.on_click(mut t, n) || p.fan.on_click(mut t, n) || p.views.on_click(mut t, n)
+}
+
+pub fn Board.on_key(mut p: Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let focused = st.focused
+    let was = p.period.selected
+    if p.period.on_key(mut t, mut st, key) {
+        if p.period.selected != was { p.show(mut t, p.period.selected) }
+        return true
+    }
+    p.kitchen.on_key(focused, key) || p.levels.on_key(focused, key) || p.lamp.on_key(mut t, focused, key) || p.fan.on_key(mut t, focused, key) || p.views.on_key(mut t, mut st, key)
+}

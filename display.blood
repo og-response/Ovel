@@ -88,7 +88,7 @@ pub struct Avatar {
 }
 
 pub fn avatar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, initials: str, x: f32, y: f32, size: f32, color: u32) -> Avatar {
-    let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, theme.text)
+    let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, if color == theme.accent { theme.accent_ink() } else { theme.text })
     t.set_radius(tile, 100.0)
     t.set_focusable(tile, false)
     t.set_text(tile, initials)
@@ -156,6 +156,8 @@ pub struct KeyCap {
     pressed: bool
     up_bg: u32
     down_bg: u32
+    up_ink: u32
+    down_ink: u32
 }
 
 pub const KEY_H: f32 = 14.0
@@ -168,7 +170,7 @@ pub fn key_cap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
     t.set_radius(face, theme.radius)
     t.set_focusable(face, false)
     t.set_text(face, text)
-    KeyCap { base, face, pressed: false, up_bg: theme.surface_alt, down_bg: theme.accent }
+    KeyCap { base, face, pressed: false, up_bg: theme.surface_alt, down_bg: theme.accent, up_ink: theme.text, down_ink: theme.accent_ink() }
 }
 
 pub fn KeyCap.press(mut k: KeyCap, mut t: ovel.core.Tree, down: bool) {
@@ -176,6 +178,7 @@ pub fn KeyCap.press(mut k: KeyCap, mut t: ovel.core.Tree, down: bool) {
     let b = k.base.to_u64()
     t.move_to(k.face, t.x[b], t.y[b] + (if down { 2.0 } else { 0.0 }))
     t.set_bg(k.face, if down { k.down_bg } else { k.up_bg })
+    t.set_fg(k.face, if down { k.down_ink } else { k.up_ink })
 }
 
 // ------------------------------------------------------------------ meter
@@ -290,7 +293,7 @@ pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     t.set_focusable(hn, false)
     t.set_text(hn, hint)
     let bw = ovel.widgets.text_width(t, action) + 12.0
-    let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.text)
+    let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.accent_ink())
     t.set_radius(act, theme.radius)
     t.set_text(act, action)
     EmptyState { root, title: tl, hint: hn, action: act }

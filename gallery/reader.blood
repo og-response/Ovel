@@ -55,6 +55,8 @@ pub struct Reading {
     /// The pictures of the cells that have one: item and image.
     side_pics: Vec<(u64, u32)>
     all_pics: Vec<(u64, u32)>
+    /// Hover of the outline's and the files' rows.
+    touch: ovel.motion.Touch
 }
 
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
@@ -83,7 +85,12 @@ pub fn build_reading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16
     heading(mut t, theme, layer, "All pages", 428.0, top + 26.0)
     let all = ovel.surfaces.virtual_grid(mut t, NONE, layer, theme, 428.0, top + 40.0, 196.0, 348.0, 3u64, 88.0, 100000u64)
     all.choose(mut t, 4u64)
-    Reading { outline, files, side, all, side_pics: Vec.new<(u64, u32)>(), all_pics: Vec.new<(u64, u32)>() }
+    let touch = ovel.motion.touch(theme)
+    outline.add_touch(t, mut touch)
+    files.add_touch(t, mut touch)
+    outline.animate()
+    files.animate()
+    Reading { outline, files, side, all, side_pics: Vec.new<(u64, u32)>(), all_pics: Vec.new<(u64, u32)>(), touch }
 }
 
 /// The page as if it was in use, for an image of it.
@@ -185,4 +192,17 @@ pub fn Reading.on_click(mut p: Reading, mut t: ovel.core.Tree, n: u32) -> bool {
 
 pub fn Reading.on_key(mut p: Reading, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
     p.outline.on_key(mut t, focused, key) || p.files.on_key(mut t, focused, key) || p.side.on_key(mut t, focused, key) || p.all.on_key(mut t, focused, key)
+}
+
+pub fn Reading.on_hover(mut p: Reading, t: ovel.core.Tree, node: u32) {
+    p.touch.on_hover(t, node)
+}
+
+/// True while a tint or a mark still moves.
+pub fn Reading.tick(mut p: Reading, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = p.outline.tick(mut t, dt_s)
+    if p.files.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if p.touch.tick(mut t, dt_s) { moves = true }
+    moves
 }

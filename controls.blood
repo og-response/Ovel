@@ -97,26 +97,50 @@ pub struct Switch {
     on: bool
     on_bg: u32
     off_bg: u32
+    /// Where the knob is between off, 0, and on, 1.
+    at: ovel.motion.Glide
+    smooth: bool
 }
 
-priv fn knob_x(track_x: f32, on: bool) -> f32 {
-    if on { track_x + TRACK_W - KNOB - 2.0 } else { track_x + 2.0 }
+priv fn knob_x(track_x: f32, at: f32) -> f32 {
+    track_x + 2.0 + at * (TRACK_W - KNOB - 4.0)
 }
 
 pub fn switch(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, on: bool) -> Switch {
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, TRACK_W, TRACK_H, if on { theme.accent } else { theme.surface_alt }, theme.text)
     t.set_radius(track, 100.0)
     t.set_focusable(track, true)
-    let knob = t.add_node(track, ovel.core.KIND_BOX, layer, knob_x(x, on), y + 2.0, KNOB, KNOB, theme.text, theme.text)
+    let at: f32 = if on { 1.0 } else { 0.0 }
+    // A theme with shadows has a knob cut out of the surface.
+    let knob_bg = if theme.shadow == 0u32 { theme.text } else { theme.surface }
+    let knob = t.add_node(track, ovel.core.KIND_BOX, layer, knob_x(x, at), y + 2.0, KNOB, KNOB, knob_bg, theme.text)
     t.set_radius(knob, 100.0)
-    Switch { track, knob, on, on_bg: theme.accent, off_bg: theme.surface_alt }
+    Switch { track, knob, on, on_bg: theme.accent, off_bg: theme.surface_alt, at: ovel.motion.glide(at, 0.18), smooth: false }
+}
+
+/// From now on the knob slides to where `set` puts it: call `tick`.
+pub fn Switch.animate(mut s: Switch) {
+    s.smooth = true
 }
 
 pub fn Switch.set(mut s: Switch, mut t: ovel.core.Tree, on: bool) {
     s.on = on
+    if s.smooth { s.at.go(if on { 1.0 } else { 0.0 }) } else { s.at.jump(if on { 1.0 } else { 0.0 }) }
+    s.paint(mut t)
+}
+
+priv fn Switch.paint(s: Switch, mut t: ovel.core.Tree) {
     let i = s.track.to_u64()
-    t.set_bg(s.track, if on { s.on_bg } else { s.off_bg })
-    t.move_to(s.knob, knob_x(t.x[i], on), t.y[i] + 2.0)
+    t.set_bg(s.track, ovel.render.lerp_rgba(s.off_bg, s.on_bg, (s.at.at * 255.0 + 0.5).to_u32()))
+    t.move_to(s.knob, knob_x(t.x[i], s.at.at), t.y[i] + 2.0)
+}
+
+/// Slide the knob. True while it still moves.
+pub fn Switch.tick(mut s: Switch, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.at.rests() { return false }
+    let moves = s.at.step(dt_s)
+    s.paint(mut t)
+    moves
 }
 
 pub fn Switch.on_click(mut s: Switch, mut t: ovel.core.Tree, node: u32) -> bool {
@@ -329,6 +353,10 @@ pub struct Tabs {
     selected: u64
     on_ink: u32
     off_ink: u32
+    /// The bar's left edge from the first tab's, and its width.
+    left: ovel.motion.Glide
+    width: ovel.motion.Glide
+    smooth: bool
 }
 
 pub fn tabs(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32, selected: u64) -> Tabs {
@@ -339,6 +367,9 @@ pub fn tabs(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
         selected
         on_ink: theme.text
         off_ink: theme.text_muted
+        left: ovel.motion.glide(0.0, 0.22)
+        width: ovel.motion.glide(0.0, 0.22)
+        smooth: false
     }
     let pen = x
     for i in 0..names.len() {
@@ -350,14 +381,42 @@ pub fn tabs(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
         pen = pen + w
     }
     g.bar = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + h - TAB_BAR, 0.0, TAB_BAR, theme.accent, theme.text)
+    if theme.shadow != 0u32 { t.set_radius(g.bar, TAB_BAR) }
     g.place_bar(mut t)
     g
 }
 
-priv fn Tabs.place_bar(g: Tabs, mut t: ovel.core.Tree) {
+priv fn Tabs.place_bar(mut g: Tabs, mut t: ovel.core.Tree) {
     if g.selected >= g.tabs.len() { return }
     let i = g.tabs[g.selected].to_u64()
-    let _ = t.set_rect(g.bar, t.x[i], t.y[i] + t.h[i] - TAB_BAR, t.w[i], TAB_BAR)
+    let left = t.x[i] - t.x[g.tabs[0].to_u64()]
+    if g.smooth {
+        g.left.go(left)
+        g.width.go(t.w[i])
+    } else {
+        g.left.jump(left)
+        g.width.jump(t.w[i])
+    }
+    g.paint_bar(mut t)
+}
+
+priv fn Tabs.paint_bar(g: Tabs, mut t: ovel.core.Tree) {
+    let f = g.tabs[0].to_u64()
+    let _ = t.set_rect(g.bar, t.x[f] + g.left.at, t.y[f] + t.h[f] - TAB_BAR, g.width.at, TAB_BAR)
+}
+
+/// From now on the bar slides to the chosen tab: call `tick`.
+pub fn Tabs.animate(mut g: Tabs) {
+    g.smooth = true
+}
+
+/// Slide the bar. True while it still moves.
+pub fn Tabs.tick(mut g: Tabs, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if g.left.rests() && g.width.rests() { return false }
+    let a = g.left.step(dt_s)
+    let b = g.width.step(dt_s)
+    g.paint_bar(mut t)
+    a || b
 }
 
 /// Select tab `i`; an index past the end changes nothing.
@@ -1026,4 +1085,9 @@ pub fn FocusRing.follow(fr: FocusRing, mut t: ovel.core.Tree, focused: u32) {
     let _ = t.set_rect(fr.left, x, y, 1.0, h)
     let _ = t.set_rect(fr.right, x + w - 1.0, y, 1.0, h)
     fr.show(mut t, true)
+}
+
+/// Let the tabs answer the pointer through `touch`.
+pub fn Tabs.add_touch(g: Tabs, t: ovel.core.Tree, mut touch: ovel.motion.Touch) {
+    for id in g.tabs { touch.add(t, id) }
 }
