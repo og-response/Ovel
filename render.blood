@@ -2417,6 +2417,7 @@ fn lerp_u8(a: u32, b: u32, t: u32) -> u32 {
 
 /// `src` at `alpha` over the opaque `dst`, rounded to the nearest as a GPU
 /// does: cut off instead, each see-through layer over another would darken it.
+@inline(always)
 fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     let dr = (dst >> 24u32) & 255u32
     let dg = (dst >> 16u32) & 255u32
@@ -2443,26 +2444,44 @@ fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
     (r << 24u32) | (g << 16u32) | (b << 8u32) | oa
 }
 
-pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
-    let i: u64 = 0u64
-    while i < fb.pixels.len() {
-        fb.pixels[i] = rgba
-        i = i + 1u64
+// The loops below work on one row at a time, as a slice. The compiler builds
+// a big program in parts, and a loop over `fb.pixels` checks every pixel's
+// index unless all it calls lands in its own part. A slice's loop is fast
+// wherever it lands.
+
+/// `rgba` at `alpha` over each pixel of `row`. An opaque one overwrites; only
+/// a see-through one pays for blending.
+fn fill_row(mut row: [u32], rgba: u32, alpha: u32) {
+    if alpha == 255u32 {
+        std.slice.fill(mut row, rgba)
+        return
     }
+    for i in 0..row.len() { row[i] = blend_rgba(row[i], rgba, alpha) }
+}
+
+/// `ink` over `row`, each pixel as far as `cover` of 255 says, and all of it
+/// at `alpha`. Both are of one length.
+fn cover_row(mut row: [u32], cover: [u8], ink: u32, alpha: u32) {
+    for i in 0..std.num.min(row.len(), cover.len()) {
+        let cov = cover[i].to_u32()
+        if cov == 0u32 { continue }
+        let a = (alpha * cov + 127u32) / 255u32
+        row[i] = if a >= 255u32 { ink } else { blend_rgba(row[i], ink, a) }
+    }
+}
+
+pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
+    let n = fb.pixels.len()
+    std.slice.fill(mut fb.pixels[0u64..n], rgba)
 }
 
 /// Set every pixel of `area` (cut to the buffer) to `rgba`, without blending.
 pub fn FrameBuffer.clear_rect(mut fb: FrameBuffer, area: Clip, rgba: u32) {
     let v = area.intersect(fb.bounds())
-    let py = v.y0
-    while py < v.y1 {
-        let row_off = py.to_u64() * fb.width.to_u64()
-        let px = v.x0
-        while px < v.x1 {
-            fb.pixels[row_off + px.to_u64()] = rgba
-            px = px + 1i32
-        }
-        py = py + 1i32
+    if v.x0 >= v.x1 { return }
+    for py in v.y0..v.y1 {
+        let off = py.to_u64() * fb.width.to_u64()
+        std.slice.fill(mut fb.pixels[off + v.x0.to_u64()..off + v.x1.to_u64()], rgba)
     }
 }
 
@@ -2471,6 +2490,7 @@ pub fn FrameBuffer.bounds(fb: FrameBuffer) -> Clip {
 }
 
 /// Part of the rect `(x, y, w, h)` that lies inside both `clip` and the buffer.
+@inline(always)
 fn FrameBuffer.visible(fb: FrameBuffer, x: i32, y: i32, w: i32, h: i32, clip: Clip) -> Clip {
     Clip {
         x0: std.num.max(std.num.max(x, clip.x0), 0i32)
@@ -2493,28 +2513,9 @@ pub fn FrameBuffer.fill_rect_clipped(mut fb: FrameBuffer, x: i32, y: i32, w: i32
     let stride = fb.width.to_u64()
     let lo = v.x0.to_u64()
     let hi = v.x1.to_u64()
-    let py = v.y0
-    // Opaque fills overwrite; only translucent ones pay for blending.
-    if alpha == 255u32 {
-        while py < v.y1 {
-            let off = py.to_u64() * stride
-            let idx = off + lo
-            while idx < off + hi {
-                fb.pixels[idx] = rgba
-                idx = idx + 1u64
-            }
-            py = py + 1i32
-        }
-        return
-    }
-    while py < v.y1 {
+    for py in v.y0..v.y1 {
         let off = py.to_u64() * stride
-        let idx = off + lo
-        while idx < off + hi {
-            fb.pixels[idx] = blend_rgba(fb.pixels[idx], rgba, alpha)
-            idx = idx + 1u64
-        }
-        py = py + 1i32
+        fill_row(mut fb.pixels[off + lo..off + hi], rgba, alpha)
     }
 }
 
@@ -2609,18 +2610,18 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
     let bits = ovel.font.glyph_bits(code)
     let stride = fb.width.to_u64()
     // Visit only the visible part of the 5x7 cell, writing lit pixels directly.
-    let py = v.y0
-    while py < v.y1 {
+    for py in v.y0..v.y1 {
         let off = py.to_u64() * stride
-        let px = v.x0
-        while px < v.x1 {
-            if ovel.font.lit(bits, px - x, py - y) {
-                let idx = off + px.to_u64()
-                fb.pixels[idx] = if alpha == 255u32 { rgba } else { blend_rgba(fb.pixels[idx], rgba, alpha) }
-            }
-            px = px + 1i32
-        }
-        py = py + 1i32
+        dot_row(mut fb.pixels[off + v.x0.to_u64()..off + v.x1.to_u64()], bits, v.x0 - x, py - y, rgba, alpha)
+    }
+}
+
+/// Row `row` of a 5x7 glyph over `out`, from the glyph's column `col` on.
+@inline(always)
+fn dot_row(mut out: [u32], bits: u64, col: i32, row: i32, rgba: u32, alpha: u32) {
+    for i in 0..out.len() {
+        if !ovel.font.lit(bits, col + i.to_i32(), row) { continue }
+        out[i] = if alpha == 255u32 { rgba } else { blend_rgba(out[i], rgba, alpha) }
     }
 }
 
@@ -2708,18 +2709,7 @@ fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip:
 /// Pixels `[from, to)` of the row that begins at `off`, in `ink` at `alpha`.
 fn FrameBuffer.fill_span(mut fb: FrameBuffer, off: u64, from: i32, to: i32, ink: u32, alpha: u32) {
     if from >= to || alpha == 0u32 { return }
-    let (idx, end) = (off + from.to_u64(), off + to.to_u64())
-    if alpha == 255u32 {
-        while idx < end {
-            fb.pixels[idx] = ink
-            idx = idx + 1u64
-        }
-        return
-    }
-    while idx < end {
-        fb.pixels[idx] = blend_rgba(fb.pixels[idx], ink, alpha)
-        idx = idx + 1u64
-    }
+    fill_row(mut fb.pixels[off + from.to_u64()..off + to.to_u64()], ink, alpha)
 }
 
 /// The instance after `i` when it is in the same batch, which ends at `end`,
@@ -2764,21 +2754,11 @@ pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, at
     let aw = atlas.w.to_u64()
     let ax = (c.glyph >> 16u32).to_u64()
     let ay = (c.glyph & 65535u32).to_u64()
-    let py = v.y0
-    while py < v.y1 {
-        let off = py.to_u64() * stride
-        let src = (ay + (py - y).to_u64()) * aw + ax
-        let px = v.x0
-        while px < v.x1 {
-            let cov = atlas.pixels[src + (px - x).to_u64()].to_u32()
-            if cov > 0u32 {
-                let a = (alpha * cov + 127u32) / 255u32
-                let idx = off + px.to_u64()
-                fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
-            }
-            px = px + 1i32
-        }
-        py = py + 1i32
+    let n = (v.x1 - v.x0).to_u64()
+    for py in v.y0..v.y1 {
+        let to = py.to_u64() * stride + v.x0.to_u64()
+        let from = (ay + (py - y).to_u64()) * aw + ax + (v.x0 - x).to_u64()
+        cover_row(mut fb.pixels[to..to + n], atlas.pixels[from..from + n], c.color, alpha)
     }
 }
 

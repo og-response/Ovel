@@ -29,5 +29,6 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
 int32_t ovel_win_read(uint32_t *out, size_t len) { (void)out; (void)len; return -1; }
 void ovel_win_stats(uint64_t *out, size_t len) { for (size_t i = 0; i < len; i++) out[i] = 0; }
 uint64_t ovel_win_cycles(void) { return 0; }
+int64_t ovel_win_next_blank(int64_t now, int64_t blank, int64_t period) { (void)blank; return now + period; }
 void ovel_win_close(void) {}
 int32_t ovel_win_recover(void) { return -1; }

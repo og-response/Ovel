@@ -810,6 +810,14 @@ static int32_t take(int32_t *out, size_t out_len, uint8_t *text, size_t text_len
     return n;
 }
 
+// The first vertical blank after `now`, when one comes every `period` and
+// `blank` is any of them: Windows names the last one or the coming one.
+static int64_t next_blank(int64_t now, int64_t blank, int64_t period) {
+    int64_t into = (now - blank) % period;
+    if (into < 0) into += period;
+    return now + period - into;
+}
+
 // Set the timer to just after the next vertical blank.
 static void arm_tick(void) {
     DWM_TIMING_INFO t = {0};
@@ -817,11 +825,9 @@ static void arm_tick(void) {
     LARGE_INTEGER now, freq, due;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
-    int64_t period = freq.QuadPart / 60, next = now.QuadPart + period;
+    int64_t next = now.QuadPart + freq.QuadPart / 60;
     if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &t)) && t.qpcRefreshPeriod > 0) {
-        int64_t blank = (int64_t)t.qpcVBlank;
-        period = (int64_t)t.qpcRefreshPeriod;
-        next = blank + ((now.QuadPart - blank) / period + 1) * period;
+        next = next_blank(now.QuadPart, (int64_t)t.qpcVBlank, (int64_t)t.qpcRefreshPeriod);
     }
     // Relative, in 100 ns units.
     due.QuadPart = -((next - now.QuadPart) * 10000000 / freq.QuadPart);
