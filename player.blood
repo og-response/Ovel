@@ -272,7 +272,8 @@ const STEPS: f32 = 16.0
 /// A line that is written on all the time, as on the screen beside a bed in
 /// a hospital: the head goes round, and what is old fades before it.
 pub struct PulseLine {
-    lines: Vec<u32>
+    /// A mark for each span between two values.
+    lines: u32
     halo: u32
     dot: u32
     /// The heights, 0 to 1; not a number where there is none yet.
@@ -291,9 +292,8 @@ pub struct PulseLine {
 
 /// Room for `count` values from `low` to `top` in a box `w` x `h`.
 pub fn pulse_line(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, count: u64, low: f32, top: f32, x: f32, y: f32, w: f32, h: f32) -> PulseLine requires count >= 2u64 && top > low {
-    let p = PulseLine { lines: Vec.with_capacity<u32>(count - 1u64), halo: 0u32, dot: 0u32, high: Vec.filled<f32>(count, 0.0 / 0.0), next: 0u64, low, top, x, y, w, h, ink: theme.accent, shades: Vec.new<(u64, u32)>() }
+    let p = PulseLine { lines: t.add_marks(parent, layer, count - 1u64, x - 2.0, y - 2.0, w + 4.0, h + 4.0), halo: 0u32, dot: 0u32, high: Vec.filled<f32>(count, 0.0 / 0.0), next: 0u64, low, top, x, y, w, h, ink: theme.accent, shades: Vec.new<(u64, u32)>() }
     p.shade(theme.surface)
-    for _ in 1..count { p.lines.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, 0u32)) }
     p.halo = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, ovel.display.with_alpha(theme.accent, 60u32), 0u32)
     p.dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.accent, 0u32)
     t.set_radius(p.halo, 100.0)
@@ -318,7 +318,7 @@ fn PulseLine.shade(mut p: PulseLine, behind: u32) {
 /// Where value `i` is, on whole pixels: a level line is then as sharp as a box.
 fn PulseLine.place(p: PulseLine, t: ovel.core.Tree, i: u64) -> (f32, f32) {
     let edge = 2.2 * HEAD
-    let (x, y) = (p.x + edge + (p.w - 2.0 * edge) * i.to_f32() / p.lines.len().to_f32(), p.y + p.h - edge - (p.h - 2.0 * edge) * p.high[i])
+    let (x, y) = (p.x + edge + (p.w - 2.0 * edge) * i.to_f32() / (p.high.len() - 1u64).to_f32(), p.y + p.h - edge - (p.h - 2.0 * edge) * p.high[i])
     ((x * t.zoom).round() / t.zoom, (y * t.zoom).round() / t.zoom)
 }
 
@@ -327,15 +327,17 @@ pub fn PulseLine.push(mut p: PulseLine, mut t: ovel.core.Tree, value: f32) {
     let (i, n) = (p.next, p.high.len())
     p.high[i] = if value != value { value } else { std.f32.clamp((value - p.low) / (p.top - p.low), 0.0, 1.0) }
     p.next = (i + 1u64) % n
-    for k in [i, i + 1u64] { if k > 0u64 && k < n { p.join(mut t, k) } }
+    let list = t.marks_of(p.lines)
+    for k in [i, i + 1u64] { if k > 0u64 && k < n { p.join(mut t, list, k) } }
     // Each span got one value older: only those that are now a step fainter
     // take on another color.
     for (age, color) in p.shades {
         let k = (i + 1u64 + n - age) % n
         if k == 0u64 { continue }
         let gap = p.high[k] != p.high[k] || p.high[k - 1u64] != p.high[k - 1u64]
-        t.set_bg(p.lines[k - 1u64], if gap { 0u32 } else { color })
+        t.put_mark(list, k - 1u64, ovel.core.Mark { color: if gap { 0u32 } else { color }, ..t.mark_at(list, k - 1u64) })
     }
+    t.end_marks(p.lines, list)
     if value != value { return }
     let (x, y) = p.place(t, i)
     let _ = t.set_rect(p.halo, x - 2.0 * HEAD, y - 2.0 * HEAD, 4.0 * HEAD, 4.0 * HEAD)
@@ -343,9 +345,9 @@ pub fn PulseLine.push(mut p: PulseLine, mut t: ovel.core.Tree, value: f32) {
 }
 
 /// Put the line that ends at value `k`.
-fn PulseLine.join(p: PulseLine, mut t: ovel.core.Tree, k: u64) {
+fn PulseLine.join(p: PulseLine, mut t: ovel.core.Tree, list: u64, k: u64) {
     if p.high[k] != p.high[k] || p.high[k - 1u64] != p.high[k - 1u64] { return }
     let (ax, ay) = p.place(t, k - 1u64)
     let (bx, by) = p.place(t, k)
-    t.set_line(p.lines[k - 1u64], ax, ay, bx, by, 1.0)
+    t.put_mark(list, k - 1u64, ovel.core.line_mark(ax, ay, bx, by, 1.0, t.mark_at(list, k - 1u64).color))
 }

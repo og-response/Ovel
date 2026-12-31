@@ -210,6 +210,8 @@ pub struct DayStrip {
     chosen: u64
     at: ovel.motion.Glide
     first: (u32, u32, u32)
+    /// Where the pill was when the days were painted; not a number before.
+    was: f32
     ink: u32
     faint: u32
     on: u32
@@ -225,7 +227,7 @@ pub fn day_strip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     t.set_radius(pill, std.f32.min(8.0, 0.5 * wide))
     t.set_sheen(pill, theme.sheen)
     let on = theme.accent_ink()
-    let s = DayStrip { node, days: Vec.with_capacity<Day>(count), pill, chosen, at: ovel.motion.glide(chosen.to_f32(), GLIDE_S), first: (year, month, day), ink: theme.text, faint: theme.text_muted, on, mark: theme.accent_2 }
+    let s = DayStrip { node, days: Vec.with_capacity<Day>(count), pill, chosen, at: ovel.motion.glide(chosen.to_f32(), GLIDE_S), first: (year, month, day), was: 0.0 / 0.0, ink: theme.text, faint: theme.text_muted, on, mark: theme.accent_2 }
     let line = ovel.widgets.text_height(t, 1u64)
     for i in 0..count {
         let (yy, mm, dd) = s.date(i)
@@ -279,12 +281,18 @@ pub fn DayStrip.tick(mut s: DayStrip, mut t: ovel.core.Tree, dt_s: f32) -> bool 
 }
 
 /// The pill where it is, and the inks of the days under it.
-fn DayStrip.paint(s: DayStrip, mut t: ovel.core.Tree) {
+fn DayStrip.paint(mut s: DayStrip, mut t: ovel.core.Tree) {
     let i = s.pill.to_u64()
     let (x, w) = (t.x[s.node.to_u64()] + s.at.at * t.w[i], t.w[i])
     t.move_to(s.pill, x, t.y[i])
     let name_on = mix(s.pill_fill(t), s.on, 0.66)
+    // Only the days that it touches, or did, change.
+    let (lo, hi) = (std.f32.min(x, s.was), std.f32.max(x, s.was) + w)
+    let all = s.was != s.was
+    s.was = x
     for d in s.days {
+        let c = d.cell.to_u64()
+        if !all && (t.x[c] > hi || t.x[c] + t.w[c] < lo) { continue }
         let k = under(t, d.cell, x, w)
         t.set_fg(d.name, mix(s.faint, name_on, k))
         t.set_fg(d.number, mix(s.ink, s.on, k))
@@ -450,8 +458,6 @@ const TOGETHER: u64 = 24u64
 
 @derive(Copy)
 struct Column {
-    /// Hides the dots over those that count.
-    cover: u32
     at: ovel.motion.Glide
     shown: u64
 }
@@ -461,6 +467,11 @@ struct Column {
 /// color behind them, so a change moves boxes and draws no shape again.
 pub struct DotColumns {
     columns: Vec<Column>
+    /// A mark for each column hides the dots over those that count.
+    covers: u32
+    behind: u32
+    x: f32
+    wide: f32
     rows: u64
     pitch: f32
     y: f32
@@ -474,24 +485,26 @@ pub fn dot_columns(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let wide = w / n.to_f32()
     let side = std.f32.min(wide, DOT_PITCH)
     let rows = std.num.max((h / side).floor().to_u64(), 1u64)
-    let d = DotColumns { columns: Vec.with_capacity<Column>(n), rows, pitch: h / rows.to_f32(), y }
+    let d = DotColumns { columns: Vec.with_capacity<Column>(n), covers: 0u32, behind, x, wide, rows, pitch: h / rows.to_f32(), y }
     let pale = mix(theme.surface, theme.text_muted, 0.4)
     let shape = ovel.path.Path.new()
     let first: u64 = 0u64
     for i in 0..n {
-        for k in 0..rows { round(mut shape, ((i - first).to_f32() + 0.5) * wide, (k.to_f32() + 0.5) * d.pitch, side * DOT_R) }
         let on = i >= from && i < to
         let last = i + 1u64 == n || (i + 1u64 >= from && i + 1u64 < to) != on || i + 1u64 - first == TOGETHER
         if !last { continue }
         let node = t.add_node(parent, ovel.core.KIND_PATH, layer, x + first.to_f32() * wide, y, (i + 1u64 - first).to_f32() * wide, h, 0u32, if on { theme.accent } else { pale })
+        shape.comes_back()
+        round(mut shape, 0.5 * wide, 0.5 * d.pitch, side * DOT_R)
+        shape.again((i + 1u64 - first).to_u32(), rows.to_u32(), (i - first).to_f32() * wide, (rows - 1u64).to_f32() * d.pitch)
         t.set_path(node, shape)
         shape.clear()
         first = i + 1u64
     }
     let most = most_of(values)
+    d.covers = t.add_marks(parent, layer, n, x - 1.0, y - 1.0, w + 2.0, h + 2.0)
     for i in 0..n {
-        let cover = t.add_node(parent, ovel.core.KIND_BOX, layer, x + i.to_f32() * wide, y, wide, 0.0, behind, 0u32)
-        d.columns.push(Column { cover, at: ovel.motion.glide(share(values[i], most), GLIDE_S), shown: 0u64 })
+        d.columns.push(Column { at: ovel.motion.glide(share(values[i], most), GLIDE_S), shown: 0u64 })
         d.paint(mut t, i)
     }
     d
@@ -520,8 +533,9 @@ fn DotColumns.paint(mut d: DotColumns, mut t: ovel.core.Tree, i: u64) {
     let n = 1u64 + (c.at.at * (d.rows - 1u64).to_f32()).round().to_u64()
     if n == c.shown { return }
     d.columns[i] = Column { shown: n, ..c }
-    let k = c.cover.to_u64()
-    let _ = t.set_rect(c.cover, t.x[k], d.y, t.w[k], (d.rows - n).to_f32() * d.pitch)
+    let list = t.marks_of(d.covers)
+    t.put_mark(list, i, ovel.core.box_mark(d.x + i.to_f32() * d.wide, d.y, d.wide, (d.rows - n).to_f32() * d.pitch, 0.0, d.behind))
+    t.end_marks(d.covers, list)
 }
 
 pub fn DotColumns.tick(mut d: DotColumns, mut t: ovel.core.Tree, dt_s: f32) -> bool {

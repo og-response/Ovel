@@ -101,7 +101,7 @@ fn order_of(t: ovel.core.Tree, card: u32) -> f32 {
 
 /// The point is on node `i`, which stands in the posed node `root`, if in any.
 fn hits(t: ovel.core.Tree, i: u64, root: u32, px: f32, py: f32) -> bool {
-    if t.radius[i] < 0.0 || (t.kinds[i] >= ovel.core.KIND_LINE && t.kinds[i] <= ovel.core.KIND_LETTER) || (t.flags[i] & ovel.core.FLAG_PAINT) != 0u8 { return false }
+    if t.radius[i] < 0.0 || (t.kinds[i] >= ovel.core.KIND_LINE && t.kinds[i] <= ovel.core.KIND_LETTER) || t.kinds[i] == ovel.core.KIND_MARKS || (t.flags[i] & ovel.core.FLAG_PAINT) != 0u8 { return false }
     if root == NO_NODE { return in_view(t.layer_view(t.layer_ids[i]), px, py) && in_rect(t, i, px, py) }
     // A card is cut where its layer is, however it stands.
     if !in_view(t.layer_view(t.layer_ids[root.to_u64()]), px, py) { return false }

@@ -258,7 +258,7 @@ test "pulse line: only the spans that go a step fainter are written, and all hav
         for back in 0..n {
             let s = (i + n - back) % n
             if s == 0u64 { continue }
-            let bg = t.bg[p.lines[s - 1u64].to_u64()]
+            let bg = t.mark_at(t.marks_of(p.lines), s - 1u64).color
             let there = p.high[s] == p.high[s] && p.high[s - 1u64] == p.high[s - 1u64]
             let old = (back + 1u64).to_f32() / n.to_f32()
             assert (bg != 0u32) == (there && old <= 0.92 && back + 1u64 < n)
@@ -271,4 +271,61 @@ test "pulse line: only the spans that go a step fainter are written, and all hav
         }
     }
     assert shown > 4000u64
+}
+
+test "marks: each looks as a node of its own, and what changed as laid out afresh" {
+    for zoom in [1.0f32, 1.5] {
+        let t = black_page(200.0, 120.0, zoom)
+        let u = black_page(200.0, 120.0, zoom)
+        let id = t.add_marks(0u32, 0u16, 24u64, 0.0, 0.0, 200.0, 120.0)
+        let list = t.marks_of(id)
+        let nodes = Vec.new<u32>()
+        for k in 0..24u64 { nodes.push(u.add_node(0u32, if k % 2u64 == 0u64 { ovel.core.KIND_LINE } else { ovel.core.KIND_BOX }, 0u16, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)) }
+        let (dl, dn) = (ovel.render.DrawList.new(), ovel.render.DrawList.new())
+        let (w, h) = ((200.0 * zoom).to_u32(), (120.0 * zoom).to_u32())
+        let (fb, fn_) = (ovel.render.FrameBuffer.new(w, h, 255u32), ovel.render.FrameBuffer.new(w, h, 255u32))
+        let seed: u64 = 7u64
+        for step in 0..60u64 {
+            for k in 0..24u64 {
+                // Every third frame changes a few of them, the others most.
+                if (step + k) % 7u64 != 0u64 && step % 3u64 == 0u64 { continue }
+                let v = [0.0f32; 5]
+                for i in 0..5u64 {
+                    seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+                    v[i] = (seed / 64u64 % 1000u64).to_f32() * 0.001
+                }
+                let ink = if seed % 5u64 == 0u64 { 0u32 } else { (seed.to_u32() << 8u32) | (100u32 + (seed / 256u64 % 156u64).to_u32()) }
+                if k % 2u64 == 0u64 {
+                    let (ax, ay, bx, by) = (10.0 + 180.0 * v[0], 10.0 + 100.0 * v[1], 10.0 + 180.0 * v[2], 10.0 + 100.0 * v[3])
+                    t.put_mark(list, k, ovel.core.line_mark(ax, ay, bx, by, 0.5 + 5.0 * v[4], ink))
+                    u.set_line(nodes[k], ax, ay, bx, by, 0.5 + 5.0 * v[4])
+                } else {
+                    let (x, y, bw, bh) = (150.0 * v[0], 80.0 * v[1], 40.0 * v[2], 40.0 * v[3])
+                    t.put_mark(list, k, ovel.core.box_mark(x, y, bw, bh, 9.0 * v[4], ink))
+                    let _ = u.set_rect(nodes[k], x, y, bw, bh)
+                    u.set_radius(nodes[k], 9.0 * v[4])
+                }
+                u.set_bg(nodes[k], ink)
+            }
+            t.end_marks(id, list)
+            // They fade and hide with their node, and with the page.
+            if step == 30u64 || step == 34u64 {
+                t.set_opacity(0u32, if step == 30u64 { 0.4 } else { 1.0 })
+                u.set_opacity(0u32, if step == 30u64 { 0.4 } else { 1.0 })
+            }
+            if step == 40u64 || step == 43u64 {
+                t.set_visible(id, step == 43u64)
+                for n in nodes { u.set_visible(n, step == 43u64) }
+            }
+            let (_, _) = t.commit_frame()
+            let (_, _) = u.commit_frame()
+            let written = dl.sync(t)
+            let _ = dn.sync(u)
+            assert step % 3u64 != 0u64 || step == 0u64 || step == 30u64 || step == 43u64 || written < 8u64
+            let _ = ovel.render.repaint(mut dl, mut fb, 255u32)
+            let _ = ovel.render.repaint(mut dn, mut fn_, 255u32)
+            assert ovel.render.diff_pixels(fb, fn_) == 0u64
+        }
+        assert t.len() == 2u64 && dl.full_encodes == 1u64 && ovel.input.hit_test(t, 50.0, 50.0) == 0u32
+    }
 }

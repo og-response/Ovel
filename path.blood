@@ -15,6 +15,9 @@ pub const REACH: f32 = 1023.0
 /// Marks the end of a contour among the points.
 const END: i32 = -32768i32
 
+/// After an `END`, in place of the second one: the contours so far come again.
+const AGAIN: i32 = -32767i32
+
 /// Corners of an arc: a chord this many units long at most.
 const CHORD: f32 = 1.5
 
@@ -36,8 +39,9 @@ pub fn Path.clear(mut p: Path) {
 }
 
 /// Say, before its first corner, that this shape is one of a few that come
-/// back, such as the steps of a mark that turns. A small one is then
-/// rasterized once and its mask stays; do not mark shapes without end.
+/// back, such as the steps of a mark that turns, or one that many nodes show.
+/// It is then rasterized once for all of them and its mask stays; do not
+/// mark shapes without end.
 pub fn Path.comes_back(mut p: Path) requires p.bytes.len() == 0u64 { p.close() }
 
 /// Whether `Path.comes_back` marked the shape: it begins with a contour of nothing.
@@ -63,6 +67,26 @@ pub fn Path.point(mut p: Path, x: f32, y: f32) {
 pub fn Path.close(mut p: Path) {
     p.put(END)
     p.put(END)
+}
+
+/// The shape's last word: all of it is there `nx` times `ny` times, evenly
+/// spaced, the last ones `dx` to the right and `dy` down from the first. A
+/// field of dots takes the bytes of one dot.
+pub fn Path.again(mut p: Path, nx: u32, ny: u32, dx: f32, dy: f32) requires nx > 0u32 && ny > 0u32 && nx <= 1000u32 && ny <= 1000u32 {
+    p.put(END)
+    p.put(AGAIN)
+    p.put(nx.to_i32())
+    p.put(ny.to_i32())
+    p.point(dx, dy)
+}
+
+/// How often the shape in `b` comes and how far the last one is, by
+/// `Path.again`, and how many points the shape itself has.
+pub fn field(b: [u8]) -> (u64, u64, f32, f32, u64) {
+    let n = count(b)
+    if n < 3u64 || coord(b, n * 4u64 - 12u64) != END || coord(b, n * 4u64 - 10u64) != AGAIN { return (1u64, 1u64, 0.0, 0.0, n) }
+    let at = n * 4u64 - 8u64
+    (coord(b, at).to_u64(), coord(b, at + 2u64).to_u64(), coord(b, at + 4u64).to_f32() / STEPS, coord(b, at + 6u64).to_f32() / STEPS, n - 3u64)
 }
 
 /// A straight stroke `width` wide from one point to another, with square

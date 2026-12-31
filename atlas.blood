@@ -362,9 +362,12 @@ pub fn Atlas.path(mut a: Atlas, node: u32, b: [u8], scale: f32, ox: f32, oy: f32
         slot = PathSlot { look, shape, ..s }
     }
     let marked = ovel.path.is_marked(b)
-    if w <= KEPT_SIDE && h <= KEPT_SIDE && (marked || (moved && slot.made < KEPT_MOST)) {
+    let small = w <= KEPT_SIDE && h <= KEPT_SIDE
+    if marked || (small && moved && slot.made < KEPT_MOST) {
         let (gen, many) = (a.gen, a.slots.len())
-        let .Some(at) = a.kept(b, shape, scale, (4.0 * ox).round() / 4.0, (4.0 * oy).round() / 4.0, w, h) else { return .None }
+        // A small one is kept for each quarter of a pixel, a large one stays where it is put.
+        let (kx, ky) = if small { ((4.0 * ox).round() / 4.0, (4.0 * oy).round() / 4.0) } else { (ox, oy) }
+        let .Some(at) = a.kept(b, shape, scale, kx, ky, w, h) else { return .None }
         slot.at = at
         if !marked && a.slots.len() > many { slot.made = slot.made + 1u32 }
         // Its own room went with the rest when the atlas started over.
