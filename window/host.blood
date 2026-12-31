@@ -38,6 +38,10 @@ pub extern service Native {
     fn close() = "ovel_window_close"
     fn read(mut px: [u32], w: i32, h: i32) -> i32 = "ovel_window_read"
     fn fake(kind: i32, a: i32, b: i32, c: i32) = "ovel_window_fake"
+    fn frameless() -> i32 = "ovel_window_frameless"
+    fn frame_areas(areas: [i32]) = "ovel_window_frame_areas"
+    fn command(command: i32) = "ovel_window_command"
+    fn probe(what: i32, a: i32, b: i32) -> i32 = "ovel_window_probe"
 }
 
 /// The one call of the C side that any thread may make.
@@ -66,6 +70,7 @@ const EV_LOST: i32 = 17i32
 const EV_MARKED: i32 = 18i32
 const EV_FILE: i32 = 19i32
 const EV_SAVE: i32 = 20i32
+const EV_MAXIMIZED: i32 = 21i32
 const EVENT_INTS: u64 = 6u64
 const TEXT_ROOM: u64 = 4096u64
 
@@ -75,6 +80,11 @@ const WAIT_POLL: i32 = 2i32
 
 const OPEN_HIDDEN: i32 = 1i32
 const OPEN_INACTIVE: i32 = 2i32
+const OPEN_FRAMELESS: i32 = 4i32
+
+const COMMAND_MINIMIZE: i32 = 1i32
+const COMMAND_TOGGLE_MAXIMIZE: i32 = 2i32
+const COMMAND_RESTORE: i32 = 3i32
 
 /// The longest step an animation takes in one frame, so one that starts
 /// after a long sleep does not jump to its end.
@@ -89,6 +99,32 @@ pub enum Opening {
     Inactive
     /// Never on the screen, for tests: the window is open and gets its pixels all the same.
     Hidden
+}
+
+/// What a part of a frameless window's own title bar is.
+@derive(Copy, Eq, Show)
+pub enum FramePart {
+    /// Drags the window, and maximizes or restores it on a double click.
+    Drag
+    /// An ordinary part of the app again, such as a search field in the bar.
+    Client
+    /// The button that minimizes the window.
+    Minimize
+    /// The button that maximizes or restores it.
+    Maximize
+    /// The button that asks to close it.
+    Close
+}
+
+/// A rect of a frameless window that is a `part` of its title bar, in units
+/// from the window's corner.
+@derive(Copy)
+pub struct FrameArea {
+    part: FramePart
+    x: f32
+    y: f32
+    w: f32
+    h: f32
 }
 
 pub struct WindowHost {
@@ -113,6 +149,11 @@ pub struct WindowHost {
     raw: Vec<i32>
     text: Vec<u8>
     rects: Vec<i32>
+    frameless: bool
+    maximized: bool
+    /// The areas of the last `set_frame_areas`, in pixels, and room for the next.
+    areas: Vec<i32>
+    next_areas: Vec<i32>
 }
 
 /// Open a window whose content is `spec.width` x `spec.height` pixels on a
@@ -125,7 +166,21 @@ pub fn WindowHost.open(spec: ovel.host.WindowSpec, title: str) -> Option<WindowH
 
 /// `open`, choosing whether the window takes the focus or shows at all.
 pub fn WindowHost.open_as(spec: ovel.host.WindowSpec, title: str, how: Opening) -> Option<WindowHost> needs { Native } {
-    let flags = match how { .Active => 0i32, .Inactive => OPEN_INACTIVE, .Hidden => OPEN_HIDDEN }
+    open_with(spec, title, how, 0i32)
+}
+
+/// `open_as` without the system's title bar: the app draws a bar of its own
+/// over the whole window and says with `set_frame_areas` what drags it and
+/// which are its buttons. The system still resizes it from its edges, snaps
+/// and maximizes it and gives it a shadow. Where that is not to be had, on
+/// Linux and macOS, it opens with the system's bar and `is_frameless` is
+/// false: draw none then.
+pub fn WindowHost.open_frameless(spec: ovel.host.WindowSpec, title: str, how: Opening) -> Option<WindowHost> needs { Native } {
+    open_with(spec, title, how, OPEN_FRAMELESS)
+}
+
+fn open_with(spec: ovel.host.WindowSpec, title: str, how: Opening, frame: i32) -> Option<WindowHost> needs { Native } {
+    let flags = frame + match how { .Active => 0i32, .Inactive => OPEN_INACTIVE, .Hidden => OPEN_HIDDEN }
     if Native.open(std.bytes.of_str(title), spec.width.to_i32(), spec.height.to_i32(), spec.clear_rgba, flags) != 0i32 { return .None }
     let w: i32 = 0i32
     let h: i32 = 0i32
@@ -150,6 +205,10 @@ pub fn WindowHost.open_as(spec: ovel.host.WindowSpec, title: str, how: Opening) 
         raw: Vec.filled<i32>(128u64 * EVENT_INTS, 0i32)
         text: Vec.filled<u8>(TEXT_ROOM, 0u8)
         rects: Vec.with_capacity<i32>(ovel.render.MAX_DAMAGE * 4u64)
+        frameless: Native.frameless() != 0i32
+        maximized: false
+        areas: Vec.new<i32>()
+        next_areas: Vec.new<i32>()
     })
 }
 
@@ -249,6 +308,9 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         out.push(.Theme { dark: w.dark })
     } else if kind == EV_WAKE {
         out.push(.Wake)
+    } else if kind == EV_MAXIMIZED {
+        w.maximized = a != 0i32
+        out.push(.Maximized(w.maximized))
     }
 }
 
@@ -319,6 +381,57 @@ pub fn WindowHost.set_text_caret(mut w: WindowHost, at: Option<(f32, f32, f32)>)
     if old && px.2 > 0i32 { Native.caret(0i32, 0i32, 0i32) } else if w.caret == .Some(px) { return }
     w.caret = .Some(px)
     Native.caret(px.0, px.1, px.2)
+}
+
+/// Whether the window is without the system's title bar.
+pub fn WindowHost.is_frameless(w: WindowHost) -> bool { w.frameless }
+
+/// Whether the window is maximized, as of the last `Maximized` event.
+pub fn WindowHost.is_maximized(w: WindowHost) -> bool { w.maximized }
+
+/// Say what the parts of a frameless window's title bar are; the rest of the
+/// window is the app's. Where areas overlap the later one counts, so give the
+/// bar as `.Drag` first and its buttons and fields after it; a popup that
+/// opens over the bar is a `.Client` area while it is open. Set them before
+/// each frame, after the layout; the same again costs nothing. At most 64.
+///
+/// The window does what its three buttons do when the left button is let go on
+/// one: `Close` comes as `CloseRequest`. The app still gets the pointer's
+/// events over them, to light them, and must not act on the click again. A key
+/// that presses one is the app's: `minimize`, `toggle_maximize`, `close`. No
+/// event comes for the pointer over a `.Drag` area, and the edge at the top of
+/// a window that is not maximized resizes it, whatever area is there.
+pub fn WindowHost.set_frame_areas(mut w: WindowHost, areas: [FrameArea]) needs { Native } {
+    let z = w.host.tree.zoom
+    w.next_areas.clear()
+    for a in areas {
+        let part = match a.part { .Drag => 0i32, .Client => 1i32, .Minimize => 2i32, .Maximize => 3i32, .Close => 4i32 }
+        for v in [part, px_of(a.x * z), px_of(a.y * z), px_of((a.x + a.w) * z), px_of((a.y + a.h) * z)] { w.next_areas.push(v) }
+    }
+    if w.next_areas == w.areas { return }
+    w.areas.clear()
+    for v in w.next_areas { w.areas.push(v) }
+    Native.frame_areas(w.areas)
+}
+
+/// Minimize the window. On Windows only, as are `toggle_maximize` and
+/// `restore`; elsewhere they do nothing.
+pub fn WindowHost.minimize(w: WindowHost) needs { Native } {
+    let _ = w
+    Native.command(COMMAND_MINIMIZE)
+}
+
+/// Maximize the window, or restore it when it is maximized. Before the first
+/// `frame` it says how the window will show.
+pub fn WindowHost.toggle_maximize(w: WindowHost) needs { Native } {
+    let _ = w
+    Native.command(COMMAND_TOGGLE_MAXIMIZE)
+}
+
+/// Bring a minimized or maximized window back to what it was before.
+pub fn WindowHost.restore(w: WindowHost) needs { Native } {
+    let _ = w
+    Native.command(COMMAND_RESTORE)
 }
 
 /// Whole pixels, no farther out than the systems can say.
