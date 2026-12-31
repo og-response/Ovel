@@ -15,6 +15,23 @@ pub const MAX_SIDE: u32 = 16384u32
 
 const MAX_IMAGES: u64 = 65535u64
 
+/// How an image fills its node (`Tree.set_fit`): stretched over its rect.
+pub const FIT_FILL: u8 = 0u8
+/// Whole, in its own proportions, as large as the node holds, in its middle.
+pub const FIT_CONTAIN: u8 = 1u8
+/// Over all of the node, in its own proportions, in its middle: what falls
+/// past the node's edges is cut off.
+pub const FIT_COVER: u8 = 2u8
+
+/// In an image instance's `color_end`, the pixels a cover cuts off one side,
+/// half at each end, from this bit up; with `CUT_DOWN`, the cut is down the
+/// image, else across. The low byte is the corner radius in pixels.
+pub const CUT_SHIFT: u32 = 8u32
+pub const CUT_DOWN: u32 = 2147483648u32
+/// The longest side a cover's image takes, cut part included: the GPU works
+/// out a place on it in 32 bits.
+pub const MAX_CUT_SIDE: u32 = 8388607u32
+
 pub struct Image {
     w: u32
     h: u32
@@ -98,6 +115,48 @@ pub fn place(k: u32, n: u32, size: u32) -> u32 {
     let q = (k.to_u64() * 2u64 + 1u64) * size.to_u64()
     let at = q / d * 256u64 + q % d * 256u64 / d
     std.num.min(std.num.max(at, 128u64) - 128u64, (size.to_u64() - 1u64) * 256u64).to_u32()
+}
+
+/// Where pixel `k` of a side `n` pixels long falls on the image, as `place`
+/// gives it, when `cut` more pixels of the image's side, half at each end,
+/// fall past the node's edges.
+pub fn place_cut(k: u32, n: u32, cut: u32, size: u32) -> u32 {
+    place(k + cut / 2u32, n + cut, size)
+}
+
+/// Where an image `iw` x `ih` goes in a node `w` x `h` pixels with `fit`:
+/// its rect from the node's corner, and the pixels a cover cuts off one
+/// side with `CUT_DOWN` when that side is the height, as an image
+/// instance's `color_end` holds them. Sides are rounded to whole pixels and
+/// are at least one.
+pub fn fit_rect(w: i32, h: i32, iw: u32, ih: u32, fit: u8) -> (i32, i32, i32, i32, u32) {
+    if fit != FIT_CONTAIN && fit != FIT_COVER { return (0i32, 0i32, w, h, 0u32) }
+    let (nw, nh) = (w.to_u64(), h.to_u64())
+    let (sw, sh) = (iw.to_u64(), ih.to_u64())
+    // Whether the node is wider, for the image, than the image is.
+    let wide = nw * sh > nh * sw
+    if fit == FIT_CONTAIN {
+        if wide {
+            let dw = std.num.max((2u64 * nh * sw + sh) / (2u64 * sh), 1u64).to_i32()
+            return ((w - dw) / 2i32, 0i32, dw, h, 0u32)
+        }
+        let dh = std.num.max((2u64 * nw * sh + sw) / (2u64 * sw), 1u64).to_i32()
+        return (0i32, (h - dh) / 2i32, w, dh, 0u32)
+    }
+    // A cover: in a wider node the image's height runs past the node's,
+    // else its width does.
+    let (n, side, down) = if wide { (nh, (2u64 * nw * sh + sw) / (2u64 * sw), true) } else { (nw, (2u64 * nh * sw + sh) / (2u64 * sh), false) }
+    let cut = std.num.min(side, std.num.max(MAX_CUT_SIDE.to_u64(), n)) - std.num.min(n, side)
+    if cut == 0u64 { return (0i32, 0i32, w, h, 0u32) }
+    let word = cut.to_u32() << CUT_SHIFT
+    (0i32, 0i32, w, h, if down { word | CUT_DOWN } else { word })
+}
+
+/// The pixels a cover cuts off across and down, from an image instance's
+/// `color_end`.
+pub fn cuts(word: u32) -> (u32, u32) {
+    let cut = (word & (CUT_DOWN - 1u32)) >> CUT_SHIFT
+    if (word & CUT_DOWN) != 0u32 { (0u32, cut) } else { (cut, 0u32) }
 }
 
 /// The two rows of the image around a `place` down, and how far the place is

@@ -1,0 +1,208 @@
+/// The gallery's sixth page: what a reader of documents puts beside the
+/// pages, an outline and thumbnails.
+namespace ovel_gallery
+
+const CHAPTERS: [(u8, str); 38] = [
+    (0u8, "Preface"),
+    (0u8, "1. The loom and what it is made of"),
+    (1u8, "1.1 Frame, beams and the reed"),
+    (1u8, "1.2 Heddles"),
+    (2u8, "Wire and string heddles, and when each of them wears out"),
+    (2u8, "Threading order"),
+    (1u8, "1.3 Shuttles"),
+    (0u8, "2. Preparing the warp"),
+    (1u8, "2.1 Measuring"),
+    (1u8, "2.2 Winding the beam evenly from one side to the other"),
+    (1u8, "2.3 Tying on"),
+    (0u8, "3. Weaves"),
+    (1u8, "3.1 Plain weave"),
+    (1u8, "3.2 Twill"),
+    (2u8, "Balanced twill"),
+    (2u8, "Herringbone"),
+    (1u8, "3.3 Satin"),
+    (0u8, "4. Finishing"),
+    (1u8, "4.1 Washing and fulling"),
+    (1u8, "4.2 Pressing"),
+    (0u8, "5. Mending a broken thread"),
+    (0u8, "6. Patterns"),
+    (1u8, "6.1 Stripes"),
+    (1u8, "6.2 Checks"),
+    (0u8, "Глава 7. Уход за станком и его хранение"),
+    (0u8, "Appendix A. Thread counts"),
+    (0u8, "Appendix B. Knots"),
+    (0u8, "Glossary"),
+    (0u8, "Further reading"),
+    (0u8, "Index"),
+    (0u8, "Notes to chapter one"),
+    (0u8, "Notes to chapter two"),
+    (0u8, "Notes to chapter three"),
+    (0u8, "Notes to chapter four"),
+    (0u8, "Sources of the drawings"),
+    (0u8, "About the author"),
+    (0u8, "About the type"),
+    (0u8, "Colophon"),
+]
+
+/// How many pages the document has.
+const PAGES: u64 = 48u64
+
+/// What of the page reacts to input.
+pub struct Reading {
+    outline: ovel.surfaces.TreeView
+    files: ovel.surfaces.TreeView
+    side: ovel.surfaces.VirtualGrid
+    all: ovel.surfaces.VirtualGrid
+    /// The pictures of the cells that have one: item and image.
+    side_pics: Vec<(u64, u32)>
+    all_pics: Vec<(u64, u32)>
+    /// Hover of the outline's and the files' rows.
+    touch: ovel.motion.Touch
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_reading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Reading {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit for reading", 16.0, top + 8.0, theme.accent, theme.warn)
+    let names = Vec.with_capacity<str>(CHAPTERS.len())
+    let depths = Vec.with_capacity<u8>(CHAPTERS.len())
+    for (depth, name) in CHAPTERS {
+        names.push(name.clone())
+        depths.push(depth)
+    }
+    heading(mut t, theme, layer, "Outline", 16.0, top + 26.0)
+    let outline = ovel.surfaces.tree_view(mut t, NONE, layer, theme, names, depths, 16.0, top + 40.0, 170.0, 348.0, ovel.surfaces.TreeSpec { icons: false })
+    heading(mut t, theme, layer, "With icons, closed", 196.0, top + 26.0)
+    let files = ovel.surfaces.tree_view(mut t, NONE, layer, theme, ["drafts", "chapter one.md", "figures", "heddle.png", "warp.png", "notes on the second edition.txt", "final", "weaving.pdf", "cover.png"], [0u8, 1u8, 1u8, 2u8, 2u8, 0u8, 0u8, 1u8, 1u8], 196.0, top + 40.0, 120.0, 110.0, ovel.surfaces.TreeSpec { closed: true })
+    files.set_open(mut t, 0u64, true)
+
+    heading(mut t, theme, layer, "Thumbnails", 326.0, top + 26.0)
+    let side = ovel.surfaces.virtual_grid(mut t, NONE, layer, theme, 326.0, top + 40.0, 92.0, 348.0, 1u64, 110.0, PAGES)
+    // Every page has its shape, so every row its height.
+    let heights = Vec.with_capacity<f32>(PAGES)
+    for i in 0..PAGES { heights.push(if landscape(i) { 74.0 } else { 128.0 }) }
+    side.set_row_heights(mut t, heights)
+    side.choose(mut t, 2u64)
+    heading(mut t, theme, layer, "All pages", 428.0, top + 26.0)
+    let all = ovel.surfaces.virtual_grid(mut t, NONE, layer, theme, 428.0, top + 40.0, 196.0, 348.0, 3u64, 88.0, 100000u64)
+    all.choose(mut t, 4u64)
+    let touch = ovel.motion.touch(theme)
+    outline.add_touch(t, mut touch)
+    files.add_touch(t, mut touch)
+    outline.animate()
+    files.animate()
+    Reading { outline, files, side, all, side_pics: Vec.new<(u64, u32)>(), all_pics: Vec.new<(u64, u32)>(), touch }
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Reading.pose(mut p: Reading, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    p.outline.select(mut t, 9u64)
+    p.outline.set_open(mut t, 11u64, false)
+    p.fill(mut t, mut images)
+}
+
+/// A page is wider than it is high, as one with a table may be.
+fn landscape(i: u64) -> bool { i % 7u64 == 2u64 }
+
+/// Give the cells that came their pictures, and drop those of the cells that
+/// went. Call after whatever may scroll or resize the grids.
+pub fn Reading.fill(mut p: Reading, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    while p.side.next_event() is .Some(e) {
+        match e {
+            .Enter { item, image, label } => {
+                let wide = landscape(item)
+                let (w, h) = if wide { (96u32, 68u32) } else { (84u32, 119u32) }
+                p.side.set_shape(mut t, item, w.to_f32(), h.to_f32())
+                let id = images.add(w, h, sheet(item, w, h, 0xFFFFFFFFu32))
+                t.set_image(image, id)
+                t.set_text(label, "${item + 1u64}")
+                p.side_pics.push((item, id))
+            }
+            .Leave { item } => { drop_picture(mut p.side_pics, mut images, item) }
+        }
+    }
+    while p.all.next_event() is .Some(e) {
+        match e {
+            .Enter { item, image, label } => {
+                let papers = [0xF4F1EAFFu32, 0xFBE4D5FFu32, 0xDDEBF7FFu32, 0xE2F0D9FFu32]
+                p.all.set_shape(mut t, item, 3.0, 4.0)
+                let id = images.add(57u32, 76u32, sheet(item, 57u32, 76u32, papers[item % 4u64]))
+                t.set_image(image, id)
+                t.set_text(label, "${item + 1u64}")
+                p.all_pics.push((item, id))
+            }
+            .Leave { item } => { drop_picture(mut p.all_pics, mut images, item) }
+        }
+    }
+}
+
+fn drop_picture(mut pics: Vec<(u64, u32)>, mut images: ovel.image.Images, item: u64) {
+    let i: u64 = 0u64
+    while i < pics.len() {
+        let (of, id) = pics[i]
+        if of == item {
+            let _ = images.remove(id)
+            pics[i] = pics[pics.len() - 1u64]
+            pics.truncate(pics.len() - 1u64)
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+/// The picture of a page of text: a title and lines of words.
+fn sheet(page: u64, w: u32, h: u32, paper: u32) -> Vec<u32> {
+    let px = Vec.filled<u32>(w.to_u64() * h.to_u64(), paper)
+    let margin = w / 10u32
+    let y = margin
+    let line: u64 = 0u64
+    while y + 3u32 < h - margin {
+        let tall = if line == 0u64 { 4u32 } else { 2u32 }
+        // Paragraphs end with a short line.
+        let short = (line + page) % 6u64 == 5u64
+        let long = w - 2u32 * margin
+        let end = margin + (if line == 0u64 { long * 2u32 / 3u32 } else if short { long / 2u32 } else { long })
+        let ink = if line == 0u64 { 0x303038FFu32 } else { 0x9A9AA4FFu32 }
+        for dy in 0u32..tall {
+            for x in margin..end { px[((y + dy) * w + x).to_u64()] = ink }
+        }
+        y = y + tall + 3u32
+        line = line + 1u64
+    }
+    px
+}
+
+/// The node that holds the pointer from this press on, if one does.
+pub fn Reading.on_press(p: Reading, hit: u32) -> Option<(u32, f32)> {
+    if p.outline.on_thumb(hit) || p.files.on_thumb(hit) || p.side.on_thumb(hit) || p.all.on_thumb(hit) { return .Some((hit, 0.0)) }
+    .None
+}
+
+/// False when the drag is of nothing here.
+pub fn Reading.on_drag(mut p: Reading, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    p.outline.on_drag(mut t, d.node, d.y) || p.files.on_drag(mut t, d.node, d.y) || p.side.on_drag(mut t, d.node, d.y) || p.all.on_drag(mut t, d.node, d.y)
+}
+
+pub fn Reading.on_wheel(mut p: Reading, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    p.outline.on_wheel(mut t, w) || p.files.on_wheel(mut t, w) || p.side.on_wheel(mut t, w) || p.all.on_wheel(mut t, w)
+}
+
+pub fn Reading.on_click(mut p: Reading, mut t: ovel.core.Tree, n: u32) -> bool {
+    p.outline.on_click(mut t, n) || p.files.on_click(mut t, n) || p.side.on_click(mut t, n) || p.all.on_click(mut t, n)
+}
+
+pub fn Reading.on_key(mut p: Reading, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    p.outline.on_key(mut t, focused, key) || p.files.on_key(mut t, focused, key) || p.side.on_key(mut t, focused, key) || p.all.on_key(mut t, focused, key)
+}
+
+pub fn Reading.on_hover(mut p: Reading, t: ovel.core.Tree, node: u32) {
+    p.touch.on_hover(t, node)
+}
+
+/// True while a tint or a mark still moves.
+pub fn Reading.tick(mut p: Reading, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = p.outline.tick(mut t, dt_s)
+    if p.files.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if p.touch.tick(mut t, dt_s) { moves = true }
+    moves
+}

@@ -456,3 +456,163 @@ pub fn HoverCard.tick(mut c: HoverCard, mut t: ovel.core.Tree, dt_s: f32) -> boo
     }
     c.wait > 0.0 || c.shown != goal
 }
+
+// ------------------------------------------------------------------ glide
+
+/// A number on its way to a new value: it starts fast, settles slowly and
+/// then rests exactly there. It takes `secs` whatever the distance.
+@derive(Copy, Eq, Show)
+pub struct Glide {
+    at: f32
+    from: f32
+    goal: f32
+    time: f32
+    secs: f32
+}
+
+pub fn glide(v: f32, secs: f32) -> Glide requires secs > 0.0 {
+    let start = if v != v { 0.0 } else { v }
+    Glide { at: start, from: start, goal: start, time: secs, secs }
+}
+
+/// Set out for `v` from where it is now. Not a number is left unheard: it
+/// would never be reached.
+pub fn Glide.go(mut g: Glide, v: f32) {
+    if v != v || v == g.goal { return }
+    g.from = g.at
+    g.goal = v
+    g.time = 0.0
+}
+
+/// Be at `v` at once.
+pub fn Glide.jump(mut g: Glide, v: f32) {
+    if v != v { return }
+    g.at = v
+    g.from = v
+    g.goal = v
+    g.time = g.secs
+}
+
+pub fn Glide.rests(g: Glide) -> bool {
+    g.at == g.goal && g.time >= g.secs
+}
+
+/// Take `dt_s` seconds of the way. True while it is not there yet.
+pub fn Glide.step(mut g: Glide, dt_s: f32) -> bool {
+    if g.rests() { return false }
+    g.time = g.time + dt_s
+    let p = g.time / g.secs
+    g.at = if p >= 1.0 { g.goal } else { g.from + (g.goal - g.from) * ease_out(p) }
+    if p >= 1.0 { g.time = g.secs }
+    !g.rests()
+}
+
+// ------------------------------------------------------------------ touch
+
+/// How long a tint takes to come or go.
+const TOUCH_S: f32 = 0.16
+
+/// A node that answers the pointer.
+@derive(Copy, Eq, Show)
+struct Spot {
+    node: u32
+    /// Its own fill, and the one written last: a fill that differs from
+    /// that was set by someone else and is its own from then on.
+    rest: u32
+    wrote: u32
+    /// 0 at rest, 1 under the pointer, 2 pressed.
+    way: Glide
+}
+
+/// Eased hover and press for buttons, tabs, segments and rows: a node's fill
+/// goes a little towards the theme's text color under the pointer, and
+/// further while pressed. Add the nodes once, tell it what the pointer does
+/// and call `tick`; a frame of it rewrites the fills that are on their way.
+pub struct Touch {
+    spots: Vec<Spot>
+    over: u32
+    down: u32
+    ink: u32
+}
+
+pub fn touch(theme: ovel.visual.Theme) -> Touch {
+    Touch { spots: Vec.new<Spot>(), over: NO_NODE, down: NO_NODE, ink: theme.text }
+}
+
+/// Let `node` answer. Adding it again changes nothing.
+pub fn Touch.add(mut c: Touch, t: ovel.core.Tree, node: u32) requires node.to_u64() < t.len() {
+    for s in c.spots { if s.node == node { return } }
+    let bg = t.bg[node.to_u64()]
+    c.spots.push(Spot { node, rest: bg, wrote: bg, way: glide(0.0, TOUCH_S) })
+}
+
+/// The added node that `node` is, or is in.
+fn Touch.owner(c: Touch, t: ovel.core.Tree, node: u32) -> u32 {
+    let i = node
+    while i != NO_NODE {
+        for s in c.spots { if s.node == i { return i } }
+        i = t.parents[i.to_u64()]
+    }
+    NO_NODE
+}
+
+fn Touch.aim(mut c: Touch) {
+    for i in 0..c.spots.len() {
+        let s = c.spots[i]
+        let to: f32 = if s.node == c.down && s.node == c.over { 2.0 } else if s.node == c.over { 1.0 } else { 0.0 }
+        let way = s.way
+        way.go(to)
+        c.spots[i] = Spot { way, ..s }
+    }
+}
+
+/// The pointer is over `node`, `NO_NODE` for none.
+pub fn Touch.on_hover(mut c: Touch, t: ovel.core.Tree, node: u32) {
+    let over = c.owner(t, node)
+    if over == c.over { return }
+    c.over = over
+    c.aim()
+}
+
+/// A button went down on `node`.
+pub fn Touch.on_press(mut c: Touch, t: ovel.core.Tree, node: u32) {
+    c.down = c.owner(t, node)
+    c.aim()
+}
+
+pub fn Touch.on_release(mut c: Touch) {
+    if c.down == NO_NODE { return }
+    c.down = NO_NODE
+    c.aim()
+}
+
+/// The fill `k` of the way up the two steps of the tint.
+fn tinted(rest: u32, ink: u32, k: f32) -> u32 {
+    if k <= 0.0 { return rest }
+    let share = if k <= 1.0 { 0.09 * k } else { 0.09 + 0.08 * (k - 1.0) }
+    let of_255 = (share * 255.0 + 0.5).to_u32()
+    // Over no fill the ink itself comes up, faintly.
+    if (rest & 255u32) == 0u32 { return (ink & 0xFFFFFF00u32) | of_255 }
+    (ovel.render.lerp_rgba(rest, ink, of_255) & 0xFFFFFF00u32) | (rest & 255u32)
+}
+
+/// Move the tints on their way. True while one still moves.
+pub fn Touch.tick(mut c: Touch, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..c.spots.len() {
+        let s = c.spots[i]
+        let way = s.way
+        // A tint that stays is put back on a fill its owner wrote anew.
+        if way.rests() {
+            if way.at <= 0.0 || t.bg[s.node.to_u64()] == s.wrote { continue }
+        } else {
+            moves = way.step(dt_s) || moves
+        }
+        let now = t.bg[s.node.to_u64()]
+        let rest = if now != s.wrote { now } else { s.rest }
+        let fill = tinted(rest, c.ink, way.at)
+        t.set_bg(s.node, fill)
+        c.spots[i] = Spot { rest, wrote: fill, way, ..s }
+    }
+    moves
+}

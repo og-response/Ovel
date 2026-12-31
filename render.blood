@@ -1973,12 +1973,21 @@ fn DrawList.emit_path(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     })
 }
 
-/// Node `i`'s image as one instance over its rect.
+/// Node `i`'s image as one instance: over its rect, or the part of it the
+/// image takes as its fit says. `color_end` holds what a cover cuts off and
+/// the corner radius, both in pixels (`ovel.image.CUT_SHIFT`).
 fn DrawList.emit_image(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     let (x, y, w, h) = px_rect(t, i)
     if w <= 0i32 || h <= 0i32 { return }
     let glyph = t.image_of(i.to_u32())
-    dl.scratch.push(DrawCmd { kind: CMD_IMAGE, layer_id: t.layer_ids[i], x, y, w, h, color: ink, color_end: ink, glyph, group: dl.tag_of(t, i) })
+    let (fx, fy, fw, fh, cut) = match dl.images.find(glyph) {
+        .Some(s) => ovel.image.fit_rect(w, h, dl.images.list[s].w, dl.images.list[s].h, t.fit_of(i.to_u32())),
+        .None => (0i32, 0i32, w, h, 0u32),
+    }
+    // A soft edge stays the node's own; only a radius rounds the picture.
+    let shape = shape_of(t, i, fw, fh)
+    let radius = shape >> SHAPE_RADIUS_SHIFT
+    dl.scratch.push(DrawCmd { kind: CMD_IMAGE, layer_id: t.layer_ids[i], x: x + fx, y: y + fy, w: fw, h: fh, color: ink, color_end: cut | radius, glyph, group: dl.tag_of(t, i) })
 }
 
 /// Color the letters just laid out from `from` at the leftmost to `to` at
@@ -2644,19 +2653,32 @@ pub fn FrameBuffer.draw_image(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, i
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
     let .Some(slot) = images.find(c.glyph) else { return }
     let (w, h) = (c.w.to_u32(), c.h.to_u32())
+    let (cut_x, cut_y) = ovel.image.cuts(c.color_end)
+    let radius = (c.color_end & 255u32).to_i32()
     let stride = fb.width.to_u64()
     let n = (v.x1 - v.x0).to_u64()
     let left = (v.x0 - x).to_u32()
     fb.across.clear()
-    for k in 0..n { fb.across.push(ovel.image.place(left + k.to_u32(), w, images.list[slot].w)) }
+    for k in 0..n { fb.across.push(ovel.image.place_cut(left + k.to_u32(), w, cut_x, images.list[slot].w)) }
     // Neighbours a whole pixel apart: the rows are copies of the image's.
     let first = fb.across[0u64]
     let straight = (first & 255u32) == 0u32 && fb.across[n - 1u64] == first + (n.to_u32() - 1u32) * 256u32
     let py = v.y0
     while py < v.y1 {
         let to = py.to_u64() * stride + v.x0.to_u64()
-        let down = ovel.image.place((py - y).to_u32(), h, images.list[slot].h)
-        if straight && (down & 255u32) == 0u32 && alpha == 255u32 && images.list[slot].opaque {
+        let down = ovel.image.place_cut((py - y).to_u32(), h, cut_y, images.list[slot].h)
+        // Rows by a rounded corner: each pixel there is cut to the corner.
+        let corner = py - y < radius || py - y >= c.h - radius
+        if corner {
+            let (top, low, fy) = images.list[slot].rows(down)
+            for k in 0..n {
+                let src = ovel.image.color_at(top, low, fy, fb.across[k])
+                let a = ((src & 255u32) * alpha + 127u32) / 255u32
+                let ac = (a * shape_cover(v.x0 + k.to_i32() - x, py - y, c.w, c.h, radius.cast_unsigned() << SHAPE_RADIUS_SHIFT) + 127u32) / 255u32
+                let at = to + k
+                if ac > 0u32 { fb.pixels[at] = if ac >= 255u32 { src } else { blend_rgba(fb.pixels[at], src, ac) } }
+            }
+        } else if straight && (down & 255u32) == 0u32 && alpha == 255u32 && images.list[slot].opaque {
             let from = (down >> 8u32).to_u64() * images.list[slot].w.to_u64() + (first >> 8u32).to_u64()
             let _ = std.slice.copy_from(mut fb.pixels[to..to + n], images.list[slot].pixels[from..from + n])
         } else {
@@ -2938,11 +2960,14 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
                 }
             } else if slot is .Some(s) {
-                let across = ovel.image.place((px - x).to_u32(), c.w.to_u32(), images.list[s].w)
-                let down = ovel.image.place((py - y).to_u32(), c.h.to_u32(), images.list[s].h)
+                let (cut_x, cut_y) = ovel.image.cuts(c.color_end)
+                let across = ovel.image.place_cut((px - x).to_u32(), c.w.to_u32(), cut_x, images.list[s].w)
+                let down = ovel.image.place_cut((py - y).to_u32(), c.h.to_u32(), cut_y, images.list[s].h)
                 let (top, low, fy) = images.list[s].rows(down)
                 let src = ovel.image.color_at(top, low, fy, across)
-                let a = ((src & 255u32) * alpha + 127u32) / 255u32
+                let a0 = ((src & 255u32) * alpha + 127u32) / 255u32
+                let r = c.color_end & 255u32
+                let a = if r == 0u32 { a0 } else { (a0 * shape_cover(px - x, py - y, c.w, c.h, r << SHAPE_RADIUS_SHIFT) + 127u32) / 255u32 }
                 if a > 0u32 {
                     let d = fb.layers[idx]
                     fb.layers[idx] = blend_over(d, src, a, d & 255u32)

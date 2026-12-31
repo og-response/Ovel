@@ -1,4 +1,4 @@
-/// The gallery's sixth page: what moves for a reason.
+/// The gallery's eighth page: what moves for a reason.
 namespace ovel_gallery
 
 const NEWS: [str; 7] = ["Version 2 is out", "Now on Linux", "Idle costs nothing", "Written in Blood", "Icons stay sharp", "One tree, every frame", "Fonts for every script"]
@@ -58,7 +58,7 @@ pub fn build_alive(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, 
     let bar = ovel.launch.launch_bar(mut t, NONE, layer, theme, 40.0, top + 78.0)
     for (name, color, icon) in [("Home", theme.accent, HOME), ("Mail", 0x2563EBFFu32, MAIL), ("Music", 0x9333EAFFu32, MUSIC), ("Charts", 0x059669FFu32, CHART), ("Notes", 0xD97706FFu32, PEN), ("Saved", 0xDB2777FFu32, HEART)] {
         let _ = bar.add(mut t, name, color)
-        let _ = bar.picture(mut t, icon, 24.0, 2.0, 0xFFFFFFFFu32)
+        let _ = bar.picture(mut t, icon, 24.0, 2.0, if color == theme.accent { theme.accent_ink() } else { 0xFFFFFFFFu32 })
     }
 
     heading(mut t, theme, layer, "Buttons that show their work", 440.0, top + 26.0)
@@ -67,6 +67,7 @@ pub fn build_alive(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, 
     let held = label(mut t, theme, layer, "Nothing deleted yet", 524.0, top + 68.0)
     t.set_fg(held, theme.text_muted)
     let throw = button(mut t, theme, layer, "Throw confetti", 440.0, top + 90.0, theme.surface_alt)
+    t.set_fg(throw, theme.text)
     t.set_focusable(throw, true)
 
     heading(mut t, theme, layer, "Drum", 16.0, top + 126.0)
@@ -126,7 +127,7 @@ fn island_face(mut t: ovel.core.Tree, theme: ovel.visual.Theme, p: ovel.launch.I
     let (mx, my) = (t.x[m], t.y[m])
     let art = t.add_node(p.more, ovel.core.KIND_BOX, p.layer, mx + 10.0, my + 10.0, 34.0, 34.0, theme.accent, theme.text)
     t.set_radius(art, 5.0)
-    let note = t.add_node(p.more, ovel.core.KIND_PATH, p.layer, mx + 18.0, my + 18.0, 18.0, 18.0, 0u32, 0xFFFFFFFFu32)
+    let note = t.add_node(p.more, ovel.core.KIND_PATH, p.layer, mx + 18.0, my + 18.0, 18.0, 18.0, 0u32, theme.accent_ink())
     let d = ovel.path.Path.new()
     d.svg(MUSIC, 24.0, 24.0, 18.0, 18.0, 2.0)
     t.set_path(note, d)

@@ -413,7 +413,7 @@ fn gpu_deep() needs { Native, std.sys.Fs, std.sys.Env } {
     host.close()
 }
 
-test "win: images match the CPU: as they are, stretched, faded, in a group and in a scrolled layer" { provide { std.sys.Host } { provide { Native } { gpu_images() } } }
+test "win: images match the CPU: as they are, stretched, faded, contained, cut, rounded, in a group and in a scrolled layer" { provide { std.sys.Host } { provide { Native } { gpu_images() } } }
 
 /// `w` x `h` pixels where neighbours differ in every channel, the alpha too if asked.
 fn speckle(w: u32, h: u32, clear: bool) -> Vec<u32> {
@@ -432,7 +432,7 @@ fn gpu_images() needs { Native, std.sys.Env } {
     let t = ovel.core.Tree.new()
     let (label, card, layer) = test_scene(mut t)
     let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
-    let sizes = [(30u32, 20u32, false), (7u32, 5u32, false), (90u32, 70u32, false), (30u32, 20u32, true), (1u32, 1u32, false), (12000u32, 1u32, false)]
+    let sizes = [(30u32, 20u32, false), (7u32, 5u32, false), (90u32, 70u32, false), (30u32, 20u32, true), (1u32, 1u32, false), (12000u32, 1u32, false), (3000u32, 1u32, false)]
     let ids = Vec.new<u32>()
     for (w, h, clear) in sizes { ids.push(host.dl.images.add(w, h, speckle(w, h, clear))) }
     let nodes = Vec.new<u32>()
@@ -444,12 +444,21 @@ fn gpu_images() needs { Native, std.sys.Env } {
         (0u32, layer, 95.0f32, 72.0f32, 12.0f32, 40.0f32),
         // So large that a place in it needs more than 32 bits on the way.
         (0u32, 0u16, -90000.0f32, 96.0f32, 200000.0f32, 4.0f32),
+        // A cover whose image is cut to the longest side the GPU places on.
+        (0u32, 0u16, 120.0f32, 60.0f32, 30.0f32, 3000.0f32),
     ] {
         let id = t.add_node(parent, ovel.core.KIND_IMAGE, at, x, y, w, h, 0u32, 0xFFFFFFFFu32)
         t.set_image(id, ids[nodes.len()])
         nodes.push(id)
     }
     t.set_opacity(nodes[1u64], 0.6)
+    // Rounded as it is; contained and rounded; cut across; cut down in a
+    // group and rounded; contained in a scrolled layer; cut down, and cut
+    // at the most.
+    t.set_radius(nodes[0u64], 4.0)
+    for (k, fit) in [(1u64, ovel.image.FIT_CONTAIN), (2u64, ovel.image.FIT_COVER), (3u64, ovel.image.FIT_COVER), (4u64, ovel.image.FIT_CONTAIN), (5u64, ovel.image.FIT_COVER), (6u64, ovel.image.FIT_COVER)] { t.set_fit(nodes[k], fit) }
+    t.set_radius(nodes[1u64], 3.0)
+    t.set_radius(nodes[3u64], 5.0)
     let step = 0u32
     while step < 5u32 {
         if step == 1u32 {
@@ -549,7 +558,7 @@ fn gpu_source() needs { Native, std.sys.Fs, std.sys.Env } {
     host.close()
 }
 
-test "win: the gallery's sixth page matches the CPU while all of it moves" { provide { std.sys.Host } { provide { Native } { gpu_alive() } } }
+test "win: the gallery's eighth page matches the CPU while all of it moves" { provide { std.sys.Host } { provide { Native } { gpu_alive() } } }
 
 fn gpu_alive() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
@@ -622,4 +631,28 @@ fn gpu_images_in_depth() needs { Native, std.sys.Env } {
         assert bad == 0u64
     }
     host.close()
+}
+
+test "win: the gallery's cards match the CPU, dark and light, at zoom 1 and 2" { provide { std.sys.Host } { provide { Native } { gpu_cards() } } }
+
+fn gpu_cards() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    for theme in [ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight()] {
+        for zoom in [1.0f32, 2.0f32] {
+            let t = ovel.core.Tree.new()
+            t.set_zoom(zoom)
+            let page = ovel_gallery.build_board(mut t, theme, 0u16, 0.0)
+            page.pose(mut t)
+            let w = (ovel_gallery.PAGE_W * zoom).to_u32()
+            let h = (ovel_gallery.PAGE_H * zoom).to_u32()
+            let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+            assert host.frame(mut t)
+            let gpu = host.read()
+            let cpu = cpu_pixels(t, w, h, theme.bg)
+            let (bad, worst) = diff(gpu, cpu, 2u32)
+            if bad != 0u64 { let _ = dbg("zoom ${zoom}: ${bad} pixels differ, by up to ${worst}, first ${first_off(gpu, cpu, w)}") }
+            assert bad == 0u64
+            host.close()
+        }
+    }
 }

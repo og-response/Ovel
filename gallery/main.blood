@@ -1,4 +1,4 @@
-/// The kit on six pages: a gallery of its components, for a look at them in a
+/// The kit on eight pages: a gallery of its components, for a look at them in a
 /// font and at a zoom. `main` draws them on the CPU into images, in the
 /// built-in bitmap font and in Inter at zoom 2, or opens them in a window.
 namespace ovel_gallery
@@ -37,6 +37,9 @@ pub struct Controls {
     name: ovel.controls.TextInput
     notes: ovel.controls.TextInput
     tabs: ovel.controls.Tabs
+    range: ovel.pickers.Segmented
+    /// Hover and press of the page's buttons, tabs and segments.
+    touch: ovel.motion.Touch
 }
 
 /// Build the page into `layer` of `t`, in kit units from (0, 0) to (PAGE_W, PAGE_H).
@@ -48,11 +51,12 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     let x = 16.0
     heading(mut t, theme, layer, "Buttons", x, 26.0)
     let save = button(mut t, theme, layer, "Save", x, 40.0, theme.accent)
-    let _ = save
-    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
-    let _ = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
-    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
-    let _ = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
+    let new = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
+    t.set_fg(new, theme.text)
+    let delete = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
+    t.set_fg(delete, theme.text)
+    let star = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
+    let gear = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
     heading(mut t, theme, layer, "Choices", x, 62.0)
     let wrap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Wrap lines", x, 76.0, true)
     let minimap = ovel.controls.checkbox(mut t, NONE, layer, theme, "Show minimap", x, 94.0, false)
@@ -61,7 +65,7 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     let sync = ovel.controls.switch(mut t, NONE, layer, theme, x + 110.0, 94.0, false)
     let _ = label(mut t, theme, layer, "Sync", x + 142.0, 95.0)
     let size = ovel.controls.radio_group(mut t, NONE, layer, theme, ["Small", "Medium", "Large"], x, 114.0, 1u64)
-    let _ = ovel.pickers.segmented(mut t, NONE, layer, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
+    let range = ovel.pickers.segmented(mut t, NONE, layer, theme, ["Day", "Week", "Month"], x + 90.0, 116.0, 1u64)
     heading(mut t, theme, layer, "Values", x, 168.0)
     let level = ovel.controls.slider(mut t, NONE, layer, theme, x, 184.0, 180.0, 0.4)
     let _ = ovel.controls.progress_bar(mut t, NONE, layer, theme, x, 200.0, 180.0, 0.65)
@@ -103,7 +107,15 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     heading(mut t, theme, layer, "Dates", x3, 132.0)
     let _ = ovel.pickers.calendar(mut t, NONE, layer, theme, x3, 146.0, 2026u32, 12u32, 30u32)
     let _ = ovel.surfaces.accordion(mut t, NONE, layer, theme, ["What is Ovel?", "Does it need a GPU?"], ["A retained UI framework in Blood.", "No. It draws on the CPU too."], x3, 270.0, 200.0, 0u64)
-    Controls { wrap, minimap, dark, sync, size, level, name, notes, tabs }
+    let touch = ovel.motion.touch(theme)
+    for id in [save, new, delete, star.node, gear.node, dark.track, sync.track] { touch.add(t, id) }
+    tabs.add_touch(t, mut touch)
+    range.add_touch(t, mut touch)
+    dark.animate()
+    sync.animate()
+    tabs.animate()
+    range.animate()
+    Controls { wrap, minimap, dark, sync, size, level, name, notes, tabs, range, touch }
 }
 
 /// One drawn page: its frame, and what drawing it cost.
@@ -117,15 +129,25 @@ pub struct Page {
     instances: u64
 }
 
-/// Draw page `page` of 6 at `zoom` with `ui` and `mono` fonts.
+/// Draw page `page` of 8, or 9 for the seventh in the light theme, at `zoom` with `ui` and `mono` fonts.
 pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.font.Font) -> Page needs { std.sys.Clock } {
-    let theme = ovel.visual.Theme.crimson()
+    let theme = if page == 9u32 { ovel.visual.Theme.daylight() } else { ovel.visual.Theme.indigo() }
     let w = (PAGE_W * zoom).to_u32()
     let h = (PAGE_H * zoom).to_u32()
     let t = ovel.core.Tree.with_capacity(1024u64)
     t.set_zoom(zoom)
     t.set_fonts(move ui, move mono)
-    if page == 2u32 {
+    let dl = ovel.render.DrawList.with_capacity(1024u64)
+    if page == 8u32 {
+        let p = build_alive(mut t, theme, 0u16, 0.0)
+        p.pose(mut t)
+    } else if page >= 7u32 {
+        let p = build_board(mut t, theme, 0u16, 0.0)
+        p.pose(mut t)
+    } else if page == 6u32 {
+        let p = build_reading(mut t, theme, 0u16, 0.0)
+        p.pose(mut t, mut dl.images)
+    } else if page == 2u32 {
         let p = build_lively(mut t, theme, 0u16, 0.0)
         p.pose(mut t)
     } else if page == 3u32 {
@@ -137,21 +159,17 @@ pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.fon
     } else if page == 5u32 {
         let p = build_source(mut t, theme, 0u16, 0.0)
         p.pose(mut t)
-    } else if page == 6u32 {
-        let p = build_alive(mut t, theme, 0u16, 0.0)
-        p.pose(mut t)
     } else {
         let _ = build(mut t, theme, 0u16)
     }
     let (_, _) = t.commit_frame()
-    let dl = ovel.render.DrawList.with_capacity(1024u64)
     let t0 = std.sys.Clock.now()
     let instances = dl.sync(t)
     let t1 = std.sys.Clock.now()
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
     // Patch one label (the title, node 1) and encode again.
-    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit that moves for a reason"][page.to_u64() - 1u64]
+    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Ovel kit that moves for a reason", "Ovel kit at a glance"][page.to_u64() - 1u64]
     t.set_text(1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
@@ -206,7 +224,7 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 }
 
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm`,
-/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-6` to `dir` (default `.`).
+/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-8` to `dir`, the seventh in the light theme too, (default `.`).
 /// With `--window`, open the pages in a window instead. Both read fonts from
 /// `fonts/`. Font files after that argument draw what those fonts lack:
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
@@ -254,16 +272,37 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
     let j = render(5u32, 2.0, move ui5, move mono5)
     report("fifth page, Inter", j)
     std.sys.Fs.write("${dir}/gallery-5-inter.ppm", ppm(j.fb))?
-    let m = render(6u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
-    report("sixth page, bitmap", m)
-    std.sys.Fs.write("${dir}/gallery-6-bitmap.ppm", ppm(m.fb))?
+    let l = render(6u32, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
+    report("sixth page, bitmap", l)
+    std.sys.Fs.write("${dir}/gallery-6-bitmap.ppm", ppm(l.fb))?
     let .Some(ui6) = font("Inter-Regular.ttf", 13.0)? else { return }
     let .Some(mono6) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
-    let o = render(6u32, 2.0, move ui6, move mono6)
-    report("sixth page, Inter", o)
-    std.sys.Fs.write("${dir}/gallery-6-inter.ppm", ppm(o.fb))?
+    let m = render(6u32, 2.0, move ui6, move mono6)
+    report("sixth page, Inter", m)
+    std.sys.Fs.write("${dir}/gallery-6-inter.ppm", ppm(m.fb))?
+    for (page, name) in [(7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-7-light")] {
+        let n = render(page, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
+        report("${name}, bitmap", n)
+        std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(n.fb))?
+        let .Some(ui7) = font("Inter-Regular.ttf", 13.0)? else { return }
+        let .Some(mono7) = font("JetBrainsMonoNL-Regular.ttf", 12.0)? else { return }
+        let q = render(page, 2.0, move ui7, move mono7)
+        report("${name}, Inter", q)
+        std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(q.fb))?
+    }
     let b = render(1u32, 2.0, move ui, move mono)
     report("Inter 13 px, zoom 2", b)
     std.sys.Fs.write("${dir}/gallery-inter.ppm", ppm(b.fb))?
-    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-6 to ${dir}")
+    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-8 to ${dir}")
+}
+
+/// Move what moves on the first page. True while something does.
+pub fn Controls.tick(mut c: Controls, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = c.dark.tick(mut t, dt_s)
+    if c.sync.tick(mut t, dt_s) { moves = true }
+    if c.tabs.tick(mut t, dt_s) { moves = true }
+    if c.range.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if c.touch.tick(mut t, dt_s) { moves = true }
+    moves
 }

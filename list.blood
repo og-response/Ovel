@@ -324,3 +324,9 @@ pub fn VirtualList.refresh(l: VirtualList, mut t: ovel.core.Tree, r: u64, texts:
     let id = l.node_of(r)
     if id != ovel.core.NO_NODE { t.set_text(id, texts[r]) }
 }
+
+/// Let the rows answer the pointer through `touch`. Call again after the list
+/// grew: it has more rows then.
+pub fn VirtualList.add_touch(l: VirtualList, t: ovel.core.Tree, mut touch: ovel.motion.Touch) {
+    for id in l.slots { touch.add(t, id) }
+}

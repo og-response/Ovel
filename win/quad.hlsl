@@ -163,11 +163,15 @@ uint4 image_texel(uint2 p) {
 
 // The image's color at pixel p of a rect of w x h pixels, mixed from the
 // four texels around it. A see-through one counts less, as on the CPU.
-uint4 image_at(uint2 p, uint w, uint h) {
+// cut is an image instance's color_end: the pixels a cover cuts off one
+// side, half at each end, as place_cut and cuts in image.blood read it.
+uint4 image_at(uint2 p, uint w, uint h, uint cut) {
     uint iw, ih;
     image.GetDimensions(iw, ih);
     if (iw == 0 || ih == 0) return uint4(0, 0, 0, 0);
-    uint2 at = uint2(place(p.x, w, iw), place(p.y, h, ih));
+    uint n = (cut & 0x7fffffff) >> 8;
+    uint2 c = (cut >> 31) != 0 ? uint2(0, n) : uint2(n, 0);
+    uint2 at = uint2(place(p.x + c.x / 2, w + c.x, iw), place(p.y + c.y / 2, h + c.y, ih));
     uint2 a = at >> 8;
     uint2 f = at & 255;
     if (f.x == 0 && f.y == 0) return image_texel(a);
@@ -226,8 +230,11 @@ float4 ps_quad(QuadOut i) : SV_Target {
         if (a == 0) discard;
         c.a = float(a) / 255.0;
     } else if (kind == CMD_IMAGE) {
-        uint4 v = image_at(uint2(local), uint(i.rect.z), uint(i.rect.w));
+        uint4 v = image_at(uint2(local), uint(i.rect.z), uint(i.rect.w), i.data.y);
         uint a = (v.a * bytes_of(i.data.x).a + 127) / 255;
+        // The low byte of color_end rounds the picture's corners.
+        uint r = i.data.y & 255;
+        if (r != 0) a = (a * shape_cover(local, i.rect.z, i.rect.w, r << 16) + 127) / 255;
         if (a == 0) discard;
         c = float4(float3(v.rgb), float(a)) / 255.0;
     }

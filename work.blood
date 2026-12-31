@@ -42,7 +42,8 @@ pub struct WorkButton {
     w: f32
     radius: f32
     colors: [u32; 4]
-    ink: u32
+    /// Of the words and marks for idle, done and failed.
+    inks: [u32; 3]
     wide: ovel.visual.Spring
     shows: [ovel.visual.Spring; 4]
     since: f32
@@ -57,28 +58,39 @@ pub fn work_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, 0u32, theme.text)
     t.set_focusable(node, true)
     let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.accent, theme.text)
+    let inks = [theme.accent_ink(), ink_on(theme, theme.ok), theme.text]
     let b = WorkButton {
         node, fill, labels: [NO_NODE, NO_NODE, NO_NODE], marks: [NO_NODE, NO_NODE, NO_NODE, NO_NODE], arcs: [NO_NODE, NO_NODE], work: IDLE, x, y, w
-        radius: theme.radius, colors: [theme.accent, theme.accent, theme.ok, theme.danger], ink: theme.text
+        radius: theme.radius, colors: [theme.accent, theme.accent, theme.ok, theme.danger], inks
         wide: ovel.cards.spring(1.0, 0.37, 0.28), shows: [quick(1.0), quick(0.0), quick(0.0), quick(0.0)], since: DRAWN, busy: 0.0
     }
     for i in 0..3u64 {
         let mark = if i > 0u64 { MARK + 4.0 } else { 0.0 }
         let long = ovel.widgets.text_width(t, labels[i])
-        let id = t.add_node(node, ovel.core.KIND_TEXT, layer, (x + 0.5 * (w - long + mark)).round(), y, long + 2.0, 11.0, 0u32, theme.text)
+        let id = t.add_node(node, ovel.core.KIND_TEXT, layer, (x + 0.5 * (w - long + mark)).round(), y, long + 2.0, 11.0, 0u32, inks[i])
         t.set_text(id, labels[i])
         b.labels[i] = id
     }
-    for i in 0..4u64 { b.marks[i] = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, theme.text, theme.text) }
+    for i in 0..4u64 { b.marks[i] = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, inks[1u64 + i / 2u64], inks[1u64 + i / 2u64]) }
     let p = ovel.path.Path.new()
     let r = 0.27 * HEIGHT
     p.sector(r + 1.0, r + 1.0, r - 0.6, r + 0.6, 0.0, ARC.0)
     for i in 0..2u64 {
-        b.arcs[i] = t.add_node(node, ovel.core.KIND_PATH, layer, x + 0.5 * w - r - 1.0, y + 0.5 * HEIGHT - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0, 0u32, theme.text)
+        b.arcs[i] = t.add_node(node, ovel.core.KIND_PATH, layer, x + 0.5 * w - r - 1.0, y + 0.5 * HEIGHT - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0, 0u32, inks[0u64])
         t.set_path(b.arcs[i], p)
     }
     b.place(mut t)
     b
+}
+
+/// How light a color is, in tenths of a step of 255.
+fn lightness(c: u32) -> u32 { 3u32 * (c >> 24u32) + 6u32 * ((c >> 16u32) & 255u32) + ((c >> 8u32) & 255u32) }
+
+/// The theme's text or its ground, whichever is farther from `fill` in lightness.
+fn ink_on(theme: ovel.visual.Theme, fill: u32) -> u32 {
+    let (at, text, ground) = (lightness(fill), lightness(theme.text), lightness(theme.bg))
+    let to_text = std.num.max(at, text) - std.num.min(at, text)
+    if std.num.max(at, ground) - std.num.min(at, ground) > to_text { theme.bg } else { theme.text }
 }
 
 fn quick(at: f32) -> ovel.visual.Spring { ovel.cards.spring(at, 0.37, 0.0) }
@@ -150,13 +162,13 @@ fn WorkButton.place(b: WorkButton, mut t: ovel.core.Tree) {
         let id = b.labels[i]
         let y = line + (1.0 - std.f32.clamp(show, 0.0, 1.0)) * RISE
         t.set_visible(id, seen > 0.0)
-        t.set_fg(id, faded(b.ink, seen))
+        t.set_fg(id, faded(b.inks[i], seen))
         t.move_to(id, t.x[id.to_u64()], y)
         if i == 0u64 { continue }
         let (mx, my) = (t.x[id.to_u64()] - MARK - 3.0, b.y + 0.5 * (HEIGHT - MARK) + y - line)
         let drawn = if b.work == i + 1u64 { ovel.motion.ease_out(b.since / DRAWN) } else { 1.0 }
         let (one, two) = (b.marks[2u64 * i - 2u64], b.marks[2u64 * i - 1u64])
-        let ink = faded(b.ink, seen)
+        let ink = faded(b.inks[i], seen)
         if i == 1u64 {
             stroke(mut t, one, (mx + 0.1 * MARK, my + 0.55 * MARK), (mx + 0.4 * MARK, my + 0.84 * MARK), std.f32.min(3.0 * drawn, 1.0), ink)
             stroke(mut t, two, (mx + 0.4 * MARK, my + 0.84 * MARK), (mx + 0.94 * MARK, my + 0.2 * MARK), ovel.launch.part(drawn, 0.333, 1.0), ink)

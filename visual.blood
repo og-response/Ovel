@@ -46,6 +46,71 @@ pub struct Theme {
     /// Corner radius of the kit's boxes, buttons and fields, in units; 0
     /// keeps them square. Switches, chips and dots are round whatever it is.
     radius: f32 = 3.0
+    /// Ink on a fill of the accent; 0 takes `text`.
+    on_accent: u32 = 0u32
+    /// Color of the soft shadow under cards and popups; 0 casts none.
+    shadow: u32 = 0u32
+}
+
+/// The ink that reads on the accent.
+pub fn Theme.accent_ink(t: Theme) -> u32 {
+    if t.on_accent == 0u32 { t.text } else { t.on_accent }
+}
+
+/// The fill of the highlighted row of a list, under text in `text`.
+pub fn Theme.hot(t: Theme) -> u32 {
+    if t.on_accent == 0u32 { t.accent } else { ovel.render.lerp_rgba(t.surface, t.accent, 56u32) }
+}
+
+/// The color whose light tint marks a selected row or cell.
+pub fn Theme.tinting(t: Theme) -> u32 {
+    if t.on_accent == 0u32 { t.accent } else { t.accent_2 }
+}
+
+/// Deep blue surfaces with one warm accent, round corners and soft shadows.
+pub fn Theme.indigo() -> Theme {
+    Theme {
+        name_id: 5u8
+        bg: 0x121A48FF
+        surface: 0x1F2861FF
+        surface_alt: 0x2C377AFF
+        border: 0x8FA2FF33
+        text: 0xEAEFFFFF
+        text_muted: 0xA3AEDFFF
+        accent: 0xFFC23DFF
+        accent_2: 0x8FA2FFFF
+        glass_blur: 24u16
+        glass_tint: 0x1F2861CC
+        ok: 0x3DD6A0FF
+        warn: 0xFF9A4DFF
+        danger: 0xF0677AFF
+        radius: 4.0
+        on_accent: 0x16235FFF
+        shadow: 0x04081F80
+    }
+}
+
+/// The light pair of `indigo`: white surfaces on a pale blue page, and a strong blue accent.
+pub fn Theme.daylight() -> Theme {
+    Theme {
+        name_id: 6u8
+        bg: 0xEEF2FCFF
+        surface: 0xFFFFFFFF
+        surface_alt: 0xE2E8FAFF
+        border: 0x16235F1F
+        text: 0x16235FFF
+        text_muted: 0x5561A0FF
+        accent: 0x2743D6FF
+        accent_2: 0x6F86E8FF
+        glass_blur: 18u16
+        glass_tint: 0xFFFFFFCC
+        ok: 0x138A5AFF
+        warn: 0xB45309FF
+        danger: 0xD63350FF
+        radius: 4.0
+        on_accent: 0xFFFFFFFF
+        shadow: 0x1B2A6E2E
+    }
 }
 
 pub fn Theme.obsidian() -> Theme {
