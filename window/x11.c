@@ -15,6 +15,7 @@
 #include <X11/XKBlib.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <langinfo.h>
@@ -597,13 +598,35 @@ static void read_answer(void) {
     end_dialog();
 }
 
+// Whether the shell would find the program `name`.
+static int installed(const char *name) {
+    const char *dir = getenv("PATH");
+    while (dir && *dir) {
+        size_t n = strcspn(dir, ":");
+        char path[PATH_BYTES];
+        if (n && snprintf(path, sizeof path, "%.*s/%s", (int)n, dir, name) < (int)sizeof path && access(path, X_OK) == 0) return 1;
+        dir += n + (dir[n] == ':');
+    }
+    return 0;
+}
+
+// Copy text with a 0 at its end, cut before a character that does not fit.
+static size_t copy_text(char *to, size_t room, const uint8_t *s, size_t len) {
+    size_t n = len < room ? len : room - 1;
+    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
+    if (n) memcpy(to, s, n);
+    to[n] = 0;
+    return n;
+}
+
 // Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
-// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+// or for any file. The path comes as an EV_FILE. 0 when one is open
+// already, or when there is neither zenity nor kdialog.
 int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
-    int pipes[2];
-    if (!H.win || H.asking || pipe2(pipes, O_CLOEXEC)) return 0;
-    char name[256] = {0}, filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
-    memcpy(name, title, title_len < sizeof name ? title_len : sizeof name - 1);
+    int pipes[2], zenity = installed("zenity");
+    if (!H.win || H.asking || (!zenity && !installed("kdialog")) || pipe2(pipes, O_CLOEXEC)) return 0;
+    char name[256], filter[1024] = "--file-filter=", *mask = filter + strlen(filter);
+    copy_text(name, sizeof name, title, title_len);
     // "*.pdf *.PDF" for each ending.
     size_t at = 0;
     while (at < kinds_len) {
@@ -613,7 +636,7 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
             char *to = filter + strlen(filter);
             memcpy(to, "*.", 2);
             to += 2;
-            for (size_t i = at; i < end; i++) *to++ = (char)(upper && kinds[i] >= 'a' && kinds[i] <= 'z' ? kinds[i] - 32 : kinds[i]);
+            for (size_t i = at; i < end; i++) *to++ = (char)(upper ? toupper(kinds[i]) : tolower(kinds[i]));
             *to = ' ';
         }
         at = end + 1;
@@ -621,8 +644,8 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
     pid_t child = fork();
     if (child == 0) {
         dup2(pipes[1], STDOUT_FILENO);
-        execlp("zenity", "zenity", "--file-selection", "--title", name, *mask ? filter : (char *)NULL, (char *)NULL);
-        execlp("kdialog", "kdialog", "--title", name, "--getopenfilename", ".", *mask ? mask : (char *)NULL, (char *)NULL);
+        if (zenity) execlp("zenity", "zenity", "--file-selection", "--title", name, *mask ? filter : (char *)NULL, (char *)NULL);
+        else execlp("kdialog", "kdialog", "--title", name, "--getopenfilename", ".", *mask ? mask : (char *)NULL, (char *)NULL);
         _exit(127);
     }
     close(pipes[1]);
@@ -682,10 +705,7 @@ void ovel_window_wake(void) {
 void ovel_window_title(const uint8_t *s, size_t len) {
     if (!H.win) return;
     char t[1024];
-    size_t n = len < sizeof t ? len : sizeof t - 1;
-    while (n && n < len && (s[n] & 0xC0) == 0x80) n--;
-    if (n) memcpy(t, s, n);
-    t[n] = 0;
+    size_t n = copy_text(t, sizeof t, s, len);
     // The name window managers read now, and the old one in its old encoding.
     XChangeProperty(H.d, H.win, H.atom[A_NAME], H.atom[A_UTF8], 8, PropModeReplace, (uint8_t *)t, (int)n);
     Xutf8SetWMProperties(H.d, H.win, t, t, NULL, 0, NULL, NULL, NULL);

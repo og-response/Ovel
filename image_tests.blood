@@ -55,6 +55,20 @@ test "image: a stretched one runs smoothly from its first pixel to its last" {
     assert fb.pixel_at(4u32, 5u32) == 0x000000FFu32 && fb.pixel_at(8u32, 5u32) == 0x000000FFu32
 }
 
+test "image: the hidden color of a see-through pixel does not show when it is stretched" {
+    let (t, id) = image_page(1.0, 0.0, 0.0, 40.0, 30.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0xFFFFFFFFu32)
+    t.set_bg(0u32, 0xFFFFFFFFu32)
+    t.set_image(id, dl.images.add(2u32, 2u32, [0xFFFFFFFFu32, 0x00000000u32, 0x00000000u32, 0xFFFFFF80u32]))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for px in fb.pixels { assert px == 0xFFFFFFFFu32 }
+    // On black the alpha itself still runs smoothly.
+    t.set_bg(0u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 0u32, 0u32) == 255u32 && red(fb, 39u32, 0u32) == 0u32 && red(fb, 20u32, 0u32) > 100u32 && red(fb, 20u32, 0u32) < 150u32
+}
+
 test "image: its alpha, the node's and a group's mix with what is below" {
     let (t, id) = image_page(1.0, 10.0, 10.0, 2.0, 1.0)
     let dl = ovel.render.DrawList.new()
