@@ -230,7 +230,7 @@ fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
     Vec.new<u8>()
 }
 
-test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all, at a size of its own too" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
+test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all, at a size of its own and styled too" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
 
 fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
@@ -247,6 +247,15 @@ fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     let title = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 90.0, 70.0, 70.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xF2F2F2FFu32)
     t.set_text(title, "Big Ag")
     t.set_text_size(title, 2.0)
+    // Bold, italic, underlined, struck and filled parts of one line.
+    let styled = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 10.0, 88.0, 140.0, 11.0, 0u32, 0xE0E0E0FFu32)
+    t.set_text(styled, "bold italic under code")
+    t.set_inks(styled, [
+        ovel.core.Ink { at: 0u32, color: 0u32, style: ovel.core.STYLE_BOLD }
+        ovel.core.Ink { at: 5u32, color: 0u32, style: ovel.core.STYLE_ITALIC | ovel.core.STYLE_STRIKE }
+        ovel.core.Ink { at: 12u32, color: 0x5EB1FFFFu32, style: ovel.core.STYLE_UNDERLINE }
+        ovel.core.Ink { at: 18u32, color: 0u32, bg: 0x2A2F3AFFu32 }
+    ])
     let .Some(host) = target(320i32, 200i32, 0x000000FFu32) else { assert false; return }
     // A process has one host: a second open is refused and leaves the first alone.
     assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None

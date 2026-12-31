@@ -208,6 +208,8 @@ pub struct DrawList {
     /// Scratch for text layout and one node's glyphs, reused across nodes and frames.
     lines: Vec<ovel.text.WrapLine>
     scratch: Vec<DrawCmd>
+    /// What styled text fills behind its runs, put before its glyphs.
+    unders: Vec<DrawCmd>
     /// Nodes whose inherited alpha changed this frame.
     touched: Vec<u32>
     /// `Tree.shape_gen` and `Tree.alpha_gen` at the last encode or sync.
@@ -349,6 +351,7 @@ pub fn DrawList.new() -> DrawList {
         fresh_runs: Vec.new<FreshRun>()
         lines: Vec.new<ovel.text.WrapLine>()
         scratch: Vec.new<DrawCmd>()
+        unders: Vec.new<DrawCmd>()
         touched: Vec.new<u32>()
         shape_gen: 0u64
         alpha_gen: 0u64
@@ -1428,18 +1431,36 @@ fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let k = t.text_size(i)
     t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]) / k, mut dl.lines)
     let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines_at(t.h[i], k))
+    // Each ink's part of a line can add a fill and two lines.
+    let runs = t.inks(i.to_u32())
+    let next_ink = 0u64
     let n: u64 = 0u64
     let li: u64 = 0u64
     while li < shown {
         let lo = dl.lines[li].start.to_u64()
+        let run = NO_SEG.run
         let k = lo
         while k < lo + dl.lines[li].len.to_u64() {
-            if ovel.text.starts_char(b[k]) && b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            if ovel.text.starts_char(b[k]) {
+                while next_ink < runs.len() && runs[next_ink].at.to_u64() <= k { next_ink = next_ink + 1u64 }
+                if next_ink != run {
+                    run = next_ink
+                    n = n + marks_of(runs, run)
+                }
+                if b[k] != 32u8 && b[k] != 10u8 { n = n + 1u64 }
+            }
             k = k + 1u64
         }
         li = li + 1u64
     }
     n
+}
+
+/// Rects the part of ink `run` (the count begun) on one line can draw.
+fn marks_of(runs: [ovel.core.Ink], run: u64) -> u64 {
+    if run == 0u64 { return 0u64 }
+    let r = runs[run - 1u64]
+    (if r.bg != 0u32 { 1u64 } else { 0u64 }) + (if (r.style & ovel.core.STYLE_UNDERLINE) != 0u8 { 1u64 } else { 0u64 }) + (if (r.style & ovel.core.STYLE_STRIKE) != 0u8 { 1u64 } else { 0u64 })
 }
 
 /// The tree's fonts changed since the last layout: the old masks are useless
@@ -2114,15 +2135,18 @@ fn DrawList.emit_image(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
 /// the rightmost, each letter in one color, by where its middle is.
 fn DrawList.color_letters(mut dl: DrawList, from: u32, to: u32) {
     let n = dl.scratch.len()
-    if n == 0u64 { return }
-    let lo = dl.scratch[0].x
-    let hi = lo
+    let (lo, hi) = (2147483647i32, -2147483647i32)
     for c in dl.scratch {
-        lo = std.num.min(lo, c.x)
-        hi = std.num.max(hi, c.x + c.w)
+        if c.kind != CMD_RECT {
+            lo = std.num.min(lo, c.x)
+            hi = std.num.max(hi, c.x + c.w)
+        }
     }
+    if lo >= hi { return }
     for k in 0..n {
         let c = dl.scratch[k]
+        // Fills and lines keep the color their ink gave them.
+        if c.kind == CMD_RECT { continue }
         let at = ((2i32 * (c.x - lo) + c.w) * 255i32 / (2i32 * (hi - lo))).cast_unsigned()
         let ink = lerp_rgba(from, to, at)
         dl.scratch[k] = DrawCmd { color: ink, color_end: ink, ..c }
@@ -2164,9 +2188,12 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     let (iw, ih) = ((ovel.font.GLYPH_W.to_f32() * cell).round().to_i32(), (ovel.font.GLYPH_H.to_f32() * cell).round().to_i32())
     let icon_dy = ((ink_px - ih.to_f32()) * 0.5).round().to_i32()
     let icon_side = (ICON_SIDE * t.zoom * k).round().to_i32()
-    // The color changes on the way through a text with inks.
+    // The color and style change on the way through a text with inks, and
+    // each run's marks are laid out as its part of a line ends.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
+    let clip = Clip { x0: x0, y0: y0, x1: x0 + w, y1: y0 + h }
+    let ink_h = ink_px.round().to_i32()
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2176,6 +2203,8 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
         let pen = start.to_f32()
         let base = top + (li.to_f32() * line_px).round().to_i32() + ascent
         let prev: u32 = 0u32
+        let seg = NO_SEG
+        let band = NO_SHADE
         let j = lo
         while j < hi {
             if ovel.text.starts_char(b[j]) {
@@ -2185,6 +2214,10 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 }
                 let c = ovel.text.decode_at(b, j)
                 pen = pen + f.kern_px(prev, c) * k
+                if seg.run != next_ink {
+                    dl.mark_seg(t, i, seg, mut band, base - ascent, ink_h, base, clip)
+                    seg = open_seg(runs, next_ink, now, dl.alpha[i], pen)
+                }
                 if ovel.font.is_icon(c) {
                     // An icon whose cell does not fit whole in the node's
                     // rect draws nothing. Of the shape, only its clear edge
@@ -2213,7 +2246,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 } else if c != 32u32 {
                     let px = pen.floor()
                     let sub = ((pen - px) * sub_n).to_u32()
-                    let slot = dl.atlas.glyph_at(f, fid.to_u32(), f.glyph(c), sub, k)
+                    let slot = dl.atlas.glyph_at(f, fid.to_u32(), f.glyph(c), sub, k, seg.style)
                     // Cut to the node's rect, moving the texel origin with
                     // the cut: a bearing, an accent or a line wider than the
                     // box never draws where the node's damage does not reach.
@@ -2239,12 +2272,123 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                     }
                 }
                 pen = pen + f.advance_px(c) * k
+                seg.b = pen
                 prev = c
             }
             j = j + 1u64
         }
+        dl.mark_seg(t, i, seg, mut band, base - ascent, ink_h, base, clip)
+        let _ = dl.lay_shade(t, i, band, true, base - ascent, ink_h, clip)
         li = li + 1u64
     }
+    dl.put_unders()
+}
+
+/// One ink's part of one line of text, from pen `a` to pen `b` in pixels:
+/// what it marks, and the ink it is (`run`, as the count of inks begun).
+/// `fill` says the ink has a fill, even one faded to nothing, which still
+/// takes its slot; `key` is that fill before the fade, `bg` after it.
+@derive(Copy)
+struct Seg {
+    run: u64
+    style: u8
+    fill: bool
+    key: u32
+    bg: u32
+    color: u32
+    a: f32
+    b: f32
+}
+
+/// No part yet: every line starts with none.
+const NO_SEG: Seg = Seg { run: 18446744073709551615u64, style: 0u8, fill: false, key: 0u32, bg: 0u32, color: 0u32, a: 0.0, b: 0.0 }
+
+/// The part of ink `run` (the count begun, so 0 is the text before any)
+/// that starts at pen `pen` in color `color`.
+fn open_seg(runs: [ovel.core.Ink], run: u64, color: u32, alpha: f32, pen: f32) -> Seg {
+    if run == 0u64 { return Seg { run: 0u64, style: 0u8, fill: false, key: 0u32, bg: 0u32, color, a: pen, b: pen } }
+    let r = runs[run - 1u64]
+    Seg { run, style: r.style, fill: r.bg != 0u32, key: r.bg, bg: scale_alpha(r.bg, alpha), color, a: pen, b: pen }
+}
+
+/// The fill laid along a line so far, from pixel `a` to `b`, and whether it
+/// reaches past `a`, but not left of `free`, where the fill before it
+/// ended. Parts next to each other with the same fill (`key`, as the ink
+/// has it) join, so a translucent one is laid once; parts with different
+/// fills meet edge to edge, and so do fills a narrow part apart.
+@derive(Copy)
+struct Shade {
+    on: bool
+    key: u32
+    bg: u32
+    a: i32
+    b: i32
+    pad_a: bool
+    free: i32
+}
+
+/// No fill on the line yet.
+const NO_SHADE: Shade = Shade { on: false, key: 0u32, bg: 0u32, a: 0i32, b: 0i32, pad_a: true, free: -2147483648i32 }
+
+/// Lay `band`, on a line whose ink box is `ink` pixels tall from `top`, cut
+/// to `clip`, before the node's glyphs. It reaches an eighth of the ink box
+/// past an end with no fill beside it, and is round only when both do.
+/// Returns where it ends, padding included.
+fn DrawList.lay_shade(mut dl: DrawList, t: ovel.core.Tree, i: u64, band: Shade, pad_b: bool, top: i32, ink: i32, clip: Clip) -> i32 {
+    if !band.on { return band.free }
+    let pad = std.num.max((ink.to_f32() * 0.12).round().to_i32(), 1i32)
+    let (pa, pb) = (if band.pad_a { pad } else { 0i32 }, if pad_b { pad } else { 0i32 })
+    let r = Clip { x0: std.num.max(band.a - pa, band.free), y0: top, x1: band.b + pb, y1: top + ink }.intersect(clip)
+    if r.is_empty() { return band.b + pb }
+    let radius = if band.pad_a && pad_b { std.num.min(pad, std.num.min(r.x1 - r.x0, r.y1 - r.y0) / 2i32) } else { 0i32 }
+    dl.unders.push(DrawCmd { kind: CMD_RECT, layer_id: t.layer_ids[i], x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, color: band.bg, color_end: band.bg, glyph: radius.cast_unsigned() << SHAPE_RADIUS_SHIFT, group: dl.tag_of(t, i) })
+    band.b + pb
+}
+
+/// The marks of part `s`, on a line whose ink box is `ink` pixels tall from
+/// `top`, its baseline at `base`, cut to `clip`: its fill joins `band`, and
+/// an underline and a strike line go after the glyphs. The underline sits a
+/// pixel or so below the baseline and the strike line across the middle of
+/// the small letters, both about a fourteenth of the ink box thick.
+fn DrawList.mark_seg(mut dl: DrawList, t: ovel.core.Tree, i: u64, s: Seg, mut band: Shade, top: i32, ink: i32, base: i32, clip: Clip) {
+    if s.run == NO_SEG.run || s.b <= s.a { return }
+    let (x0, x1) = (s.a.round().to_i32(), s.b.round().to_i32())
+    if s.fill && band.on && band.key == s.key {
+        band.b = x1
+    } else if s.fill {
+        // A fill that follows another starts where that one ends.
+        let _ = dl.lay_shade(t, i, band, !band.on, top, ink, clip)
+        band = Shade { on: true, key: s.key, bg: s.bg, a: if band.on { band.b } else { x0 }, b: x1, pad_a: !band.on, free: band.free }
+    } else if band.on {
+        let edge = dl.lay_shade(t, i, band, true, top, ink, clip)
+        band = Shade { free: edge, ..NO_SHADE }
+    }
+    if (s.style & (ovel.core.STYLE_UNDERLINE | ovel.core.STYLE_STRIKE)) == 0u8 { return }
+    let layer = t.layer_ids[i]
+    let tag = dl.tag_of(t, i)
+    let thick = std.num.max((ink.to_f32() / 14.0).round().to_i32(), 1i32)
+    if (s.style & ovel.core.STYLE_UNDERLINE) != 0u8 {
+        dl.push_line(x0, x1, base + std.num.max((ink.to_f32() * 0.06).round().to_i32(), 1i32), thick, s.color, layer, tag, clip)
+    }
+    if (s.style & ovel.core.STYLE_STRIKE) != 0u8 {
+        dl.push_line(x0, x1, base - (ink.to_f32() * 0.22).round().to_i32() - thick / 2i32, thick, s.color, layer, tag, clip)
+    }
+}
+
+/// A line `thick` pixels tall from `x0` to `x1`, its top at `y`, cut to `clip`.
+fn DrawList.push_line(mut dl: DrawList, x0: i32, x1: i32, y: i32, thick: i32, color: u32, layer: u16, tag: u32, clip: Clip) {
+    let r = Clip { x0, y0: y, x1, y1: y + thick }.intersect(clip)
+    if r.is_empty() { return }
+    dl.scratch.push(DrawCmd { kind: CMD_RECT, layer_id: layer, x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0, color, color_end: color, glyph: 0u32, group: tag })
+}
+
+/// Put the fills behind runs before the node's glyphs.
+fn DrawList.put_unders(mut dl: DrawList) {
+    if dl.unders.len() == 0u64 { return }
+    for c in dl.scratch { dl.unders.push(c) }
+    dl.scratch.clear()
+    for c in dl.unders { dl.scratch.push(c) }
+    dl.unders.clear()
 }
 
 /// `emit_text` in the built-in 5x7 bitmap font: one instance per lit glyph.
@@ -2274,13 +2418,16 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
     let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
     let block_h = ((shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)) * m).to_f32()
     let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
-    // A cell cannot be cut: one whose place in the layout does not fit
-    // whole in the node's box draws nothing, so a glyph never draws far past
-    // the box, where the node's damage does not reach.
+    // The color and style change on the way through a text with inks. Bold
+    // strikes each glyph twice, the second a pixel or more to the right;
+    // the bitmap has no italic. A cell cannot be cut: one whose place in
+    // the layout does not fit whole in the node's box draws nothing, so a
+    // glyph never draws far past the box, where the node's damage does not reach.
     let (cell_w, cell_h) = ((ovel.font.GLYPH_W * m).to_f32(), (ovel.font.GLYPH_H * m).to_f32())
-    // The color changes on the way through a text with inks.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
+    let clip = Clip { x0: (x0 * z).round().to_i32(), y0: (y0 * z).round().to_i32(), x1: ((x0 + w) * z).round().to_i32(), y1: ((y0 + h) * z).round().to_i32() }
+    let ink_h = ovel.font.GLYPH_H * cell
     let li: u64 = 0u64
     while li < shown {
         let ln = dl.lines[li]
@@ -2291,6 +2438,8 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
         let ly = top + (li.to_i32() * ovel.font.LINE_H * m).to_f32()
         let gy = (ly * z).round().to_i32()
         let row_fits = ly >= y0 && ly + cell_h <= y0 + h
+        let seg = NO_SEG
+        let band = NO_SHADE
         let j = lo
         while j < hi {
             let ch = b[j]
@@ -2299,11 +2448,16 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                     now = if runs[next_ink].color == 0u32 { ink } else { scale_alpha(runs[next_ink].color, dl.alpha[i]) }
                     next_ink = next_ink + 1u64
                 }
+                if seg.run != next_ink {
+                    dl.mark_seg(t, i, seg, mut band, gy, ink_h, gy + ink_h, clip)
+                    seg = open_seg(runs, next_ink, now, dl.alpha[i], pen * z)
+                }
+                let gx = (pen * z).round().to_i32()
                 if ch != 32u8 && row_fits && pen >= x0 && pen + cell_w <= x0 + w {
-                    dl.scratch.push(DrawCmd {
+                    let glyph = DrawCmd {
                         kind: CMD_GLYPH
                         layer_id: t.layer_ids[i]
-                        x: (pen * z).round().to_i32()
+                        x: gx
                         y: gy
                         w: ovel.font.GLYPH_W * cell
                         h: ovel.font.GLYPH_H * cell
@@ -2311,14 +2465,22 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                         color_end: now
                         glyph: ovel.text.decode_at(b, j)
                         group: tag
-                    })
+                    }
+                    dl.scratch.push(glyph)
+                    let off = std.num.max(cell / 2i32, 1i32)
+                    if (seg.style & ovel.core.STYLE_BOLD) != 0u8 && pen + cell_w + off.to_f32() / z <= x0 + w { dl.scratch.push(DrawCmd { x: gx + off, ..glyph }) }
                 }
                 pen = pen + (ovel.font.ADVANCE * m).to_f32()
+                // The part ends where its last cell does.
+                seg.b = (gx + ovel.font.GLYPH_W * cell).to_f32()
             }
             j = j + 1u64
         }
+        dl.mark_seg(t, i, seg, mut band, gy, ink_h, gy + ink_h, clip)
+        let _ = dl.lay_shade(t, i, band, true, gy, ink_h, clip)
         li = li + 1u64
     }
+    dl.put_unders()
 }
 
 /// Pixel-space clip rect, `[x0, x1) x [y0, y1)`.
