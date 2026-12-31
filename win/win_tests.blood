@@ -1,7 +1,8 @@
 // The GPU host against the CPU rasterizer: the same tree, drawn by both,
 // must give the same pixels. Windows' software rasterizer (WARP) stands in
 // for the GPU, so the tests run on any Windows PC; elsewhere there is no
-// host to test, and they pass with nothing done.
+// host to test, and they pass with nothing done. With OVEL_TEST_GPU=1 they
+// draw on the PC's video card, and fail when it has none.
 namespace ovel_win
 
 const NO: u32 = 4294967295u32
@@ -72,6 +73,16 @@ fn colors(a: [u32]) -> u64 {
     seen.len()
 }
 
+/// A target to draw on: WARP, or the video card if OVEL_TEST_GPU is 1.
+fn target(w: i32, h: i32, clear: u32) -> Option<WinHost> needs { Native, std.sys.Env } {
+    let card = std.sys.Env.var("OVEL_TEST_GPU") == .Some("1")
+    let .Some(host) = WinHost.offscreen(w, h, clear, !card) else { return .None }
+    let .Some(on) = host.adapter() else { assert false; return .None }
+    if card { let _ = dbg("drawn on ${on.name}") }
+    assert on.software != card
+    .Some(host)
+}
+
 fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> {
     let dl = ovel.render.DrawList.new()
     let _ = dl.sync(t)
@@ -80,13 +91,13 @@ fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> {
     fb.pixels.clone()
 }
 
-test "win: the GPU draws the pixels the CPU rasterizer draws" { provide { Native } { gpu_matches_cpu() } }
+test "win: the GPU draws the pixels the CPU rasterizer draws" { provide { std.sys.Host } { provide { Native } { gpu_matches_cpu() } } }
 
-fn gpu_matches_cpu() needs { Native } {
+fn gpu_matches_cpu() needs { Native, std.sys.Env } {
     if !std.os.windows() { return }
     let t = ovel.core.Tree.new()
     let (label, card, layer) = test_scene(mut t)
-    let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
+    let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
     assert host.frame(mut t)
     let gpu = host.read()
     let cpu = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
@@ -111,9 +122,9 @@ fn gpu_matches_cpu() needs { Native } {
     host.close()
 }
 
-test "win: rounded corners and soft edges match the CPU, in a group and a scrolled layer too" { provide { Native } { gpu_shapes() } }
+test "win: rounded corners and soft edges match the CPU, in a group and a scrolled layer too" { provide { std.sys.Host } { provide { Native } { gpu_shapes() } } }
 
-fn gpu_shapes() needs { Native } {
+fn gpu_shapes() needs { Native, std.sys.Env } {
     if !std.os.windows() { return }
     let t = ovel.core.Tree.new()
     t.set_zoom(2.0)
@@ -136,7 +147,7 @@ fn gpu_shapes() needs { Native } {
     let chip = t.add_node(view.node_id, ovel.core.KIND_BOX, view.layer_id, 47.0, 30.0, 24.0, 30.0, 0x7C3AEDFFu32, 0xFFFFFFFFu32)
     t.set_radius(chip, 3.5)
     t.scroll_layer(view.layer_id, 0.0, 6.0)
-    let .Some(host) = WinHost.offscreen(160i32, 100i32, 0x000000FFu32, true) else { assert false; return }
+    let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
     assert host.frame(mut t)
     let gpu = host.read()
     let cpu = cpu_pixels(t, 160u32, 100u32, 0x000000FFu32)
@@ -172,7 +183,7 @@ fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
 
 test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
 
-fn gpu_ttf() needs { Native, std.sys.Fs } {
+fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
     let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
@@ -183,7 +194,7 @@ fn gpu_ttf() needs { Native, std.sys.Fs } {
     let code = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 10.0, 78.0, 70.0, 11.0, 0u32, 0x30A46CFFu32)
     t.set_text(code, "let x = 42;")
     t.set_mono(code, true)
-    let .Some(host) = WinHost.offscreen(320i32, 200i32, 0x000000FFu32, true) else { assert false; return }
+    let .Some(host) = target(320i32, 200i32, 0x000000FFu32) else { assert false; return }
     // A process has one host: a second open is refused and leaves the first alone.
     assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None
     assert host.frame(mut t)
@@ -200,14 +211,14 @@ fn gpu_ttf() needs { Native, std.sys.Fs } {
     host.close()
 }
 
-test "win: twenty groups open at once, a fractional scroll and layer 300 match the CPU" { provide { Native } { gpu_edges() } }
+test "win: twenty groups open at once, a fractional scroll and layer 300 match the CPU" { provide { std.sys.Host } { provide { Native } { gpu_edges() } } }
 
 /// What the GPU does at its limits: more groups open than it has layers
 /// (each card's span reaches past the others once a child is appended to
 /// every card), a scroll by a fraction of a pixel, and a layer numbered past
 /// 300. The cards' children do not overlap, so a group drawn child by child
 /// at its alpha looks the same as one drawn through a layer.
-fn gpu_edges() needs { Native } {
+fn gpu_edges() needs { Native, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.new()
@@ -230,7 +241,7 @@ fn gpu_edges() needs { Native } {
     let label = t.add_node(view.node_id, ovel.core.KIND_TEXT, view.layer_id, 4.0, 84.0, 90.0, 11.0, 0u32, 0xFFFFFFFFu32)
     t.set_text(label, "layer 300+")
     t.scroll_layer(view.layer_id, 0.0, 7.6)
-    let .Some(host) = WinHost.offscreen(200i32, 120i32, 0x000000FFu32, true) else { assert false; return }
+    let .Some(host) = target(200i32, 120i32, 0x000000FFu32) else { assert false; return }
     assert host.frame(mut t)
     let (bad0, _) = diff(host.read(), cpu_pixels(t, 200u32, 120u32, 0x000000FFu32), 2u32)
     assert bad0 == 0u64
@@ -254,7 +265,7 @@ fn gpu_edges() needs { Native } {
 test "win: the gallery's page matches the CPU, in both fonts" { provide { std.sys.Host } { provide { Native } { gpu_gallery() } } }
 
 /// Most of the kit's components go through the GPU host here, as a user sees them.
-fn gpu_gallery() needs { Native, std.sys.Fs } {
+fn gpu_gallery() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let small = ovel.core.Tree.new()
@@ -270,10 +281,10 @@ fn gpu_gallery() needs { Native, std.sys.Fs } {
 }
 
 /// Draw `t`, a page of the gallery at `zoom`, on both sides and compare.
-fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native } {
+fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native, std.sys.Env } {
     let w = (ovel_gallery.PAGE_W * zoom).to_u32()
     let h = (ovel_gallery.PAGE_H * zoom).to_u32()
-    let .Some(host) = WinHost.offscreen(w.to_i32(), h.to_i32(), bg, true) else { assert false; return }
+    let .Some(host) = target(w.to_i32(), h.to_i32(), bg) else { assert false; return }
     assert host.frame(mut t)
     let gpu = host.read()
     let cpu = cpu_pixels(t, w, h, bg)
@@ -287,7 +298,7 @@ fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native } {
 test "win: the gallery's second page matches the CPU, at rest and while it moves" { provide { std.sys.Host } { provide { Native } { gpu_lively() } } }
 
 /// Paths, gradients and the controls that move, on the GPU host.
-fn gpu_lively() needs { Native, std.sys.Fs } {
+fn gpu_lively() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let small = ovel.core.Tree.new()
@@ -303,7 +314,7 @@ fn gpu_lively() needs { Native, std.sys.Fs } {
     b.pose(mut t)
     let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
     let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
-    let .Some(host) = WinHost.offscreen(w.to_i32(), h.to_i32(), theme.bg, true) else { assert false; return }
+    let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
     // At rest, then halfway through a rolling number and a new mark on the
     // chart, drawn from damage rects only.
     for step in 0..4u64 {

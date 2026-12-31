@@ -571,6 +571,18 @@ int32_t ovel_win_recover(void) {
     return make_gpu();
 }
 
+// The video card the device draws on: its name in UTF-8, cut to `len`, and
+// whether it is no card but a software rasterizer (WARP, or the Basic Render
+// Driver Windows falls back to). The name's length in bytes, or -1.
+int32_t ovel_win_adapter(uint8_t *name, size_t len, int32_t *software) {
+    DXGI_ADAPTER_DESC1 d;
+    *software = 0;
+    if (!H.adapter || FAILED(IDXGIAdapter3_GetDesc1(H.adapter, &d))) return -1;
+    *software = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || (d.VendorId == 0x1414 && d.DeviceId == 0x8c);
+    int n = WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, (char *)name, (int)len, NULL, NULL);
+    return n > 0 ? n - 1 : -1;
+}
+
 int32_t ovel_win_dpi(void) { return H.dpi; }
 
 void ovel_win_size(int32_t *w, int32_t *h) {
