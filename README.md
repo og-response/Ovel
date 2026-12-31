@@ -42,6 +42,9 @@ It combines:
 - **Code editor (`editor.blood`)**: colored code with line numbers. It indents a new line, closes brackets and quotes, marks a pair of brackets, and moves, indents, comments and deletes whole lines; undo takes back a step at a time. A line is one text node with colors in it (`Tree.set_inks`), and only the lines in view have nodes, so a file of 20,000 lines draws as fast as one of 50. `on_key` answers with a `KeyReply`, as `text_input` does; after Escape the next Tab leaves the editor.
 - **Diff (`diff.blood`)**: what changed between two texts, in one column or side by side. Of two lines that are alike the words that differ stand out, and lines far from any change are folded into a row that opens. Alt+Down and Alt+Up go from change to change; lines can be selected and copied.
 - **Code text (`code.blood`)**: what both stand on: a text with its lines, selection and history, and the colors for strings, comments, numbers and words of Blood, Rust, Python, SQL, Lua, shell and the languages that look like C. After an edit only the lines whose colors can change are read again.
+- **Launch (`launch.blood`)**: things that grow under the hand. `launch_bar` is a row of icons that swell near the pointer, with the name of the one under it; `island` a pill that opens at a press to show more; `opening_card` a card that grows into a page from where it stands. While they move only poses change, so no icon and no text is drawn again.
+- **Work (`work.blood`)**: how something goes that takes a while. `work_button` closes to a circle with a turning arc and opens again with a check mark or a cross; `hold_button` has to be held, or pressed twice with the keyboard, for what cannot be taken back; `busy_card` has a light that runs round its edge.
+- **Reel (`reel.blood`)**: things that go by. `wheel_picker` is a drum with options that a drag, a throw, the wheel or the keys turn; `endless_row` items that go past without an end and stand under the pointer; `before_after` two pictures with a line between them; `confetti` falls over a page and lets clicks through. Everything in these three files says in `tick` whether it still moves, and most have `finish` for a user who wants less motion.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
 
@@ -66,7 +69,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws five pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws six pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -182,6 +185,23 @@ What it does not show:
 | a file of 1000 lines that scrolls | **2.8** | 26.8 | **73** | 372 |
 | a diff of 1000 lines that scrolls | **3.6** | 28.4 | **106** | 785 |
 | two other texts of 1000 lines, compared | **425** | 736 | **106** | 785 |
+
+These came later: medians of five rounds, with Organza at commit `80090b4`, and the drawing alone in the last two columns, as in the table below:
+
+| A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 icons of a launch bar | **1.4** | 3.8 | **6** | 39 | 1,208 | **911** |
+| an island that opens and closes | **0.8** | 2.0 | **4** | 15 | **334** | 1,433 |
+| a button that shows its work | **1.1** | 1.6 | **3** | 23 | **14** | 733 |
+| a button that is held | **0.1** | 2.9 | **2** | 15 | **4** | 295 |
+| the light of a busy card | **2.8** | 3.2 | **6** | 33 | **30** | 1,112 |
+| a drum that turns | **1.6** | 5.4 | **6** | 47 | **104** | 320 |
+| 12 items of an endless row | **0.5** | 4.8 | **24** | 75 | **40** | 257 |
+| the line between two pictures | **0.7** | 2.9 | **4** | 13 | **94** | 1,063 |
+| 150 pieces of confetti | 23.8 | **9.6** | | | **473** | 852 |
+| a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
+
+Ovel is slower where each frame changes everything (confetti: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
 
 Drawing is not in the table above, and is no measure of a video card: this container has none. Ovel draws what changed on the CPU, and Organza goes through Vulkan in software (lavapipe) and waits for it. At 1280x800 pixels, median µs:
 

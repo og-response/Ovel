@@ -1,0 +1,516 @@
+/// Ovel Launch — things that grow under the hand: a bar of icons that swell
+/// near the pointer, a pill that opens to show more, and a card that opens to
+/// a page. Each has a `tick` that says whether it still moves, and a `finish`
+/// for a user who wants less motion.
+namespace ovel.launch
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// How far `v` is on the way from `from` to `to`, from 0 to 1.
+pub fn part(v: f32, from: f32, to: f32) -> f32 { std.f32.clamp((v - from) / (to - from), 0.0, 1.0) }
+
+/// `s` is on its target, without a move left.
+pub fn settle(mut s: ovel.visual.Spring) {
+    s.value = s.target
+    s.velocity = 0.0
+}
+
+// ------------------------------------------------------------------ launch bar
+
+/// The side of an icon at rest, and what is between two and around them all.
+pub const ICON_SIDE: f32 = 24.0
+const GAP: f32 = 4.0
+const EDGE: f32 = 4.0
+/// The side of an icon right under the pointer. It is built at this size, so it is sharp there.
+pub const ICON_LARGE: f32 = 40.0
+/// How far from the pointer an icon still grows.
+const REACH: f32 = 70.0
+const OFF: f32 = 5.0
+/// The push that has a pressed icon jump, in units a second.
+const JUMP: f32 = 210.0
+const PI: f32 = 3.1415927
+
+/// A bar of icons that grow as the pointer comes near them and push the
+/// others aside, with the name of the one under the pointer over it. Grown
+/// icons stand out over the bar: leave 40 units free above it and 25 on both
+/// sides. While it moves only poses change, and no icon is drawn again.
+pub struct LaunchBar {
+    plate: u32
+    /// The icons' tiles, `ICON_LARGE` wide and high. Tab stops at one of them.
+    tiles: Vec<u32>
+    names: Vec<str>
+    label: u32
+    words: u32
+    parent: u32
+    layer: u16
+    x: f32
+    y: f32
+    at: ovel.visual.Spring
+    power: ovel.visual.Spring
+    jumps: Vec<ovel.visual.Spring>
+    /// The icon that Tab stops at, and the one whose name shows.
+    stop: u64
+    named: u64
+    hovered: bool
+    focused: bool
+}
+
+/// The width of a bar of `n` icons.
+pub fn bar_width(n: u64) -> f32 { 2.0 * EDGE + n.to_f32() * (ICON_SIDE + GAP) - (if n > 0u64 { GAP } else { 0.0 }) }
+
+/// An empty bar: `add` its icons one after another.
+pub fn launch_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32) -> LaunchBar {
+    let plate = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, bar_width(0u64), ICON_SIDE + 2.0 * EDGE, theme.surface_alt, theme.text)
+    t.set_radius(plate, 9.0)
+    let label = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 10.0, 15.0, theme.text, theme.bg)
+    t.set_radius(label, theme.radius)
+    let words = t.add_node(label, ovel.core.KIND_TEXT, layer, x, y, 10.0, 11.0, 0u32, theme.bg)
+    t.set_visible(label, false)
+    LaunchBar {
+        plate, tiles: Vec.new<u32>(), names: Vec.new<str>(), label, words, parent, layer, x, y
+        at: ovel.cards.spring(0.0, 0.157, 0.0), power: ovel.cards.spring(0.0, 0.37, 0.0), jumps: Vec.new<ovel.visual.Spring>()
+        stop: 0u64, named: 18446744073709551615u64, hovered: false, focused: false
+    }
+}
+
+/// One more icon at the bar's right end: a tile of `color`, whose node this
+/// returns. Put a picture on it, with `picture` or as nodes under it, before
+/// the next one is added.
+pub fn LaunchBar.add(mut b: LaunchBar, mut t: ovel.core.Tree, name: str, color: u32) -> u32 {
+    let i = b.tiles.len()
+    // It is built around the middle of its place at rest.
+    let out = 0.5 * (ICON_LARGE - ICON_SIDE)
+    let id = t.add_node(b.parent, ovel.core.KIND_BOX, b.layer, b.x + left(i) - out, b.y + EDGE - out, ICON_LARGE, ICON_LARGE, color, color)
+    t.set_radius(id, 10.0)
+    t.set_focusable(id, i == 0u64)
+    b.tiles.push(id)
+    b.names.push(name.clone())
+    b.jumps.push(ovel.cards.spring(0.0, 0.42, 0.65))
+    b.place(mut t)
+    id
+}
+
+fn left(i: u64) -> f32 { EDGE + i.to_f32() * (ICON_SIDE + GAP) }
+
+/// Where the point `x` of the bar at rest is while the pointer is at `from`.
+fn spread(x: f32, from: f32, power: f32) -> f32 {
+    let near = std.f32.clamp(x - from, -REACH, REACH)
+    x + (ICON_LARGE / ICON_SIDE - 1.0) * power * (0.5 * near + REACH / (2.0 * PI) * (PI * near / REACH).sin())
+}
+
+/// Put the picture that the SVG path data `d` draws in a `view` wide square on the icon added last.
+pub fn LaunchBar.picture(b: LaunchBar, mut t: ovel.core.Tree, d: str, view: f32, stroke: f32, ink: u32) -> u32 requires b.tiles.len() > 0u64 {
+    let tile = b.tiles[b.tiles.len() - 1u64]
+    let side = 0.56 * ICON_LARGE
+    let off = 0.5 * (ICON_LARGE - side)
+    let id = t.add_node(tile, ovel.core.KIND_PATH, b.layer, t.x[tile.to_u64()] + off, t.y[tile.to_u64()] + off, side, side, 0u32, ink)
+    let p = ovel.path.Path.new()
+    p.svg(d, view, view, side, side, stroke)
+    t.set_path(id, p)
+    id
+}
+
+fn LaunchBar.place(mut b: LaunchBar, mut t: ovel.core.Tree) {
+    let (from, power) = (b.at.value, std.f32.max(b.power.value, 0.0))
+    let n = b.tiles.len()
+    for i in 0..n {
+        let (lo, hi) = (spread(left(i), from, power), spread(left(i) + ICON_SIDE, from, power))
+        let side = hi - lo
+        // It grows from its lower edge.
+        let up = 0.5 * (side - ICON_SIDE) + b.jumps[i].value
+        t.set_pose(b.tiles[i], ovel.depth.Pose { scale: side / ICON_LARGE, dx: 0.5 * (lo + hi) - left(i) - 0.5 * ICON_SIDE, dy: -up })
+    }
+    let (lo, hi) = (spread(0.0, from, power), spread(bar_width(n), from, power))
+    let _ = t.set_rect(b.plate, b.x + lo, b.y, hi - lo, ICON_SIDE + 2.0 * EDGE)
+    let shows = n > 0u64 && power > 0.0
+    t.set_visible(b.label, shows)
+    if !shows { return }
+    let k = std.num.min((std.f32.max(from - EDGE + 0.5 * GAP, 0.0) / (ICON_SIDE + GAP)).to_u64(), n - 1u64)
+    let w = ovel.widgets.text_width(t, b.names[k])
+    if k != b.named {
+        b.named = k
+        t.set_text(b.words, b.names[k])
+    }
+    let mid = b.x + 0.5 * (spread(left(k), from, power) + spread(left(k) + ICON_SIDE, from, power))
+    let y = b.y - OFF - 15.0 + EDGE - (ICON_LARGE - ICON_SIDE) * power
+    let _ = t.set_rect(b.label, mid - 0.5 * w - 4.0, y, w + 8.0, 15.0)
+    let _ = t.set_rect(b.words, mid - 0.5 * w, y + 2.0, w + 2.0, 11.0)
+    t.set_opacity(b.label, part(power, 0.375, 1.0))
+}
+
+fn LaunchBar.aim(mut b: LaunchBar, to: Option<f32>) {
+    if to is .Some(x) {
+        b.at.set_target(x)
+        // It comes up where the pointer is, and not from where that was last.
+        if b.power.value < 0.01 { settle(mut b.at) }
+    }
+    b.power.set_target(if to is .Some(_) { 1.0 } else { 0.0 })
+}
+
+/// The pointer is at (`x`, `y`) on the screen; outside the window give a place off it.
+pub fn LaunchBar.on_move(mut b: LaunchBar, t: ovel.core.Tree, x: f32, y: f32) {
+    let v = t.layer_view(b.layer)
+    let (px, py) = (x + v.dx, y + v.dy)
+    let p = b.plate.to_u64()
+    // While it is grown, the icons' room over the bar belongs to it.
+    let over = if b.hovered { ICON_LARGE - ICON_SIDE } else { 0.0 }
+    let on = px >= t.x[p] && px < t.x[p] + t.w[p] && py >= b.y - over && py < b.y + t.h[p] && x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1
+    if !on && !b.hovered { return }
+    b.hovered = on
+    // Where the pointer leaves, the icon with the focus is the large one again.
+    b.aim(if on { .Some(px - b.x) } else if b.focused { .Some(left(b.stop) + 0.5 * ICON_SIDE) } else { .None })
+}
+
+/// Call this when the focus has moved: with the keyboard the icon that has it grows.
+pub fn LaunchBar.show_focus(mut b: LaunchBar, focused: u32) {
+    let on = false
+    for i in 0..b.tiles.len() { if b.tiles[i] == focused { on = true } }
+    if on == b.focused { return }
+    b.focused = on
+    if !b.hovered { b.aim(if on { .Some(left(b.stop) + 0.5 * ICON_SIDE) } else { .None }) }
+}
+
+/// Which icon `node` is on; that one jumps.
+pub fn LaunchBar.on_click(mut b: LaunchBar, mut t: ovel.core.Tree, node: u32) -> Option<u64> {
+    for i in 0..b.tiles.len() {
+        if ovel.cards.is_in(t, node, b.tiles[i]) {
+            b.launch(mut t, i)
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn LaunchBar.launch(mut b: LaunchBar, mut t: ovel.core.Tree, i: u64) {
+    b.stop_at(mut t, i)
+    b.jumps[i] = ovel.visual.Spring { velocity: b.jumps[i].velocity + JUMP, ..b.jumps[i] }
+}
+
+fn LaunchBar.stop_at(mut b: LaunchBar, mut t: ovel.core.Tree, i: u64) {
+    b.stop = i
+    for k in 0..b.tiles.len() { t.set_focusable(b.tiles[k], k == i) }
+}
+
+/// Left, Right, Home and End move the focus along the icons, and Enter or
+/// Space launches one: `.Some(i)` then.
+pub fn LaunchBar.on_key(mut b: LaunchBar, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> (bool, Option<u64>) {
+    let n = b.tiles.len()
+    if n == 0u64 || st.focused != b.tiles[b.stop] { return (false, .None) }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        let i = b.stop
+        b.launch(mut t, i)
+        return (true, .Some(i))
+    }
+    let to = if key == ovel.input.KEY_RIGHT { (b.stop + 1u64) % n } else if key == ovel.input.KEY_LEFT { (b.stop + n - 1u64) % n } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { n - 1u64 } else { return (false, .None) }
+    b.stop_at(mut t, to)
+    st.focus(b.tiles[to])
+    b.focused = true
+    if !b.hovered { b.aim(.Some(left(to) + 0.5 * ICON_SIDE)) }
+    (true, .None)
+}
+
+pub fn LaunchBar.tick(mut b: LaunchBar, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = ovel.cards.step(mut b.at, dt_s, 0.03)
+    if ovel.cards.step(mut b.power, dt_s, 0.002) { moves = true }
+    for i in 0..b.jumps.len() {
+        let s = b.jumps[i]
+        if ovel.cards.step(mut s, dt_s, 0.05) { moves = true }
+        // The bar is the floor it lands on.
+        if s.value < 0.0 {
+            s.value = -s.value
+            s.velocity = std.f32.abs(s.velocity) * 0.5
+        }
+        b.jumps[i] = s
+    }
+    b.place(mut t)
+    moves
+}
+
+/// Go to where it ends at once.
+pub fn LaunchBar.finish(mut b: LaunchBar, mut t: ovel.core.Tree) {
+    settle(mut b.at)
+    settle(mut b.power)
+    for i in 0..b.jumps.len() {
+        let s = b.jumps[i]
+        settle(mut s)
+        b.jumps[i] = s
+    }
+    b.place(mut t)
+}
+
+// ------------------------------------------------------------------ island
+
+const PILL_RADIUS: f32 = 12.0
+
+/// A pill that shows a word or two about what goes on, and grows at a press
+/// to show more: the song that plays with its buttons, a call or a download.
+/// Its middle and its top keep their place, and so does all that is in it.
+pub struct Island {
+    /// The pill; it takes the focus.
+    view: u32
+    shadow: u32
+    edge: u32
+    /// Put here, in `layer`, what it shows closed and open: each is a box at
+    /// the place and of the size that the pill has then.
+    face: u32
+    more: u32
+    layer: u16
+    x: f32
+    y: f32
+    small: (f32, f32)
+    large: (f32, f32)
+    open: bool
+    /// From 0, closed, to 1; it swings a little past its end.
+    share: ovel.visual.Spring
+}
+
+/// The pill's top is at `y` and its middle at `x`. `small` and `large` are its sizes closed and open.
+pub fn island(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, small: (f32, f32), large: (f32, f32)) -> Island {
+    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, 0x00000070u32, theme.text)
+    t.set_soft(shadow, 9.0)
+    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.border, theme.text)
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.surface, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let face = t.add_node(view, ovel.core.KIND_BOX, inner, x - 0.5 * small.0, y, small.0, small.1, 0u32, theme.text)
+    let more = t.add_node(view, ovel.core.KIND_BOX, inner, x - 0.5 * large.0, y, large.0, large.1, 0u32, theme.text)
+    let i = Island { view, shadow, edge, face, more, layer: inner, x, y, small, large, open: false, share: ovel.cards.spring(0.0, 0.46, 0.22) }
+    i.place(mut t)
+    i
+}
+
+pub fn Island.set(mut i: Island, open: bool) {
+    i.open = open
+    i.share.set_target(if open { 1.0 } else { 0.0 })
+}
+
+fn Island.place(i: Island, mut t: ovel.core.Tree) {
+    let p = i.share.value
+    let w = std.f32.max(i.small.0 + (i.large.0 - i.small.0) * p, 0.0)
+    let h = std.f32.max(i.small.1 + (i.large.1 - i.small.1) * p, 0.0)
+    let left = i.x - 0.5 * w
+    let r = std.f32.min(PILL_RADIUS, 0.5 * h)
+    let _ = t.set_rect(i.view, left, i.y, w, h)
+    t.set_radius(i.view, r)
+    let _ = t.set_rect(i.edge, left - 0.5, i.y - 0.5, w + 1.0, h + 1.0)
+    t.set_radius(i.edge, r + 0.5)
+    let _ = t.set_rect(i.shadow, left - 4.0, i.y - 2.0, w + 8.0, h + 8.0)
+    // The one is gone before the other is there.
+    let (a, b) = (1.0 - part(p, 0.0, 0.4), part(p, 0.35, 0.85))
+    t.set_opacity(i.face, a)
+    t.set_opacity(i.more, b)
+    t.set_visible(i.face, a > 0.0)
+    t.set_visible(i.more, b > 0.0)
+}
+
+pub fn Island.tick(mut i: Island, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = ovel.cards.step(mut i.share, dt_s, 0.002)
+    i.place(mut t)
+    moves
+}
+
+/// Go to where it ends at once.
+pub fn Island.finish(mut i: Island, mut t: ovel.core.Tree) {
+    settle(mut i.share)
+    i.place(mut t)
+}
+
+/// A press on anything of it that takes no focus of its own opens or closes it.
+pub fn Island.on_click(mut i: Island, t: ovel.core.Tree, node: u32) -> bool {
+    let k = node
+    while k != NO_NODE && k != i.view {
+        if t.can_focus(k) { return false }
+        k = t.parents[k.to_u64()]
+    }
+    if k == NO_NODE { return false }
+    i.set(!i.open)
+    true
+}
+
+/// Enter and Space open and close it, and Escape closes it from anywhere in
+/// it: the focus goes back to the pill.
+pub fn Island.on_key(mut i: Island, t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused == i.view && (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) {
+        i.set(!i.open)
+        return true
+    }
+    if key != ovel.input.KEY_ESCAPE || !i.open || !ovel.cards.is_in(t, st.focused, i.view) { return false }
+    st.focus(i.view)
+    i.set(false)
+    true
+}
+
+// ------------------------------------------------------------------ opening card
+
+const CARD_RADIUS: f32 = 8.0
+/// How far the page stays from the edges of the window, and how dark that gets.
+const FREE: f32 = 12.0
+const SHADE: u32 = 115u32
+/// The part of the way on which the page comes to cover the card.
+const FADE: f32 = 0.2
+
+/// A card that opens to a page from where it stands, and closes to it again.
+/// Put what is on the card under `card`, then call `lay_page` once the rest
+/// of the window is built, and put what is on the page under `page`. Have
+/// both begin alike, with the same picture: the one grows into the other.
+pub struct OpeningCard {
+    card: u32
+    /// Over the window while it is open; a press on `shade` closes the page.
+    shade: u32
+    shadow: u32
+    panel: u32
+    /// The page's content, in `layer`: place what is on it from this node's corner on.
+    page: u32
+    layer: u16
+    /// The page itself, cut by the panel as it is seen. What is on it is laid
+    /// out flat first, where a panel that is still small may not cut it.
+    cut: u16
+    content_w: f32
+    content_h: f32
+    /// Where the open page is in the window. It scrolls when its content is higher.
+    page_x: f32
+    page_y: f32
+    page_w: f32
+    page_h: f32
+    scrolled: f32
+    open: bool
+    share: ovel.visual.Spring
+}
+
+pub fn opening_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> OpeningCard {
+    let card = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(card, CARD_RADIUS)
+    t.set_focusable(card, true)
+    OpeningCard { card, shade: NO_NODE, shadow: NO_NODE, panel: NO_NODE, page: NO_NODE, layer: 0u16, cut: 0u16, content_w: 0.0, content_h: 0.0, page_x: 0.0, page_y: 0.0, page_w: 0.0, page_h: 0.0, scrolled: 0.0, open: false, share: ovel.cards.spring(0.0, 0.48, 0.12) }
+}
+
+/// Lay the page out over all that was built before, for a window of `win_w` x
+/// `win_h` units. Its content is `w` x `h` units large.
+pub fn OpeningCard.lay_page(mut c: OpeningCard, mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, win_w: f32, win_h: f32, w: f32, h: f32) requires w > 0.0 {
+    c.shade = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, win_w, win_h, 0u32, theme.text)
+    c.shadow = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0x00000080u32, theme.text)
+    t.set_soft(c.shadow, 16.0)
+    c.panel = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
+    t.set_radius(c.panel, CARD_RADIUS)
+    c.cut = t.add_scroll_layer(c.panel)
+    c.layer = t.add_scroll_layer(c.shade)
+    c.content_w = w
+    c.content_h = h
+    c.page = t.add_node(c.panel, ovel.core.KIND_BOX, c.cut, (0.5 * (win_w - w)).round(), FREE, w, h, 0u32, theme.text)
+    c.fit(mut t, win_w, win_h)
+}
+
+/// The window is `win_w` x `win_h` units large now. In a narrow one the page is smaller.
+pub fn OpeningCard.fit(mut c: OpeningCard, mut t: ovel.core.Tree, win_w: f32, win_h: f32) {
+    if c.shade == NO_NODE { return }
+    let _ = t.set_rect(c.shade, 0.0, 0.0, win_w, win_h)
+    c.page_w = std.f32.max(std.f32.min(c.content_w, win_w - 2.0 * FREE), 1.0)
+    c.page_h = std.f32.max(std.f32.min(c.content_h * c.page_w / c.content_w, win_h - 2.0 * FREE), 1.0)
+    c.page_x = (0.5 * (win_w - c.page_w)).round()
+    c.page_y = (0.5 * (win_h - c.page_h)).round()
+    c.scroll_to(mut t, c.scrolled)
+    c.place(mut t)
+}
+
+fn OpeningCard.scroll_to(mut c: OpeningCard, mut t: ovel.core.Tree, to: f32) {
+    c.scrolled = std.f32.clamp(to, 0.0, std.f32.max(c.content_h * c.page_w / c.content_w - c.page_h, 0.0))
+    let (i, ly) = (c.page.to_u64(), t.layers[c.layer.to_u64()])
+    let (dx, dy) = (t.x[i] - c.page_x - ly.scroll_x, t.y[i] - c.page_y + c.scrolled - ly.scroll_y)
+    if dx == 0.0 && dy == 0.0 { return }
+    t.scroll_layer(c.cut, dx, dy)
+    t.scroll_layer(c.layer, dx, dy)
+}
+
+/// Open the page, or close it.
+pub fn OpeningCard.set(mut c: OpeningCard, open: bool) {
+    c.open = open
+    // It closes without a swing: past the card there is nothing.
+    let now = ovel.cards.spring(c.share.value, if open { 0.48 } else { 0.36 }, if open { 0.12 } else { 0.0 })
+    now.velocity = c.share.velocity
+    now.set_target(if open { 1.0 } else { 0.0 })
+    c.share = now
+}
+
+fn OpeningCard.place(c: OpeningCard, mut t: ovel.core.Tree) {
+    let p = c.share.value
+    let away = p <= 0.0 && !c.open
+    t.set_visible(c.shade, !away)
+    t.set_opacity(c.card, if away || p < FADE { 1.0 } else { 0.0 })
+    if away { return }
+    let i = c.card.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let over = t.layer_view(t.layer_ids[c.shade.to_u64()])
+    let (cx, cy) = (t.x[i] - v.dx + over.dx, t.y[i] - v.dy + over.dy)
+    let (x, y) = (cx + (c.page_x - cx) * p, cy + (c.page_y - cy) * p)
+    let (w, h) = (std.f32.max(t.w[i] + (c.page_w - t.w[i]) * p, 0.0), std.f32.max(t.h[i] + (c.page_h - t.h[i]) * p, 0.0))
+    let _ = t.set_rect(c.panel, x, y, w, h)
+    let _ = t.set_rect(c.shadow, x - 6.0, y - 1.0, w + 12.0, h + 12.0)
+    t.set_bg(c.shade, (std.f32.clamp(p, 0.0, 1.0) * SHADE.to_f32()).to_u32())
+    // The content keeps its layout, or its lines would break anew on the way:
+    // it is as wide as the panel by its scale, from its top left corner.
+    let scale = if c.content_w > 0.0 { std.f32.max(w / c.content_w, 0.01) } else { 1.0 }
+    let (px, py) = (x - c.page_x + 0.5 * (scale - 1.0) * c.content_w, y - c.page_y + 0.5 * (scale - 1.0) * c.content_h)
+    let rests = p == 1.0 && scale == 1.0
+    t.set_pose(c.page, if rests { ovel.depth.Pose {} } else { ovel.depth.Pose { scale, dx: px, dy: py } })
+    // At first the card still shows through.
+    t.set_group(c.panel, p < FADE)
+    t.set_opacity(c.panel, part(p, 0.0, FADE))
+}
+
+pub fn OpeningCard.tick(mut c: OpeningCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.shade == NO_NODE { return false }
+    let moves = ovel.cards.step(mut c.share, dt_s, 0.001)
+    // It comes to rest when it is closed, and does not swing past that.
+    if !c.open && c.share.value <= 0.001 {
+        settle(mut c.share)
+        moves = false
+        c.scroll_to(mut t, 0.0)
+    }
+    c.place(mut t)
+    moves
+}
+
+/// Go to where it ends at once.
+pub fn OpeningCard.finish(mut c: OpeningCard, mut t: ovel.core.Tree) {
+    settle(mut c.share)
+    if c.shade != NO_NODE { c.place(mut t) }
+}
+
+/// A press on the card opens the page, and one beside the page closes it. One
+/// on the page is for what is there: false.
+pub fn OpeningCard.on_click(mut c: OpeningCard, t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    if c.open {
+        if node != c.shade && node != c.shadow { return false }
+        c.close(mut st)
+        return true
+    }
+    if c.shade == NO_NODE || !ovel.cards.is_in(t, node, c.card) { return false }
+    c.set(true)
+    true
+}
+
+/// Close it, and give the card the focus back.
+pub fn OpeningCard.close(mut c: OpeningCard, mut st: ovel.input.InputState) {
+    c.set(false)
+    st.focus(c.card)
+}
+
+/// Enter or Space on the card opens the page, and Escape closes it.
+pub fn OpeningCard.on_key(mut c: OpeningCard, mut st: ovel.input.InputState, key: u32) -> bool {
+    if c.open {
+        if key != ovel.input.KEY_ESCAPE { return false }
+        c.close(mut st)
+        return true
+    }
+    if c.shade == NO_NODE || st.focused != c.card || (key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE) { return false }
+    c.set(true)
+    true
+}
+
+/// Scroll the page when it is higher than its place.
+pub fn OpeningCard.on_wheel(mut c: OpeningCard, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if !c.open || c.page == NO_NODE || (w.layer != c.layer && w.layer != c.cut) { return false }
+    c.scroll_to(mut t, c.scrolled + w.dy)
+    // What is under the page does not scroll in its place.
+    true
+}
