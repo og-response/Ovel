@@ -129,6 +129,8 @@ pub struct Tree {
     /// The nodes with a pose, in id order, and their poses.
     posed: Vec<u32>
     poses: Vec<ovel.depth.Pose>
+    /// Bumped when a pose, or the rect of a posed node, changes.
+    pose_gen: u64
     frame_gen: u64
     encoded_count: u64
     skipped_noop: u64
@@ -189,6 +191,7 @@ pub fn Tree.new() -> Tree {
         layers: move layers
         posed: Vec.new<u32>()
         poses: Vec.new<ovel.depth.Pose>()
+        pose_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -228,6 +231,7 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         layers: move layers
         posed: Vec.new<u32>()
         poses: Vec.new<ovel.depth.Pose>()
+        pose_gen: 0u64
         frame_gen: 1u64
         encoded_count: 0u64
         skipped_noop: 0u64
@@ -680,6 +684,7 @@ pub fn Tree.set_pose(mut t: Tree, id: u32, pose: ovel.depth.Pose) requires id.to
     if k == t.posed.len() || t.posed[k] != id {
         t.posed.insert(k, id) ?? ()
         t.poses.insert(k, pose) ?? ()
+        t.pose_gen = t.pose_gen + 1u64
         t.set_group(id, true)
         mark_dirty(mut t, id)
         return
@@ -689,6 +694,7 @@ pub fn Tree.set_pose(mut t: Tree, id: u32, pose: ovel.depth.Pose) requires id.to
         return
     }
     t.poses[k] = pose
+    t.pose_gen = t.pose_gen + 1u64
     mark_dirty(mut t, id)
 }
 
@@ -769,6 +775,7 @@ pub fn Tree.set_rect(mut t: Tree, id: u32, x: f32, y: f32, w: f32, h: f32) -> bo
     t.y[i] = y
     t.w[i] = w
     t.h[i] = h
+    if t.posed.len() > 0u64 && t.pose_of(id) is .Some(_) { t.pose_gen = t.pose_gen + 1u64 }
     mark_dirty(mut t, id)
     true
 }

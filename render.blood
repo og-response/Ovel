@@ -248,8 +248,12 @@ pub struct DrawList {
     views_moved: bool
     /// The posed nodes as the last sync saw them, in id order.
     turned: Vec<Turned>
+    /// `Tree.pose_gen` when they were worked out.
+    pose_gen: u64
     /// The buffer in the order it is painted. Empty when that is its own order.
     plan: Vec<Stretch>
+    /// `plan` is of older poses, or of an older layout of the buffer.
+    plan_due: bool
 }
 
 /// No entry of `DrawList.turned`.
@@ -352,7 +356,9 @@ pub fn DrawList.new() -> DrawList {
         retry_due: false
         views_moved: false
         turned: Vec.new<Turned>()
+        pose_gen: 0u64
         plan: Vec.new<Stretch>()
+        plan_due: false
     }
 }
 
@@ -782,6 +788,10 @@ fn DrawList.outermost(dl: DrawList, turn: u32) -> u64 {
 /// damage what changed. This runs before the nodes are compared, so their
 /// damage uses the new places.
 fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
+    // The zoom and the fonts change together.
+    if dl.pose_gen == t.pose_gen && dl.turned.len() == t.posed.len() && !dl.views_moved && dl.fonts_gen == t.fonts_gen { return }
+    dl.pose_gen = t.pose_gen
+    dl.plan_due = true
     let k: u64 = 0u64
     while k < t.posed.len() {
         let now = dl.turned_now(t, k)
@@ -887,6 +897,8 @@ fn pixel(v: f32) -> i32 {
 /// under one parent go from the furthest to the nearest. The instances stay
 /// where they are, so cards that change places write nothing.
 fn DrawList.make_plan(mut dl: DrawList, t: ovel.core.Tree) {
+    if !dl.plan_due { return }
+    dl.plan_due = false
     dl.plan.clear()
     if dl.turned.len() == 0u64 { return }
     let end = dl.cmds.len().to_u32()
@@ -1567,6 +1579,7 @@ fn DrawList.encode_all(mut dl: DrawList, t: ovel.core.Tree) {
     dl.alpha_gen = t.alpha_gen
     dl.encoded = true
     dl.restructured = false
+    dl.plan_due = true
     dl.full_encodes = dl.full_encodes + 1u64
 }
 
@@ -1586,6 +1599,7 @@ fn DrawList.append_nodes(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64
         i = i + 1u64
     }
     dl.appended_nodes = dl.appended_nodes + (t.len() - old_n)
+    dl.plan_due = true
     dl.cmds.len() - start
 }
 
@@ -1678,6 +1692,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
     dl.fresh_cmds.clear()
     dl.rebatch()
     dl.regrows = dl.regrows + 1u64
+    dl.plan_due = true
     written
 }
 
