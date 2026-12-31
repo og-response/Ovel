@@ -29,6 +29,7 @@ pub fn time_backdrops() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let bytes = dl.images.bytes_used() + b.field.len() * 4u64
         std.sys.Stdio.write_out("${ovel.backdrop.name(kind)}: picture ${middle(mut made)} us, frame ${middle(mut sent)} us, drawing ${middle(mut drawn)} us, picture and field ${bytes / 1024u64} KB\n")?
     }
+    time_ball()?
 }
 
 /// The median of some times in nanoseconds, in microseconds.

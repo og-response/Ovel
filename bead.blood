@@ -1,0 +1,218 @@
+/// Ovel Bead — a ball of glass in which colors flow, for an assistant one
+/// speaks with. It ripples, grows and shines with the voice. Like the moving
+/// backgrounds, each picture is worked out on the CPU, eight points at a
+/// time, into one image node.
+namespace ovel.backdrop
+
+/// What the one behind the ball does.
+@derive(Copy, Eq, Show)
+pub enum Voice {
+    /// Nothing: the ball lies still, and asks for no picture.
+    Idle,
+    /// It listens, and the user's voice moves the ball.
+    Listening,
+    /// The colors wind up and go round faster.
+    Thinking,
+    /// Its own voice moves the ball.
+    Speaking,
+}
+
+/// How strong the ball is, how much its colors are wound up, how fast they
+/// flow and how large it is, in a voice as loud as `level`.
+fn aims(voice: Voice, level: f32) -> [f32; 4] {
+    match voice {
+        .Idle => [0.0, 0.0, 0.0, 0.92]
+        .Listening => [0.1 + 0.8 * level, 0.0, 0.8, 1.0]
+        .Thinking => [0.22, 1.0, 1.9, 0.96]
+        .Speaking => [0.18 + 0.82 * level, 0.3, 1.3, 1.0]
+    }
+}
+
+/// How quickly each of them gets there.
+const PACE: [f32; 4] = [15.0, 3.5, 4.0, 6.0]
+/// The most points a side.
+const MOST_SIDE: f32 = 400.0
+
+pub struct VoiceBall {
+    node: u32
+    /// From the deep of the ball to its light, `0xRRGGBBAA`.
+    colors: [u32; 4]
+    /// The most pictures in a second.
+    fps: f32
+    x: f32
+    y: f32
+    side: f32
+    voice: Voice
+    level: f32
+    now: Vec<ovel.visual.Spring>
+    time: f32
+    since: f32
+    stale: bool
+    row: Vec<u32>
+}
+
+/// A ball in the square at (`x`, `y`). It takes six tenths of the side, and
+/// its light the rest.
+pub fn voice_ball(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, side: f32) -> VoiceBall requires side > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_IMAGE, layer, x, y, side, side, 0u32, 0xFFFFFFFFu32)
+    let b = VoiceBall { node, colors: [0x1C2A66FFu32, 0x4A68CCFFu32, 0xC98BA6FFu32, 0xF6D9B4FFu32], fps: 30.0, x, y, side, voice: .Idle, level: 0.0, now: Vec.with_capacity<ovel.visual.Spring>(4u64), time: 0.0, since: 0.0, stale: true, row: Vec.new<u32>() }
+    let aim = aims(.Idle, 0.0)
+    for i in 0..4u64 { b.now.push(ovel.visual.Spring.new(aim[i], PACE[i] * PACE[i], 2.0 * PACE[i])) }
+    b
+}
+
+/// What it does now, and how loud it is there, from 0 to 1. Set it as often
+/// as you measure: the ball goes there softly.
+pub fn VoiceBall.set(mut b: VoiceBall, voice: Voice, level: f32) {
+    b.voice = voice
+    b.level = if level > 0.0 { std.f32.min(level, 1.0) } else { 0.0 }
+    let aim = aims(voice, b.level)
+    for i in 0..4u64 { b.now[i].set_target(aim[i]) }
+}
+
+pub fn VoiceBall.move_to(mut b: VoiceBall, mut t: ovel.core.Tree, x: f32, y: f32) {
+    b.x = x
+    b.y = y
+    t.move_to(b.node, x, y)
+}
+
+/// Other colors, from the next `tick` on.
+pub fn VoiceBall.set_colors(mut b: VoiceBall, colors: [u32; 4]) {
+    b.colors = colors
+    b.stale = true
+}
+
+/// `dt_s` seconds went by. A new picture when it is time for one and the ball
+/// is in view. True while it goes on: always, unless it is idle.
+pub fn VoiceBall.tick(mut b: VoiceBall, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let moves = false
+    for i in 0..4u64 {
+        let s = b.now[i]
+        if ovel.cards.step(mut s, dt, 0.002) { moves = true }
+        b.now[i] = s
+    }
+    b.time = b.time + dt * std.f32.max(b.now[2].value, 0.0)
+    if b.time > 3600.0 { b.time = b.time - 3600.0 }
+    b.since = b.since + dt
+    if b.now[2].value != 0.0 { moves = true }
+    if !b.stale && (!moves || b.since + 0.002 < 1.0 / b.fps || !b.in_view(t)) { return moves }
+    b.since = 0.0
+    // What is left when it comes to rest is drawn once more.
+    b.stale = false
+    b.paint(mut t, mut images)
+    moves
+}
+
+/// For a user who wants less motion: the look of its state, without the flow.
+pub fn VoiceBall.finish(mut b: VoiceBall, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let aim = aims(b.voice, 0.35)
+    for i in 0..4u64 { b.now[i] = ovel.visual.Spring.new(aim[i], PACE[i] * PACE[i], 2.0 * PACE[i]) }
+    b.paint(mut t, mut images)
+}
+
+fn VoiceBall.in_view(b: VoiceBall, t: ovel.core.Tree) -> bool {
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let (x, y) = (b.x - v.dx, b.y - v.dy)
+    x < v.x1 && x + b.side > v.x0 && y < v.y1 && y + b.side > v.y0
+}
+
+/// Noise on a circle: it has no seam where the angle begins anew.
+@inline(always)
+fn round_noise(x: simd<f32, 8>, y: simd<f32, 8>, k: f32, a: f32, b: f32) -> simd<f32, 8> {
+    noise(x * all(k) + all(a), y * all(k) + all(b))
+}
+
+/// To the eighth power.
+@inline(always)
+fn eighth(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = v * v
+    let b = a * a
+    b * b
+}
+
+/// Colors as light, seen through `alpha`, as pixels `0xRRGGBBAA`.
+@inline(always)
+@overflow(wrap)
+fn Inks.put_clear(a: Inks, alpha: simd<f32, 8>, mut to: [u32], at: u64) {
+    a.put(mut to, at)
+    let shift = std.simd.f32x8.to_u32(unit(alpha) * all(255.0) + all(0.5))
+    let v = std.simd.u32x8.load_slice(to, at)
+    std.simd.u32x8.store_slice(v - std.simd.u32x8.splat(255u32) + shift, mut to, at)
+}
+
+fn VoiceBall.paint(mut b: VoiceBall, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let n = std.f32.clamp((b.side * t.zoom).round(), 1.0, MOST_SIDE)
+    let side = n.to_u64()
+    let (time, loud, wound, size) = (b.time, std.f32.clamp(b.now[0].value, 0.0, 1.5), b.now[1].value, std.f32.max(b.now[3].value, 0.01))
+    let quiet = std.f32.min(loud, 1.0)
+    let c = [ink(b.colors[0]).light(), ink(b.colors[1]).light(), ink(b.colors[2]).light(), ink(b.colors[3]).light()]
+    let glow = ink(b.colors[2]).mix(ink(b.colors[3]), 0.5)
+    // One pixel in halves of the side.
+    let step = 2.0 / (n * size)
+    let px = images.remove(t.image_of(b.node))
+    px.truncate(std.num.min(px.len(), side * side))
+    while px.len() < side * side { px.push(0u32) }
+    b.row.clear()
+    for _ in 0..(side + 7u64) / 8u64 * 8u64 { b.row.push(0u32) }
+    for j in 0..side {
+        let y = all((j.to_f32() + 0.5 - 0.5 * n) * step)
+        let i: u64 = 0u64
+        while i < b.row.len() {
+            let x = steps((i.to_f32() + 0.5 - 0.5 * n) * step, step)
+            let far = root(x * x + y * y)
+            // The light ends before the square does.
+            if !any(far < all(1.0)) {
+                std.simd.u32x8.store_slice(std.simd.u32x8.splat(0u32), mut b.row, i)
+                i = i + 8u64
+                continue
+            }
+            let per = all(1.0) / above(far, 0.0001)
+            let (wx, wy) = (x * per, y * per)
+            let ripple = round_noise(wx, wy, 0.75, time * 0.5, 3.1) + all(0.35) * round_noise(wx, wy, 1.5, 7.7, -time * 0.8)
+            let edge = all(0.6 * (1.0 + 0.11 * loud)) + all(0.6 * (0.05 + 0.16 * loud)) * ripple
+            let body = unit(all(0.5) + (edge - far) * all(1.0 / step))
+            let out = above(far - edge, 0.0)
+            let halo = fade(out * all(9.0 - 3.5 * quiet)) * all(0.16 + 0.42 * quiet) * (all(1.0) - ease(0.72, 1.0, far))
+            let around = c[1].wide().mix(c[2].wide(), unit(all(0.5) + all(0.5) * round_noise(wx, wy, 0.9, time * 0.3, time * 0.3))).root()
+            let alpha = body + halo * (all(1.0) - body)
+            if !any(body > all(0.0)) {
+                around.put_clear(alpha, mut b.row, i)
+                i = i + 8u64
+                continue
+            }
+            let (ex, ey) = (x / edge, y / edge)
+            let inside = far / edge
+            let nz = root(above(all(1.0) - inside * inside, 0.0))
+            // Glass bends what is behind it, more so near the edge.
+            let bent = all(1.0) - all(0.38) * nz
+            let turn = (all(1.0) - inside) * all(2.6 * wound)
+            let (sn, cs) = (wave(turn), cowave(turn))
+            let qx = (ex * cs - ey * sn) * bent * all(0.62)
+            let qy = (ex * sn + ey * cs) * bent * all(0.62) + all(time * 0.13)
+            let fx = noise(qx + all(time * 0.23), qy + all(1.7))
+            let fy = noise(qx + all(5.2), qy - all(time * 0.2))
+            let flow = noise(qx * all(0.8) + fx * all(0.9) - all(time * 0.14), qy * all(0.8) + fy * all(0.9) + all(9.4))
+            let veil = noise((qx - fx) * all(1.1) + all(3.3), (qy - fy) * all(1.1) + all(time * 0.17))
+            let color = ramp(c, unit(all(0.42) + all(0.8) * flow + all(0.3) * veil)).root()
+            // The louder it is, the more light comes from within.
+            color = color.lit(glow.wide().times(all(0.55 * loud) * fade(inside * inside * all(3.0))))
+            // The light comes from above on the left, and some of it shines
+            // through on the other side.
+            let facing = nz * all(0.6171) - ex * all(0.4479) - ey * all(0.6470)
+            color = color.times(all(0.62) + all(0.45) * ease(-0.6, 0.9, facing))
+            let flat = all(1.0) - nz
+            color = color.lit(glow.wide().times(flat * flat * flat * (all(1.25) - all(0.9) * ease(-0.9, 0.2, facing))))
+            let f = unit(facing)
+            let f8 = eighth(f)
+            let g = f8 * f8 * f8 * f8
+            let shine = f8 * f8 * f8 * f * f * all(0.55) + g * g * g * g * g * all(0.7)
+            color = color.lit(Inks { r: shine, g: shine, b: shine })
+            let share = body / above(alpha, 0.0001)
+            around.mix(color, share).put_clear(alpha, mut b.row, i)
+            i = i + 8u64
+        }
+        let _ = std.slice.copy_from(mut px[j * side..j * side + side], b.row[0u64..side])
+    }
+    t.set_image(b.node, images.add(side.to_u32(), side.to_u32(), px))
+}

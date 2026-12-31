@@ -1000,7 +1000,7 @@ fn cmd_kind(t: ovel.core.Tree, i: u64) -> u8 {
 /// Node `i` can draw a fill. The background color of a gradient text is the
 /// color of its first letter, not a fill.
 fn has_fill(t: ovel.core.Tree, i: u64) -> bool {
-    (t.bg[i] & 255u32) != 0u32 && !(t.kinds[i] == ovel.core.KIND_TEXT && t.is_gradient(i))
+    ((t.bg[i] & 255u32) != 0u32 || (t.has_edge(i) && (t.fg[i] & 255u32) != 0u32)) && !(t.kinds[i] == ovel.core.KIND_TEXT && t.is_gradient(i))
 }
 
 /// Multiply a color's alpha byte by `opacity` (clamped to 0..1).
@@ -1193,10 +1193,10 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let (x, y, w, h) = px_rect(t, i)
     // A line's ends take the places of a shape and an ink it has no use for.
     let is_line = t.is_line(i)
-    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), if t.has_edge(i) { t.fg[i] } else { ink }) }
+    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), ink) }
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
-    let fill = inside && has_fill(t, i) && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
+    let fill = inside && has_fill(t, i) && ((color & 255u32) != 0u32 || (edge_of(shape) > 0i32 && (ink & 255u32) != 0u32)) && w > 0i32 && h > 0i32
     let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
     Look {
         rec: Drawn {
@@ -1297,12 +1297,15 @@ fn inner_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
 }
 
 /// The fill `c` under the edge `over`, where `inner` of 255 of a pixel is
-/// inside the edge. The fill keeps its alpha.
+/// inside the edge. The edge lies over the fill, and shows where there is
+/// little or none of that too.
 fn edge_color(c: u32, over: u32, inner: u32) -> u32 {
     let k = ((over & 255u32) * (255u32 - inner) + 127u32) / 255u32
     if k == 0u32 { return c }
-    let out = c & 255u32
-    for shift in [24u32, 16u32, 8u32] { out = out | (((((c >> shift) & 255u32) * (255u32 - k) + ((over >> shift) & 255u32) * k + 127u32) / 255u32) << shift) }
+    let (of_fill, of_edge) = ((c & 255u32) * (255u32 - k), 255u32 * k)
+    let sum = of_fill + of_edge
+    let out = (sum + 127u32) / 255u32
+    for shift in [24u32, 16u32, 8u32] { out = out | (((((c >> shift) & 255u32) * of_fill + ((over >> shift) & 255u32) * of_edge + sum / 2u32) / sum) << shift) }
     out
 }
 
@@ -2611,12 +2614,11 @@ fn mix_opaque(a: u32, b: u32, t: u32) -> u32 {
 /// A rect instance with rounded corners, an edge or a soft edge, at screen
 /// (`x`, `y`). `over` is the instance drawn next: what it hides is left out.
 fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip, over: DrawCmd) {
-    let alpha = c.color & 255u32
-    if alpha == 0u32 { return }
+    let edge = edge_of(c.glyph)
+    if (c.color & 255u32) == 0u32 && edge == 0i32 { return }
     let v = fb.visible(x, y, c.w, c.h, clip)
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
     let r = radius_of(c.glyph)
-    let edge = edge_of(c.glyph)
     let soft = (c.glyph & 255u32).to_i32()
     let hides = over.kind == CMD_RECT && over.layer_id == c.layer_id && over.group == c.group && (over.color & 255u32) == 255u32 && (over.glyph & 255u32) == 0u32
     let (ox, oy, or) = (over.x - c.x + x, over.y - c.y + y, radius_of(over.glyph))
@@ -2636,6 +2638,7 @@ fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip:
         let (hx0, hx1) = if hides && py >= oy && py < oy + over.h && ox + round < ox + over.w - round { (ox + round, ox + over.w - round) } else { (v.x0, v.x0) }
         if mx0 < mx1 {
             let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
+            let alpha = even & 255u32
             let a = if soft > 0i32 { (alpha * soft_ramp(std.num.min(row, c.h - 1i32 - row), soft) + 127u32) / 255u32 } else { alpha }
             fb.fill_span(off, mx0, std.num.min(mx1, std.num.max(hx0, mx0)), even, a)
             fb.fill_span(off, std.num.max(mx0, hx1), mx1, even, a)
@@ -2650,10 +2653,10 @@ fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip:
                 px = px + 1i32
                 continue
             }
-            let a = (alpha * shape_cover(px - x, row, c.w, c.h, c.glyph) + 127u32) / 255u32
+            let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(px - x, row, c.w, c.h, c.glyph)) }
+            let a = ((own & 255u32) * shape_cover(px - x, row, c.w, c.h, c.glyph) + 127u32) / 255u32
             if a > 0u32 {
                 let idx = off + px.to_u64()
-                let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(px - x, row, c.w, c.h, c.glyph)) }
                 fb.pixels[idx] = if a >= 255u32 { own } else { blend_rgba(fb.pixels[idx], own, a) }
             }
             px = px + 1i32
@@ -3014,7 +3017,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let w = v.intersect(fb.bounds())
     if w.is_empty() { return }
     let alpha = c.color & 255u32
-    if c.kind != CMD_GRADIENT_BAR && alpha == 0u32 { return }
+    if c.kind != CMD_GRADIENT_BAR && alpha == 0u32 && !(c.kind == CMD_RECT && edge_of(c.glyph) > 0i32) { return }
     let stride = fb.width.to_u64()
     let base = plane * stride * fb.height.to_u64()
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
@@ -3061,10 +3064,11 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
                 }
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
-                let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
+                let own = if edge == 0i32 { lit } else { edge_color(lit, c.color_end, inner_cover(px - x, py - y, c.w, c.h, c.glyph)) }
+                let a = ((own & 255u32) * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
                 if a > 0u32 {
                     let d = fb.layers[idx]
-                    fb.layers[idx] = blend_over(d, if edge == 0i32 { lit } else { edge_color(lit, c.color_end, inner_cover(px - x, py - y, c.w, c.h, c.glyph)) }, a, d & 255u32)
+                    fb.layers[idx] = blend_over(d, own, a, d & 255u32)
                 }
             } else if c.kind == CMD_ATLAS {
                 let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()

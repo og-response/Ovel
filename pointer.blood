@@ -1,0 +1,364 @@
+/// Ovel Pointer — what is drawn around the pointer over a whole page: a trail
+/// behind it, a ring that goes round what it is on, and sparks where it
+/// clicks. Add each after the page, in a layer that does not scroll. All of
+/// it is paint: a click goes to what is below. At rest nothing is shown, and
+/// `tick` asks for no frame.
+///
+/// A user who wants less motion gets the ring with `finish` after each
+/// `on_move`, and no trail and no sparks: do not call those.
+namespace ovel.pointer
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// A spring of pace `quick`, that swings past its end when `calm` is under 1.
+fn springy(at: f32, quick: f32, calm: f32) -> ovel.visual.Spring {
+    ovel.visual.Spring.new(at, quick * quick, 2.0 * calm * quick)
+}
+
+fn faint(rgba: u32, share: f32) -> u32 {
+    ovel.display.with_alpha(rgba, ((rgba & 255u32).to_f32() * std.f32.clamp(share, 0.0, 1.0) + 0.5).to_u32())
+}
+
+// ------------------------------------------------------------------- trail
+
+/// Seconds a point of the trail lasts, how wide the trail is at the pointer,
+/// how long one of its strokes is, and how many there are at most.
+const LIFE_S: f32 = 0.34
+const WIDE: f32 = 3.5
+const STROKE: f32 = 4.5
+const STROKES: u64 = 36u64
+/// Points nearer than this to the last one are not kept.
+const NEAR: f32 = 0.75
+
+@derive(Copy, Eq, Show)
+struct Mark {
+    x: f32
+    y: f32
+    /// Seconds ago.
+    age: f32
+}
+
+/// A soft trail behind the pointer. It gets thin and goes over to the color
+/// of the page as it gets old, so it needs a page of about one color.
+pub struct Trail {
+    node: u32
+    strokes: Vec<u32>
+    /// Where the pointer was, the oldest first.
+    marks: Vec<Mark>
+    /// At the pointer, and at its end.
+    color: u32
+    ground: u32
+    /// How many strokes the last frame drew.
+    used: u64
+}
+
+pub fn trail(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Trail {
+    let node = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
+    let r = Trail { node, strokes: Vec.with_capacity<u32>(STROKES), marks: Vec.with_capacity<Mark>(64u64), color: theme.accent_2, ground: theme.bg, used: 0u64 }
+    for _ in 0..STROKES { r.strokes.push(t.add_node(node, ovel.core.KIND_LINE, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)) }
+    r
+}
+
+/// The pointer is at (`x`, `y`) on the screen.
+pub fn Trail.on_move(mut r: Trail, x: f32, y: f32) {
+    let n = r.marks.len()
+    if n > 0u64 {
+        let last = r.marks[n - 1u64]
+        if std.f32.abs(x - last.x) + std.f32.abs(y - last.y) < NEAR { return }
+    }
+    r.marks.push(Mark { x, y, age: 0.0 })
+}
+
+/// Take it away at once.
+pub fn Trail.finish(mut r: Trail, mut t: ovel.core.Tree) {
+    r.marks.clear()
+    r.draw(mut t)
+}
+
+pub fn Trail.tick(mut r: Trail, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if r.marks.len() == 0u64 && r.used == 0u64 { return false }
+    let kept: u64 = 0u64
+    for i in 0..r.marks.len() {
+        let m = r.marks[i]
+        m.age = m.age + dt_s
+        if m.age >= LIFE_S { continue }
+        r.marks[kept] = m
+        kept = kept + 1u64
+    }
+    r.marks.truncate(kept)
+    r.draw(mut t)
+    kept > 0u64
+}
+
+/// `k` of the way from `b` to `c` on a smooth curve through all four.
+fn curved(a: f32, b: f32, c: f32, d: f32, k: f32) -> f32 {
+    b + 0.5 * k * (c - a + k * (2.0 * a - 5.0 * b + 4.0 * c - d + k * (3.0 * (b - c) + d - a)))
+}
+
+/// The place and the freshness `s` marks from the first one.
+fn Trail.at(r: Trail, s: f32) -> (f32, f32, f32) {
+    let last = r.marks.len() - 1u64
+    let k = std.num.min(s.to_u64(), last - 1u64)
+    let (a, b, c, d) = (r.marks[if k > 0u64 { k - 1u64 } else { 0u64 }], r.marks[k], r.marks[k + 1u64], r.marks[std.num.min(k + 2u64, last)])
+    let q = s - k.to_f32()
+    (curved(a.x, b.x, c.x, d.x, q), curved(a.y, b.y, c.y, d.y, q), std.f32.clamp(1.0 - (b.age + (c.age - b.age) * q) / LIFE_S, 0.0, 1.0))
+}
+
+fn Trail.draw(mut r: Trail, mut t: ovel.core.Tree) {
+    let n: u64 = 0u64
+    if r.marks.len() > 1u64 {
+        // No more strokes than its length asks for.
+        let long: f32 = 0.0
+        for i in 1..r.marks.len() {
+            let (dx, dy) = (r.marks[i].x - r.marks[i - 1u64].x, r.marks[i].y - r.marks[i - 1u64].y)
+            long = long + (dx * dx + dy * dy).sqrt()
+        }
+        n = std.num.min((long / STROKE).to_u64() + 2u64, STROKES)
+        let all = (r.marks.len() - 1u64).to_f32()
+        let (ax, ay, _) = r.at(0.0)
+        for i in 0..n {
+            let (bx, by, fresh) = r.at(all * (i + 1u64).to_f32() / n.to_f32())
+            // It changes its color rather than fade: strokes that let the
+            // page show through would show where they meet.
+            t.set_line(r.strokes[i], ax, ay, bx, by, std.f32.max(WIDE * fresh * fresh.sqrt(), 0.25))
+            t.set_bg(r.strokes[i], ovel.render.lerp_rgba(r.ground, r.color, (fresh * 255.0).to_u32()))
+            ax = bx
+            ay = by
+        }
+    }
+    for i in n..std.num.max(r.used, n) { t.set_bg(r.strokes[i], 0u32) }
+    r.used = n
+}
+
+// -------------------------------------------------------------------- ring
+
+/// The size of the ring round the pointer alone, how far it stays off what
+/// it frames, and the largest thing that it frames.
+const RING: f32 = 15.0
+const OFF: f32 = 2.0
+const FRAMED_W: f32 = 140.0
+const FRAMED_H: f32 = 36.0
+
+/// A ring that follows the pointer softly, and lies round a button, a tab or
+/// a field that the pointer is on. The system's pointer stays, so nothing is
+/// harder to hit.
+pub struct Ring {
+    node: u32
+    dot: u32
+    color: u32
+    /// Its middle, its size, its corners.
+    x: ovel.visual.Spring
+    y: ovel.visual.Spring
+    w: ovel.visual.Spring
+    h: ovel.visual.Spring
+    round: ovel.visual.Spring
+    /// 1 while it is there, and 1 while it frames something.
+    power: ovel.visual.Spring
+    frames: ovel.visual.Spring
+    /// Smaller right after a press.
+    press: ovel.visual.Spring
+    at: (f32, f32)
+}
+
+pub fn ring(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Ring {
+    let node = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
+    let dot = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
+    t.set_paint_only(node, true)
+    t.set_paint_only(dot, true)
+    Ring {
+        node, dot, color: theme.accent
+        x: springy(0.0, 24.0, 0.8), y: springy(0.0, 24.0, 0.8), w: springy(RING, 22.0, 0.7), h: springy(RING, 22.0, 0.7), round: springy(0.5 * RING, 22.0, 1.0)
+        power: springy(0.0, 16.0, 1.0), frames: springy(0.0, 18.0, 1.0), press: springy(1.0, 20.0, 0.4), at: (0.0, 0.0)
+    }
+}
+
+/// The box on the screen of what the pointer on `node` can press, with its
+/// corners, unless that is too large to frame or stands in depth.
+fn framed(t: ovel.core.Tree, node: u32) -> Option<(f32, f32, f32, f32, f32)> {
+    let id = node
+    while id != NO_NODE && !t.can_focus(id) { id = t.parents[id.to_u64()] }
+    if id == NO_NODE || t.posed_root(id) != NO_NODE { return .None }
+    let i = id.to_u64()
+    if t.w[i] > FRAMED_W || t.h[i] > FRAMED_H { return .None }
+    let v = t.layer_view(t.layer_ids[i])
+    .Some((t.x[i] - v.dx, t.y[i] - v.dy, t.w[i], t.h[i], std.f32.min(std.f32.max(t.radius[i], 0.0), 0.5 * std.f32.min(t.w[i], t.h[i]))))
+}
+
+/// The pointer is at (`x`, `y`) on the screen, over `node`, or over none.
+pub fn Ring.on_move(mut r: Ring, t: ovel.core.Tree, node: u32, x: f32, y: f32) {
+    if r.power.value < 0.01 {
+        // It comes up where the pointer is, and not from where it was last.
+        r.x.value = x
+        r.y.value = y
+        r.w.value = 0.3 * RING
+        r.h.value = 0.3 * RING
+        r.round.value = 0.5 * RING
+        r.press.value = 1.0
+    }
+    r.at = (x, y)
+    r.power.set_target(1.0)
+    if framed(t, node) is .Some((bx, by, bw, bh, c)) {
+        r.aim(bx + 0.5 * bw, by + 0.5 * bh, bw + 2.0 * OFF, bh + 2.0 * OFF, c + OFF, 1.0)
+    } else {
+        r.aim(x, y, RING, RING, 0.5 * RING, 0.0)
+    }
+}
+
+fn Ring.aim(mut r: Ring, x: f32, y: f32, w: f32, h: f32, round: f32, frames: f32) {
+    r.x.set_target(x)
+    r.y.set_target(y)
+    r.w.set_target(w)
+    r.h.set_target(h)
+    r.round.set_target(round)
+    r.frames.set_target(frames)
+}
+
+/// The pointer left the window.
+pub fn Ring.on_leave(mut r: Ring) { r.power.set_target(0.0) }
+
+/// A button of the pointer went down: the ring gives way for a moment.
+pub fn Ring.on_press(mut r: Ring) {
+    if r.power.target > 0.0 { r.press.value = if r.frames.target > 0.0 { 0.95 } else { 0.7 } }
+}
+
+pub fn Ring.tick(mut r: Ring, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = ovel.cards.step(mut r.x, dt_s, 0.02)
+    let b = ovel.cards.step(mut r.y, dt_s, 0.02)
+    let c = ovel.cards.step(mut r.w, dt_s, 0.02)
+    let d = ovel.cards.step(mut r.h, dt_s, 0.02)
+    let e = ovel.cards.step(mut r.round, dt_s, 0.02)
+    let f = ovel.cards.step(mut r.power, dt_s, 0.004)
+    let g = ovel.cards.step(mut r.frames, dt_s, 0.004)
+    let h = ovel.cards.step(mut r.press, dt_s, 0.002)
+    r.place(mut t)
+    a || b || c || d || e || f || g || h
+}
+
+/// Have it where it goes, at once.
+pub fn Ring.finish(mut r: Ring, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut r.x)
+    ovel.launch.settle(mut r.y)
+    ovel.launch.settle(mut r.w)
+    ovel.launch.settle(mut r.h)
+    ovel.launch.settle(mut r.round)
+    ovel.launch.settle(mut r.power)
+    ovel.launch.settle(mut r.frames)
+    ovel.launch.settle(mut r.press)
+    r.place(mut t)
+}
+
+fn Ring.place(r: Ring, mut t: ovel.core.Tree) {
+    let power = std.f32.clamp(r.power.value, 0.0, 1.0)
+    let frames = std.f32.clamp(r.frames.value, 0.0, 1.0)
+    let (w, h) = (std.f32.max(r.w.value * r.press.value, 0.0), std.f32.max(r.h.value * r.press.value, 0.0))
+    t.set_box(r.node, r.x.value - 0.5 * w, r.y.value - 0.5 * h, w, h)
+    t.set_radius(r.node, std.f32.clamp(r.round.value, 0.0, 0.5 * std.f32.min(w, h)))
+    t.set_bg(r.node, faint(r.color, power * (0.08 + 0.02 * frames)))
+    t.set_edge(r.node, faint(r.color, 0.8 * power))
+    let dot = 1.25 * (1.0 - frames)
+    t.set_box(r.dot, r.at.0 - dot, r.at.1 - dot, 2.0 * dot, 2.0 * dot)
+    t.set_radius(r.dot, dot)
+    t.set_bg(r.dot, faint(r.color, power * (1.0 - frames)))
+}
+
+// ------------------------------------------------------------------ sparks
+
+/// Seconds the sparks of a click fly, how many there are, how far they get,
+/// and how many clicks may be on their way at once.
+const FLY_S: f32 = 0.55
+const SPARKS: u64 = 9u64
+const FAR: f32 = 15.0
+const CLICKS: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+struct Click {
+    x: f32
+    y: f32
+    /// Seconds ago; `FLY_S` or more when it is over.
+    age: f32
+    seed: u32
+}
+
+/// Sparks that fly from each click, with one ripple.
+pub struct Sparks {
+    /// For each click its ripple and then its sparks.
+    nodes: Vec<u32>
+    clicks: Vec<Click>
+    count: u32
+    colors: [u32; 2]
+}
+
+pub fn sparks(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Sparks {
+    let s = Sparks { nodes: Vec.with_capacity<u32>(CLICKS * (SPARKS + 1u64)), clicks: Vec.with_capacity<Click>(CLICKS), count: 0u32, colors: [theme.accent_2, theme.accent] }
+    for _ in 0..CLICKS {
+        s.clicks.push(Click { x: 0.0, y: 0.0, age: FLY_S, seed: 0u32 })
+        let ripple = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
+        t.set_paint_only(ripple, true)
+        t.set_edge(ripple, 0u32)
+        s.nodes.push(ripple)
+        for _ in 0..SPARKS { s.nodes.push(t.add_node(NO_NODE, ovel.core.KIND_LINE, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)) }
+    }
+    s
+}
+
+/// A click at (`x`, `y`) on the screen. It takes the place of the oldest.
+pub fn Sparks.on_press(mut s: Sparks, x: f32, y: f32) {
+    let k = (s.count.to_u64()) % CLICKS
+    s.count = s.count + 1u32
+    s.clicks[k] = Click { x, y, age: 0.0, seed: s.count }
+}
+
+/// From 0 to 1, by chance.
+@overflow(wrap)
+fn chance(seed: u32) -> f32 {
+    let v = seed * 2654435769u32
+    v = (v ^ (v >> 15u32)) * 2246822519u32
+    v = v ^ (v >> 13u32)
+    (v & 65535u32).to_f32() / 65536.0
+}
+
+fn part(v: f32, a: f32, b: f32) -> f32 { std.f32.clamp((v - a) / (b - a), 0.0, 1.0) }
+
+pub fn Sparks.tick(mut s: Sparks, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for k in 0..CLICKS {
+        let c = s.clicks[k]
+        if c.age >= FLY_S { continue }
+        c.age = c.age + dt_s
+        s.clicks[k] = c
+        s.draw(mut t, k)
+        if c.age < FLY_S { moves = true }
+    }
+    moves
+}
+
+/// End them at once.
+pub fn Sparks.finish(mut s: Sparks, mut t: ovel.core.Tree) {
+    let _ = s.tick(mut t, FLY_S)
+}
+
+fn Sparks.draw(s: Sparks, mut t: ovel.core.Tree, k: u64) {
+    let c = s.clicks[k]
+    let first = k * (SPARKS + 1u64)
+    let p = c.age / FLY_S
+    if p >= 1.0 {
+        t.set_edge(s.nodes[first], 0u32)
+        for i in 1..SPARKS + 1u64 { t.set_bg(s.nodes[first + i], 0u32) }
+        return
+    }
+    let r = 2.0 + 8.0 * ovel.motion.ease_out(part(p, 0.0, 0.8))
+    t.set_box(s.nodes[first], c.x - r, c.y - r, 2.0 * r, 2.0 * r)
+    t.set_radius(s.nodes[first], r)
+    t.set_edge(s.nodes[first], faint(s.colors[0], 0.35 * (1.0 - part(p, 0.1, 0.8))))
+    for i in 0..SPARKS {
+        let dice = c.seed * 97u32 + i.to_u32() * 7u32
+        let turn = (i.to_f32() + 0.7 * (chance(dice) - 0.5)) / SPARKS.to_f32()
+        let far = FAR * (0.65 + 0.5 * chance(dice + 1u32))
+        // Its end sets off later than its tip, and catches up with it.
+        let (ax, ay) = ovel.path.on_circle(c.x, c.y, 3.0 + far * ovel.motion.ease_out(part(p, 0.18, 1.0)), turn)
+        let (bx, by) = ovel.path.on_circle(c.x, c.y, 3.0 + far * ovel.motion.ease_out(p), turn)
+        let id = s.nodes[first + 1u64 + i]
+        t.set_line(id, ax, ay, bx, by, 1.2 * (1.0 - p).sqrt())
+        t.set_bg(id, s.colors[i % 2u64])
+    }
+}

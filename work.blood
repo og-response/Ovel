@@ -356,7 +356,9 @@ pub struct BusyCard {
     w: f32
     h: f32
     r: f32
+    /// At its front, and where it ends.
     color: u32
+    tail: u32
     busy: bool
     /// Where the front of the light is, in rounds.
     at: f32
@@ -366,13 +368,30 @@ pub struct BusyCard {
 pub fn busy_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> BusyCard {
     let r = theme.radius + 4.0
     let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, y, w, h, r, theme.surface).node_id
-    let c = BusyCard { node, lines: Vec.with_capacity<u32>(LINES), x: x + 0.5 * WIDE, y: y + 0.5 * WIDE, w: w - WIDE, h: h - WIDE, r: r - 0.5 * WIDE, color: theme.accent, busy: false, at: 0.0, power: ovel.cards.spring(0.0, 0.9, 0.0) }
+    running_light(mut t, node, layer, x, y, w, h, r, theme.accent, theme.accent, 0.0)
+}
+
+/// The light alone, round the edge of a box that is there already: from
+/// `color` at its front to `tail`, `at` of a round from the middle of the top.
+/// It goes under `parent`, which is its `node`.
+pub fn running_light(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, tail: u32, at: f32) -> BusyCard {
+    let c = BusyCard { node: parent, lines: Vec.with_capacity<u32>(LINES), x: 0.0, y: 0.0, w: 0.0, h: 0.0, r: 0.0, color, tail, busy: false, at, power: ovel.cards.spring(0.0, 0.9, 0.0) }
+    c.fit(x, y, w, h, r)
     for _ in 0..LINES {
-        let id = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, theme.text)
+        let id = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, color)
         t.set_visible(id, false)
         c.lines.push(id)
     }
     c
+}
+
+/// The box has another rect or other corners, from the next `tick` on.
+pub fn BusyCard.fit(mut c: BusyCard, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    c.x = x + 0.5 * WIDE
+    c.y = y + 0.5 * WIDE
+    c.w = w - WIDE
+    c.h = h - WIDE
+    c.r = r - 0.5 * WIDE
 }
 
 /// The light comes while the card is busy, and goes softly.
@@ -432,7 +451,7 @@ pub fn BusyCard.tick(mut c: BusyCard, mut t: ovel.core.Tree, dt_s: f32) -> bool 
         // Bright soon after its front, and then long and faint.
         let p = (k.to_f32() + 0.5) / LINES.to_f32()
         let near = std.f32.min(p / 0.12, 1.0)
-        t.set_bg(id, faded(c.color, power * near * (1.0 - p) * (1.0 - p)))
+        t.set_bg(id, faded(ovel.render.lerp_rgba(c.color, c.tail, (p * 255.0).to_u32()), power * near * (1.0 - p) * (1.0 - p)))
         ax = bx
         ay = by
     }

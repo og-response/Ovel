@@ -1,0 +1,243 @@
+/// The gallery's tenth page: an assistant one writes to and speaks with, text
+/// that lives, and what is drawn around the pointer.
+namespace ovel_gallery
+
+const WEEKEND: str = "Take the night train on Friday at 21:40 and you wake up by the sea. The weather holds until Sunday evening, and the small hotel at the harbour still has a room with a view of the boats."
+/// When each part of the answer comes, in seconds after the question.
+const COMES: [f32; 6] = [0.3, 1.7, 3.1, 4.6, 5.0, 8.2]
+
+pub struct Helper {
+    ball: ovel.backdrop.VoiceBall
+    state: ovel.living.MorphText
+    modes: ovel.pickers.Segmented
+    found: ovel.living.DecodeText
+    pad: u32
+    question: u32
+    bubble: u32
+    thought: ovel.assistant.ThinkingSteps
+    answer: ovel.living.StreamText
+    ask: ovel.assistant.PromptBox
+    clip: u32
+    touch: ovel.motion.Touch
+    trail: ovel.pointer.Trail
+    ring: ovel.pointer.Ring
+    sparks: ovel.pointer.Sparks
+    layer: u16
+    top: f32
+    /// Seconds since the question, or under 0, and how much of the plan is done.
+    since: f32
+    part: u64
+    /// Bytes of the answer that came.
+    said: u64
+    time: f32
+}
+
+pub fn build_helper(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Helper {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    page_title(mut t, theme, layer, "Ovel kit for an assistant", top)
+
+    let a = ovel.dashboard.card(mut t, NONE, layer, theme, 16.0, top + 34.0, 200.0, 224.0).body
+    let ball = ovel.backdrop.voice_ball(mut t, a, layer, 36.0, top + 34.0, 160.0)
+    let state = ovel.living.morph_text(mut t, a, layer, theme, "Listening", 32.0, top + 198.0, 1.5, 12u64)
+    let modes = ovel.pickers.segmented_wide(mut t, a, layer, theme, ["Idle", "Listen", "Think", "Speak"], 30.0, top + 230.0, 172.0, 1u64)
+
+    let b = ovel.dashboard.card(mut t, NONE, layer, theme, 16.0, top + 274.0, 200.0, 110.0).body
+    let found = ovel.living.decode_text(mut t, b, layer, theme, 32.0, top + 286.0, 1.5, 24u64)
+    note(mut t, theme, b, layer, "Point here, and click", 30.0, top + 308.0)
+
+    let c = ovel.dashboard.card(mut t, NONE, layer, theme, 232.0, top + 34.0, 392.0, 350.0).body
+    let words = "Where can we go this weekend, without a flight?"
+    let w = ovel.widgets.text_width(t, words)
+    let bubble = t.add_node(c, ovel.core.KIND_BOX, layer, 612.0 - w - 16.0, top + 46.0, w + 16.0, 21.0, theme.surface_alt, theme.text)
+    t.set_radius(bubble, 8.0)
+    let question = ovel.widgets.label(mut t, bubble, layer, theme, words, 612.0 - w - 8.0, top + 46.0 + 0.5 * (21.0 - ovel.widgets.text_height(t, 1u64))).node_id
+    let thought = ovel.assistant.thinking_steps(mut t, c, layer, theme, "Thinking", 246.0, top + 76.0, 364.0)
+    let answer = ovel.living.stream_text(mut t, c, layer, theme, 248.0, top + 180.0, 356.0)
+    let ask = ovel.assistant.prompt_box(mut t, c, layer, theme, "Ask anything", 242.0, top + 374.0, 372.0)
+    let clip = ask.tool(mut t, ovel.icons.LINK, "")
+    let model = ask.tool(mut t, ovel.icons.BOLT, "Quick answer")
+
+    let touch = ovel.motion.touch(theme)
+    for id in [clip, model] { touch.add(t, id) }
+    modes.add_touch(t, mut touch)
+    modes.animate()
+    let p = Helper {
+        ball, state, modes, found, pad: b, question, bubble, thought, answer, ask, clip, touch
+        trail: ovel.pointer.trail(mut t, 0u16, theme), ring: ovel.pointer.ring(mut t, 0u16, theme), sparks: ovel.pointer.sparks(mut t, 0u16, theme)
+        layer, top, since: 0.0, part: 0u64, said: 0u64, time: 0.0
+    }
+    p.trail.ground = theme.surface
+    p.found.set(mut t, "Welcome back, Ada")
+    p.ball.set(.Listening, 0.4)
+    p.ask.set_busy(mut t, true)
+    p
+}
+
+/// The user sends what is in the box: the plan begins anew.
+fn Helper.send(mut p: Helper, mut t: ovel.core.Tree) {
+    let words = p.ask.take(mut t)
+    if words != "" {
+        let shown = ovel.widgets.ellipsized(t, words, 330.0)
+        let w = ovel.widgets.text_width(t, shown)
+        let i = p.question.to_u64()
+        let _ = t.set_rect(p.question, 612.0 - w - 8.0, t.y[i], w, t.h[i])
+        let k = p.bubble.to_u64()
+        let _ = t.set_rect(p.bubble, 612.0 - w - 16.0, t.y[k], w + 16.0, t.h[k])
+        t.set_text(p.question, shown)
+    }
+    p.thought.begin(mut t, "Thinking")
+    p.answer.clear(mut t)
+    p.ask.set_busy(mut t, true)
+    p.since = 0.0
+    p.part = 0u64
+    p.said = 0u64
+}
+
+fn Helper.stop(mut p: Helper, mut t: ovel.core.Tree) {
+    p.thought.finish(mut t, "Stopped after")
+    p.ask.set_busy(mut t, false)
+    p.since = -1.0
+}
+
+/// What a model would send, at the times of the plan.
+fn Helper.go_on(mut p: Helper, mut t: ovel.core.Tree, dt_s: f32) {
+    if p.since < 0.0 { return }
+    p.since = p.since + dt_s
+    while p.part < COMES.len() && p.since >= COMES[p.part] {
+        if p.part == 0u64 {
+            p.thought.push(mut t, "Looking at trains from your station")
+        } else if p.part == 1u64 {
+            p.thought.note(mut t, "14 connections, 3 of them overnight")
+            p.thought.push(mut t, "Checking the weather by the sea")
+        } else if p.part == 2u64 {
+            p.thought.note(mut t, "Sunny until Sunday evening")
+            p.thought.push(mut t, "Comparing small hotels")
+        } else if p.part == 3u64 {
+            p.thought.finish(mut t, "Thought for")
+        }
+        p.part = p.part + 1u64
+    }
+    // The answer moves up while the steps fold.
+    t.move_to(p.answer.node, 248.0, p.top + 76.0 + p.thought.height() + 6.0)
+    if p.part < 5u64 { return }
+    let b: [u8] = WEEKEND
+    let to = std.num.min(((p.since - COMES[4]) * 62.0).to_u64(), b.len())
+    if to > p.said + 5u64 || (to == b.len() && to > p.said) {
+        p.answer.push(mut t, std.text.from_utf8_lossy(b[p.said..to]))
+        p.said = to
+    }
+    if p.said == b.len() {
+        p.ask.set_busy(mut t, false)
+        p.since = -1.0
+    }
+}
+
+/// The page in the middle of things, for an image of it.
+pub fn Helper.pose(mut p: Helper, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let _ = p.ask.attach(mut t, ovel.icons.IMAGE, "harbour.jpg", "2.4 MB")
+    let _ = p.ask.attach(mut t, ovel.icons.FILE, "budget.xlsx", "18 KB")
+    p.ask.set_words(mut t, "And something for the evening")
+    for _ in 0..240u64 { let _ = p.tick(mut t, mut images, 0.016) }
+    p.answer.push(mut t, "Take the night train on Friday at 21:40 and you wake up by the sea. The weather holds until ")
+    let _ = p.answer.tick(mut t, 0.6)
+    t.move_to(p.answer.node, 248.0, p.top + 172.0)
+    for i in 0..14u64 {
+        let a = i.to_f32() / 13.0
+        p.trail.on_move(40.0 + 130.0 * a, p.top + 356.0 - 60.0 * a * (1.0 - a) * (1.0 + a))
+        let _ = p.trail.tick(mut t, 0.02)
+    }
+    p.ring.on_move(t, NONE, 170.0, p.top + 356.0)
+    p.ring.finish(mut t)
+    p.sparks.on_press(170.0, p.top + 356.0)
+    let _ = p.sparks.tick(mut t, 0.2)
+}
+
+pub fn Helper.tick(mut p: Helper, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let moves = p.since >= 0.0
+    p.time = p.time + dt_s
+    p.go_on(mut t, dt_s)
+    // A voice, as a microphone would measure it.
+    if p.ball.voice == .Listening || p.ball.voice == .Speaking {
+        let v = 0.5 + 0.3 * (p.time * 7.3).sin() + 0.2 * (p.time * 17.1).sin()
+        let who = p.ball.voice
+        p.ball.set(who, v * (0.6 + 0.4 * (p.time * 1.7).sin()))
+    }
+    if p.ball.tick(mut t, mut images, dt_s) { moves = true }
+    if p.state.tick(mut t, dt_s) { moves = true }
+    if p.modes.tick(mut t, dt_s) { moves = true }
+    if p.found.tick(mut t, dt_s) { moves = true }
+    if p.thought.tick(mut t, dt_s) { moves = true }
+    if p.answer.tick(mut t, dt_s) { moves = true }
+    if p.ask.tick(mut t, dt_s) { moves = true }
+    if p.trail.tick(mut t, dt_s) { moves = true }
+    if p.ring.tick(mut t, dt_s) { moves = true }
+    if p.sparks.tick(mut t, dt_s) { moves = true }
+    if p.touch.tick(mut t, dt_s) { moves = true }
+    moves
+}
+
+pub fn Helper.on_move(mut p: Helper, t: ovel.core.Tree, node: u32, x: f32, y: f32) {
+    p.touch.on_hover(t, node)
+    if y + t.layer_view(p.layer).dy < p.top {
+        p.ring.on_leave()
+        return
+    }
+    p.ring.on_move(t, node, x, y)
+    if ovel.cards.is_in(t, node, p.pad) { p.trail.on_move(x, y) }
+}
+
+pub fn Helper.on_leave(mut p: Helper, t: ovel.core.Tree) {
+    p.touch.on_hover(t, NONE)
+    p.ring.on_leave()
+}
+
+pub fn Helper.on_press(mut p: Helper, t: ovel.core.Tree, hit: u32, x: f32, y: f32) {
+    p.touch.on_press(t, hit)
+    p.ring.on_press()
+    if ovel.cards.is_in(t, hit, p.pad) { p.sparks.on_press(x, y) }
+}
+
+fn Helper.show(mut p: Helper, mut t: ovel.core.Tree) {
+    let i = p.modes.selected
+    let name = ["Ready", "Listening", "Thinking", "Speaking"][i]
+    p.state.set(mut t, name)
+    p.ball.set(if i == 0u64 { .Idle } else if i == 1u64 { .Listening } else if i == 2u64 { .Thinking } else { .Speaking }, 0.4)
+}
+
+fn Helper.answer_to(mut p: Helper, mut t: ovel.core.Tree, move r: ovel.assistant.PromptReply) -> ovel.controls.KeyReply {
+    match r {
+        .Ignored => .Ignored
+        .Send => { p.send(mut t); .Done }
+        .Stop => { p.stop(mut t); .Done }
+        .Field(k) => k
+        _ => .Done
+    }
+}
+
+pub fn Helper.on_click(mut p: Helper, mut t: ovel.core.Tree, n: u32) -> bool {
+    if ovel.cards.is_in(t, n, p.pad) {
+        p.found.set(mut t, if p.time % 2.0 < 1.0 { "Signal found" } else { "Welcome back, Ada" })
+        return true
+    }
+    if n == p.clip || t.parents[n.to_u64()] == p.clip {
+        let _ = p.ask.attach(mut t, ovel.icons.FILE, "notes.txt", "3 KB")
+        return true
+    }
+    if p.modes.on_click(mut t, n) {
+        p.show(mut t)
+        return true
+    }
+    let r = p.ask.on_click(mut t, n)
+    p.thought.on_click(mut t, n) || p.answer_to(mut t, move r).took()
+}
+
+pub fn Helper.on_key(mut p: Helper, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    let focused = st.focused
+    if p.modes.on_key(mut t, mut st, key) {
+        p.show(mut t)
+        return .Done
+    }
+    if p.thought.on_key(mut t, focused, key) { return .Done }
+    let r = p.ask.on_key(mut t, focused, key, mods)
+    p.answer_to(mut t, move r)
+}
