@@ -78,3 +78,55 @@ test "style: there is no focus ring round a card that cannot be seen" {
     ring.follow(mut t, id)
     assert !t.shown(ring.top)
 }
+
+test "style: an edge is a ring in the fill's own shape, and costs no node" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 5.0, 5.0, 40.0, 20.0, 0x202020FFu32, 0xFFFFFFFFu32)
+    t.set_radius(id, 6.0)
+    let before = t.len()
+    t.set_edge(id, 0xFFFFFF80u32)
+    assert t.len() == before && t.has_edge(id.to_u64())
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 60u32, 0x000000FFu32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    // One pixel at zoom 2: half of the way to white, and the fill inside it.
+    for (x, y) in [(50u32, 10u32), (50u32, 49u32), (10u32, 30u32), (89u32, 30u32)] { assert fb.pixel_at(x, y) == 0x909090FFu32 }
+    for (x, y) in [(50u32, 11u32), (50u32, 48u32), (11u32, 30u32), (88u32, 30u32), (50u32, 30u32)] { assert fb.pixel_at(x, y) == 0x202020FFu32 }
+    assert fb.pixel_at(10u32, 10u32) == 0x000000FFu32
+    // The round part has it too: somewhere on the diagonal it is lighter than the fill.
+    let lightest = 0u32
+    for k in 10u32..22u32 { lightest = std.num.max(lightest, fb.pixel_at(k, k) >> 24u32) }
+    assert lightest > 0x38u32
+    t.set_edge(id, 0u32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    assert fb.pixel_at(50u32, 10u32) == 0x202020FFu32
+}
+
+test "style: a shadow is drawn the same whether or not what is on it hides its middle" {
+    for (r, y) in [(0.0f32, 12.0f32), (6.0, 12.0), (6.0, 30.0)] {
+        let frames = Vec.with_capacity<Vec<u32>>(2u64)
+        for apart in [false, true] {
+            let t = ovel.core.Tree.new()
+            let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 70.0, 0x4060A0FFu32, 0u32)
+            let under = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 10.0, 10.0, 80.0, 50.0, 0x00000090u32, 0u32)
+            t.set_soft(under, 12.0)
+            // A node between them: the shadow no longer knows what comes over it.
+            if apart { let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 1.0, 0x4060A0FFu32, 0u32) }
+            let on = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 18.0, y, 60.0, 36.0, 0x202020FFu32, 0u32)
+            t.set_radius(on, r)
+            t.set_edge(on, 0xFFFFFF30u32)
+            let dl = ovel.render.DrawList.new()
+            let fb = ovel.render.FrameBuffer.new(100u32, 70u32, 0x000000FFu32)
+            let (_, _) = t.commit_frame()
+            let _ = dl.sync(t)
+            let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+            frames.push(fb.pixels.clone())
+        }
+        assert frames[0u64] == frames[1u64]
+    }
+}

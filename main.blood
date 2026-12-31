@@ -330,7 +330,7 @@ test "render: gradient bar, border stroke, and PPM image export" {
 test "render: batches keep every instance and its own color" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(4u64)
-    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 6.0, 6.0)
     let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "OK", 4.0, 4.0)
     t.move_to(b.node_id, 8.0, 0.0)
     let dl = ovel.render.DrawList.new()
@@ -340,9 +340,9 @@ test "render: batches keep every instance and its own color" {
     assert dl.instance_count() == 2u64
     let fb = ovel.render.FrameBuffer.new(16u32, 8u32, 0x000000FF)
     ovel.render.rasterize(dl, mut fb)
-    assert fb.pixel_at(1u32, 1u32) == theme.surface
+    assert fb.pixel_at(3u32, 3u32) == theme.surface
     assert fb.pixel_at(9u32, 1u32) == theme.accent
-    assert fb.pixel_at(5u32, 1u32) == 0x000000FF
+    assert fb.pixel_at(7u32, 1u32) == 0x000000FF
 }
 
 test "render: layer scroll moves pixels and the scroll view clips them" {
@@ -572,6 +572,7 @@ test "render: damage covers only what changed, and a repaint equals a full redra
     let t = ovel.core.Tree.with_capacity(4u64)
     let _ = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 8.0, 8.0)
     let b = ovel.widgets.panel(mut t, ovel.core.NO_NODE, 0u16, theme, 4.0, 4.0)
+    t.set_edge(b.node_id, 0u32)
     t.move_to(b.node_id, 10.0, 2.0)
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(16u32, 16u32, 0x000000FF)
@@ -949,12 +950,12 @@ test "controls: a text input edits through keys, with a placeholder and a caret"
 
     assert ti.on_text(mut t, st.focused, "hi")
     assert ti.content() == "hi" && t.text_str(ti.text_id) == "hi" && t.fg[ti.text_id.to_u64()] == theme.text
-    // The caret sits in the gap after the second glyph: 10 + 2 + 2 * 6 - 1.
-    assert t.x[ti.caret.to_u64()] == 23.0
-    assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 29.0
+    // The caret sits in the gap after the second glyph: 10 + 4 + 2 + 2 * 6 - 1.
+    assert t.x[ti.caret.to_u64()] == 27.0
+    assert ti.on_text(mut t, st.focused, "ж") && t.x[ti.caret.to_u64()] == 33.0
     assert ti.on_key(mut t, st.focused, ovel.input.KEY_BACKSPACE, 0u8).took() && ti.content() == "hi"
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && t.x[ti.caret.to_u64()] == 11.0
-    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8).took() && t.x[ti.caret.to_u64()] == 23.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && t.x[ti.caret.to_u64()] == 15.0
+    assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, 0u8).took() && t.x[ti.caret.to_u64()] == 27.0
     assert ti.undo(mut t) && ti.content() == "hiж"
     ti.set_content(mut t, "")
     assert t.text_str(ti.text_id) == "Search" && t.fg[ti.text_id.to_u64()] == theme.text_muted
@@ -1169,18 +1170,18 @@ test "controls: a text input scrolls sideways, selects, and places the caret by 
     let shift = ovel.input.MOD_SHIFT
     let ctrl = ovel.input.MOD_CTRL
 
-    // 20 characters are wider than the box: the layer scrolls 23 px, so
-    // the caret (content x 131) shows 2 px inside the right edge.
+    // 20 characters are wider than the box: the layer scrolls 31 px, so
+    // the caret (content x 135) shows 2 px before the right padding.
     assert ti.on_text(mut t, st.focused, "abcdefghijklmnopqrst")
     let sx = t.layers[ti.layer.to_u64()].scroll_x
-    assert sx == 23.0 && t.x[ti.caret.to_u64()] - sx == 108.0
+    assert sx == 31.0 && t.x[ti.caret.to_u64()] - sx == 104.0
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
     // Home scrolls back; Shift+End selects everything and scrolls again.
     assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && t.layers[ti.layer.to_u64()].scroll_x == 0.0
     assert ti.on_key(mut t, st.focused, ovel.input.KEY_END, shift).took()
     let s = ti.sel_first.to_u64()
-    assert t.shown(ti.sel_first) && t.x[s] == 11.0 && t.w[s] == 120.0 && !t.shown(ti.sel_mid)
+    assert t.shown(ti.sel_first) && t.x[s] == 15.0 && t.w[s] == 120.0 && !t.shown(ti.sel_mid)
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
     // Shift+Left shrinks it by one character; Left collapses it.
@@ -1193,10 +1194,10 @@ test "controls: a text input scrolls sideways, selects, and places the caret by 
     assert !ti.on_key(mut t, st.focused, ovel.input.KEY_ENTER, 0u8).took()
     assert !ti.on_key(mut t, st.focused, ovel.input.KEY_UP, 0u8).took()
     // A click between "hello" and " world" puts the caret there; Shift+click selects to the end.
-    assert ti.on_pointer(mut t, st.focused, 42.0, 15.0, false) && ti.ed.cursor == 5u64 && ti.ed.anchor == 5u64
+    assert ti.on_pointer(mut t, st.focused, 46.0, 15.0, false) && ti.ed.cursor == 5u64 && ti.ed.anchor == 5u64
     assert ti.on_pointer(mut t, st.focused, 200.0, 15.0, true) && ti.ed.cursor == 11u64 && ti.ed.anchor == 5u64
-    assert t.shown(ti.sel_first) && t.x[s] == 41.0 && t.w[s] == 36.0
-    assert !ti.on_pointer(mut t, ovel.core.NO_NODE, 42.0, 15.0, false)
+    assert t.shown(ti.sel_first) && t.x[s] == 45.0 && t.w[s] == 36.0
+    assert !ti.on_pointer(mut t, ovel.core.NO_NODE, 46.0, 15.0, false)
     // Delete removes the selection, then the character after the caret.
     assert ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8).took() && ti.content() == "hello"
     assert ti.on_key(mut t, st.focused, ovel.input.KEY_HOME, 0u8).took() && ti.on_key(mut t, st.focused, ovel.input.KEY_DELETE, 0u8).took()
@@ -1217,8 +1218,8 @@ test "controls: a text input scrolls sideways, selects, and places the caret by 
 test "controls: a text area wraps, moves by line, selects across lines and scrolls down" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.with_capacity(16u64)
-    // 60 px holds 9 columns; 3 rows make a 31 px box.
-    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, theme, "Notes", 0.0, 0.0, 60.0, 3u64)
+    // 68 px holds 9 columns between its paddings of 4 px; 3 rows make a 31 px box.
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, theme, "Notes", 0.0, 0.0, 68.0, 3u64)
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(80u32, 40u32, 0x000000FF)
     let st = ovel.input.InputState.new()
@@ -1257,7 +1258,7 @@ test "controls: a text area wraps, moves by line, selects across lines and scrol
     assert ta.content() == "one two three four five\n six seven" && ta.lines.len() == 5u64
     // A text that ends in a line break puts the caret on an empty line after it.
     ta.set_content(mut t, "ab\n")
-    assert ta.line_count() == 2u64 && t.y[ta.caret.to_u64()] == 11.0 && t.x[ta.caret.to_u64()] == 1.0
+    assert ta.line_count() == 2u64 && t.y[ta.caret.to_u64()] == 11.0 && t.x[ta.caret.to_u64()] == 5.0
     // A click on the first line, past its end, lands at its end.
     assert ta.on_pointer(mut t, st.focused, 50.0, 3.0, false) && ta.ed.cursor == 2u64
     let _ = sync_frame(mut t, mut dl, mut fb)
@@ -1480,9 +1481,9 @@ test "alloc: warm controls and list scrolls allocate nothing" {
 test "showcase: a settings panel drives every control, patching only what changed" {
     let r = ovel.showcase.run_settings()
     assert r.nodes == 53u64 && r.controls == 13u64
-    // The click shows the check mark and moves the focus ring: 5 nodes,
+    // The click fills the box, shows the check mark and moves the focus ring: 6 nodes,
     // one instance each, inside a 16x16 box.
-    assert r.toggle_dirty == 5u64 && r.toggle_written == 5u64 && r.toggle_damage_px == 256u64
+    assert r.toggle_dirty == 6u64 && r.toggle_written == 6u64 && r.toggle_damage_px == 256u64
     assert r.selected_tab == 1u64 && r.slider_permille == 750u32 && r.typed == "Ovel"
     // The list scroll stays inside the encoded band: the layer moves, no
     // instance is written, and only the list's viewport repaints.

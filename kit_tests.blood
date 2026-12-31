@@ -176,7 +176,7 @@ test "pickers: a select opens, highlights with the keys and picks" {
     assert t.text_str(s.text_id) == "Medium" && !t.shown(s.popup.rows[0])
     assert s.on_click(mut t, s.chevron) && s.popup.open && s.popup.hot == 1u64
     s.hover(mut t, s.popup.rows[2])
-    assert s.popup.hot == 2u64 && t.bg[s.popup.rows[2].to_u64()] == theme.accent
+    assert s.popup.hot == 2u64 && t.bg[s.popup.rows[2].to_u64()] == theme.hot()
     assert s.on_click(mut t, s.popup.rows[2]) && !s.popup.open && t.text_str(s.text_id) == "Large"
     // Closed, Up changes the option; open, it moves the highlight and Enter picks.
     assert s.on_key(mut t, s.field, ovel.input.KEY_UP) && s.selected == 1u64
@@ -1108,41 +1108,41 @@ test "controls: a double click selects a word, a third press the line, and a dra
     let ti = field(mut t, "one two three")
     let id = ti.box_id
     let st = ovel.input.InputState.new()
-    // Characters are 6 px wide from x = 12. The right half of the "o" of
+    // Characters are 6 px wide from x = 16. The right half of the "o" of
     // "two" is still "two", though the nearest gap is after it.
-    let _ = st.pointer_down(t, 53.0, 15.0, .Left, 0u8, 0u32)
-    assert st.focused == id && ti.on_press(mut t, id, 53.0, 15.0, st.clicks, false) && ti.ed.cursor == 7u64
+    let _ = st.pointer_down(t, 57.0, 15.0, .Left, 0u8, 0u32)
+    assert st.focused == id && ti.on_press(mut t, id, 57.0, 15.0, st.clicks, false) && ti.ed.cursor == 7u64
     st.capture(id, 0.0)
     // The hand shakes a little between the presses.
-    let .DragStart(d) = st.pointer_move(t, 53.5, 15.0) else {
+    let .DragStart(d) = st.pointer_move(t, 57.5, 15.0) else {
         assert false
         return
     }
     ti.on_drag(mut t, d.x, d.y)
-    let _ = st.pointer_up(t, 53.5, 15.0, .Left)
-    let _ = st.pointer_down(t, 53.0, 15.0, .Left, 0u8, 200u32)
-    assert st.clicks == 2u32 && ti.on_press(mut t, id, 53.0, 15.0, st.clicks, false) && ti.ed.selected() == "two"
+    let _ = st.pointer_up(t, 57.5, 15.0, .Left)
+    let _ = st.pointer_down(t, 57.0, 15.0, .Left, 0u8, 200u32)
+    assert st.clicks == 2u32 && ti.on_press(mut t, id, 57.0, 15.0, st.clicks, false) && ti.ed.selected() == "two"
     // The drag takes whole words, both ways, and keeps the first one.
-    ti.on_drag(mut t, 62.0, 15.0)
+    ti.on_drag(mut t, 66.0, 15.0)
     assert ti.ed.selected() == "two three" && ti.ed.cursor == 13u64
-    ti.on_drag(mut t, 20.0, 15.0)
+    ti.on_drag(mut t, 24.0, 15.0)
     assert ti.ed.selected() == "one two" && ti.ed.cursor == 0u64
-    ti.on_drag(mut t, 50.0, 90.0)
+    ti.on_drag(mut t, 54.0, 90.0)
     assert ti.ed.selected() == "two"
-    assert ti.on_press(mut t, id, 53.0, 15.0, 3u32, false) && ti.ed.selected() == "one two three"
+    assert ti.on_press(mut t, id, 57.0, 15.0, 3u32, false) && ti.ed.selected() == "one two three"
     // Past the end a double click takes the last word.
     assert ti.on_press(mut t, id, 170.0, 15.0, 2u32, false) && ti.ed.selected() == "three"
     // One press and a drag select characters; Shift goes on from the anchor.
-    assert ti.on_press(mut t, id, 12.0, 15.0, 1u32, false)
-    ti.on_drag(mut t, 24.0, 15.0)
+    assert ti.on_press(mut t, id, 16.0, 15.0, 1u32, false)
+    ti.on_drag(mut t, 28.0, 15.0)
     assert ti.ed.selected() == "on"
-    assert ti.on_press(mut t, id, 30.0, 15.0, 2u32, true) && ti.ed.selected() == "one"
+    assert ti.on_press(mut t, id, 34.0, 15.0, 2u32, true) && ti.ed.selected() == "one"
     assert !ti.on_press(mut t, ovel.core.NO_NODE, 30.0, 15.0, 1u32, false)
 
     // Lines of a text area, up to their line breaks.
     let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Notes", 0.0, 40.0, 100.0, 3u64)
     ta.set_content(mut t, "ab cd\nef\ngh")
-    assert ta.on_press(mut t, ta.box_id, 10.0, 45.0, 3u32, false) && ta.ed.selected() == "ab cd"
+    assert ta.on_press(mut t, ta.box_id, 14.0, 45.0, 3u32, false) && ta.ed.selected() == "ab cd"
     ta.on_drag(mut t, 5.0, 55.0)
     assert ta.ed.selected() == "ab cd\nef"
 }
@@ -1264,8 +1264,8 @@ test "kit: fields and buttons round by the theme's radius, switches and chips ar
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(200u32, 80u32, 0x000000FFu32)
     let _ = kit_frame(mut t, mut dl, mut fb)
-    // At zoom 1 the theme's 3 units are a 3 px radius.
-    assert shape_at(dl, t, field.box_id) == 3u32 << ovel.render.SHAPE_RADIUS_SHIFT
+    // At zoom 1 the theme's 3 units are a 3 px radius, and the edge is a pixel.
+    assert shape_at(dl, t, field.box_id) == 3u32 << ovel.render.SHAPE_RADIUS_SHIFT | 1u32 << ovel.render.SHAPE_EDGE_SHIFT
     // A pill's radius is half its height.
     let track = sw.track.to_u64()
     assert shape_at(dl, t, sw.track) == (t.h[track].to_i32() / 2i32).cast_unsigned() << ovel.render.SHAPE_RADIUS_SHIFT
@@ -1278,20 +1278,13 @@ test "kit: fields and buttons round by the theme's radius, switches and chips ar
     assert shape_at(dl, t, b.node_id) == 0u32
 }
 
-test "kit: accent strips and bars stay inside their rounded boxes" {
+test "kit: the bar of a callout stays inside its rounded box" {
     let theme = ovel.visual.Theme.obsidian()
     let t = ovel.core.Tree.new()
-    let d = ovel.surfaces.dialog(mut t, 0u16, theme, "Delete?", "It cannot be undone.", "No", "Yes", 200.0, 120.0, 120.0)
     let c = ovel.display.callout(mut t, ovel.core.NO_NODE, 0u16, theme, ovel.display.TONE_DANGER, "Failed", "3 tests failed.", 4.0, 4.0, 60.0)
-    d.set_open(mut t, true)
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(200u32, 120u32, 0x000000FFu32)
     let _ = kit_frame(mut t, mut dl, mut fb)
-    let p = d.panel.to_u64()
-    let (x, y, w) = (t.x[p].to_u32(), t.y[p].to_u32(), t.w[p].to_u32())
-    // The panel's corner pixel is cut, so the strip must not fill it.
-    assert fb.pixel_at(x, y) != theme.accent && fb.pixel_at(x + w - 1u32, y) != theme.accent
-    assert fb.pixel_at(x + w / 2u32, y) == theme.accent
     let b = c.box_id.to_u64()
     let red = ovel.display.tone_color(theme, ovel.display.TONE_DANGER)
     assert fb.pixel_at(t.x[b].to_u32(), t.y[b].to_u32()) != red
@@ -1330,7 +1323,7 @@ test "icons: a shape fills its square to the edge and not past it, and scales wi
     let drawn: u64 = 0u64
     for i in 0..ovel.font.ICON_COUNT {
         let code = ovel.font.ICON_FIRST + i
-        let .Some(small) = ovel.icons.shape(code, 16.0) else { continue }
+        let .Some(small) = ovel.icons.shape(code, 16.0) else { assert false; return }
         let .Some(big) = ovel.icons.shape(code, 48.0) else { assert false; return }
         drawn = drawn + 1u64
         let n = ovel.path.count(small.bytes)
@@ -1344,9 +1337,9 @@ test "icons: a shape fills its square to the edge and not past it, and scales wi
             y1 = std.f32.max(y1, y)
         }
         assert x0 >= 1.0 && y0 >= 1.0 && x1 <= 15.0 && y1 <= 15.0
-        assert std.f32.max(x1 - x0, y1 - y0) >= 8.0
+        assert std.f32.max(x1 - x0, y1 - y0) >= (if code == ovel.icons.DOT { 5.0f32 } else { 8.0 })
     }
-    assert drawn == 21u64 && ovel.icons.shape(ovel.icons.HEART, 16.0) is .None
+    assert drawn == ovel.font.ICON_COUNT.to_u64() && ovel.icons.shape(65u32, 16.0) is .None
     let t = ovel.core.Tree.new()
     let id = ovel.display.smooth_icon(mut t, ovel.core.NO_NODE, 0u16, ovel.icons.PLUS, 0.0, 0.0, 16.0, 0xFFFFFFFFu32)
     let dl = ovel.render.DrawList.new()

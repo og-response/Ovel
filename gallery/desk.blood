@@ -25,7 +25,7 @@ const ANSWER: [str; 14] = ["Good", " question.", " The", " loom", " writes", " o
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
 pub fn build_desk(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Desk {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit at work", 16.0, top + 8.0, theme.accent, theme.warn)
+    page_title(mut t, theme, layer, "Ovel kit at work", top)
     let items = [
         ovel.sidebar.Item { icon: ovel.icons.HOME, title: "Overview" },
         ovel.sidebar.Item { icon: ovel.icons.MAIL, title: "Inbox", badge: "12" },
@@ -38,6 +38,7 @@ pub fn build_desk(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, t
         ovel.sidebar.Item { icon: ovel.icons.GEAR, title: "Settings" },
     ]
     let side = ovel.sidebar.sidebar(mut t, NONE, layer, theme, items, 16.0, top + 44.0, 116.0, PAGE_H - 56.0, 1u64)
+    t.set_radius(side.view, 2.0 * theme.radius)
     let fold = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.MENU, 16.0, top + 26.0, false).node
     let dock = ovel.dock.dock(mut t, NONE, layer, theme, ["Chat", "Sales", "Notes", "Log"], 140.0, top + 26.0, PAGE_W - 156.0, PAGE_H - 38.0, true)
     let _ = dock.set_layout(mut t, "row 540 (0*) column 480 (1* 2) (3*)")

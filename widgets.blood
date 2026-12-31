@@ -11,6 +11,7 @@ pub struct WidgetHandle {
 pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
     t.set_radius(id, theme.radius)
+    t.set_edge(id, theme.border)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
@@ -40,13 +41,14 @@ pub fn button_tone(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     } else if tone == BUTTON_GHOST {
         (0u32, theme.accent)
     } else if tone == BUTTON_DANGER {
-        (theme.danger, theme.text)
+        (theme.danger, theme.ink_on(theme.danger))
     } else {
         (theme.accent, theme.accent_ink())
     }
     let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, fill, ink)
     t.set_radius(id, theme.radius)
     if tone != BUTTON_GHOST { t.set_sheen(id, theme.sheen) }
+    t.set_face(id, ovel.core.FONT_STRONG)
     t.set_text(id, label)
     WidgetHandle { node_id: id, layer_id: layer }
 }
@@ -138,13 +140,11 @@ pub fn label_in(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
-/// A surface with a thin edge round it: the edge, and in it the surface,
-/// which this returns. Put what lies on it under that.
-pub fn sheet(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32) -> WidgetHandle requires r >= 0.5 && w > 1.0 && h > 1.0 {
-    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.border, theme.text)
-    t.set_radius(edge, r)
-    let id = t.add_node(edge, ovel.core.KIND_BOX, layer, x + 0.5, y + 0.5, w - 1.0, h - 1.0, fill, theme.text)
-    t.set_radius(id, r - 0.5)
+/// A surface with a thin edge.
+pub fn sheet(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32) -> WidgetHandle requires r >= 0.0 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, fill, theme.text)
+    t.set_radius(id, r)
+    t.set_edge(id, theme.border)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
@@ -158,8 +158,8 @@ pub fn gradient_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel
 
 /// A one-line chip in the accent color, sized to its text.
 pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
-    let (w, h) = (text_width(t, text) + 4.0, text_height(t, 1u64))
-    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, theme.accent, theme.bg)
+    let (w, h) = (text_width(t, text) + 8.0, text_height(t, 1u64))
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, theme.accent, theme.accent_ink())
     t.set_radius(id, 100.0)
     t.set_focusable(id, false)
     t.set_text(id, text)

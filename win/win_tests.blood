@@ -83,8 +83,11 @@ fn target(w: i32, h: i32, clear: u32) -> Option<WinHost> needs { Native, std.sys
     .Some(host)
 }
 
-fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> {
+fn cpu_pixels(t: ovel.core.Tree, w: u32, h: u32, bg: u32) -> Vec<u32> { cpu_with(t, ovel.image.Images.new(), w, h, bg) }
+
+fn cpu_with(t: ovel.core.Tree, images: ovel.image.Images, w: u32, h: u32, bg: u32) -> Vec<u32> {
     let dl = ovel.render.DrawList.new()
+    dl.images = copy_of(images)
     let _ = dl.sync(t)
     let fb = ovel.render.FrameBuffer.new(w, h, bg)
     let _ = ovel.render.repaint(mut dl, mut fb, bg)
@@ -315,25 +318,27 @@ fn gpu_gallery() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let small = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
     let _ = ovel_gallery.build(mut small, theme, 0u16)
-    same_page(mut small, 1.0, theme.bg)
+    same_page(mut small, images, 1.0, theme.bg)
     let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
     let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
     let t = ovel.core.Tree.new()
     t.set_zoom(2.0)
     t.set_fonts(move ui, move mono)
     let _ = ovel_gallery.build(mut t, theme, 0u16)
-    same_page(mut t, 2.0, theme.bg)
+    same_page(mut t, images, 2.0, theme.bg)
 }
 
 /// Draw `t`, a page of the gallery at `zoom`, on both sides and compare.
-fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native, std.sys.Env } {
+fn same_page(mut t: ovel.core.Tree, images: ovel.image.Images, zoom: f32, bg: u32) needs { Native, std.sys.Env } {
     let w = (ovel_gallery.PAGE_W * zoom).to_u32()
     let h = (ovel_gallery.PAGE_H * zoom).to_u32()
     let .Some(host) = target(w.to_i32(), h.to_i32(), bg) else { assert false; return }
+    host.dl.images = copy_of(images)
     assert host.frame(mut t)
     let gpu = host.read()
-    let cpu = cpu_pixels(t, w, h, bg)
+    let cpu = cpu_with(t, images, w, h, bg)
     assert gpu.len() == cpu.len() && colors(gpu) > 10u64
     let (bad, worst) = diff(gpu, cpu, 2u32)
     if bad != 0u64 { let _ = dbg("${bad} pixels of the page differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
@@ -348,19 +353,21 @@ fn gpu_lively() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let small = ovel.core.Tree.new()
-    let a = ovel_gallery.build_lively(mut small, theme, 0u16, 0.0)
+    let images = ovel.image.Images.new()
+    let a = ovel_gallery.build_lively(mut small, mut images, theme, 0u16, 0.0)
     a.pose(mut small)
-    same_page(mut small, 1.0, theme.bg)
+    same_page(mut small, images, 1.0, theme.bg)
     let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
     let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
     let t = ovel.core.Tree.new()
     t.set_zoom(2.0)
     t.set_fonts(move ui, move mono)
-    let b = ovel_gallery.build_lively(mut t, theme, 0u16, 0.0)
+    let b = ovel_gallery.build_lively(mut t, mut images, theme, 0u16, 0.0)
     b.pose(mut t)
     let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
     let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
     let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+    host.dl.images = copy_of(images)
     // At rest, then halfway through a rolling number and a new mark on the
     // chart, drawn from damage rects only.
     for step in 0..4u64 {
@@ -371,7 +378,7 @@ fn gpu_lively() needs { Native, std.sys.Fs, std.sys.Env } {
         if step > 0u64 { let _ = b.tick(mut t, 0.04) }
         assert host.frame(mut t)
         let gpu = host.read()
-        let cpu = cpu_pixels(t, w, h, theme.bg)
+        let cpu = cpu_with(t, images, w, h, theme.bg)
         let (bad, worst) = diff(gpu, cpu, 2u32)
         if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
         assert bad == 0u64
@@ -390,10 +397,12 @@ fn gpu_deep() needs { Native, std.sys.Fs, std.sys.Env } {
     let t = ovel.core.Tree.new()
     t.set_zoom(2.0)
     t.set_fonts(move ui, move mono)
-    let p = ovel_gallery.build_deep(mut t, theme, 0u16, 0.0)
+    let images = ovel.image.Images.new()
+    let p = ovel_gallery.build_deep(mut t, mut images, theme, 0u16, 0.0)
     let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
     let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
     let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+    host.dl.images = copy_of(images)
     for step in 0..6u64 {
         // At rest, in use, then on their way.
         if step == 1u64 { p.pose(mut t) }
@@ -405,7 +414,7 @@ fn gpu_deep() needs { Native, std.sys.Fs, std.sys.Env } {
         if step > 1u64 { let _ = p.tick(mut t, 0.05) }
         assert host.frame(mut t)
         let gpu = host.read()
-        let cpu = cpu_pixels(t, w, h, theme.bg)
+        let cpu = cpu_with(t, images, w, h, theme.bg)
         let (bad, worst) = diff(gpu, cpu, 3u32)
         if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
         assert bad == 0u64
@@ -590,12 +599,7 @@ fn gpu_alive() needs { Native, std.sys.Fs, std.sys.Env } {
         if step > 1u64 { let _ = p.tick(mut t, if step == 6u64 { 0.09 } else { 0.05 }) }
         assert host.frame(mut t)
         let gpu = host.read()
-        let dl = ovel.render.DrawList.new()
-        dl.images = copy_of(images)
-        let _ = dl.sync(t)
-        let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
-        let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
-        let cpu = fb.pixels
+        let cpu = cpu_with(t, images, w, h, theme.bg)
         let (bad, worst) = diff(gpu, cpu, 3u32)
         if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
         assert bad == 0u64

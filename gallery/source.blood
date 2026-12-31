@@ -16,7 +16,7 @@ pub struct Source {
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
 pub fn build_source(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Source {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit for code", 16.0, top + 8.0, theme.accent, theme.warn)
+    page_title(mut t, theme, layer, "Ovel kit for code", top)
     heading(mut t, theme, layer, "Editor", 16.0, top + 26.0)
     let place = label(mut t, theme, layer, "Line 1, column 1", 200.0, top + 26.0)
     t.set_fg(place, theme.text_muted)

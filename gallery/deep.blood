@@ -12,53 +12,50 @@ pub struct Deep {
     hello: ovel.effects.RevealText
 }
 
-/// The names and colors of the cards.
-const CLOTHS: [(str, u32, u32); 9] = [
-    ("Coral", 0xF2555AFFu32, 0xF5A524FFu32),
-    ("Harbour", 0x1B6CA8FFu32, 0x38BDF8FFu32),
-    ("Moss", 0x2F6B3CFFu32, 0x8FC267FFu32),
-    ("Night", 0x312E81FFu32, 0x7C3AEDFFu32),
-    ("Honey", 0xB45309FFu32, 0xFBBF24FFu32),
-    ("Beet", 0x831843FFu32, 0xDB2777FFu32),
-    ("Slate", 0x334155FFu32, 0x64748BFFu32),
-    ("Lagoon", 0x0F766EFFu32, 0x2DD4BFFFu32),
-    ("Ember", 0x7F1D1DFFu32, 0xF97316FFu32),
+/// The cloths on the cards, and their dark, own and bright colors.
+const CLOTHS: [(str, (u32, u32, u32)); 9] = [
+    ("Coral", (0x3A1512FFu32, 0xB4564AFFu32, 0xF6CDB8FFu32)),
+    ("Harbour", (0x0C1D2BFFu32, 0x3A6A8FFFu32, 0xC6DEEDFFu32)),
+    ("Moss", (0x10190FFFu32, 0x4F6E44FFu32, 0xD0DDB4FFu32)),
+    ("Night", (0x0B0C16FFu32, 0x34395FFFu32, 0xB4B9DCFFu32)),
+    ("Honey", (0x2B1A08FFu32, 0xB5802FFFu32, 0xF9E2AEFFu32)),
+    ("Beet", (0x210A16FFu32, 0x7C2F50FFu32, 0xEBB6C8FFu32)),
+    ("Slate", (0x14171BFFu32, 0x5B636EFFu32, 0xD9DDE2FFu32)),
+    ("Lagoon", (0x081C1CFFu32, 0x2F7773FFu32, 0xBCE4DAFFu32)),
+    ("Linen", (0x3B332AFFu32, 0xB5A78FFFu32, 0xFBF3E2FFu32)),
 ]
 
-/// `n` cards with threads across them and their names.
-fn fill_cards(mut t: ovel.core.Tree, theme: ovel.visual.Theme, mut c: ovel.cards.Cards, n: u64) {
+/// `n` cards of cloth with their names.
+fn fill_cards(mut t: ovel.core.Tree, theme: ovel.visual.Theme, mut c: ovel.cards.Cards, cloths: Vec<u32>, n: u64) {
     for i in 0..n {
-        let (name, from, to) = CLOTHS[i % CLOTHS.len()]
-        let id = c.add(mut t, theme, from, to)
-        for k in 0..5u64 {
-            let line = t.add_node(id, ovel.core.KIND_LINE, c.layer, 0.0, 0.0, 0.0, 0.0, 0xFFFFFF30u32, theme.text)
-            let y = c.y + 12.0 + k.to_f32() * 9.0
-            let lean = 4.0 * (i % 5u64).to_f32() - 8.0
-            t.set_line(line, c.x + 8.0, y + lean, c.x + c.w - 8.0, y - lean, 2.0)
-        }
-        let text = ovel.widgets.label(mut t, id, c.layer, theme, name, c.x + 7.0, c.y + c.h - 18.0).node_id
+        let at = i % CLOTHS.len()
+        let id = c.add(mut t, theme, CLOTHS[at].1.0, CLOTHS[at].1.0)
+        let _ = picture(mut t, id, c.layer, cloths[at], c.x, c.y, c.w, c.h, ovel.cards.CARD_RADIUS)
+        let text = ovel.widgets.label_in(mut t, id, c.layer, theme, ovel.core.FONT_STRONG, CLOTHS[at].0, c.x + 7.0, c.y + c.h - 18.0).node_id
         t.set_fg(text, 0xFFFFFFFFu32)
     }
 }
 
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
-pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Deep {
+pub fn build_deep(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: ovel.visual.Theme, layer: u16, top: f32) -> Deep {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit in depth", 16.0, top + 8.0, theme.accent, theme.warn)
+    page_title(mut t, theme, layer, "Ovel kit in depth", top)
+    let cloths = Vec.with_capacity<u32>(CLOTHS.len())
+    for i in 0..CLOTHS.len() { cloths.push(images.add(200u32, 200u32, cloth(200u32, CLOTHS[i].1))) }
     heading(mut t, theme, layer, "Card flow", 16.0, top + 26.0)
     let flow = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.FLOW, 16.0, top + 40.0, 608.0, 140.0, 100.0, 124.0)
-    fill_cards(mut t, theme, mut flow, 9u64)
+    fill_cards(mut t, theme, mut flow, cloths, 9u64)
     flow.go_to(4u64)
     heading(mut t, theme, layer, "Card ring", 16.0, top + 190.0)
     let ring = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.RING, 16.0, top + 204.0, 280.0, 134.0, 66.0, 88.0)
-    fill_cards(mut t, theme, mut ring, 8u64)
+    fill_cards(mut t, theme, mut ring, cloths, 8u64)
     heading(mut t, theme, layer, "Card pile", 316.0, top + 190.0)
     let pile = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.PILE, 316.0, top + 204.0, 140.0, 140.0, 80.0, 100.0)
-    fill_cards(mut t, theme, mut pile, 6u64)
+    fill_cards(mut t, theme, mut pile, cloths, 6u64)
 
     heading(mut t, theme, layer, "Tilt card", 472.0, top + 190.0)
     let (x, y) = (472.0f32, top + 210.0)
-    let tilt = ovel.cards.tilt_card(mut t, NONE, layer, theme, x, y, 150.0, 78.0, 0x3451E0FFu32, 0x6D4BD8FFu32)
+    let tilt = ovel.cards.tilt_card(mut t, NONE, layer, theme, x, y, 150.0, 78.0, 0x2A2F3BFFu32, 0x171A21FFu32)
     let on_tilt = [("Weaving mill", 8.0f32), ("One day at the loom", 42.0), ("14 January, 10:00", 58.0)]
     for (s, dy) in on_tilt {
         let id = ovel.widgets.label(mut t, tilt.node, layer, theme, s, x + 10.0, y + dy).node_id
@@ -66,8 +63,8 @@ pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, t
     }
     heading(mut t, theme, layer, "Flip card", 472.0, top + 304.0)
     let fy = top + 324.0
-    let flip = ovel.cards.flip_card(mut t, NONE, layer, theme, x, fy, 150.0, 62.0, (0xF5B02EFFu32, 0x3451E0FFu32))
-    let sides = [(flip.front, "la trame", "Press to turn", 0x241800FFu32), (flip.back, "the weft", "noun, feminine", 0xFFFFFFFFu32)]
+    let flip = ovel.cards.flip_card(mut t, NONE, layer, theme, x, fy, 150.0, 62.0, (0xEFEBE3FFu32, 0x23262DFFu32))
+    let sides = [(flip.front, "la trame", "Press to turn", 0x1A1B1EFFu32), (flip.back, "the weft", "noun, feminine", 0xFFFFFFFFu32)]
     for (side, word, hint, ink) in sides {
         let a = ovel.widgets.label(mut t, side, layer, theme, word, x + 10.0, fy + 28.0).node_id
         let b = ovel.widgets.label(mut t, side, layer, theme, hint, x + 10.0, fy + 44.0).node_id

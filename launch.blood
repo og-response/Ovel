@@ -36,7 +36,6 @@ const PI: f32 = 3.1415927
 /// sides. While it moves only poses change, and no icon is drawn again.
 pub struct LaunchBar {
     plate: u32
-    edge: u32
     shadow: u32
     /// The light on the tiles' tops.
     sheen: u8
@@ -65,17 +64,16 @@ pub fn bar_width(n: u64) -> f32 { 2.0 * EDGE + n.to_f32() * (ICON_SIDE + GAP) - 
 /// An empty bar: `add` its icons one after another.
 pub fn launch_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32) -> LaunchBar {
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, bar_width(0u64), ICON_SIDE + 2.0 * EDGE)
-    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.border, theme.text)
-    t.set_radius(edge, 10.5)
     let plate = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, bar_width(0u64), ICON_SIDE + 2.0 * EDGE, theme.surface, theme.text)
     t.set_radius(plate, 10.0)
+    t.set_edge(plate, theme.border)
     let label = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 10.0, 15.0, theme.surface_alt, theme.text)
     t.set_radius(label, 7.5)
     t.set_sheen(label, theme.sheen)
     let words = t.add_node(label, ovel.core.KIND_TEXT, layer, x, y, 10.0, 11.0, 0u32, theme.text)
     t.set_visible(label, false)
     LaunchBar {
-        plate, edge, shadow, sheen: theme.sheen, tiles: Vec.new<u32>(), names: Vec.new<str>(), label, words, parent, layer, x, y
+        plate, shadow, sheen: theme.sheen, tiles: Vec.new<u32>(), names: Vec.new<str>(), label, words, parent, layer, x, y
         at: ovel.cards.spring(0.0, 0.157, 0.0), power: ovel.cards.spring(0.0, 0.37, 0.0), jumps: Vec.new<ovel.visual.Spring>()
         stop: 0u64, named: 18446744073709551615u64, hovered: false, focused: false
     }
@@ -131,7 +129,6 @@ fn LaunchBar.place(mut b: LaunchBar, mut t: ovel.core.Tree) {
     }
     let (lo, hi) = (spread(0.0, from, power), spread(bar_width(n), from, power))
     let _ = t.set_rect(b.plate, b.x + lo, b.y, hi - lo, ICON_SIDE + 2.0 * EDGE)
-    let _ = t.set_rect(b.edge, b.x + lo - 0.5, b.y - 0.5, hi - lo + 1.0, ICON_SIDE + 2.0 * EDGE + 1.0)
     ovel.widgets.place_shadow(mut t, b.shadow, b.x + lo, b.y, hi - lo, ICON_SIDE + 2.0 * EDGE)
     let shows = n > 0u64 && power > 0.0
     t.set_visible(b.label, shows)
@@ -260,7 +257,6 @@ pub struct Island {
     /// The pill; it takes the focus.
     view: u32
     shadow: u32
-    edge: u32
     /// Put here, in `layer`, what it shows closed and open: each is a box at
     /// the place and of the size that the pill has then.
     face: u32
@@ -278,14 +274,14 @@ pub struct Island {
 /// The pill's top is at `y` and its middle at `x`. `small` and `large` are its sizes closed and open.
 pub fn island(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, small: (f32, f32), large: (f32, f32)) -> Island {
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, 0.0, 0.0)
-    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.border, theme.text)
     let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.surface, theme.text)
     t.set_sheen(view, theme.sheen / 2u8)
+    t.set_edge(view, theme.border)
     t.set_focusable(view, true)
     let inner = t.add_scroll_layer(view)
     let face = t.add_node(view, ovel.core.KIND_BOX, inner, x - 0.5 * small.0, y, small.0, small.1, 0u32, theme.text)
     let more = t.add_node(view, ovel.core.KIND_BOX, inner, x - 0.5 * large.0, y, large.0, large.1, 0u32, theme.text)
-    let i = Island { view, shadow, edge, face, more, layer: inner, x, y, small, large, open: false, share: ovel.cards.spring(0.0, 0.46, 0.22) }
+    let i = Island { view, shadow, face, more, layer: inner, x, y, small, large, open: false, share: ovel.cards.spring(0.0, 0.46, 0.22) }
     i.place(mut t)
     i
 }
@@ -303,8 +299,6 @@ fn Island.place(i: Island, mut t: ovel.core.Tree) {
     let r = std.f32.min(PILL_RADIUS, 0.5 * h)
     let _ = t.set_rect(i.view, left, i.y, w, h)
     t.set_radius(i.view, r)
-    let _ = t.set_rect(i.edge, left - 0.5, i.y - 0.5, w + 1.0, h + 1.0)
-    t.set_radius(i.edge, r + 0.5)
     ovel.widgets.place_shadow(mut t, i.shadow, left, i.y, w, h)
     // The one is gone before the other is there.
     let (a, b) = (1.0 - part(p, 0.0, 0.4), part(p, 0.35, 0.85))
@@ -366,11 +360,8 @@ const FADE: f32 = 0.2
 /// both begin alike, with the same picture: the one grows into the other.
 pub struct OpeningCard {
     card: u32
-    /// The shadow and the edge of the card, and the edge of the page.
+    /// The shadow of the card.
     under: u32
-    edge: u32
-    rim: u32
-    border: u32
     /// Over the window while it is open; a press on `shade` closes the page.
     shade: u32
     shadow: u32
@@ -395,12 +386,11 @@ pub struct OpeningCard {
 
 pub fn opening_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> OpeningCard {
     let under = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h)
-    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 0.5, y - 0.5, w + 1.0, h + 1.0, theme.border, theme.text)
-    t.set_radius(edge, CARD_RADIUS + 0.5)
     let card = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(card, CARD_RADIUS)
+    t.set_edge(card, theme.border)
     t.set_focusable(card, true)
-    OpeningCard { card, under, edge, rim: NO_NODE, border: theme.border, shade: NO_NODE, shadow: NO_NODE, panel: NO_NODE, page: NO_NODE, layer: 0u16, cut: 0u16, content_w: 0.0, content_h: 0.0, page_x: 0.0, page_y: 0.0, page_w: 0.0, page_h: 0.0, scrolled: 0.0, open: false, share: ovel.cards.spring(0.0, 0.48, 0.12) }
+    OpeningCard { card, under, shade: NO_NODE, shadow: NO_NODE, panel: NO_NODE, page: NO_NODE, layer: 0u16, cut: 0u16, content_w: 0.0, content_h: 0.0, page_x: 0.0, page_y: 0.0, page_w: 0.0, page_h: 0.0, scrolled: 0.0, open: false, share: ovel.cards.spring(0.0, 0.48, 0.12) }
 }
 
 /// Lay the page out over all that was built before, for a window of `win_w` x
@@ -409,10 +399,9 @@ pub fn OpeningCard.lay_page(mut c: OpeningCard, mut t: ovel.core.Tree, layer: u1
     c.shade = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, win_w, win_h, 0u32, theme.text)
     c.shadow = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0x00000080u32, theme.text)
     t.set_soft(c.shadow, 16.0)
-    c.rim = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
-    t.set_radius(c.rim, CARD_RADIUS + 0.5)
     c.panel = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
     t.set_radius(c.panel, CARD_RADIUS)
+    t.set_edge(c.panel, theme.border)
     c.cut = t.add_scroll_layer(c.panel)
     c.layer = t.add_scroll_layer(c.shade)
     c.content_w = w
@@ -458,7 +447,6 @@ fn OpeningCard.place(c: OpeningCard, mut t: ovel.core.Tree) {
     t.set_visible(c.shade, !away)
     let rests = if away || p < FADE { 1.0f32 } else { 0.0 }
     t.set_opacity(c.card, rests)
-    t.set_opacity(c.edge, rests)
     if c.under != NO_NODE { t.set_opacity(c.under, rests) }
     if away { return }
     let i = c.card.to_u64()
@@ -469,8 +457,6 @@ fn OpeningCard.place(c: OpeningCard, mut t: ovel.core.Tree) {
     let (w, h) = (std.f32.max(t.w[i] + (c.page_w - t.w[i]) * p, 0.0), std.f32.max(t.h[i] + (c.page_h - t.h[i]) * p, 0.0))
     let _ = t.set_rect(c.panel, x, y, w, h)
     let _ = t.set_rect(c.shadow, x - 6.0, y - 1.0, w + 12.0, h + 12.0)
-    let _ = t.set_rect(c.rim, x - 0.5, y - 0.5, w + 1.0, h + 1.0)
-    t.set_bg(c.rim, (c.border & 0xFFFFFF00u32) | ((c.border & 255u32).to_f32() * std.f32.clamp(p, 0.0, 1.0)).to_u32())
     t.set_bg(c.shade, (std.f32.clamp(p, 0.0, 1.0) * SHADE.to_f32()).to_u32())
     // The content keeps its layout, or its lines would break anew on the way:
     // it is as wide as the panel by its scale, from its top left corner.
@@ -506,7 +492,7 @@ pub fn OpeningCard.finish(mut c: OpeningCard, mut t: ovel.core.Tree) {
 /// on the page is for what is there: false.
 pub fn OpeningCard.on_click(mut c: OpeningCard, t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
     if c.open {
-        if node != c.shade && node != c.shadow && node != c.rim { return false }
+        if node != c.shade && node != c.shadow { return false }
         c.close(mut st)
         return true
     }

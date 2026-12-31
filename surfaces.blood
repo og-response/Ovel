@@ -161,27 +161,29 @@ pub struct Dialog {
 
 pub fn dialog(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, title: str, body: str, cancel: str, confirm: str, scene_w: f32, scene_h: f32, w: f32) -> Dialog {
     let scrim = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, scene_w, scene_h, 0x00000099u32, theme.text)
-    let bh = wrapped_h(t, body, w - 12.0)
-    let h = 6.0 + line() + 2.0 + bh + 8.0 + 15.0 + 6.0
+    let bh = wrapped_h(t, body, w - 20.0)
+    let h = 9.0 + line() + 2.0 + bh + 9.0 + 15.0 + 10.0
     let x = 0.5 * (scene_w - w)
     let y = 0.5 * (scene_h - h)
     let _ = ovel.widgets.shadow(mut t, scrim, layer, theme, x, y, w, h)
     let panel = t.add_node(scrim, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
-    t.set_radius(panel, theme.radius)
-    // The accent strip stays clear of the panel's rounded corners.
-    let strip = t.add_node(panel, ovel.core.KIND_BOX, layer, x + theme.radius, y, w - 2.0 * theme.radius, 2.0, theme.accent, theme.text)
-    t.set_radius(strip, theme.radius)
-    let _ = ovel.widgets.label(mut t, panel, layer, theme, title, x + 6.0, y + 6.0)
-    let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 6.0, y + 8.0 + line(), w - 12.0, bh, 0u32, theme.text_muted)
+    t.set_radius(panel, 2.0 * theme.radius)
+    t.set_edge(panel, theme.border)
+    let _ = ovel.widgets.label_in(mut t, panel, layer, theme, ovel.core.FONT_STRONG, title, x + 10.0, y + 9.0)
+    let bd = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 10.0, y + 11.0 + line(), w - 20.0, bh, 0u32, theme.text_muted)
     t.set_text(bd, body)
-    let by = y + h - 21.0
-    let ow = ovel.widgets.text_width(t, confirm) + 12.0
-    let cw = ovel.widgets.text_width(t, cancel) + 12.0
-    let ok = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 6.0 - ow, by, ow, 15.0, theme.accent, theme.accent_ink())
+    let by = y + h - 25.0
+    let ow = ovel.widgets.text_width(t, confirm) + 16.0
+    let cw = ovel.widgets.text_width(t, cancel) + 16.0
+    let ok = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 10.0 - ow, by, ow, 15.0, theme.accent, theme.accent_ink())
     t.set_radius(ok, theme.radius)
+    t.set_sheen(ok, theme.sheen)
+    t.set_face(ok, ovel.core.FONT_STRONG)
     t.set_text(ok, confirm)
-    let no = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 10.0 - ow - cw, by, cw, 15.0, theme.surface_alt, theme.text)
+    let no = t.add_node(panel, ovel.core.KIND_BUTTON, layer, x + w - 14.0 - ow - cw, by, cw, 15.0, theme.surface_alt, theme.text)
     t.set_radius(no, theme.radius)
+    t.set_sheen(no, theme.sheen)
+    t.set_face(no, ovel.core.FONT_STRONG)
     t.set_text(no, cancel)
     t.set_visible(scrim, false)
     Dialog { scrim, panel, cancel: no, confirm: ok, open: false, result: 0u8 }
@@ -306,11 +308,12 @@ pub fn toaster(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, x: f
     for i in 0..slots {
         let y = bottom - (i + 1u64).to_f32() * (h + 3.0)
         let b = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
-        t.set_radius(b, theme.radius)
+        t.set_radius(b, theme.radius + 1.0)
+        t.set_edge(b, theme.border)
         t.set_group(b, true)
-        let bar = t.add_node(b, ovel.core.KIND_BOX, layer, x, y + theme.radius, 2.0, h - 2.0 * theme.radius, theme.accent, theme.text)
-        t.set_radius(bar, theme.radius)
-        let tx = t.add_node(b, ovel.core.KIND_TEXT, layer, x + 5.0, y + 3.0, w - 8.0, line(), 0u32, theme.text)
+        let bar = t.add_node(b, ovel.core.KIND_BOX, layer, x + 6.0, y + 0.5 * h - 2.0, 4.0, 4.0, theme.accent, theme.text)
+        t.set_radius(bar, 100.0)
+        let tx = t.add_node(b, ovel.core.KIND_TEXT, layer, x + 13.0, y + 3.0, w - 17.0, line(), 0u32, theme.text)
         t.set_visible(b, false)
         s.boxes.push(b)
         s.bars.push(bar)
@@ -379,7 +382,8 @@ pub fn popover(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, titl
     let shadow = ovel.widgets.shadow(mut t, NO_NODE, layer, theme, 0.0, 0.0, w, h)
     if shadow != NO_NODE { t.set_visible(shadow, false) }
     let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface_alt, theme.text)
-    t.set_radius(panel, theme.radius)
+    t.set_radius(panel, theme.radius + 1.0)
+    t.set_edge(panel, theme.border)
     let tip = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 5.0, 2.0, theme.surface_alt, theme.text)
     let tip_top = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, 3.0, 1.0, theme.surface_alt, theme.text)
     let _ = ovel.widgets.label(mut t, panel, layer, theme, title, 4.0, 4.0)
@@ -758,6 +762,7 @@ pub struct Scroller {
 
 priv fn scroller(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, bg: u32, x: f32, y: f32, w: f32, h: f32) -> Scroller {
     let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, bg, theme.text)
+    t.set_radius(view, theme.radius)
     t.set_focusable(view, true)
     let inner = t.add_scroll_layer(view)
     let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.surface_alt, theme.text)

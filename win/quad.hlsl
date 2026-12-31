@@ -79,12 +79,12 @@ uint soft_ramp(int d, int soft) {
     return t * t * (765 - 2 * t) / 65025;
 }
 
-// Coverage 0..255 of pixel p of a w x h rect of shape s (a radius in the
-// high 16 bits, or a soft edge's width in the low 8): the same whole-number
+// Coverage 0..255 of pixel p of a w x h rect of shape s (a radius in
+// bits 16 to 23, or a soft edge's width in the low 8): the same whole-number
 // steps as shape_cover in render.blood, so both draw the same pixels.
 uint shape_cover(int2 p, int w, int h, uint s) {
     int soft = int(s & 255);
-    int r = int(s >> 16);
+    int r = int((s >> 16) & 255);
     uint cov = 255;
     if (soft > 0) {
         cov = (soft_ramp(min(p.x, w - 1 - p.x), soft) * soft_ramp(min(p.y, h - 1 - p.y), soft) + 127) / 255;
@@ -216,7 +216,19 @@ float4 ps_quad(QuadOut i) : SV_Target {
         // The light on its top, as sheen_row in render.blood.
         uint3 rgb = bytes_of(i.data.x).rgb;
         uint k = ((i.data.z >> 8) & 255) * uint(max(i.rect.w - 1 - local.y, 0)) / uint(max(i.rect.w - 1, 1));
-        c = float4(float3(rgb + (255 - rgb) * k / 255), float(a)) / 255.0;
+        rgb += (255 - rgb) * k / 255;
+        // Its edge, as inner_cover and edge_color there.
+        int e = int(i.data.z >> 24);
+        if (e > 0) {
+            int2 q = local - e;
+            int2 size = i.rect.zw - 2 * e;
+            uint inner = 0;
+            if (all(q >= 0) && all(q < size)) inner = shape_cover(q, size.x, size.y, uint(max(int((i.data.z >> 16) & 255) - e, 0)) << 16);
+            uint4 over = bytes_of(i.data.y);
+            uint m = (over.a * (255 - inner) + 127) / 255;
+            rgb = (rgb * (255 - m) + over.rgb * m + 127) / 255;
+        }
+        c = float4(float3(rgb), float(a)) / 255.0;
     } else if (kind == CMD_ATLAS) {
         int2 texel = int2(i.data.z >> 16, i.data.z & 65535) + local;
         float cov = atlas.Load(int3(texel, 0));

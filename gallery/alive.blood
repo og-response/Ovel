@@ -33,7 +33,7 @@ pub struct Alive {
 /// A heading and a quiet line about what is under it.
 fn section(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, name: str, about: str, x: f32, y: f32) {
     let _ = ovel.widgets.label_in(mut t, NONE, layer, theme, ovel.core.FONT_STRONG, name, x - 1.0, y)
-    heading(mut t, theme, layer, about, x - 1.0, y + 12.0)
+    note(mut t, theme, NONE, layer, about, x - 1.0, y + 12.0)
 }
 
 /// A word on a picture.
@@ -57,7 +57,7 @@ const BAR_Y: f32 = 119.0
 pub fn build_alive(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: ovel.visual.Theme, layer: u16, top: f32) -> Alive {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
     let _ = ovel.widgets.label_in(mut t, NONE, layer, theme, ovel.core.FONT_TITLE, "Moves for a reason", LEFT - 1.0, top + 14.0)
-    heading(mut t, theme, layer, "Ten parts that stand still until they have something to say.", LEFT - 1.0, top + 34.0)
+    note(mut t, theme, NONE, layer, "Ten parts that stand still until they have something to say.", LEFT - 1.0, top + 34.0)
 
     section(mut t, theme, layer, "Launch bar", "Icons rise to meet the pointer", LEFT, top + 60.0)
     let bar = ovel.launch.launch_bar(mut t, NONE, layer, theme, BAR_X, top + BAR_Y)
@@ -135,7 +135,7 @@ pub fn build_alive(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: 
 fn island_face(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: ovel.visual.Theme, p: ovel.launch.Island) {
     let (f, m) = (p.face.to_u64(), p.more.to_u64())
     let (x, y) = (t.x[f], t.y[f])
-    let art = images.add(68u32, 68u32, cloth(68u32))
+    let art = images.add(68u32, 68u32, cloth(68u32, RED))
     let _ = picture(mut t, p.face, p.layer, art, x + 5.0, y + 5.0, 12.0, 12.0, 6.0)
     let _ = ovel.widgets.label_in(mut t, p.face, p.layer, theme, ovel.core.FONT_STRONG, "Red thread", x + 23.0, y + 5.5)
     let (mx, my) = (t.x[m], t.y[m])

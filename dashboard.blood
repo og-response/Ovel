@@ -24,7 +24,7 @@ priv fn mix(a: u32, b: u32, k: f32) -> u32 {
 
 /// The faint color of the part of a scale that is not reached.
 priv fn unlit(theme: ovel.visual.Theme) -> u32 {
-    mix(theme.surface, theme.accent_2, 0.3)
+    mix(theme.surface, theme.text, 0.13)
 }
 
 /// Write `v` tenths, or whole units, into `out` in place of what it held.
@@ -60,6 +60,7 @@ pub fn card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h)
     let body = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(body, 2.0 * theme.radius)
+    t.set_edge(body, theme.border)
     Card { shadow, body }
 }
 
@@ -443,7 +444,7 @@ pub struct Sparkline {
 /// With more points than values the line bends smoothly through them.
 pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, points: u64, values: [f32]) -> Sparkline requires points >= 2u64 && values.len() > 0u64 && w > 0.0 && h > 0.0 {
     let spans = points - 1u64
-    let fill = mix(theme.surface, theme.accent, 0.3)
+    let fill = mix(theme.surface, theme.accent, 0.2)
     let c = Sparkline {
         slopes: Vec.with_capacity<u32>(spans)
         feet: Vec.with_capacity<u32>(spans)

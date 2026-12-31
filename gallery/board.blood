@@ -31,7 +31,7 @@ fn note(mut t: ovel.core.Tree, theme: ovel.visual.Theme, parent: u32, layer: u16
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
 pub fn build_board(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Board {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.label(mut t, NONE, layer, theme, "Ovel kit at a glance", 16.0, top + 10.0)
+    page_title(mut t, theme, layer, "Ovel kit at a glance", top)
 
     let a = ovel.dashboard.card(mut t, NONE, layer, theme, 16.0, top + 34.0, 190.0, 100.0).body
     let disk = ovel.dashboard.ring(mut t, a, layer, theme, 32.0, top + 51.0, 66.0, 0.38)

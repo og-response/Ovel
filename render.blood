@@ -1193,7 +1193,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let (x, y, w, h) = px_rect(t, i)
     // A line's ends take the places of a shape and an ink it has no use for.
     let is_line = t.is_line(i)
-    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), ink) }
+    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), if t.has_edge(i) { t.fg[i] } else { ink }) }
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
     let fill = inside && has_fill(t, i) && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
@@ -1241,6 +1241,12 @@ fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
 pub const SHAPE_RADIUS_SHIFT: u32 = 16u32
 /// The bits over the soft edge's: how much light falls on a rect's top.
 pub const SHAPE_SHEEN_SHIFT: u32 = 8u32
+/// The highest bits: how many pixels wide its edge is, in `DrawCmd.color_end`.
+pub const SHAPE_EDGE_SHIFT: u32 = 24u32
+
+fn radius_of(s: u32) -> i32 { ((s >> SHAPE_RADIUS_SHIFT) & 255u32).to_i32() }
+
+fn edge_of(s: u32) -> i32 { (s >> SHAPE_EDGE_SHIFT).to_i32() }
 /// The largest radius or soft edge, in pixels.
 pub const SHAPE_MAX: i32 = 255i32
 
@@ -1249,11 +1255,13 @@ pub const SHAPE_MAX: i32 = 255i32
 fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let v = t.radius[i]
     let lit = t.sheen[i].to_u32() << SHAPE_SHEEN_SHIFT
-    if (v == 0.0 && lit == 0u32) || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
+    let edged = t.has_edge(i) && !t.is_gradient(i)
+    if (v == 0.0 && lit == 0u32 && !edged) || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
-    (r.cast_unsigned() << SHAPE_RADIUS_SHIFT) | lit
+    let edge = if edged { std.num.clamp((0.5 * t.zoom).round().to_u32(), 1u32, 8u32) << SHAPE_EDGE_SHIFT } else { 0u32 }
+    edge | (r.cast_unsigned() << SHAPE_RADIUS_SHIFT) | lit
 }
 
 /// Coverage 0..255 of pixel (`x`, `y`) of a `w` x `h` rect of shape `s`.
@@ -1264,7 +1272,7 @@ fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
 pub fn shape_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
     let soft = (s & 255u32).to_i32()
     if soft > 0i32 { return (soft_ramp(std.num.min(x, w - 1i32 - x), soft) * soft_ramp(std.num.min(y, h - 1i32 - y), soft) + 127u32) / 255u32 }
-    let r = (s >> SHAPE_RADIUS_SHIFT).to_i32()
+    let r = radius_of(s)
     // Twice the pixel center's offset from the corner circle's center.
     let cx = if x < r { 2i32 * x + 1i32 - 2i32 * r } else if x >= w - r { 2i32 * x + 1i32 - 2i32 * (w - r) } else { 0i32 }
     let cy = if y < r { 2i32 * y + 1i32 - 2i32 * r } else if y >= h - r { 2i32 * y + 1i32 - 2i32 * (h - r) } else { 0i32 }
@@ -1278,6 +1286,24 @@ pub fn shape_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
         m = m - 1i32
     }
     (m.cast_unsigned() * 255u32 + 8u32) / 16u32
+}
+
+/// How much of pixel (`x`, `y`) of a rect of shape `s` is inside its edge, 0..255.
+fn inner_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
+    let e = edge_of(s)
+    if x < e || y < e || x >= w - e || y >= h - e { return 0u32 }
+    let r = std.num.max(radius_of(s) - e, 0i32).cast_unsigned()
+    shape_cover(x - e, y - e, w - 2i32 * e, h - 2i32 * e, r << SHAPE_RADIUS_SHIFT)
+}
+
+/// The fill `c` under the edge `over`, where `inner` of 255 of a pixel is
+/// inside the edge. The fill keeps its alpha.
+fn edge_color(c: u32, over: u32, inner: u32) -> u32 {
+    let k = ((over & 255u32) * (255u32 - inner) + 127u32) / 255u32
+    if k == 0u32 { return c }
+    let out = c & 255u32
+    for shift in [24u32, 16u32, 8u32] { out = out | (((((c >> shift) & 255u32) * (255u32 - k) + ((over >> shift) & 255u32) * k + 127u32) / 255u32) << shift) }
+    out
 }
 
 /// The color of row `y` of a rect `h` pixels high in `color` of shape `s`:
@@ -1999,7 +2025,7 @@ fn DrawList.emit_image(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     }
     // A soft edge stays the node's own; only a radius rounds the picture.
     let shape = shape_of(t, i, fw, fh)
-    let radius = shape >> SHAPE_RADIUS_SHIFT
+    let radius = radius_of(shape).cast_unsigned()
     dl.scratch.push(DrawCmd { kind: CMD_IMAGE, layer_id: t.layer_ids[i], x: x + fx, y: y + fy, w: fw, h: fh, color: ink, color_end: cut | radius, glyph, group: dl.tag_of(t, i) })
 }
 
@@ -2031,6 +2057,9 @@ pub fn lerp_rgba(a: u32, b: u32, t: u32) -> u32 {
     mix
 }
 
+/// The side of an icon in a TrueType text, in units.
+const ICON_SIDE: f32 = 7.0
+
 /// `emit_text` in a TrueType font: glyphs come from the atlas, placed at a
 /// quarter-pixel pen position with kerning.
 fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32, f: ovel.font.Font, fid: u64) {
@@ -2045,9 +2074,10 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     let top = if center { y0 + ((h.to_f32() - block_h) * 0.5).round().to_i32() } else { y0 + pad }
     let ascent = f.ascent_px.round().to_i32()
     let sub_n = ovel.atlas.SUBPIXELS.to_f32()
-    // Icons are bitmap cells, centered on the line's ink box.
+    // Icons take a bitmap cell's room, centered on the line's ink box, and are shapes a little larger.
     let cell = std.f32.max(t.zoom.floor(), 1.0).to_i32()
     let icon_dy = ((f.ink_px - (ovel.font.GLYPH_H * cell).to_f32()) * 0.5).round().to_i32()
+    let icon_side = (ICON_SIDE * t.zoom).round().to_i32()
     // The color changes on the way through a text with inks.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
@@ -2070,25 +2100,31 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 let c = ovel.text.decode_at(b, j)
                 pen = pen + f.kern_px(prev, c)
                 if ovel.font.is_icon(c) {
-                    // An icon is a bitmap cell that cannot be cut: one that
-                    // does not fit whole in the node's rect draws nothing.
+                    // An icon whose cell does not fit whole in the node's
+                    // rect draws nothing. Of the shape, only its clear edge
+                    // can reach past that, and is cut.
                     let ix = pen.round().to_i32()
                     let iy = base - ascent + icon_dy
                     let iw = ovel.font.GLYPH_W * cell
                     let ih = ovel.font.GLYPH_H * cell
                     if ix >= x0 && iy >= y0 && ix + iw <= x0 + w && iy + ih <= y0 + h {
-                        dl.scratch.push(DrawCmd {
-                            kind: CMD_GLYPH
-                            layer_id: t.layer_ids[i]
-                            x: ix
-                            y: iy
-                            w: iw
-                            h: ih
-                            color: now
-                            color_end: now
-                            glyph: c
-                            group: tag
-                        })
+                        if dl.atlas.icon(c, icon_side.cast_unsigned()) is .Some(slot) {
+                            let (gx, gy) = (ix + (iw - icon_side) / 2i32, iy + (ih - icon_side) / 2i32)
+                            let (cx0, cy0) = (std.num.max(gx, x0), std.num.max(gy, y0))
+                            let (cx1, cy1) = (std.num.min(gx + icon_side, x0 + w), std.num.min(gy + icon_side, y0 + h))
+                            dl.scratch.push(DrawCmd {
+                                kind: CMD_ATLAS
+                                layer_id: t.layer_ids[i]
+                                x: cx0
+                                y: cy0
+                                w: cx1 - cx0
+                                h: cy1 - cy0
+                                color: now
+                                color_end: now
+                                glyph: ((slot.x + (cx0 - gx).cast_unsigned()) << 16u32) | (slot.y + (cy0 - gy).cast_unsigned())
+                                group: tag
+                            })
+                        }
                     }
                 } else if c != 32u32 {
                     let px = pen.floor()
@@ -2572,42 +2608,81 @@ fn mix_opaque(a: u32, b: u32, t: u32) -> u32 {
     (r << 24u32) | (g << 16u32) | (l << 8u32) | 255u32
 }
 
-/// A rect instance with rounded corners or a soft edge, at screen (`x`, `y`).
-pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
+/// A rect instance with rounded corners, an edge or a soft edge, at screen
+/// (`x`, `y`). `over` is the instance drawn next: what it hides is left out.
+fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip, over: DrawCmd) {
     let alpha = c.color & 255u32
     if alpha == 0u32 { return }
     let v = fb.visible(x, y, c.w, c.h, clip)
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
-    // Past the corners or the soft edge every pixel is covered: that middle
-    // is a plain fill, and only the band around it is worked out pixel by pixel.
-    let r = (c.glyph >> SHAPE_RADIUS_SHIFT).to_i32()
-    let band = if r > 0i32 { r } else { (c.glyph & 255u32).to_i32() }
-    let (mx0, mx1, my0, my1) = (x + band, x + c.w - band, y + band, y + c.h - band)
-    let solid = mx0 < mx1 && my0 < my1
-    let lit = (c.glyph >> SHAPE_SHEEN_SHIFT) & 255u32
-    if solid && lit == 0u32 { fb.fill_rect_clipped(mx0, my0, mx1 - mx0, my1 - my0, c.color, clip) }
+    let r = radius_of(c.glyph)
+    let edge = edge_of(c.glyph)
+    let soft = (c.glyph & 255u32).to_i32()
+    let hides = over.kind == CMD_RECT && over.layer_id == c.layer_id && over.group == c.group && (over.color & 255u32) == 255u32 && (over.glyph & 255u32) == 0u32
+    let (ox, oy, or) = (over.x - c.x + x, over.y - c.y + y, radius_of(over.glyph))
     let stride = fb.width.to_u64()
     let py = v.y0
     while py < v.y1 {
-        let off = py.to_u64() * stride
+        let (row, off) = (py - y, py.to_u64() * stride)
+        let ink = sheen_row(c.color, c.glyph, row, c.h)
+        // Between the corners a row has one color. Where it begins and ends,
+        // each pixel is worked out by itself.
+        let on_edge = row < edge || row >= c.h - edge
+        let in_corner = row < r || row >= c.h - r
+        let band = std.num.max(soft, if in_corner { std.num.max(r, edge) } else { edge })
+        let (mx0, mx1) = (std.num.max(x + band, v.x0), std.num.min(x + c.w - band, v.x1))
+        // What the next instance hides of this row.
+        let round = if py < oy + or || py >= oy + over.h - or { or } else { 0i32 }
+        let (hx0, hx1) = if hides && py >= oy && py < oy + over.h && ox + round < ox + over.w - round { (ox + round, ox + over.w - round) } else { (v.x0, v.x0) }
+        if mx0 < mx1 {
+            let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
+            let a = if soft > 0i32 { (alpha * soft_ramp(std.num.min(row, c.h - 1i32 - row), soft) + 127u32) / 255u32 } else { alpha }
+            fb.fill_span(off, mx0, std.num.min(mx1, std.num.max(hx0, mx0)), even, a)
+            fb.fill_span(off, std.num.max(mx0, hx1), mx1, even, a)
+        }
         let px = v.x0
-        let in_middle = solid && py >= my0 && py < my1
-        let ink = sheen_row(c.color, c.glyph, py - y, c.h)
-        if in_middle && lit != 0u32 { fb.fill_rect_clipped(mx0, py, mx1 - mx0, 1i32, ink, clip) }
         while px < v.x1 {
-            if in_middle && px == std.num.max(mx0, v.x0) && px < mx1 {
+            if px == mx0 && mx0 < mx1 {
                 px = mx1
                 continue
             }
-            let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
+            if px >= hx0 && px < hx1 {
+                px = px + 1i32
+                continue
+            }
+            let a = (alpha * shape_cover(px - x, row, c.w, c.h, c.glyph) + 127u32) / 255u32
             if a > 0u32 {
                 let idx = off + px.to_u64()
-                fb.pixels[idx] = if a >= 255u32 { ink } else { blend_rgba(fb.pixels[idx], ink, a) }
+                let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(px - x, row, c.w, c.h, c.glyph)) }
+                fb.pixels[idx] = if a >= 255u32 { own } else { blend_rgba(fb.pixels[idx], own, a) }
             }
             px = px + 1i32
         }
         py = py + 1i32
     }
+}
+
+/// Pixels `[from, to)` of the row that begins at `off`, in `ink` at `alpha`.
+fn FrameBuffer.fill_span(mut fb: FrameBuffer, off: u64, from: i32, to: i32, ink: u32, alpha: u32) {
+    if from >= to || alpha == 0u32 { return }
+    let (idx, end) = (off + from.to_u64(), off + to.to_u64())
+    if alpha == 255u32 {
+        while idx < end {
+            fb.pixels[idx] = ink
+            idx = idx + 1u64
+        }
+        return
+    }
+    while idx < end {
+        fb.pixels[idx] = blend_rgba(fb.pixels[idx], ink, alpha)
+        idx = idx + 1u64
+    }
+}
+
+/// The instance after `i` when it is in the same batch, which ends at `end`,
+/// or an empty one.
+fn DrawList.next_cmd(dl: DrawList, i: u64, end: u64) -> DrawCmd {
+    if i + 1u64 < end { dl.cmds[i + 1u64] } else { empty_cmd(CMD_GROUP_END, 0u16) }
 }
 
 /// Draw line instance `c` with its rect's corner at (`x`, `y`).
@@ -2823,7 +2898,7 @@ fn cover_of(dl: DrawList, k: u64) -> Option<Cover> {
     let (dx, dy, clip) = view_pixels(dl.views[c.layer_id.to_u64()])
     let own = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }.intersect(clip).intersect(e.source)
     // A square in the round corners, and the pixels that the edge fades over.
-    let inset = 0.3 * (c.glyph >> SHAPE_RADIUS_SHIFT).to_f32() + 2.0
+    let inset = 0.3 * radius_of(c.glyph).to_f32() + 2.0
     let (x0, y0) = (own.x0.to_f32() + inset - e.cx, own.y0.to_f32() + inset - e.cy)
     let (x1, y1) = (own.x1.to_f32() - inset - e.cx, own.y1.to_f32() - inset - e.cy)
     if x0 >= x1 || y0 >= y1 { return .None }
@@ -2885,7 +2960,7 @@ fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
                 } else if c.kind == CMD_IMAGE {
                     fb.draw_image(x, y, c, dl.images, clip)
                 } else if c.kind == CMD_RECT && c.glyph != 0u32 {
-                    fb.fill_shape(x, y, c, clip)
+                    fb.fill_shape(x, y, c, clip, dl.next_cmd(i, end))
                 } else {
                     fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
                 }
@@ -2918,7 +2993,7 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
             } else if c.kind == CMD_IMAGE {
                 fb.draw_image(c.x - dx, c.y - dy, c, dl.images, clip)
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
-                fb.fill_shape(c.x - dx, c.y - dy, c, clip)
+                fb.fill_shape(c.x - dx, c.y - dy, c, clip, dl.next_cmd(i, batch.first.to_u64() + batch.count.to_u64()))
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
             }
@@ -2948,7 +3023,8 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let letter = letter_shape(c, atlas.w)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
     // An opaque fill has the same row again and again between its corners.
-    let radius = (c.glyph >> SHAPE_RADIUS_SHIFT).to_i32()
+    let edge = if c.kind == CMD_RECT { edge_of(c.glyph) } else { 0i32 }
+    let radius = std.num.max(radius_of(c.glyph), edge)
     let same = (c.kind == CMD_GRADIENT_BAR || (c.kind == CMD_RECT && alpha == 255u32)) && (c.glyph & 65535u32) == 0u32
     let slot = if c.kind == CMD_IMAGE { images.find(c.glyph) } else { Option<u64>.None }
     if c.kind == CMD_IMAGE && slot is .None { return }
@@ -2988,7 +3064,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
                 if a > 0u32 {
                     let d = fb.layers[idx]
-                    fb.layers[idx] = blend_over(d, lit, a, d & 255u32)
+                    fb.layers[idx] = blend_over(d, if edge == 0i32 { lit } else { edge_color(lit, c.color_end, inner_cover(px - x, py - y, c.w, c.h, c.glyph)) }, a, d & 255u32)
                 }
             } else if c.kind == CMD_ATLAS {
                 let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()

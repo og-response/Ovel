@@ -290,6 +290,21 @@ pub fn Atlas.letter(mut a: Atlas, f: ovel.font.Font, font_id: u32, gid: u32, siz
     slot
 }
 
+/// The slot of icon `code` as a shape `side` pixels wide and high. `.None`
+/// when the atlas has no room for it.
+pub fn Atlas.icon(mut a: Atlas, code: u32, side: u32) -> Option<Slot> {
+    let key = (1u64 << 62u32) | (side.to_u64() << 32u32) | code.to_u64()
+    if a.slots.get_cloned(key) is .Some(s) { return .Some(s) }
+    let .Some(p) = ovel.icons.shape(code, side.to_f32()) else { return .None }
+    let .Some((x, y)) = a.place(side, side) else { return .None }
+    let at = y.to_u64() * a.w.to_u64() + x.to_u64()
+    a.raster.path(p.bytes, 1.0, 0.0, 0.0, side.to_u64(), side.to_u64(), mut a.pixels, at, a.w.to_u64())
+    a.mark(x, y, side, side)
+    let slot = Slot { x, y, w: side, h: side, left: 0i32, top: 0i32 }
+    a.slots.insert(key, slot)
+    .Some(slot)
+}
+
 /// Copy the mask just rasterized to texel (`x`, `y`).
 fn Atlas.copy_mask(mut a: Atlas, x: u32, y: u32) {
     let w = a.mask.w.to_u64()

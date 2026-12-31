@@ -62,7 +62,7 @@ pub struct Reading {
 /// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
 pub fn build_reading(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Reading {
     let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
-    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit for reading", 16.0, top + 8.0, theme.accent, theme.warn)
+    page_title(mut t, theme, layer, "Ovel kit for reading", top)
     let names = Vec.with_capacity<str>(CHAPTERS.len())
     let depths = Vec.with_capacity<u8>(CHAPTERS.len())
     for (depth, name) in CHAPTERS {
@@ -123,7 +123,7 @@ pub fn Reading.fill(mut p: Reading, mut t: ovel.core.Tree, mut images: ovel.imag
     while p.all.next_event() is .Some(e) {
         match e {
             .Enter { item, image, label } => {
-                let papers = [0xF4F1EAFFu32, 0xFBE4D5FFu32, 0xDDEBF7FFu32, 0xE2F0D9FFu32]
+                let papers = [0xF6F3ECFFu32, 0xEDE6DAFFu32, 0xE3E5E6FFu32, 0xE4E6DCFFu32]
                 p.all.set_shape(mut t, item, 3.0, 4.0)
                 let id = images.add(57u32, 76u32, sheet(item, 57u32, 76u32, papers[item % 4u64]))
                 t.set_image(image, id)
