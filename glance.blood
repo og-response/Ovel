@@ -1,0 +1,695 @@
+/// Ovel Glance — small things that say one thing each: the time that is left,
+/// a strip of days, bars to pick from, columns of dots, people side by side
+/// and a pair of eyes. What moves asks for frames only on its way.
+namespace ovel.glance
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const GLIDE_S: f32 = 0.42
+
+/// Not a number becomes 0.
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * clamp01(k) + 0.5).to_u32()) }
+
+/// Where the keys take one from choice `i` of `n`: `.None` for other keys.
+fn next_of(n: u64, i: u64, key: u32) -> Option<u64> {
+    if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_UP { return .Some(if i == 0u64 { n - 1u64 } else { i - 1u64 }) }
+    if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_DOWN { return .Some((i + 1u64) % n) }
+    if key == ovel.input.KEY_HOME { return .Some(0u64) }
+    if key == ovel.input.KEY_END { return .Some(n - 1u64) }
+    .None
+}
+
+/// A word in font `f` with its middle at `cx`.
+fn centered(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, f: u64, s: str, cx: f32, y: f32, ink: u32) -> u32 {
+    let id = ovel.widgets.label_in(mut t, parent, layer, theme, f, s, cx - 0.5 * ovel.widgets.face_width(t, f, s), y).node_id
+    t.set_fg(id, ink)
+    id
+}
+
+/// How much of a node's width lies under the span of `w` from `x` on.
+fn under(t: ovel.core.Tree, id: u32, x: f32, w: f32) -> f32 {
+    let i = id.to_u64()
+    clamp01((std.f32.min(x + w, t.x[i] + t.w[i]) - std.f32.max(x, t.x[i])) / std.f32.max(t.w[i], 1.0))
+}
+
+// ------------------------------------------------------------------ countdown
+
+const ROLL_S: f32 = 0.34
+/// A thousand hours: more is shown as just under it.
+const MOST_S: f64 = 3599999.0
+
+/// One digit: the one that is shown, and the one that it took the place of.
+@derive(Copy)
+struct Digit {
+    now: u32
+    was: u32
+    cx: f32
+    shown: u8
+    time: f32
+}
+
+/// The time that is left, in hours, minutes and seconds. Its digits roll.
+pub struct Countdown {
+    node: u32
+    /// From the left, the hours first.
+    digits: Vec<Digit>
+    left: f64
+    /// The seconds on screen: they are counted up, so 0 shows at the end only.
+    shown: u64
+    ended: bool
+    base: f32
+    line: f32
+    size: f32
+    ink: u32
+}
+
+/// A countdown of `seconds`, its figures `size` times as large as the text.
+/// `names` go under the three boxes; leave them out with [].
+pub fn countdown(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, seconds: f64, names: [str], x: f32, y: f32, size: f32) -> Countdown requires size > 0.0 && (names.len() == 0u64 || names.len() == 3u64) {
+    let f = t.face(ovel.core.FONT_STRONG)
+    let wide = t.fonts[f].advance(48u32) * size
+    let line = ovel.widgets.text_height(t, 1u64)
+    let (pad, gap) = ((3.0 + 2.0 * size).round(), (4.0 + 2.0 * size).round())
+    let tall = (line * size + 4.0 * size).round()
+    let base = y + 0.5 * (tall + t.fonts[f].ascent_px / t.zoom * size * 0.76)
+    let left = clean(seconds)
+    let hours: u64 = if left >= 360000.0 { 3u64 } else { 2u64 }
+    let total = (hours + 4u64).to_f32() * wide + 6.0 * pad + 2.0 * gap
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, tall, 0u32, theme.text)
+    let c = Countdown { node, digits: Vec.with_capacity<Digit>(7u64), left, shown: 0u64, ended: false, base, line: line * size, size, ink: theme.text }
+    let pen = x
+    for part in 0..3u64 {
+        if part > 0u64 {
+            let r = std.f32.max(0.75 * size, 1.0)
+            for up in [0.36f32, 0.64] {
+                let dot = t.add_node(node, ovel.core.KIND_BOX, layer, pen + 0.5 * gap - 0.5 * r, y + up * tall - 0.5 * r, r, r, theme.text_muted, theme.text)
+                t.set_radius(dot, 100.0)
+            }
+            pen = pen + gap
+        }
+        let n = if part == 0u64 { hours } else { 2u64 }
+        let w = n.to_f32() * wide + 2.0 * pad
+        let back = t.add_node(node, ovel.core.KIND_BOX, layer, pen, y, w, tall, theme.surface_alt, theme.text)
+        t.set_radius(back, std.f32.min(3.0 + 1.5 * size, 0.3 * tall))
+        t.set_edge(back, theme.border)
+        t.set_sheen(back, theme.sheen)
+        for k in 0..n {
+            let cx = pen + pad + (k.to_f32() + 0.5) * wide
+            let was = figure(mut t, node, layer, cx, base, size)
+            let now = figure(mut t, node, layer, cx, base, size)
+            c.digits.push(Digit { now, was, cx, shown: 0u8, time: ROLL_S })
+        }
+        if names.len() == 3u64 { let _ = centered(mut t, node, layer, theme, ovel.core.FONT_UI, names[part], pen + 0.5 * w, y + tall + 2.0, theme.text_muted) }
+        pen = pen + w
+    }
+    c.show(mut t, true)
+    c
+}
+
+fn clean(seconds: f64) -> f64 { if seconds > 0.0 { std.f64.min(seconds, MOST_S) } else { 0.0 } }
+
+fn figure(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, base: f32, size: f32) -> u32 {
+    let id = t.add_letter(parent, layer, "0", x, base, size, 0u32)
+    t.set_face(id, ovel.core.FONT_STRONG)
+    id
+}
+
+/// Start again with `seconds` left.
+pub fn Countdown.set(mut c: Countdown, mut t: ovel.core.Tree, seconds: f64) {
+    c.left = clean(seconds)
+    c.ended = false
+    c.show(mut t, false)
+}
+
+/// True once after it came to its end.
+pub fn Countdown.take_ended(mut c: Countdown) -> bool {
+    let e = c.ended
+    c.ended = false
+    e
+}
+
+/// Put the digits of what is left: at once, or rolling.
+fn Countdown.show(mut c: Countdown, mut t: ovel.core.Tree, at_once: bool) {
+    let n = c.left.ceil().to_u64()
+    if n == c.shown && !at_once { return }
+    c.shown = n
+    let hours = c.digits.len() - 4u64
+    let most: u64 = if hours == 3u64 { 999u64 } else { 99u64 }
+    let (h, m, s) = (std.num.min(n / 3600u64, most), n / 60u64 % 60u64, n % 60u64)
+    for i in 0..c.digits.len() {
+        let v = if i >= hours + 2u64 { s } else if i >= hours { m } else { h }
+        let back = if i >= hours { (c.digits.len() - 1u64 - i) % 2u64 } else { hours - 1u64 - i }
+        for _ in 0..back { v = v / 10u64 }
+        let code = 48u8 + (v % 10u64).to_u8()
+        let d = c.digits[i]
+        if d.shown == code { continue }
+        t.set_text_bytes(d.was, [if d.shown == 0u8 { code } else { d.shown }])
+        t.set_text_bytes(d.now, [code])
+        c.digits[i] = Digit { shown: code, time: if at_once { ROLL_S } else { 0.0 }, ..d }
+        c.stand(mut t, c.digits[i])
+    }
+}
+
+fn Countdown.stand(c: Countdown, mut t: ovel.core.Tree, d: Digit) {
+    let p = d.time / ROLL_S
+    let on = ovel.motion.ease_out(p)
+    let away = 0.42 * c.line
+    c.put(mut t, d.now, d.cx, (1.0 - on) * away, clamp01(1.6 * p - 0.2))
+    c.put(mut t, d.was, d.cx, -on * away, if p >= 1.0 { 0.0 } else { 1.0 - clamp01(2.0 * p) })
+}
+
+fn Countdown.put(c: Countdown, mut t: ovel.core.Tree, id: u32, cx: f32, down: f32, there: f32) {
+    let w = t.fonts[t.face(ovel.core.FONT_STRONG)].advance(ovel.text.decode_at(t.text(id), 0u64)) * c.size
+    t.set_letter(id, cx - 0.5 * w, c.base + down, c.size)
+    t.set_fg(id, faded(c.ink, there))
+}
+
+/// Let `dt_s` pass. True while time is left or a digit rolls; a frame in
+/// which neither the second nor a digit changes writes nothing.
+pub fn Countdown.tick(mut c: Countdown, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.left > 0.0 {
+        c.left = std.f64.max(c.left - dt_s.to_f64(), 0.0)
+        c.ended = c.left == 0.0
+        c.show(mut t, false)
+    }
+    let rolls = false
+    for i in 0..c.digits.len() {
+        let d = c.digits[i]
+        if d.time >= ROLL_S { continue }
+        d.time = std.f32.min(d.time + dt_s, ROLL_S)
+        c.digits[i] = d
+        c.stand(mut t, d)
+        rolls = rolls || d.time < ROLL_S
+    }
+    rolls || c.left > 0.0
+}
+
+// ------------------------------------------------------------------ day strip
+
+/// How tall a strip of days is.
+pub const STRIP_H: f32 = 35.0
+const WEEK: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+@derive(Copy)
+struct Day {
+    cell: u32
+    name: u32
+    number: u32
+    /// Under today only.
+    dot: u32
+}
+
+/// Days in a row to choose one from: a pill slides to the chosen one.
+pub struct DayStrip {
+    node: u32
+    days: Vec<Day>
+    pill: u32
+    chosen: u64
+    at: ovel.motion.Glide
+    first: (u32, u32, u32)
+    ink: u32
+    faint: u32
+    on: u32
+    mark: u32
+}
+
+/// `count` days from `year`-`month`-`day` on, `w` units wide. Day `today`
+/// has a dot under it; the count or more is for none.
+pub fn day_strip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, year: u32, month: u32, day: u32, count: u64, chosen: u64, today: u64, x: f32, y: f32, w: f32) -> DayStrip requires count > 0u64 && chosen < count && month >= 1u32 && month <= 12u32 && day >= 1u32 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, STRIP_H, 0u32, theme.text)
+    let wide = w / count.to_f32()
+    let pill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, wide, STRIP_H, theme.accent, theme.text)
+    t.set_radius(pill, std.f32.min(8.0, 0.5 * wide))
+    t.set_sheen(pill, theme.sheen)
+    let on = theme.accent_ink()
+    let s = DayStrip { node, days: Vec.with_capacity<Day>(count), pill, chosen, at: ovel.motion.glide(chosen.to_f32(), GLIDE_S), first: (year, month, day), ink: theme.text, faint: theme.text_muted, on, mark: theme.accent_2 }
+    let line = ovel.widgets.text_height(t, 1u64)
+    for i in 0..count {
+        let (yy, mm, dd) = s.date(i)
+        let left = x + i.to_f32() * wide
+        let cell = t.add_node(node, ovel.core.KIND_BOX, layer, left, y, wide, STRIP_H, 0u32, theme.text)
+        t.set_radius(cell, std.f32.min(8.0, 0.5 * wide))
+        t.set_focusable(cell, i == chosen)
+        let cx = left + 0.5 * wide
+        let name = centered(mut t, cell, layer, theme, ovel.core.FONT_UI, WEEK[ovel.pickers.weekday(yy, mm, dd).to_u64()], cx, y + 0.5 * STRIP_H - line - 1.0, 0u32)
+        let number = centered(mut t, cell, layer, theme, ovel.core.FONT_STRONG, "${dd}", cx, y + 0.5 * STRIP_H - 1.0, 0u32)
+        let dot = NO_NODE
+        if i == today {
+            dot = t.add_node(cell, ovel.core.KIND_BOX, layer, cx - 1.0, y + STRIP_H - 5.0, 2.0, 2.0, 0u32, theme.text)
+            t.set_radius(dot, 100.0)
+        }
+        s.days.push(Day { cell, name, number, dot })
+    }
+    s.paint(mut t)
+    s
+}
+
+/// The year, month and day of day `i` of the strip.
+pub fn DayStrip.date(s: DayStrip, i: u64) -> (u32, u32, u32) {
+    let (y, m, d) = s.first
+    let d = d + i.to_u32()
+    while d > ovel.pickers.days_in_month(y, m) {
+        d = d - ovel.pickers.days_in_month(y, m)
+        m = m + 1u32
+        if m == 13u32 {
+            m = 1u32
+            y = y + 1u32
+        }
+    }
+    (y, m, d)
+}
+
+/// Slide to day `i`; one past the end changes nothing.
+pub fn DayStrip.choose(mut s: DayStrip, mut t: ovel.core.Tree, i: u64) {
+    if i >= s.days.len() || i == s.chosen { return }
+    t.set_focusable(s.days[s.chosen].cell, false)
+    t.set_focusable(s.days[i].cell, true)
+    s.chosen = i
+    s.at.go(i.to_f32())
+}
+
+pub fn DayStrip.tick(mut s: DayStrip, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.at.rests() { return false }
+    let moves = s.at.step(dt_s)
+    s.paint(mut t)
+    moves
+}
+
+/// The pill where it is, and the inks of the days under it.
+fn DayStrip.paint(s: DayStrip, mut t: ovel.core.Tree) {
+    let i = s.pill.to_u64()
+    let (x, w) = (t.x[s.node.to_u64()] + s.at.at * t.w[i], t.w[i])
+    t.move_to(s.pill, x, t.y[i])
+    for d in s.days {
+        let k = under(t, d.cell, x, w)
+        t.set_fg(d.name, mix(s.faint, mix(s.pill_fill(t), s.on, 0.66), k))
+        t.set_fg(d.number, mix(s.ink, s.on, k))
+        if d.dot != NO_NODE { t.set_bg(d.dot, mix(s.mark, s.on, k)) }
+    }
+}
+
+fn DayStrip.pill_fill(s: DayStrip, t: ovel.core.Tree) -> u32 { t.bg[s.pill.to_u64()] }
+
+/// A click on a day chooses it.
+pub fn DayStrip.on_click(mut s: DayStrip, mut t: ovel.core.Tree, node: u32) -> bool {
+    for i in 0..s.days.len() {
+        if ovel.cards.is_in(t, node, s.days[i].cell) {
+            s.choose(mut t, i)
+            return true
+        }
+    }
+    false
+}
+
+/// The arrows, Home and End choose another day and take the focus there.
+pub fn DayStrip.on_key(mut s: DayStrip, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused != s.days[s.chosen].cell { return false }
+    let .Some(i) = next_of(s.days.len(), s.chosen, key) else { return false }
+    s.choose(mut t, i)
+    st.focus(s.days[i].cell)
+    true
+}
+
+// ------------------------------------------------------------------ bars to pick
+
+const BAR_MOST: f32 = 18.0
+const BAR_GAP: f32 = 4.0
+/// A bar of 0 is this tall, so that one can see it.
+const BAR_LOW: f32 = 3.0
+
+@derive(Copy)
+struct Bar {
+    cell: u32
+    bar: u32
+    name: u32
+    high: ovel.motion.Glide
+    lit: ovel.motion.Glide
+}
+
+/// A few bars with names, of which one is picked.
+pub struct PickBars {
+    node: u32
+    bars: Vec<Bar>
+    chosen: u64
+    /// Where the bars stand, and how tall the tallest is.
+    foot: f32
+    room: f32
+    rest: u32
+    lit: u32
+    ink: u32
+    faint: u32
+}
+
+/// Bars for `values` in a box `w` x `h`, their names under them. The tallest
+/// fills the height.
+pub fn pick_bars(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], values: [f32], chosen: u64, x: f32, y: f32, w: f32, h: f32) -> PickBars requires names.len() == values.len() && chosen < names.len() {
+    let n = names.len()
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let b = PickBars { node, bars: Vec.with_capacity<Bar>(n), chosen, foot: y + h - line - 3.0, room: std.f32.max(h - line - 3.0, BAR_LOW), rest: mix(theme.surface, theme.text, 0.13), lit: theme.accent, ink: theme.text, faint: theme.text_muted }
+    let pitch = (w + BAR_GAP) / n.to_f32()
+    let wide = std.f32.clamp(pitch - BAR_GAP, 1.0, BAR_MOST)
+    let most = most_of(values)
+    for i in 0..n {
+        let left = x + i.to_f32() * pitch
+        let cell = t.add_node(node, ovel.core.KIND_BOX, layer, left, y, pitch - BAR_GAP, h, 0u32, theme.text)
+        t.set_radius(cell, theme.radius)
+        t.set_focusable(cell, i == chosen)
+        let cx = left + 0.5 * (pitch - BAR_GAP)
+        let bar = t.add_node(cell, ovel.core.KIND_BOX, layer, cx - 0.5 * wide, y, wide, 1.0, 0u32, theme.text)
+        t.set_radius(bar, 0.28 * wide)
+        t.set_sheen(bar, theme.sheen)
+        let name = centered(mut t, cell, layer, theme, ovel.core.FONT_UI, names[i], cx, y + h - line, theme.text_muted)
+        b.bars.push(Bar { cell, bar, name, high: ovel.motion.glide(share(values[i], most), GLIDE_S), lit: ovel.motion.glide(if i == chosen { 1.0 } else { 0.0 }, 0.25) })
+        b.paint(mut t, i)
+    }
+    b
+}
+
+fn most_of(values: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for v in values { if v > most && v < 1.0e30 { most = v } }
+    most
+}
+
+fn share(v: f32, most: f32) -> f32 { if most > 0.0 { clamp01(v / most) } else { 0.0 } }
+
+/// The bars glide to other values.
+pub fn PickBars.set_values(mut b: PickBars, values: [f32]) requires values.len() == b.bars.len() {
+    let most = most_of(values)
+    for i in 0..values.len() {
+        let one = b.bars[i]
+        one.high.go(share(values[i], most))
+        b.bars[i] = one
+    }
+}
+
+/// Pick bar `i`; one past the end changes nothing.
+pub fn PickBars.choose(mut b: PickBars, mut t: ovel.core.Tree, i: u64) {
+    if i >= b.bars.len() || i == b.chosen { return }
+    for k in [b.chosen, i] {
+        let one = b.bars[k]
+        one.lit.go(if k == i { 1.0 } else { 0.0 })
+        t.set_focusable(one.cell, k == i)
+        b.bars[k] = one
+    }
+    b.chosen = i
+}
+
+fn PickBars.paint(b: PickBars, mut t: ovel.core.Tree, i: u64) {
+    let one = b.bars[i]
+    let k = one.bar.to_u64()
+    let h = BAR_LOW + (b.room - BAR_LOW) * one.high.at
+    let _ = t.set_rect(one.bar, t.x[k], b.foot - h, t.w[k], h)
+    t.set_bg(one.bar, mix(b.rest, b.lit, one.lit.at))
+    t.set_fg(one.name, mix(b.faint, b.ink, one.lit.at))
+}
+
+pub fn PickBars.tick(mut b: PickBars, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..b.bars.len() {
+        let one = b.bars[i]
+        if one.high.rests() && one.lit.rests() { continue }
+        let grows = one.high.step(dt_s)
+        let lights = one.lit.step(dt_s)
+        moves = moves || grows || lights
+        b.bars[i] = one
+        b.paint(mut t, i)
+    }
+    moves
+}
+
+pub fn PickBars.on_click(mut b: PickBars, mut t: ovel.core.Tree, node: u32) -> bool {
+    for i in 0..b.bars.len() {
+        if ovel.cards.is_in(t, node, b.bars[i].cell) {
+            b.choose(mut t, i)
+            return true
+        }
+    }
+    false
+}
+
+pub fn PickBars.on_key(mut b: PickBars, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused != b.bars[b.chosen].cell { return false }
+    let .Some(i) = next_of(b.bars.len(), b.chosen, key) else { return false }
+    b.choose(mut t, i)
+    st.focus(b.bars[i].cell)
+    true
+}
+
+// ------------------------------------------------------------------ columns of dots
+
+const DOT_PITCH: f32 = 3.5
+const DOT_R: f32 = 0.31
+/// Columns whose dots are one shape, at most: it fits the atlas on any screen.
+const TOGETHER: u64 = 24u64
+
+@derive(Copy)
+struct Column {
+    /// Hides the dots over those that count.
+    cover: u32
+    at: ovel.motion.Glide
+    shown: u64
+}
+
+/// Columns of dots, for how much there was on each day of a few weeks. The
+/// dots are drawn once, all of them; a column's height is only a box in the
+/// color behind them, so a change moves boxes and draws no shape again.
+pub struct DotColumns {
+    columns: Vec<Column>
+    rows: u64
+    pitch: f32
+    y: f32
+}
+
+/// A column for each of `values` in a box `w` x `h`; the largest is full and
+/// none has less than one dot. Columns `from` up to `to` are in the accent.
+/// `behind` is the plain color that they are on.
+pub fn dot_columns(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, values: [f32], from: u64, to: u64, x: f32, y: f32, w: f32, h: f32, behind: u32) -> DotColumns requires values.len() > 0u64 && h > 0.0 {
+    let n = values.len()
+    let wide = w / n.to_f32()
+    let side = std.f32.min(wide, DOT_PITCH)
+    let rows = std.num.max((h / side).floor().to_u64(), 1u64)
+    let d = DotColumns { columns: Vec.with_capacity<Column>(n), rows, pitch: h / rows.to_f32(), y }
+    let pale = mix(theme.surface, theme.text_muted, 0.4)
+    let shape = ovel.path.Path.new()
+    let first: u64 = 0u64
+    for i in 0..n {
+        for k in 0..rows { round(mut shape, ((i - first).to_f32() + 0.5) * wide, (k.to_f32() + 0.5) * d.pitch, side * DOT_R) }
+        let on = i >= from && i < to
+        let last = i + 1u64 == n || (i + 1u64 >= from && i + 1u64 < to) != on || i + 1u64 - first == TOGETHER
+        if !last { continue }
+        let node = t.add_node(parent, ovel.core.KIND_PATH, layer, x + first.to_f32() * wide, y, (i + 1u64 - first).to_f32() * wide, h, 0u32, if on { theme.accent } else { pale })
+        t.set_path(node, shape)
+        shape.clear()
+        first = i + 1u64
+    }
+    let most = most_of(values)
+    for i in 0..n {
+        let cover = t.add_node(parent, ovel.core.KIND_BOX, layer, x + i.to_f32() * wide, y, wide, 0.0, behind, 0u32)
+        d.columns.push(Column { cover, at: ovel.motion.glide(share(values[i], most), GLIDE_S), shown: 0u64 })
+        d.paint(mut t, i)
+    }
+    d
+}
+
+/// A dot with eight corners, which is round at its size.
+fn round(mut p: ovel.path.Path, cx: f32, cy: f32, r: f32) {
+    for k in 0..8u64 {
+        let (x, y) = ovel.path.on_circle(cx, cy, 1.03 * r, 1.0 - k.to_f32() / 8.0)
+        p.point(x, y)
+    }
+    p.close()
+}
+
+pub fn DotColumns.set(mut d: DotColumns, values: [f32]) requires values.len() == d.columns.len() {
+    let most = most_of(values)
+    for i in 0..values.len() {
+        let c = d.columns[i]
+        c.at.go(share(values[i], most))
+        d.columns[i] = c
+    }
+}
+
+fn DotColumns.paint(mut d: DotColumns, mut t: ovel.core.Tree, i: u64) {
+    let c = d.columns[i]
+    let n = 1u64 + (c.at.at * (d.rows - 1u64).to_f32()).round().to_u64()
+    if n == c.shown { return }
+    d.columns[i] = Column { shown: n, ..c }
+    let k = c.cover.to_u64()
+    let _ = t.set_rect(c.cover, t.x[k], d.y, t.w[k], (d.rows - n).to_f32() * d.pitch)
+}
+
+pub fn DotColumns.tick(mut d: DotColumns, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..d.columns.len() {
+        let c = d.columns[i]
+        if c.at.rests() { continue }
+        moves = c.at.step(dt_s) || moves
+        d.columns[i] = c
+        d.paint(mut t, i)
+    }
+    moves
+}
+
+// ------------------------------------------------------------------ people
+
+const RISE: f32 = 2.5
+const RIM: f32 = 1.25
+
+@derive(Copy)
+struct Person {
+    /// What the pointer hits: it stays where it is while the face goes up.
+    cell: u32
+    rim: u32
+    face: u32
+    up: ovel.motion.Glide
+}
+
+/// A few people as round faces that lie over each other.
+pub struct AvatarGroup {
+    node: u32
+    people: Vec<Person>
+    y: f32
+    over: u64
+}
+
+/// The initials of `people` on their `colors`, `size` units across. After
+/// `most` of them comes how many more there are. `behind` is what they are on.
+pub fn avatar_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, people: [str], colors: [u32], most: u64, x: f32, y: f32, size: f32, behind: u32) -> AvatarGroup requires people.len() == colors.len() {
+    let shown = std.num.min(most, people.len())
+    let n = if shown < people.len() { shown + 1u64 } else { shown }
+    let step = 0.75 * size
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size + step * n.to_f32() - step, size, 0u32, theme.text)
+    let g = AvatarGroup { node, people: Vec.with_capacity<Person>(n), y, over: n }
+    for i in 0..n {
+        let left = x + i.to_f32() * step
+        let rim = t.add_node(node, ovel.core.KIND_BOX, layer, left, y, size, size, behind, theme.text)
+        t.set_radius(rim, 100.0)
+        let fill = if i < shown { colors[i] } else { theme.surface_alt }
+        let face = t.add_node(node, ovel.core.KIND_BUTTON, layer, left + RIM, y + RIM, size - 2.0 * RIM, size - 2.0 * RIM, fill, if i < shown { theme.ink_on(fill) } else { theme.text_muted })
+        t.set_radius(face, 100.0)
+        t.set_sheen(face, 36u8)
+        t.set_focusable(face, false)
+        if i < shown { t.set_text(face, people[i]) } else { t.set_text(face, "+${people.len() - shown}") }
+        g.people.push(Person { cell: NO_NODE, rim, face, up: ovel.motion.glide(0.0, 0.16) })
+    }
+    for i in 0..n {
+        let cell = t.add_node(node, ovel.core.KIND_BOX, layer, x + i.to_f32() * step, y, if i + 1u64 < n { step } else { size }, size, 0u32, 0u32)
+        g.people[i] = Person { cell, ..g.people[i] }
+    }
+    g
+}
+
+/// The person that node `on` is of, the one for the rest included; the
+/// number of them for none.
+pub fn AvatarGroup.person_at(g: AvatarGroup, on: u32) -> u64 {
+    for i in 0..g.people.len() { if g.people[i].cell == on { return i } }
+    g.people.len()
+}
+
+/// The pointer is over node `on`: the face there goes up a little.
+pub fn AvatarGroup.on_hover(mut g: AvatarGroup, on: u32) {
+    let i = g.person_at(on)
+    if i == g.over { return }
+    for k in [g.over, i] {
+        if k == g.people.len() { continue }
+        let p = g.people[k]
+        p.up.go(if k == i { 1.0 } else { 0.0 })
+        g.people[k] = p
+    }
+    g.over = i
+}
+
+pub fn AvatarGroup.tick(mut g: AvatarGroup, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..g.people.len() {
+        let p = g.people[i]
+        if p.up.rests() { continue }
+        moves = p.up.step(dt_s) || moves
+        g.people[i] = p
+        let y = g.y - RISE * p.up.at
+        t.move_to(p.rim, t.x[p.rim.to_u64()], y)
+        t.move_to(p.face, t.x[p.face.to_u64()], y + RIM)
+    }
+    moves
+}
+
+// ------------------------------------------------------------------ eyes
+
+/// How far away the pointer is when they look to the side as far as they can.
+const FAR: f32 = 45.0
+const BLINK_S: f32 = 0.26
+
+/// Two eyes that look at the pointer.
+pub struct Eyes {
+    /// Of the left eye and then the right: the white, the pupil, its light.
+    parts: Vec<u32>
+    x: f32
+    y: f32
+    size: f32
+    across: ovel.visual.Spring
+    along: ovel.visual.Spring
+    /// Seconds since they began to blink.
+    blink: f32
+}
+
+/// Eyes `size` units high, and a little over twice as wide in all.
+pub fn eyes(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, size: f32, white: u32, pupil: u32) -> Eyes requires size > 0.0 {
+    let e = Eyes { parts: Vec.with_capacity<u32>(6u64), x, y, size, across: ovel.cards.spring(0.0, 0.28, 0.12), along: ovel.cards.spring(0.0, 0.28, 0.12), blink: BLINK_S }
+    for _ in 0..2u64 {
+        for ink in [white, pupil, white] {
+            let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size, size, ink, ink)
+            t.set_radius(id, 100.0)
+            e.parts.push(id)
+        }
+    }
+    e.stand(mut t)
+    e
+}
+
+/// Look at the pointer, at (`x`, `y`) on the screen.
+pub fn Eyes.look_at(mut e: Eyes, t: ovel.core.Tree, x: f32, y: f32) {
+    let v = t.layer_view(t.layer_ids[e.parts[0].to_u64()])
+    let (dx, dy) = (x + v.dx - e.x - 1.08 * e.size, y + v.dy - e.y - 0.5 * e.size)
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let k = std.f32.min(far / FAR, 1.0) / std.f32.max(far, 0.001)
+    e.across.set_target(dx * k)
+    e.along.set_target(dy * k)
+}
+
+/// Look straight ahead again.
+pub fn Eyes.look_ahead(mut e: Eyes) {
+    e.across.set_target(0.0)
+    e.along.set_target(0.0)
+}
+
+pub fn Eyes.blink_once(mut e: Eyes) { e.blink = 0.0 }
+
+pub fn Eyes.tick(mut e: Eyes, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = ovel.cards.step(mut e.across, dt_s, 0.004)
+    let b = ovel.cards.step(mut e.along, dt_s, 0.004)
+    if e.blink < BLINK_S { e.blink = std.f32.min(e.blink + dt_s, BLINK_S) }
+    e.stand(mut t)
+    a || b || e.blink < BLINK_S
+}
+
+fn Eyes.stand(e: Eyes, mut t: ovel.core.Tree) {
+    // They shut faster than they open.
+    let p = e.blink / BLINK_S
+    let open = if p < 0.3 { 1.0 - p / 0.3 } else { (p - 0.3) / 0.7 }
+    let s = e.size
+    let high = std.f32.max(s * open, 1.0)
+    let r = std.f32.max(std.f32.min(0.23 * s, 0.5 * high - 0.75), 0.0)
+    let (cx, cy) = (0.5 * s + e.across.value * 0.19 * s, 0.5 * s + e.along.value * std.f32.max(0.5 * high - r - 1.0, 0.0))
+    for k in 0..2u64 {
+        let left = e.x + k.to_f32() * 1.16 * s
+        let _ = t.set_rect(e.parts[3u64 * k], left, e.y + 0.5 * (s - high), s, high)
+        let _ = t.set_rect(e.parts[3u64 * k + 1u64], left + cx - r, e.y + cy - r, 2.0 * r, 2.0 * r)
+        let q = 0.32 * r
+        let _ = t.set_rect(e.parts[3u64 * k + 2u64], left + cx + 0.35 * r - q, e.y + cy - 0.35 * r - q, 2.0 * q, 2.0 * q)
+    }
+}

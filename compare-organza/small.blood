@@ -1,0 +1,111 @@
+/// The small things of a day, for `--components`: with the same changes as in
+/// the program that times Organza's.
+namespace ovel_vs_organza
+
+const FIRST_SMALL: u64 = 41u64
+
+struct Small {
+    left: ovel.glance.Countdown
+    days: ovel.glance.DayStrip
+    bars: ovel.glance.PickBars
+    dots: ovel.glance.DotColumns
+    play: ovel.player.PlayButton
+    eyes: ovel.glance.Eyes
+    wave: ovel.player.Waveform
+    pulse: ovel.player.PulseLine
+    way: ovel.route.Journey
+    map: ovel.route.RouteMap
+}
+
+fn a_left(mut t: ovel.core.Tree) -> ovel.glance.Countdown { ovel.glance.countdown(mut t, 0u32, 0u16, quiet(), 9000.0, [], 8.0, 8.0, 1.4) }
+
+fn some_days(mut t: ovel.core.Tree) -> ovel.glance.DayStrip { ovel.glance.day_strip(mut t, 0u32, 0u16, quiet(), 2026u32, 12u32, 28u32, 7u64, 0u64, 3u64, 8.0, 8.0, 180.0) }
+
+fn some_bars(mut t: ovel.core.Tree) -> ovel.glance.PickBars { ovel.glance.pick_bars(mut t, 0u32, 0u16, quiet(), ["6", "8", "10", "12", "14", "16", "18"], [6.2, 9.8, 4.1, 12.6, 8.3, 16.4, 2.2], 0u64, 8.0, 8.0, 176.0, 60.0) }
+
+fn heights(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(49u64)
+    for i in 0..49u64 { v.push(1.0 + ((n * 7u64 + i * 13u64) % 40u64).to_f32()) }
+    v
+}
+
+fn some_dots(mut t: ovel.core.Tree) -> ovel.glance.DotColumns { ovel.glance.dot_columns(mut t, 0u32, 0u16, quiet(), heights(0u64), 42u64, 49u64, 8.0, 8.0, 176.0, 36.0, quiet().surface) }
+
+fn a_play(mut t: ovel.core.Tree) -> ovel.player.PlayButton { ovel.player.play_button(mut t, 0u32, 0u16, quiet(), 8.0, 8.0, 22.0, false) }
+
+fn some_eyes(mut t: ovel.core.Tree) -> ovel.glance.Eyes { ovel.glance.eyes(mut t, 0u32, 0u16, 8.0, 8.0, 12.0, 0xFFFFFFFFu32, 0x101010FFu32) }
+
+fn a_wave(mut t: ovel.core.Tree) -> ovel.player.Waveform { ovel.player.waveform(mut t, 0u32, 0u16, quiet(), heights(3u64), 0.0, 8.0, 8.0, 175.0, 18.0) }
+
+fn a_pulse(mut t: ovel.core.Tree) -> ovel.player.PulseLine { ovel.player.pulse_line(mut t, 0u32, 0u16, quiet(), 110u64, 0.0, 1.0, 8.0, 8.0, 184.0, 28.0) }
+
+fn a_way(mut t: ovel.core.Tree) -> ovel.route.Journey { ovel.route.journey(mut t, 0u32, 0u16, quiet(), ovel.route.PLANE, 0.0, 8.0, 8.0, 176.0, quiet().surface) }
+
+fn a_map(mut t: ovel.core.Tree) -> ovel.route.RouteMap {
+    let p = ovel.route.Plan { parks: Vec.new<(f32, f32, f32, f32)>(), houses: Vec.new<(f32, f32, f32, f32)>(), water: Vec.new<ovel.route.Stroke>(), streets: Vec.new<ovel.route.Stroke>(), route: [(30.0f32, 420.0f32), (30.0, 338.0), (112.0, 338.0), (112.0, 230.0), (176.0, 190.0), (268.0, 190.0), (268.0, 84.0), (352.0, 84.0), (352.0, 24.0)].to_vec() }
+    for i in 0..8u64 { p.parks.push((-45.0 + 82.0 * i.to_f32(), -69.0 + 72.0 * i.to_f32(), 68.0, 58.0)) }
+    p.water.push(ovel.route.Stroke { points: [(-140.0f32, 300.0f32), (150.0, 262.0), (560.0, 190.0)].to_vec(), width: 7.0 })
+    for i in 0..8u64 {
+        let x = -52.0 + 82.0 * i.to_f32()
+        p.streets.push(ovel.route.Stroke { points: [(x, -120.0f32), (x, 560.0)].to_vec(), width: 2.5 })
+    }
+    for k in 0..9u64 {
+        let y = -94.0 + 72.0 * k.to_f32()
+        p.streets.push(ovel.route.Stroke { points: [(-140.0f32, y), (560.0, y)].to_vec(), width: 2.5 })
+    }
+    ovel.route.route_map(mut t, 0u32, 0u16, quiet(), p, 0.0, 8.0, 8.0, 188.0, 90.0)
+}
+
+fn small(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Small {
+    Small {
+        left: if k == 41u64 { a_left(mut t) } else { a_left(mut off) }
+        days: if k == 42u64 { some_days(mut t) } else { some_days(mut off) }
+        bars: if k == 43u64 { some_bars(mut t) } else { some_bars(mut off) }
+        dots: if k == 44u64 { some_dots(mut t) } else { some_dots(mut off) }
+        play: if k == 45u64 { a_play(mut t) } else { a_play(mut off) }
+        eyes: if k == 46u64 { some_eyes(mut t) } else { some_eyes(mut off) }
+        wave: if k == 47u64 { a_wave(mut t) } else { a_wave(mut off) }
+        pulse: if k == 48u64 { a_pulse(mut t) } else { a_pulse(mut off) }
+        way: if k == 49u64 { a_way(mut t) } else { a_way(mut off) }
+        map: if k == 50u64 { a_map(mut t) } else { a_map(mut off) }
+    }
+}
+
+fn a_small(mut t: ovel.core.Tree, k: u64) {
+    if k == 41u64 { let _ = a_left(mut t) } else if k == 42u64 { let _ = some_days(mut t) } else if k == 43u64 { let _ = some_bars(mut t) } else if k == 44u64 { let _ = some_dots(mut t) } else if k == 45u64 { let _ = a_play(mut t) } else if k == 46u64 { let _ = some_eyes(mut t) } else if k == 47u64 { let _ = a_wave(mut t) } else if k == 48u64 { let _ = a_pulse(mut t) } else if k == 49u64 { let _ = a_way(mut t) } else { let _ = a_map(mut t) }
+}
+
+fn Small.step(mut s: Small, mut t: ovel.core.Tree, k: u64, n: u64) {
+    let dt: f32 = 1.0 / 60.0
+    let turn = n % 20u64 == 0u64
+    let at = (n % 500u64).to_f32() / 500.0
+    if k == 41u64 {
+        if turn { s.left.set(mut t, 9000.0 - (n / 20u64).to_f64()) }
+        let _ = s.left.tick(mut t, dt)
+    } else if k == 42u64 {
+        if turn { s.days.choose(mut t, n / 20u64 % 7u64) }
+        let _ = s.days.tick(mut t, dt)
+    } else if k == 43u64 {
+        if turn { s.bars.choose(mut t, n / 20u64 % 7u64) }
+        let _ = s.bars.tick(mut t, dt)
+    } else if k == 44u64 {
+        if n % 40u64 == 0u64 { s.dots.set(heights(n / 40u64)) }
+        let _ = s.dots.tick(mut t, dt)
+    } else if k == 45u64 {
+        if turn { s.play.set(n / 20u64 % 2u64 == 0u64) }
+        let _ = s.play.tick(mut t, dt)
+    } else if k == 46u64 {
+        let (x, y) = around(n)
+        s.eyes.look_at(t, x, y)
+        let _ = s.eyes.tick(mut t, dt)
+    } else if k == 47u64 {
+        s.wave.play_to(mut t, at)
+    } else if k == 48u64 {
+        s.pulse.push(mut t, (n * 7u64 % 40u64).to_f32() / 40.0)
+    } else if k == 49u64 {
+        s.way.set(at)
+        let _ = s.way.tick(mut t, dt)
+    } else {
+        s.map.jump(mut t, at)
+    }
+}
