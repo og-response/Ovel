@@ -47,6 +47,9 @@ It combines:
 - **Launch (`launch.blood`)**: things that grow under the hand. `launch_bar` is a row of icons that swell near the pointer, with the name of the one under it; `island` a pill that opens at a press to show more; `opening_card` a card that grows into a page from where it stands. While they move only poses change, so no icon and no text is drawn again.
 - **Work (`work.blood`)**: how something goes that takes a while. `work_button` closes to a circle with a turning arc and opens again with a check mark or a cross; `hold_button` has to be held, or pressed twice with the keyboard, for what cannot be taken back; `busy_card` has a light that runs round its edge.
 - **Reel (`reel.blood`)**: things that go by. `wheel_picker` is a drum with options that a drag, a throw, the wheel or the keys turn; `endless_row` items that go past without an end and stand under the pointer; `before_after` two pictures with a line between them (`cover` lays it over them once they are there); `confetti` falls over a page and lets clicks through. Everything in these three files says in `tick` whether it still moves, and most have `finish` for a user who wants less motion.
+- **Living text (`living.blood`)**: `shimmer` runs a light over any text node while something goes on, and `stream_text` lets the words of an answer come in softly; both only change the colors of one text node (`Tree.set_inks`), so they cost the same however long the text is. `decode_text` runs letters through others until each is right, and `morph_text` turns a line into another: the letters that both have glide to their new places.
+- **Around an assistant (`assistant.blood`, `bead.blood`)**: `prompt_box` grows up with its lines, holds what is attached and the app's own buttons, sends on Enter, and has two lights run round it while the assistant works. `thinking_steps` lists what it does, with a mark that turns, then a check that draws itself, and folds up when it has thought. `backdrop.voice_ball` is a ball of glass that ripples and shines with a voice; it is worked out on the CPU like the moving backgrounds, and asks for no frame while idle.
+- **Around the pointer (`pointer.blood`)**: `trail`, `ring`, which goes round the button, tab or field the pointer is on, and `sparks` for a click. They are paint: `Tree.set_paint_only` lets the pointer through to what is below.
 - **Moving backgrounds (`backdrop.blood`)**: `backdrop` puts one of twelve behind anything: `SATIN`, `BOREALIS`, `BLOOM`, `POND`, `SKYLIGHT`, `DRIFT`, `MERCURY`, `TERRAIN`, `STRINGS`, `DUNE`, `LAGOON` or `MOSAIC`. A `Look` holds its colors, scale, strength, speed and detail, and nine of them answer to the pointer. Each is worked out on the CPU, eight points at a time, into a picture that one image node shows; the soft ones at few points and stretched. `tick` makes a new picture at most `fps` times a second (30), and none out of view.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
@@ -72,7 +75,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws nine pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws ten pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -204,7 +207,24 @@ These came later: medians of five rounds, with Organza at commit `80090b4`, and 
 | 150 pieces of confetti | 23.8 | **9.6** | | | **473** | 852 |
 | a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
 
-Ovel is slower where each frame changes everything (confetti: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
+What is around an assistant, text that lives and what follows the pointer came after those: medians of three rounds, with Organza at commit `192d214`:
+
+| A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
+|---|---:|---:|---:|---:|---:|---:|
+| an answer that comes in word by word | **4.1** | 29.0 | **0.2** | 8 | **52** | 1,661 |
+| a light that runs over a line | **1.5** | 4.7 | **2** | 13 | **11** | 210 |
+| a line whose letters are found out | **0.4** | 2.8 | **3** | 7 | | |
+| a line that turns into another | **2.7** | 4.7 | **4** | 15 | **29** | 370 |
+| three thinking steps | 4.8 | **3.7** | **8** | 26 | **18** | 178 |
+| a prompt box while the assistant works | **6.4** | 52.6 | **16** | 32 | **22** | 8,007 |
+| the trail behind the pointer | 4.5 | **2.8** | **6** | 6 | **70** | 661 |
+| the ring around the pointer | **0.3** | 0.8 | **0.4** | 7 | **20** | 287 |
+| sparks of a click | 3.0 | **0.8** | **6** | 6 | **49** | 431 |
+| the voice ball, 220x220 pixels | 1,026 | **0.4** | | | **183** | 1,528 |
+
+Organza's voice ball is a shader, so its cost is all in the drawing; Ovel works the picture out on the CPU, 30 times a second at most, and none while the ball is idle.
+
+Ovel is slower where each frame changes everything (confetti, the trail, sparks: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
 
 The look that these ten have since then, with an edge, a shadow and light on their tops, takes the same time a frame to within 0.13 µs, and has their drawing take up to a third longer: 1.87 ms after 1.45 for the launch bar, 0.57 after 0.43 for the island, on another machine than the table's.
 

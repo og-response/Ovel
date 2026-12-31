@@ -71,7 +71,7 @@ test "pointer: the trail follows, gets old and is gone" {
     assert fb.pixel_at(50u32, 84u32) == theme().bg
     assert ovel.input.hit_test(t, 80.0, 40.0) == 0u32
     // The strokes are no more than its length asks for.
-    assert r.used > 10u64 && r.used < 30u64
+    assert r.used > 8u64 && r.used < 20u64
     let n: u32 = 0u32
     while r.tick(mut t, 0.05) { n = n + 1u32 }
     assert n > 3u32 && n < 10u32 && inked(drawn(mut t, 240u32, 160u32)) == 0u64

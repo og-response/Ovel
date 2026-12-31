@@ -25,8 +25,8 @@ fn faint(rgba: u32, share: f32) -> u32 {
 /// how long one of its strokes is, and how many there are at most.
 const LIFE_S: f32 = 0.34
 const WIDE: f32 = 3.5
-const STROKE: f32 = 3.0
-const STROKES: u64 = 48u64
+const STROKE: f32 = 4.5
+const STROKES: u64 = 36u64
 /// Points nearer than this to the last one are not kept.
 const NEAR: f32 = 0.75
 

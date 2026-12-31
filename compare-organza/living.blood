@@ -1,0 +1,160 @@
+/// Text that lives, what is around an assistant and what follows the pointer,
+/// for `--components`: with the same changes as in the program that times
+/// Organza's.
+namespace ovel_vs_organza
+
+/// The first of them in `PARTS_TIMED`.
+const FIRST_LIVING: u64 = 28u64
+
+/// One of each. Only the one that is timed is on the page.
+struct Living {
+    decode: ovel.living.DecodeText
+    stream: ovel.living.StreamText
+    shimmer: ovel.living.Shimmer
+    morph: ovel.living.MorphText
+    steps: ovel.assistant.ThinkingSteps
+    prompt: ovel.assistant.PromptBox
+    trail: ovel.pointer.Trail
+    ring: ovel.pointer.Ring
+    sparks: ovel.pointer.Sparks
+}
+
+fn quiet() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn a_decode(mut t: ovel.core.Tree) -> ovel.living.DecodeText { ovel.living.decode_text(mut t, 0u32, 0u16, quiet(), 8.0, 8.0, 1.0, 20u64) }
+
+fn a_stream(mut t: ovel.core.Tree) -> ovel.living.StreamText { ovel.living.stream_text(mut t, 0u32, 0u16, quiet(), 8.0, 8.0, 300.0) }
+
+fn a_shimmer(mut t: ovel.core.Tree) -> ovel.living.Shimmer {
+    let id = ovel.widgets.label(mut t, 0u32, 0u16, quiet(), "Looking for trains from your station", 8.0, 8.0).node_id
+    ovel.living.shimmer(mut t, id, quiet().text_muted, quiet().text)
+}
+
+fn a_morph(mut t: ovel.core.Tree) -> ovel.living.MorphText { ovel.living.morph_text(mut t, 0u32, 0u16, quiet(), "Listening to you", 8.0, 8.0, 1.0, 20u64) }
+
+fn some_steps(mut t: ovel.core.Tree) -> ovel.assistant.ThinkingSteps {
+    let s = ovel.assistant.thinking_steps(mut t, 0u32, 0u16, quiet(), "Thinking", 8.0, 8.0, 300.0)
+    for words in ["Looking for trains", "Checking the weather", "Comparing small hotels"] { s.push(mut t, words) }
+    s
+}
+
+fn a_prompt(mut t: ovel.core.Tree) -> ovel.assistant.PromptBox {
+    let p = ovel.assistant.prompt_box(mut t, 0u32, 0u16, quiet(), "Ask anything", 8.0, 120.0, 300.0)
+    p.set_busy(mut t, true)
+    p
+}
+
+fn living(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Living {
+    Living {
+        decode: if k == 28u64 { a_decode(mut t) } else { a_decode(mut off) }
+        stream: if k == 29u64 { a_stream(mut t) } else { a_stream(mut off) }
+        shimmer: if k == 30u64 { a_shimmer(mut t) } else { a_shimmer(mut off) }
+        morph: if k == 31u64 { a_morph(mut t) } else { a_morph(mut off) }
+        steps: if k == 32u64 { some_steps(mut t) } else { some_steps(mut off) }
+        prompt: if k == 33u64 { a_prompt(mut t) } else { a_prompt(mut off) }
+        trail: if k == 34u64 { ovel.pointer.trail(mut t, 0u16, quiet()) } else { ovel.pointer.trail(mut off, 0u16, quiet()) }
+        ring: if k == 35u64 { ovel.pointer.ring(mut t, 0u16, quiet()) } else { ovel.pointer.ring(mut off, 0u16, quiet()) }
+        sparks: if k == 36u64 { ovel.pointer.sparks(mut t, 0u16, quiet()) } else { ovel.pointer.sparks(mut off, 0u16, quiet()) }
+    }
+}
+
+/// One more of component `k`, for the memory that it takes.
+fn a_living(mut t: ovel.core.Tree, k: u64) {
+    if k == 28u64 { let _ = a_decode(mut t) } else if k == 29u64 { let _ = a_stream(mut t) } else if k == 30u64 { let _ = a_shimmer(mut t) } else if k == 31u64 { let _ = a_morph(mut t) } else if k == 32u64 { let _ = some_steps(mut t) } else if k == 33u64 { let _ = a_prompt(mut t) } else if k == 34u64 { let _ = ovel.pointer.trail(mut t, 0u16, quiet()) } else if k == 35u64 { let _ = ovel.pointer.ring(mut t, 0u16, quiet()) } else { let _ = ovel.pointer.sparks(mut t, 0u16, quiet()) }
+}
+
+/// Where the pointer is in frame `n`.
+fn around(n: u64) -> (f32, f32) { ovel.path.on_circle(320.0, 200.0, 100.0, (n % 90u64).to_f32() / 90.0) }
+
+fn Living.step(mut l: Living, mut t: ovel.core.Tree, k: u64, n: u64) {
+    let dt: f32 = 1.0 / 60.0
+    let (x, y) = around(n)
+    if k == 28u64 {
+        if n % 60u64 == 0u64 { l.decode.set(mut t, ["Signal is found now", "Welcome back, Ada B"][n / 60u64 % 2u64]) }
+        let _ = l.decode.tick(mut t, dt)
+    } else if k == 29u64 {
+        if n % 200u64 == 0u64 { l.stream.clear(mut t) }
+        if n % 4u64 == 0u64 { l.stream.push(mut t, "words ") }
+        let _ = l.stream.tick(mut t, dt)
+    } else if k == 30u64 {
+        let _ = l.shimmer.tick(mut t, dt)
+    } else if k == 31u64 {
+        if n % 45u64 == 0u64 { l.morph.set(mut t, ["Thinking about it", "Listening to you"][n / 45u64 % 2u64]) }
+        let _ = l.morph.tick(mut t, dt)
+    } else if k == 32u64 {
+        let _ = l.steps.tick(mut t, dt)
+    } else if k == 33u64 {
+        let _ = l.prompt.tick(mut t, dt)
+    } else if k == 34u64 {
+        l.trail.on_move(x, y)
+        let _ = l.trail.tick(mut t, dt)
+    } else if k == 35u64 {
+        l.ring.on_move(t, 0u32, x, y)
+        let _ = l.ring.tick(mut t, dt)
+    } else {
+        if n % 20u64 == 0u64 { l.sparks.on_press(x, y) }
+        let _ = l.sparks.tick(mut t, dt)
+    }
+}
+
+fn time_living(k: u64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let t = part_stage()
+    let off = part_stage()
+    let one = living(mut t, mut off, k)
+    let dl = ovel.render.DrawList.new()
+    let ns = Vec.with_capacity<u64>(PART_FRAMES)
+    let (written, sum, allocs) = (0u64, 0u64, 0u64)
+    for n in 0..PART_WARMUP + PART_FRAMES {
+        if n == PART_WARMUP { allocs = std.perf.heap_allocs() }
+        let t0 = std.perf.now_ns()
+        one.step(mut t, k, n)
+        let (_, _) = t.commit_frame()
+        let w = dl.sync(t)
+        let took = std.perf.now_ns() - t0
+        if n >= PART_WARMUP {
+            ns.push(took)
+            written = written + w
+            sum = sum + took
+        }
+    }
+    allocs = std.perf.heap_allocs() - allocs
+    ns.sort()
+    let fb = ovel.render.FrameBuffer.new(1280u32, 800u32, 255u32)
+    let drawn = Vec.with_capacity<u64>(PART_FRAMES / 4u64)
+    for n in 0..PART_FRAMES / 4u64 + 1u64 {
+        one.step(mut t, k, n)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let t0 = std.perf.now_ns()
+        let _ = ovel.render.repaint(mut dl, mut fb, 255u32)
+        if n > 0u64 { drawn.push(std.perf.now_ns() - t0) }
+    }
+    drawn.sort()
+    std.sys.Stdio.write_out("${PARTS_TIMED[k]}  ${ns[PART_FRAMES / 2u64]}  ${ns[PART_FRAMES * 95u64 / 100u64]}  ${sum / PART_FRAMES}  ${written * 10u64 / PART_FRAMES}e-1  ${allocs * 10u64 / PART_FRAMES}e-1  ${drawn[drawn.len() / 2u64]}\n")?
+}
+
+/// The voice ball at 220x220 pixels, as `time_backdrops` times the others.
+pub fn time_ball() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 640.0, 400.0, 0x101010FFu32, 0u32)
+    let dl = ovel.render.DrawList.new()
+    let b = ovel.backdrop.voice_ball(mut t, 0u32, 0u16, 40.0, 40.0, 110.0)
+    b.set(.Speaking, 0.7)
+    let fb = ovel.render.FrameBuffer.new(1280u32, 800u32, 0x101010FFu32)
+    let (made, drawn) = (Vec.with_capacity<u64>(200u64), Vec.with_capacity<u64>(200u64))
+    for n in 0..220u64 {
+        let t0 = std.perf.now_ns()
+        let _ = b.tick(mut t, mut dl.images, 0.0334)
+        let t1 = std.perf.now_ns()
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let t2 = std.perf.now_ns()
+        let _ = ovel.render.repaint(mut dl, mut fb, 0x101010FFu32)
+        if n >= 20u64 {
+            made.push(t1 - t0)
+            drawn.push(std.perf.now_ns() - t2)
+        }
+    }
+    std.sys.Stdio.write_out("Voice ball: picture ${middle(mut made)} us, drawing ${middle(mut drawn)} us\n")?
+}
