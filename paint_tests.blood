@@ -88,3 +88,40 @@ test "render: glass stays square, and a shape follows the zoom in whole pixels" 
     assert shapes.len() == 1u64 && shapes[0] == 6u32 << ovel.render.SHAPE_RADIUS_SHIFT
     assert red(fb, 4u32, 4u32) == 0u32 && diff_from_fresh(t, fb) == 0u64
 }
+
+test "render: the middle of a shape is a plain fill, and every pixel matches its coverage" {
+    let bg = 0x000000FFu32
+    let t = ovel.core.Tree.new()
+    let round = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 4.0, 3.0, 50.0, 30.0, 0x3366CCB0u32, 0u32)
+    t.set_radius(round, 9.0)
+    let soft = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 60.0, 5.0, 30.0, 40.0, 0xFFFFFFFFu32, 0u32)
+    t.set_soft(soft, 7.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(96u32, 48u32, bg)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, bg)
+    let shapes = [(round, 9u32 << ovel.render.SHAPE_RADIUS_SHIFT), (soft, 7u32)]
+    for k in 0..2u64 {
+        let (id, s) = shapes[k]
+        let i = id.to_u64()
+        let (x0, y0, w, h, c) = (t.x[i].to_i32(), t.y[i].to_i32(), t.w[i].to_i32(), t.h[i].to_i32(), t.bg[i])
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let a = ((c & 255u32) * ovel.render.shape_cover(x.to_i32(), y.to_i32(), w, h, s) + 127u32) / 255u32
+                let want = if a == 0u32 { bg } else if a >= 255u32 { c } else { ovel.render.blend_rgba(bg, c, a) }
+                assert px(fb, (x0 + x.to_i32()).cast_unsigned(), (y0 + y.to_i32()).cast_unsigned()) == want
+            }
+        }
+    }
+}
+
+test "input: a soft node is only paint, and a press goes through it" {
+    let t = ovel.core.Tree.new()
+    let button = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BUTTON, 0u16, 10.0, 10.0, 20.0, 10.0, 0x3366CCFFu32, 0u32)
+    let shadow = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 30.0, 0x00000080u32, 0u32)
+    assert ovel.input.hit_test(t, 15.0, 15.0) == shadow
+    t.set_soft(shadow, 6.0)
+    assert ovel.input.hit_test(t, 15.0, 15.0) == button
+    assert ovel.input.hit_test(t, 2.0, 2.0) == ovel.core.NO_NODE
+}

@@ -947,3 +947,23 @@ test "kit: fields and buttons round by the theme's radius, switches and chips ar
     let _ = kit_frame(mut t, mut dl, mut fb)
     assert shape_at(dl, t, b.node_id) == 0u32
 }
+
+test "kit: accent strips and bars stay inside their rounded boxes" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.new()
+    let d = ovel.surfaces.dialog(mut t, 0u16, theme, "Delete?", "It cannot be undone.", "No", "Yes", 200.0, 120.0, 120.0)
+    let c = ovel.display.callout(mut t, ovel.core.NO_NODE, 0u16, theme, ovel.display.TONE_DANGER, "Failed", "3 tests failed.", 4.0, 4.0, 60.0)
+    d.set_open(mut t, true)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 120u32, 0x000000FFu32)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    let p = d.panel.to_u64()
+    let (x, y, w) = (t.x[p].to_u32(), t.y[p].to_u32(), t.w[p].to_u32())
+    // The panel's corner pixel is cut, so the strip must not fill it.
+    assert fb.pixel_at(x, y) != theme.accent && fb.pixel_at(x + w - 1u32, y) != theme.accent
+    assert fb.pixel_at(x + w / 2u32, y) == theme.accent
+    let b = c.box_id.to_u64()
+    let red = ovel.display.tone_color(theme, ovel.display.TONE_DANGER)
+    assert fb.pixel_at(t.x[b].to_u32(), t.y[b].to_u32()) != red
+    assert fb.pixel_at(t.x[b].to_u32(), (t.y[b] + t.h[b]).to_u32() - 1u32) != red
+}

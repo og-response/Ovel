@@ -44,7 +44,9 @@ pub struct DrawCmd {
     color: u32
     color_end: u32
     /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`; for
-    /// `CMD_RECT`, its shape (`SHAPE_*`); 0 for other kinds.
+    /// `CMD_RECT`, its shape: the corner radius in pixels shifted by
+    /// `SHAPE_RADIUS_SHIFT`, or the soft edge's width in the low bits; 0 for
+    /// other kinds.
     glyph: u32 = 0u32
     /// The innermost group whose layer this instance draws into; `NO_NODE`
     /// draws straight to the frame. For a group's start and end, the group.
@@ -1855,20 +1857,30 @@ pub fn FrameBuffer.draw_glyph(mut fb: FrameBuffer, x: i32, y: i32, code: u32, rg
     }
 }
 
-/// Draw atlas glyph `c` with its top-left corner at `(x, y)`: each pixel
-/// takes the ink with the mask's coverage.
 /// A rect instance with rounded corners or a soft edge, at screen (`x`, `y`).
 pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
     let alpha = c.color & 255u32
     if alpha == 0u32 { return }
     let v = fb.visible(x, y, c.w, c.h, clip)
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
+    // Past the corners or the soft edge every pixel is covered: that middle
+    // is a plain fill, and only the band around it is worked out pixel by pixel.
+    let r = (c.glyph >> SHAPE_RADIUS_SHIFT).to_i32()
+    let band = if r > 0i32 { r } else { (c.glyph & 65535u32).to_i32() }
+    let (mx0, mx1, my0, my1) = (x + band, x + c.w - band, y + band, y + c.h - band)
+    let solid = mx0 < mx1 && my0 < my1
+    if solid { fb.fill_rect_clipped(mx0, my0, mx1 - mx0, my1 - my0, c.color, clip) }
     let stride = fb.width.to_u64()
     let py = v.y0
     while py < v.y1 {
         let off = py.to_u64() * stride
         let px = v.x0
+        let in_middle = solid && py >= my0 && py < my1
         while px < v.x1 {
+            if in_middle && px == std.num.max(mx0, v.x0) && px < mx1 {
+                px = mx1
+                continue
+            }
             let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
             if a > 0u32 {
                 let idx = off + px.to_u64()
@@ -1880,6 +1892,8 @@ pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, c
     }
 }
 
+/// Draw atlas glyph `c` with its top-left corner at `(x, y)`: each pixel
+/// takes the ink with the mask's coverage.
 pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, atlas: ovel.atlas.Atlas, clip: Clip) {
     let alpha = c.color & 255u32
     if alpha == 0u32 { return }

@@ -65,7 +65,8 @@ pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
 /// through the same layer view as the renderer: scroll offset applied, and a
 /// point outside a scroll view's clip never hits its scrolled-away children.
 /// Edges are half-open, so two touching nodes never both claim a pixel.
-/// A node with a hidden ancestor is hidden too.
+/// A node with a hidden ancestor is hidden too. A soft node, a shadow, is
+/// only paint and never hit.
 pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
     hit_under(t, px, py, NO_NODE)
 }
@@ -82,7 +83,7 @@ pub fn hit_under(t: ovel.core.Tree, px: f32, py: f32, skip: u32) -> u32 {
         let x0 = t.x[i] - v.dx
         let y0 = t.y[i] - v.dy
         let inside = px >= x0 && px < x0 + t.w[i] && py >= y0 && py < y0 + t.h[i]
-        if inside && t.shown(i.to_u32()) && (skip == NO_NODE || !within(t, i.to_u32(), skip)) {
+        if inside && t.radius[i] >= 0.0 && t.shown(i.to_u32()) && (skip == NO_NODE || !within(t, i.to_u32(), skip)) {
             return i.to_u32()
         }
     }
