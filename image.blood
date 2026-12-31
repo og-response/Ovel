@@ -38,7 +38,7 @@ pub fn Images.new() -> Images {
 }
 
 /// Keep an image and give its id. The slot of a removed one is used again,
-/// but never under the same id.
+/// but under the same id only after 65535 other images in it.
 pub fn Images.add(mut s: Images, w: u32, h: u32, move pixels: Vec<u32>) -> u32
     requires w > 0u32 && h > 0u32 && w <= MAX_SIDE && h <= MAX_SIDE && pixels.len() == w.to_u64() * h.to_u64()
 {
@@ -109,7 +109,8 @@ pub fn Image.rows(p: Image, down: u32) -> ([u32], [u32], u32) {
     (p.pixels[y * w..y * w + w], p.pixels[y1 * w..y1 * w + w], down & 255u32)
 }
 
-/// The color at a `place` across two rows, mixed from the four pixels around it.
+/// The color at a `place` across two rows, mixed from the four pixels around
+/// it. A see-through pixel counts less, so its hidden color does not show.
 @inline(always)
 @overflow(wrap)
 pub fn color_at(top: [u32], low: [u32], fy: u32, across: u32) -> u32 {
@@ -118,9 +119,27 @@ pub fn color_at(top: [u32], low: [u32], fy: u32, across: u32) -> u32 {
     if (fx | fy) == 0u32 { return top[x] }
     let x1 = std.num.min(x + 1u64, top.len() - 1u64)
     let (a, b, c, d) = (top[x], top[x1], low[x], low[x1])
+    if (a & b & c & d & 255u32) != 255u32 { return mix_clear(a, b, c, d, fx, fy) }
     let odd = mix_pairs(pair(a), pair(b), pair(c), pair(d), fx, fy)
     let even = mix_pairs(pair(a >> 8u32), pair(b >> 8u32), pair(c >> 8u32), pair(d >> 8u32), fx, fy)
     odd | (even << 8u32)
+}
+
+/// The mean of four colors, each one weighted by its place and its alpha.
+@overflow(wrap)
+fn mix_clear(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
+    let wa = (256u32 - fx) * (256u32 - fy) * (a & 255u32)
+    let wb = fx * (256u32 - fy) * (b & 255u32)
+    let wc = (256u32 - fx) * fy * (c & 255u32)
+    let wd = fx * fy * (d & 255u32)
+    let all = wa + wb + wc + wd
+    if all == 0u32 { return 0u32 }
+    // The weights add up to 65536, so the largest sum just fits in 32 bits.
+    let half = all / 2u32
+    let r = ((a >> 24u32) * wa + (b >> 24u32) * wb + (c >> 24u32) * wc + (d >> 24u32) * wd + half) / all
+    let g = ((a >> 16u32 & 255u32) * wa + (b >> 16u32 & 255u32) * wb + (c >> 16u32 & 255u32) * wc + (d >> 16u32 & 255u32) * wd + half) / all
+    let l = ((a >> 8u32 & 255u32) * wa + (b >> 8u32 & 255u32) * wb + (c >> 8u32 & 255u32) * wc + (d >> 8u32 & 255u32) * wd + half) / all
+    r << 24u32 | g << 16u32 | l << 8u32 | (all + 32768u32) >> 16u32
 }
 
 /// Channels 1 and 3 of a color, each in a half of a number of its own.
