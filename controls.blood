@@ -61,8 +61,10 @@ pub struct Checkbox {
 
 pub fn checkbox(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, checked: bool) -> Checkbox {
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, BOX, BOX, theme.surface_alt, theme.text)
+    t.set_radius(box_id, std.f32.min(theme.radius, 2.0))
     t.set_focusable(box_id, true)
     let mark = t.add_node(box_id, ovel.core.KIND_BOX, layer, x + MARK_INSET, y + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
+    t.set_radius(mark, std.f32.min(theme.radius, 1.0))
     t.set_visible(mark, checked)
     let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x + BOX + GAP, y)
     Checkbox { box_id, mark, label: lb.node_id, checked }
@@ -103,8 +105,10 @@ priv fn knob_x(track_x: f32, on: bool) -> f32 {
 
 pub fn switch(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, on: bool) -> Switch {
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, TRACK_W, TRACK_H, if on { theme.accent } else { theme.surface_alt }, theme.text)
+    t.set_radius(track, 100.0)
     t.set_focusable(track, true)
     let knob = t.add_node(track, ovel.core.KIND_BOX, layer, knob_x(x, on), y + 2.0, KNOB, KNOB, theme.text, theme.text)
+    t.set_radius(knob, 100.0)
     Switch { track, knob, on, on_bg: theme.accent, off_bg: theme.surface_alt }
 }
 
@@ -149,8 +153,10 @@ pub fn radio_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     for i in 0..n {
         let oy = y + i.to_f32() * RADIO_PITCH
         let dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, oy, BOX, BOX, theme.surface_alt, theme.text)
+        t.set_radius(dot, 100.0)
         t.set_focusable(dot, true)
         let mark = t.add_node(dot, ovel.core.KIND_BOX, layer, x + MARK_INSET, oy + MARK_INSET, BOX - 2.0 * MARK_INSET, BOX - 2.0 * MARK_INSET, theme.accent, theme.text)
+        t.set_radius(mark, 100.0)
         t.set_visible(mark, i == selected)
         let lb = ovel.widgets.label(mut t, dot, layer, theme, options[i], x + BOX + GAP, oy)
         g.dots.push(dot)
@@ -223,8 +229,11 @@ pub fn slider(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual
     t.set_focusable(area, true)
     let ry = y + 0.5 * (THUMB - RAIL_H)
     let rail = t.add_node(area, ovel.core.KIND_BOX, layer, x, ry, w, RAIL_H, theme.surface_alt, theme.text)
+    t.set_radius(rail, 100.0)
     let fill = t.add_node(area, ovel.core.KIND_BOX, layer, x, ry, 0.0, RAIL_H, theme.accent, theme.text)
+    t.set_radius(fill, 100.0)
     let thumb = t.add_node(area, ovel.core.KIND_BOX, layer, x, y, THUMB, THUMB, theme.text, theme.text)
+    t.set_radius(thumb, 100.0)
     let s = Slider { area, rail, fill, thumb, value: 0.0 }
     s.set(mut t, value)
     s
@@ -296,7 +305,9 @@ pub struct ProgressBar {
 
 pub fn progress_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, value: f32) -> ProgressBar {
     let rail = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, RAIL_H, theme.surface_alt, theme.text)
+    t.set_radius(rail, 100.0)
     let fill = t.add_node(rail, ovel.core.KIND_BOX, layer, x, y, 0.0, RAIL_H, theme.accent_2, theme.text)
+    t.set_radius(fill, 100.0)
     let p = ProgressBar { rail, fill, value: 0.0 }
     p.set(mut t, value)
     p
@@ -474,6 +485,7 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let h = t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0
     let lh = t.fonts[ovel.core.FONT_UI].line_h
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
+    t.set_radius(box_id, theme.radius)
     t.set_focusable(box_id, true)
     let inner = t.add_scroll_layer(box_id)
     let sel = (theme.accent & 0xFFFFFF00u32) | 0x60u32
@@ -912,6 +924,7 @@ pub struct Tooltip {
 pub fn tooltip(mut t: ovel.core.Tree, theme: ovel.visual.Theme) -> Tooltip {
     let h = t.fonts[ovel.core.FONT_UI].box_h(1u64)
     let id = t.add_node(NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 1.0, h, theme.surface_alt, theme.text)
+    t.set_radius(id, theme.radius)
     t.set_visible(id, false)
     Tooltip { node: id }
 }

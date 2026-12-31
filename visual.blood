@@ -43,6 +43,9 @@ pub struct Theme {
     ok: u32 = 0x30A46CFF
     warn: u32 = 0xF5A524FF
     danger: u32 = 0xE5484DFF
+    /// Corner radius of the kit's boxes, buttons and fields, in units; 0
+    /// keeps them square. Switches, chips and dots are round whatever it is.
+    radius: f32 = 3.0
 }
 
 pub fn Theme.obsidian() -> Theme {

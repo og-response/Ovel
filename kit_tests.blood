@@ -897,3 +897,53 @@ test "controls: text that an input method has not finished shows, but is not in 
     assert ti.on_press(mut t, id, 100.0, 45.0, 1u32, false) && ti.ed.cursor == 0u64
     assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && !ti.redo(mut t) && t.text_str(ti.text_id) == "Name"
 }
+
+/// The shape the draw list gave node `id`'s fill: 0 when square.
+fn shape_at(dl: ovel.render.DrawList, t: ovel.core.Tree, id: u32) -> u32 {
+    let x = t.x[id.to_u64()].to_i32()
+    let y = t.y[id.to_u64()].to_i32()
+    for c in dl.cmds {
+        if c.kind == ovel.render.CMD_RECT && c.w > 0i32 && c.x == x && c.y == y && c.color == t.bg[id.to_u64()] { return c.glyph }
+    }
+    0u32
+}
+
+test "widgets: button tones fill with the accent, the raised surface, nothing or the danger color" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.new()
+    let tones = [ovel.widgets.BUTTON_PRIMARY, ovel.widgets.BUTTON_SECONDARY, ovel.widgets.BUTTON_GHOST, ovel.widgets.BUTTON_DANGER]
+    let fills = [theme.accent, theme.surface_alt, 0u32, theme.danger]
+    let inks = [theme.text, theme.text, theme.accent, theme.text]
+    for k in 0..4u64 {
+        let b = ovel.widgets.button_tone(mut t, ovel.core.NO_NODE, 0u16, theme, "Save", 40.0, 15.0, tones[k])
+        let i = b.node_id.to_u64()
+        assert t.bg[i] == fills[k] && t.fg[i] == inks[k] && t.radius[i] == theme.radius
+    }
+    // `button` is the primary tone.
+    let main = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Go", 40.0, 15.0)
+    assert t.bg[main.node_id.to_u64()] == theme.accent
+}
+
+test "kit: fields and buttons round by the theme's radius, switches and chips are pills" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 80.0, 0x000000FFu32, 0u32)
+    let field = ovel.controls.text_input(mut t, root, 0u16, theme, "Search", 4.0, 4.0, 80.0)
+    let sw = ovel.controls.switch(mut t, root, 0u16, theme, 100.0, 4.0, true)
+    let chip = ovel.display.chip(mut t, root, 0u16, theme, "beta", 4.0, 30.0, false)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 80u32, 0x000000FFu32)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    // At zoom 1 the theme's 3 units are a 3 px radius.
+    assert shape_at(dl, t, field.box_id) == 3u32 << ovel.render.SHAPE_RADIUS_SHIFT
+    // A pill's radius is half its height.
+    let track = sw.track.to_u64()
+    assert shape_at(dl, t, sw.track) == (t.h[track].to_i32() / 2i32).cast_unsigned() << ovel.render.SHAPE_RADIUS_SHIFT
+    assert shape_at(dl, t, chip.box_id) != 0u32
+    // A theme with radius 0 keeps the boxes square.
+    let square = ovel.visual.Theme { radius: 0.0, ..theme }
+    let b = ovel.widgets.button(mut t, root, 0u16, square, "Ok", 30.0, 15.0)
+    t.move_to(b.node_id, 120.0, 40.0)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert shape_at(dl, t, b.node_id) == 0u32
+}

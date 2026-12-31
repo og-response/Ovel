@@ -76,10 +76,13 @@ pub struct Avatar {
 
 pub fn avatar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, initials: str, x: f32, y: f32, size: f32, color: u32) -> Avatar {
     let tile = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, size, size, color, theme.text)
+    t.set_radius(tile, 100.0)
     t.set_focusable(tile, false)
     t.set_text(tile, initials)
     let ring = t.add_node(tile, ovel.core.KIND_BOX, layer, x + size - 5.0, y + size - 5.0, 7.0, 7.0, theme.bg, theme.text)
+    t.set_radius(ring, 100.0)
     let dot = t.add_node(ring, ovel.core.KIND_BOX, layer, x + size - 4.0, y + size - 4.0, 5.0, 5.0, theme.ok, theme.text)
+    t.set_radius(dot, 100.0)
     t.set_visible(ring, false)
     Avatar { tile, ring, dot, online: false }
 }
@@ -110,7 +113,9 @@ pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
     let h = 6.0 + ovel.font.box_height(1u64) + body_h + 4.0
     let color = tone_color(theme, tone)
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(box_id, theme.radius)
     let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x, y, 2.0, h, color, theme.text)
+    t.set_radius(bar, theme.radius)
     let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 5.0, y + 4.0, color)
     let tl = ovel.widgets.label(mut t, box_id, layer, theme, title, x + 16.0, y + 4.0)
     let bd = t.add_node(box_id, ovel.core.KIND_TEXT, layer, x + 16.0, y + 4.0 + ovel.font.box_height(1u64), text_w, body_h, 0u32, theme.text_muted)
@@ -144,7 +149,9 @@ pub const KEY_H: f32 = 14.0
 pub fn key_cap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> KeyCap {
     let w = std.num.max(ovel.widgets.text_width(t, text) + 4.0, KEY_H)
     let base = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, KEY_H, theme.border, theme.text)
+    t.set_radius(base, theme.radius)
     let face = t.add_node(base, ovel.core.KIND_BUTTON, layer, x, y, w, KEY_H - 2.0, theme.surface_alt, theme.text)
+    t.set_radius(face, theme.radius)
     t.set_focusable(face, false)
     t.set_text(face, text)
     KeyCap { base, face, pressed: false, up_bg: theme.surface_alt, down_bg: theme.accent }
@@ -229,6 +236,9 @@ pub fn skeleton(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
     s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 28.0, w, 5.0, theme.surface_alt, theme.text))
     s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 37.0, w * 0.9, 5.0, theme.surface_alt, theme.text))
     s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y + 46.0, w * 0.6, 5.0, theme.surface_alt, theme.text))
+    // The picture's block takes the theme's corners; the lines are pills.
+    t.set_radius(s.blocks[0], theme.radius)
+    for k in 1..s.blocks.len() { t.set_radius(s.blocks[k], 100.0) }
     t.set_bg(s.blocks[0], s.lit)
     s
 }
@@ -267,6 +277,7 @@ pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     t.set_text(hn, hint)
     let bw = ovel.widgets.text_width(t, action) + 12.0
     let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.text)
+    t.set_radius(act, theme.radius)
     t.set_text(act, action)
     EmptyState { root, title: tl, hint: hn, action: act }
 }
@@ -326,6 +337,7 @@ pub fn chip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     let tw = ovel.widgets.text_width(t, text)
     let w = tw + (if removable { ICON_W } else { 0.0 })
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, ICON_H, theme.surface_alt, theme.text)
+    t.set_radius(box_id, 100.0)
     t.set_focusable(box_id, true)
     let lb = ovel.widgets.label(mut t, box_id, layer, theme, text, x, y)
     let close = if removable { icon(mut t, box_id, layer, ovel.icons.CLOSE, x + tw - 2.0, y, theme.text_muted) } else { NO_NODE }
