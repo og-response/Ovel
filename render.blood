@@ -1413,6 +1413,9 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         dl.due[i] = true
     }
+    // Its run is empty while it lies outside its band. A band that comes to it
+    // later has to lay it out, though the node itself does not change then.
+    if !dl.has_room(t, i) { dl.due[i] = true }
     dl.note_drawn(i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k + j)
