@@ -490,10 +490,15 @@ pub fn Tree.is_gradient(t: Tree, i: u64) -> bool {
 /// Make a `KIND_LINE` node the line from (`ax`, `ay`) to (`bx`, `by`),
 /// `thick` units wide with round ends. A line is at most 15 pixels wide.
 pub fn Tree.set_line(mut t: Tree, id: u32, ax: f32, ay: f32, bx: f32, by: f32, thick: f32) requires thick > 0.0 {
-    t.set_shape(id, thick)
-    let is_up = (by < ay) != (bx < ax)
-    t.set_kind(id, if is_up { KIND_LINE_UP } else { KIND_LINE })
-    let _ = t.set_rect(id, std.f32.min(ax, bx) - 0.5 * thick, std.f32.min(ay, by) - 0.5 * thick, std.f32.abs(bx - ax) + thick, std.f32.abs(by - ay) + thick)
+    let i = id.to_u64()
+    let half = 0.5 * thick
+    let kind = if (by < ay) != (bx < ax) { KIND_LINE_UP } else { KIND_LINE }
+    if t.radius[i] != thick || t.kinds[i] != kind {
+        t.radius[i] = thick
+        t.kinds[i] = kind
+        mark_dirty(mut t, id)
+    }
+    let _ = t.set_rect(id, std.f32.min(ax, bx) - half, std.f32.min(ay, by) - half, std.f32.abs(bx - ax) + thick, std.f32.abs(by - ay) + thick)
 }
 
 /// Make a `KIND_LINE` node the fill below the line from (`ax`, `ay`) to
@@ -605,18 +610,25 @@ pub fn Tree.add_scroll_layer(mut t: Tree, owner: u32) -> u16 requires owner.to_u
 /// Screen transform and clip of `layer_id`, nested scroll views included.
 pub fn Tree.layer_view(t: Tree, layer_id: u16) -> LayerView {
     let ly = t.layers[layer_id.to_u64()]
-    if ly.owner == NO_NODE {
-        return LayerView {
-            dx: ly.scroll_x
-            dy: ly.scroll_y
-            x0: -UNBOUNDED
-            y0: -UNBOUNDED
-            x1: UNBOUNDED
-            y1: UNBOUNDED
-        }
-    }
+    if ly.owner == NO_NODE { return free_view(ly) }
+    t.view_under(ly, t.layer_view(t.layer_ids[ly.owner.to_u64()]))
+}
+
+/// `layer_view` of layer `l` where `under` holds the views of the layers
+/// before it: a layer in a scroll view comes after the one that the view is in.
+pub fn Tree.layer_view_in(t: Tree, l: u64, under: Vec<LayerView>) -> LayerView {
+    let ly = t.layers[l]
+    if ly.owner == NO_NODE { return free_view(ly) }
+    let p = t.layer_ids[ly.owner.to_u64()].to_u64()
+    t.view_under(ly, if p < l { under[p] } else { t.layer_view(p.to_u16()) })
+}
+
+fn free_view(ly: Layer) -> LayerView {
+    LayerView { dx: ly.scroll_x, dy: ly.scroll_y, x0: -UNBOUNDED, y0: -UNBOUNDED, x1: UNBOUNDED, y1: UNBOUNDED }
+}
+
+fn Tree.view_under(t: Tree, ly: Layer, p: LayerView) -> LayerView {
     let o = ly.owner.to_u64()
-    let p = t.layer_view(t.layer_ids[o])
     let ox = t.x[o] - p.dx
     let oy = t.y[o] - p.dy
     LayerView {
@@ -726,6 +738,7 @@ pub fn Tree.place_of(t: Tree, id: u32) -> u64 {
     if t.order.len() == 0u64 { id.to_u64() } else { t.place[id.to_u64()].to_u64() }
 }
 
+@inline(always)
 fn mark_dirty(mut t: Tree, id: u32) {
     let idx = id.to_u64()
     let f = t.flags[idx]
@@ -785,11 +798,7 @@ pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
     }
     if n <= sp.cap.to_u64() {
         let at = sp.at.to_u64()
-        let j: u64 = 0u64
-        while j < n {
-            t.text_bytes[at + j] = src[j]
-            j = j + 1u64
-        }
+        t.text_bytes.copy_from_slice(at, src, 0u64, n)
         t.text_spans[k] = TextSpan { len: n.to_u32(), ..sp }
     } else {
         let cap = n + n / 2u64 + 8u64

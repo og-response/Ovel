@@ -263,6 +263,7 @@ fn time_drawn(name: str, one: bool) needs { std.sys.Stdio, std.sys.Fs } fails { 
 
 /// `--components`, or `--components-memory K` for component `K` alone: memory
 /// that an earlier one gave back would hide what a later one takes.
+/// `--component K` times those of the numbers given alone, from 28 on.
 pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     if has_flag("--components-memory") {
         for k in 0..PARTS_TIMED.len() {
@@ -271,6 +272,10 @@ pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails 
         return
     }
     std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame  CPU drawing p50 ns\n")?
+    if has_flag("--component") {
+        for k in FIRST_LIVING..PARTS_TIMED.len() { if has_flag("$k") { time_living(k)? } }
+        return
+    }
     for k in 0..FIRST_LIVING {
         // Cards in depth cost a little where a page scrolls, so they have a page of their own.
         let (t, u, v, w) = (part_stage(), part_stage(), part_stage(), part_stage())

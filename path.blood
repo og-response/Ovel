@@ -35,6 +35,14 @@ pub fn Path.clear(mut p: Path) {
     p.bytes.clear()
 }
 
+/// Say, before its first corner, that this shape is one of a few that come
+/// back, such as the steps of a mark that turns. A small one is then
+/// rasterized once and its mask stays; do not mark shapes without end.
+pub fn Path.comes_back(mut p: Path) requires p.bytes.len() == 0u64 { p.close() }
+
+/// Whether `Path.comes_back` marked the shape: it begins with a contour of nothing.
+pub fn is_marked(b: [u8]) -> bool { b.len() >= 4u64 && coord(b, 0u64) == END }
+
 fn Path.put(mut p: Path, v: i32) {
     let u = v.cast_unsigned()
     p.bytes.push((u & 255u32).to_u8())
@@ -95,15 +103,23 @@ pub fn Path.sector(mut p: Path, cx: f32, cy: f32, inner: f32, outer: f32, from: 
     let sweep = to - from
     if sweep <= 0.0 { return }
     let n = std.num.max((sweep * TURN * outer / CHORD).ceil(), 1.0).to_u64()
+    // From corner to corner it turns by the same angle: the sine and cosine
+    // of that one and of the first corner do for all.
+    let (s, c) = (std.f32.sin(from * TURN), std.f32.cos(from * TURN))
+    let (ds, dc) = (std.f32.sin(sweep * TURN / n.to_f32()), std.f32.cos(sweep * TURN / n.to_f32()))
     for j in 0..=n {
-        let k = n - j
-        let (x, y) = on_circle(cx, cy, inner, to - sweep * k.to_f32() / n.to_f32())
-        p.point(x, y)
+        p.point(cx + s * inner, cy - c * inner)
+        if j < n {
+            let was = s
+            s = s * dc + c * ds
+            c = c * dc - was * ds
+        }
     }
-    for j in 0..=n {
-        let k = n - j
-        let (x, y) = on_circle(cx, cy, outer, from + sweep * k.to_f32() / n.to_f32())
-        p.point(x, y)
+    for _ in 0..=n {
+        p.point(cx + s * outer, cy - c * outer)
+        let was = s
+        s = s * dc - c * ds
+        c = c * dc + was * ds
     }
     p.close()
 }

@@ -120,6 +120,11 @@ pub fn Waveform.on_key(mut v: Waveform, focused: u32, key: u32) -> bool {
 /// The corners of the sign's left half and of its right one, as shares of
 /// the button: of the triangle that plays, and of the bars that pause.
 const TRIANGLE: [(f32, f32); 8] = [(0.37, 0.7), (0.54, 0.6), (0.54, 0.4), (0.37, 0.3), (0.53, 0.606), (0.71, 0.5), (0.71, 0.5), (0.53, 0.394)]
+/// Steps from one sign to the other, each less than a third of a pixel, and
+/// the part of the button that the signs take.
+const SIGNS: u32 = 32u32
+const SIGN_X: f32 = 0.33
+const SIGN_Y: f32 = 0.27
 const BARS: [(f32, f32); 8] = [(0.355, 0.68), (0.45, 0.68), (0.45, 0.32), (0.355, 0.32), (0.55, 0.68), (0.645, 0.68), (0.645, 0.32), (0.55, 0.32)]
 
 /// A round button that plays and pauses: its sign turns from one to the other.
@@ -130,6 +135,8 @@ pub struct PlayButton {
     size: f32
     at: ovel.motion.Glide
     shape: ovel.path.Path
+    /// The step from one sign to the other that is drawn; `SIGNS` + 1 before it was.
+    step: u32
 }
 
 /// A button `size` units across; `on` while the sound plays.
@@ -142,18 +149,23 @@ pub fn play_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     t.set_radius(node, 100.0)
     t.set_sheen(node, 40u8)
     t.set_focusable(node, true)
-    let sign = t.add_node(node, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, theme.accent_ink())
-    let b = PlayButton { node, sign, on, size, at: ovel.motion.glide(if on { 1.0 } else { 0.0 }, 0.22), shape: ovel.path.Path.new() }
+    let sign = t.add_node(node, ovel.core.KIND_PATH, layer, x + SIGN_X * size, y + SIGN_Y * size, 0.4 * size, 0.46 * size, 0u32, theme.accent_ink())
+    let b = PlayButton { node, sign, on, size, at: ovel.motion.glide(if on { 1.0 } else { 0.0 }, 0.22), shape: ovel.path.Path.new(), step: SIGNS + 1u32 }
     b.paint(mut t)
     b
 }
 
 fn PlayButton.paint(mut b: PlayButton, mut t: ovel.core.Tree) {
+    let step = (clamp01(b.at.at) * SIGNS.to_f32() + 0.5).to_u32()
+    if step == b.step { return }
+    b.step = step
+    let k = step.to_f32() / SIGNS.to_f32()
     b.shape.clear()
+    b.shape.comes_back()
     for i in 0..8u64 {
         let (ax, ay) = TRIANGLE[i]
         let (bx, by) = BARS[i]
-        b.shape.point((ax + (bx - ax) * b.at.at) * b.size, (ay + (by - ay) * b.at.at) * b.size)
+        b.shape.point((ax + (bx - ax) * k - SIGN_X) * b.size, (ay + (by - ay) * k - SIGN_Y) * b.size)
         if i % 4u64 == 3u64 { b.shape.close() }
     }
     t.set_path(b.sign, b.shape)
@@ -273,18 +285,34 @@ pub struct PulseLine {
     w: f32
     h: f32
     ink: u32
-    behind: u32
+    /// The colors that a span takes on: from how many values ago, and which.
+    shades: Vec<(u64, u32)>
 }
 
 /// Room for `count` values from `low` to `top` in a box `w` x `h`.
 pub fn pulse_line(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, count: u64, low: f32, top: f32, x: f32, y: f32, w: f32, h: f32) -> PulseLine requires count >= 2u64 && top > low {
-    let p = PulseLine { lines: Vec.with_capacity<u32>(count - 1u64), halo: 0u32, dot: 0u32, high: Vec.filled<f32>(count, 0.0 / 0.0), next: 0u64, low, top, x, y, w, h, ink: theme.accent, behind: theme.surface }
+    let p = PulseLine { lines: Vec.with_capacity<u32>(count - 1u64), halo: 0u32, dot: 0u32, high: Vec.filled<f32>(count, 0.0 / 0.0), next: 0u64, low, top, x, y, w, h, ink: theme.accent, shades: Vec.new<(u64, u32)>() }
+    p.shade(theme.surface)
     for _ in 1..count { p.lines.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, 0u32)) }
     p.halo = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, ovel.display.with_alpha(theme.accent, 60u32), 0u32)
     p.dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.accent, 0u32)
     t.set_radius(p.halo, 100.0)
     t.set_radius(p.dot, 100.0)
     p
+}
+
+/// Work out how a span fades over `behind`, from the newest to the oldest.
+fn PulseLine.shade(mut p: PulseLine, behind: u32) {
+    let n = p.high.len()
+    let last: u32 = 0u32
+    for age in 1..=n {
+        let old = age.to_f32() / n.to_f32()
+        let faint = (clamp01((1.0 - WIPED - old) / 0.5) * STEPS).ceil() / STEPS
+        // The span to the value that comes next is not there, however few there are.
+        let color = if age == n || old > 1.0 - WIPED { 0u32 } else { mix(behind, p.ink, 0.12 + 0.88 * faint) }
+        if color != last || age == n { p.shades.push((age, color)) }
+        last = color
+    }
 }
 
 /// Where value `i` is, on whole pixels: a level line is then as sharp as a box.
@@ -300,12 +328,13 @@ pub fn PulseLine.push(mut p: PulseLine, mut t: ovel.core.Tree, value: f32) {
     p.high[i] = if value != value { value } else { std.f32.clamp((value - p.low) / (p.top - p.low), 0.0, 1.0) }
     p.next = (i + 1u64) % n
     for k in [i, i + 1u64] { if k > 0u64 && k < n { p.join(mut t, k) } }
-    // The spans from the newest to the oldest: each is fainter than the last.
-    for k in 1..n {
-        let old = ((i + n - k) % n + 1u64).to_f32() / n.to_f32()
-        let faint = (clamp01((1.0 - WIPED - old) / 0.5) * STEPS).ceil() / STEPS
-        let gap = p.high[k] != p.high[k] || p.high[k - 1u64] != p.high[k - 1u64] || k == p.next || old > 1.0 - WIPED
-        t.set_bg(p.lines[k - 1u64], if gap { 0u32 } else { mix(p.behind, p.ink, 0.12 + 0.88 * faint) })
+    // Each span got one value older: only those that are now a step fainter
+    // take on another color.
+    for (age, color) in p.shades {
+        let k = (i + 1u64 + n - age) % n
+        if k == 0u64 { continue }
+        let gap = p.high[k] != p.high[k] || p.high[k - 1u64] != p.high[k - 1u64]
+        t.set_bg(p.lines[k - 1u64], if gap { 0u32 } else { color })
     }
     if value != value { return }
     let (x, y) = p.place(t, i)

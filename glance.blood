@@ -283,9 +283,10 @@ fn DayStrip.paint(s: DayStrip, mut t: ovel.core.Tree) {
     let i = s.pill.to_u64()
     let (x, w) = (t.x[s.node.to_u64()] + s.at.at * t.w[i], t.w[i])
     t.move_to(s.pill, x, t.y[i])
+    let name_on = mix(s.pill_fill(t), s.on, 0.66)
     for d in s.days {
         let k = under(t, d.cell, x, w)
-        t.set_fg(d.name, mix(s.faint, mix(s.pill_fill(t), s.on, 0.66), k))
+        t.set_fg(d.name, mix(s.faint, name_on, k))
         t.set_fg(d.number, mix(s.ink, s.on, k))
         if d.dot != NO_NODE { t.set_bg(d.dot, mix(s.mark, s.on, k)) }
     }

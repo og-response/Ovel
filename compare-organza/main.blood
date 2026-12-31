@@ -745,7 +745,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fa
         time_backdrops()?
         return
     }
-    if has_flag("--components") || has_flag("--components-memory") {
+    if has_flag("--components") || has_flag("--component") || has_flag("--components-memory") {
         time_components()?
         return
     }

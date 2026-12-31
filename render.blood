@@ -100,15 +100,10 @@ struct Drawn {
     h: i32
     color: u32
     ink: u32
-    /// Hash of its text; 0 when it draws none.
+    /// Hash of its text and of its rect in units, 0 when it draws none: the
+    /// wrap and line count, and at a zoom that is not whole the places of the
+    /// glyphs, follow that rect, not only the one cut to whole pixels.
     text: u64
-    /// A text node's rect in units, 0 for other nodes: its wrap and line
-    /// count, and at a zoom that is not whole its glyph positions, follow
-    /// this, not only the rect cut to whole pixels.
-    tx: f32
-    ty: f32
-    tw: f32
-    th: f32
     /// A group's composite alpha, 0 to 255; 0 for other nodes.
     comp: u8
     /// Its fill's shape in pixels, as `DrawCmd.glyph` holds it for a rect.
@@ -118,7 +113,7 @@ struct Drawn {
 }
 
 /// The record of a node that was not drawn yet.
-const UNSEEN: Drawn = Drawn { on: false, layer_id: 0u16, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, ink: 0u32, text: 0u64, tx: 0.0, ty: 0.0, tw: 0.0, th: 0.0, comp: 0u8, shape: 0u32, group: 0u32 }
+const UNSEEN: Drawn = Drawn { on: false, layer_id: 0u16, x: 0i32, y: 0i32, w: 0i32, h: 0i32, color: 0u32, ink: 0u32, text: 0u64, comp: 0u8, shape: 0u32, group: 0u32 }
 
 /// A content-space rect of one layer. Floats, so the huge edges of an
 /// unclipped layer never overflow.
@@ -178,6 +173,11 @@ pub struct DrawList {
     views: Vec<ovel.core.LayerView>
     /// The views of the previous update, that is, where the last paint put each layer.
     prev_views: Vec<ovel.core.LayerView>
+    /// The views in units, and the zoom that `views` were made with.
+    raw_views: Vec<ovel.core.LayerView>
+    raw_zoom: f32
+    /// `views` in whole pixels.
+    px_views: Vec<PxView>
     /// Per layer, the content area the last full encode covered.
     bands: Vec<Band>
     /// Per node, what it looked like at the last encode.
@@ -193,7 +193,8 @@ pub struct DrawList {
     fill_slot: Vec<bool>
     /// Per node: glyph slots in its run.
     glyph_cap: Vec<u32>
-    /// Per node: spare glyph slots the next layout adds, for a text that keeps growing.
+    /// Per node: spare glyph slots the next layout adds, for a text that keeps
+    /// growing; for a line 1 when it has a place before it is drawn.
     slack: Vec<u32>
     /// Per node: it was given slack its run does not have yet.
     due: Vec<bool>
@@ -335,6 +336,9 @@ pub fn DrawList.new() -> DrawList {
         batches: Vec.new<Batch>()
         views: Vec.new<ovel.core.LayerView>()
         prev_views: Vec.new<ovel.core.LayerView>()
+        raw_views: Vec.new<ovel.core.LayerView>()
+        raw_zoom: 0.0
+        px_views: Vec.new<PxView>()
         bands: Vec.new<Band>()
         drawn: Vec.new<Drawn>()
         damage: Vec.with_capacity<Clip>(MAX_DAMAGE)
@@ -652,7 +656,11 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
     if dl.prev_views.len() < t.layers.len() { dl.prev_views.reserve(t.layers.len()) }
     let l: u64 = 0u64
     while l < t.layers.len() {
-        let v = zoom_view(t.layer_view(l.to_u16()), t.zoom)
+        let raw = t.layer_view_in(l, dl.raw_views)
+        // Most views stay as they are, and then their pixels do.
+        let same = l < dl.raw_views.len() && dl.raw_views[l] == raw && dl.raw_zoom == t.zoom && l < dl.prev_views.len()
+        let v = if same { dl.prev_views[l] } else { zoom_view(raw, t.zoom) }
+        if l < dl.raw_views.len() { dl.raw_views[l] = raw } else { dl.raw_views.push(raw) }
         if l >= dl.prev_views.len() {
             dl.damage_under(view_pixels(v).2)
             dl.views_moved = true
@@ -662,8 +670,28 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
             dl.views_moved = true
         }
         dl.views.push(v)
+        if !same || l >= dl.px_views.len() {
+            let (dx, dy, clip) = view_pixels(v)
+            let p = PxView { dx, dy, clip }
+            if l < dl.px_views.len() { dl.px_views[l] = p } else { dl.px_views.push(p) }
+        }
         l = l + 1u64
     }
+    dl.raw_zoom = t.zoom
+}
+
+/// Where a layer's pixels are on the screen, and what is seen of them.
+@derive(Copy)
+struct PxView {
+    dx: i32
+    dy: i32
+    clip: Clip
+}
+
+/// A box of the layer on the screen, cut to what is seen; empty when nothing is.
+fn PxView.cut(v: PxView, x: i32, y: i32, w: i32, h: i32) -> Clip {
+    let (sx, sy) = (x - v.dx, y - v.dy)
+    Clip { x0: std.num.max(sx, v.clip.x0), y0: std.num.max(sy, v.clip.y0), x1: std.num.min(sx + w, v.clip.x1), y1: std.num.min(sy + h, v.clip.y1) }
 }
 
 /// A layer view in units, in pixels.
@@ -687,16 +715,17 @@ fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
 
 /// The whole pixels a line node may touch: a stroke with the pixel its edge
 /// fades over, a slope with its sides rounded as a box's are.
+@inline(always)
 fn line_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
     let z = t.zoom
     let (w, h) = (t.w[i], t.h[i])
     if w <= 0.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), 0i32, 0i32) }
     let pad: f32 = if t.radius[i] > 0.0 { 0.5 } else { 0.0 }
-    let x0 = if pad > 0.0 { (t.x[i] * z - pad).floor() } else { (t.x[i] * z).round() }
-    let x1 = if pad > 0.0 { ((t.x[i] + w) * z + pad).ceil() } else { ((t.x[i] + w) * z).round() }
-    let y0 = (t.y[i] * z - pad).floor()
-    let y1 = ((t.y[i] + h) * z + pad).ceil()
-    (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
+    let (x, y) = (t.x[i], t.y[i])
+    let x0 = (if pad > 0.0 { (x * z - pad).floor() } else { (x * z).round() }).to_i32()
+    let x1 = (if pad > 0.0 { ((x + w) * z + pad).ceil() } else { ((x + w) * z).round() }).to_i32()
+    let y0 = (y * z - pad).floor().to_i32()
+    (x0, y0, x1 - x0, ((y + h) * z + pad).ceil().to_i32() - y0)
 }
 
 /// Width codes of a line instance: eighths of a pixel, or one of these.
@@ -709,14 +738,16 @@ const LINE_FINE: i32 = 1020i32
 /// Line node `i`, whose instance is at pixel (`x`, `y`), `w` x `h`: its ends
 /// from one pixel left of and above that corner, 14 bits a number, and in the
 /// high bits its width (7 bits over both words) and whether it is a long one.
+@inline(always)
 fn line_ends(t: ovel.core.Tree, i: u64, x: i32, y: i32, w: i32, h: i32) -> (u32, u32) {
     let z = t.zoom
     let v = t.radius[i]
     let inset = std.f32.max(0.5 * v, 0.0)
     let long = w > LINE_FINE || h > LINE_FINE
     let unit: f32 = if long { 2.0 } else { 16.0 }
-    let (left, right) = (t.x[i] + inset, t.x[i] + t.w[i] - inset)
-    let (top, low) = (t.y[i] + inset, t.y[i] + t.h[i] - inset)
+    let (tx, ty) = (t.x[i], t.y[i])
+    let (left, right) = (tx + inset, tx + t.w[i] - inset)
+    let (top, low) = (ty + inset, ty + t.h[i] - inset)
     let is_up = t.kinds[i] == ovel.core.KIND_LINE_UP
     let code = if v > 0.0 { std.f32.clamp((v * z * 8.0).round(), 1.0, 126.0).to_u32() } else if v == 0.0 { LINE_BELOW } else { LINE_ABOVE }
     let (dx, dy) = (1.0 - x.to_f32(), 1.0 - y.to_f32())
@@ -727,8 +758,10 @@ fn line_ends(t: ovel.core.Tree, i: u64, x: i32, y: i32, w: i32, h: i32) -> (u32,
     (ax | (ay << 14u32) | ((code & 15u32) << 28u32), bx | (by << 14u32) | (((code >> 4u32) | (if long { 8u32 } else { 0u32 })) << 28u32))
 }
 
+@inline(always)
 fn line_number(v: f32) -> u32 {
-    std.f32.clamp(v.round(), 0.0, 16383.0).to_u32()
+    // Below 0 it becomes 0.
+    std.f32.min(v + 0.5, 16383.0).to_u32()
 }
 
 /// A line instance unpacked, in pixels from its rect's corner.
@@ -1260,11 +1293,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: end
-            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) ^ size_bits(t.text_size(i)) } else { 0u64 }
-            tx: if text { t.x[i] } else { 0.0 }
-            ty: if text { t.y[i] } else { 0.0 }
-            tw: if text { t.w[i] } else { 0.0 }
-            th: if text { t.h[i] } else { 0.0 }
+            text: if text { rect_hash(t, i) ^ ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) ^ size_bits(t.text_size(i)) } else { 0u64 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]).to_u8() } else { 0u8 }
             shape
             group: dl.tag_of(t, i)
@@ -1272,6 +1301,17 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
         fill
         text
     }
+}
+
+/// Node `i`'s rect in units, each of its bits in the hash.
+fn rect_hash(t: ovel.core.Tree, i: u64) -> u64 {
+    let at = std.f32.to_bits(t.x[i]).to_u64() | (std.f32.to_bits(t.y[i]).to_u64() << 32u32)
+    let size = std.f32.to_bits(t.w[i]).to_u64() | (std.f32.to_bits(t.h[i]).to_u64() << 32u32)
+    // Round numbers have their low bits 0: the high half goes over the low
+    // one between two products, so that no two near rects meet.
+    let h = (at ^ 14695981039346656037u64).wrapping_mul(11400714819323198485u64)
+    h = ((h ^ (h >> 32u32)) ^ size).wrapping_mul(13787848793156543929u64)
+    h ^ (h >> 32u32)
 }
 
 /// Node `i` gets a run: it touches its layer's band. A node under a hidden
@@ -1499,7 +1539,18 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     // Its run already shows this look: a node both changed and re-faded in
     // one frame, or one changed and changed back.
     if lk.rec == dl.drawn[i] { return 0u64 }
-    if lk.fill && !dl.fill_slot[i] { return OUTGROWN }
+    if lk.fill && !dl.fill_slot[i] {
+        // The lines after it often come next, one by one, as those of a chart
+        // that is written on: a few get their places now.
+        let k = i
+        while k < dl.slack.len() && k < i + LINES_AHEAD && t.is_line(k) && t.parents[k] == t.parents[i] {
+            dl.slack[k] = 1u32
+            dl.due[k] = true
+            k = k + 1u64
+        }
+        return OUTGROWN
+    }
+    if lk.text && dl.only_ink(t, i, lk.rec) { return dl.recolor(t, i, lk) }
     dl.scratch.clear()
     if lk.text { dl.emit_text(t, i, lk.rec.ink) }
     let glyphs = dl.scratch.len()
@@ -1543,6 +1594,97 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k + j)
     k - k0 + j
+}
+
+/// Only the ink of node `i`'s text differs from what its run shows, as when
+/// it fades: every glyph stays where it is.
+fn DrawList.only_ink(dl: DrawList, t: ovel.core.Tree, i: u64, r: Drawn) -> bool {
+    let old = dl.drawn[i]
+    let kind = t.kinds[i]
+    old.text == r.text && old.on && old.x == r.x && old.y == r.y && old.w == r.w && old.h == r.h && old.layer_id == r.layer_id && old.group == r.group && kind != ovel.core.KIND_IMAGE && kind != ovel.core.KIND_LETTER && !t.is_gradient(i) && t.ink_hash(i.to_u32()) == 0u64 && (i >= dl.opens.len() || !dl.opens[i])
+}
+
+fn DrawList.recolor(mut dl: DrawList, t: ovel.core.Tree, i: u64, lk: Look) -> u64 {
+    let k0 = dl.first[i].to_u64()
+    let k = k0
+    if dl.fill_slot[i] {
+        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec, dl.tag_of(t, i)) } else { empty_cmd(cmd_kind(t, i), lk.rec.layer_id) }
+        k = k + 1u64
+    }
+    let end = k + dl.glyph_cap[i].to_u64()
+    let ink = lk.rec.ink
+    while k < end && dl.cmds[k].w != 0i32 {
+        dl.cmds[k].color = ink
+        dl.cmds[k].color_end = ink
+        k = k + 1u64
+    }
+    dl.note_drawn(t, i, lk.rec)
+    dl.patched_nodes = dl.patched_nodes + 1u64
+    dl.mark_upload(k0, k)
+    k - k0
+}
+
+/// Lines that get their places with the one before them that is drawn.
+const LINES_AHEAD: u64 = 8u64
+
+/// Node `i` is a box or a line of one color, without text or a layer of its
+/// own, whose run is its one fill. Most of what moves is.
+@inline(always)
+fn DrawList.is_plain(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
+    let kind = t.kinds[i]
+    (kind == ovel.core.KIND_LINE || kind == ovel.core.KIND_LINE_UP || kind == ovel.core.KIND_BOX) && (t.flags[i] & (ovel.core.FLAG_GROUP | ovel.core.FLAG_GRADIENT)) == 0u8 && dl.fill_slot[i] && dl.glyph_cap[i] == 0u32 && t.text_slot[i] == ovel.core.NO_TEXT && (i >= dl.opens.len() || !dl.opens[i]) && dl.turned.len() == 0u64 && !dl.views_moved
+}
+
+/// `patch_node` for a node that `is_plain`, with the same outcome: one
+/// instance, and one damaged area where the old box meets the new one.
+@inline(always)
+fn DrawList.patch_plain(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    let a = dl.alpha[i]
+    let color = scale_alpha(t.bg[i], a)
+    let kind = t.kinds[i]
+    let is_line = kind != ovel.core.KIND_BOX
+    let (x, y, w, h) = px_rect(t, i)
+    let (shape, ink) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), scale_alpha(t.fg[i], a)) }
+    let layer_id = t.layer_ids[i]
+    let l = layer_id.to_u64()
+    let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+    let seen = (color & 255u32) != 0u32 || (!is_line && edge_of(shape) > 0i32 && (ink & 255u32) != 0u32)
+    let on = inside && seen && w > 0i32 && h > 0i32
+    let group = if i < dl.grp.len() { dl.grp[i] } else { ovel.core.NO_NODE }
+    let old = dl.drawn[i]
+    let rec = Drawn { on, layer_id, x, y, w, h, color, ink, text: 0u64, comp: 0u8, shape, group }
+    if old == rec { return 0u64 }
+    let k = dl.first[i].to_u64()
+    let cmd = if is_line { CMD_LINE } else { CMD_RECT }
+    dl.cmds[k] = if on { DrawCmd { kind: cmd, layer_id, x, y, w, h, color, color_end: ink, glyph: shape, group } } else { empty_cmd(cmd, layer_id) }
+    if !inside { dl.due[i] = true }
+    dl.drawn[i] = rec
+    dl.patched_nodes = dl.patched_nodes + 1u64
+    dl.mark_upload(k, k + 1u64)
+    // Nothing was seen of it and nothing is: its place does not matter.
+    if !on && !old.on { return 1u64 }
+    // The views stayed, so both boxes shift the same way: once for the two.
+    if old.layer_id != layer_id || l >= dl.px_views.len() {
+        dl.damage_by(t, i, box_in(dl.prev_views, old))
+        dl.damage_by(t, i, box_in(dl.views, rec))
+        return 1u64
+    }
+    let v = dl.px_views[l]
+    let now = v.cut(x, y, w, h)
+    if !old.on {
+        dl.damage_by(t, i, now)
+        return 1u64
+    }
+    let was = v.cut(old.x, old.y, old.w, old.h)
+    if !on {
+        dl.damage_by(t, i, was)
+    } else if was.x0 < now.x1 && now.x0 < was.x1 && was.y0 < now.y1 && now.y0 < was.y1 {
+        dl.damage_by(t, i, Clip { x0: std.num.min(was.x0, now.x0), y0: std.num.min(was.y0, now.y0), x1: std.num.max(was.x1, now.x1), y1: std.num.max(was.y1, now.y1) })
+    } else {
+        dl.damage_by(t, i, was)
+        dl.damage_by(t, i, now)
+    }
+    1u64
 }
 
 /// Recompute inherited alpha in place and list the nodes whose value
@@ -1626,7 +1768,7 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
 fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
     let room = dl.has_room(t, i)
-    let fill = room && has_fill(t, i)
+    let fill = room && (has_fill(t, i) || (t.is_line(i) && dl.slack[i] > 0u32))
     let start = dl.fresh_cmds.len()
     let opens = (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
     if opens { dl.fresh_cmds.push(begin_cmd(i, lk.rec.layer_id, lk.rec.comp.to_u32(), dl.outer_of(i))) }
@@ -1877,7 +2019,7 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     while !regrow && k < t.committed.len() + dl.touched.len() {
         let i = if k < t.committed.len() { t.committed[k].to_u64() } else { dl.touched[k - t.committed.len()].to_u64() }
         if i < old_n {
-            let n = dl.patch_node(t, i)
+            let n = if dl.is_plain(t, i) { dl.patch_plain(t, i) } else { dl.patch_node(t, i) }
             if n == OUTGROWN { regrow = true } else { written = written + n }
         }
         k = k + 1u64
@@ -2154,12 +2296,14 @@ fn DrawList.color_letters(mut dl: DrawList, from: u32, to: u32) {
 }
 
 /// The color `t` of 255 of the way from `a` to `b`, alpha too.
-pub fn lerp_rgba(a: u32, b: u32, t: u32) -> u32 {
-    let mix = 0u32
-    for shift in [24u32, 16u32, 8u32, 0u32] {
-        mix = mix | (lerp_u8((a >> shift) & 255u32, (b >> shift) & 255u32, t) << shift)
-    }
-    mix
+pub fn lerp_rgba(a: u32, b: u32, t: u32) -> u32 requires t <= 255u32 {
+    // Two channels at a time, 16 bits each. `v + 1 + v / 256` over 256 is
+    // `v / 255`, cut off, for all that two channels and their shares can be.
+    let s = 255u32 - t
+    let v = ((a >> 8u32) & 16711935u32) * s + ((b >> 8u32) & 16711935u32) * t
+    let w = (a & 16711935u32) * s + (b & 16711935u32) * t
+    let hi = (v + 65537u32 + ((v >> 8u32) & 16711935u32)) & 4278255360u32
+    hi | (((w + 65537u32 + ((w >> 8u32) & 16711935u32)) >> 8u32) & 16711935u32)
 }
 
 /// The side of an icon in a TrueType text, in units.

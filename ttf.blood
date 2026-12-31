@@ -918,38 +918,57 @@ fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
     // line's own slope instead of one squeezed between the edges.
     let wedge = (stride - 2u64).to_f32()
     let zero: f32 = 0.0
-    for e in [zero, wedge] {
-        if (x0 < e && x1 > e) || (x0 > e && x1 < e) {
-            let ye = y0 + (e - x0) * (y1 - y0) / (x1 - x0)
-            line(mut cover, stride, h, x0, y0, e, ye)
-            line(mut cover, stride, h, e, ye, x1, y1)
+    let (left, right) = (std.f32.min(x0, x1), std.f32.max(x0, x1))
+    if left >= 0.0 && right <= wedge && std.f32.min(y0, y1) >= 0.0 {
+        // Most pieces of a curve stay in one pixel: its height, and the part
+        // of it that is left of the line.
+        let (row, c) = (std.f32.min(y0, y1).to_u64(), left.to_u64())
+        if row < h && std.f32.max(y0, y1) <= (row + 1u64).to_f32() && right <= (c + 1u64).to_f32() {
+            let dy = y1 - y0
+            let area = dy * (1.0 - ((left + right) * 0.5 - c.to_f32()))
+            let at = row * stride + c
+            cover.acc[at] = cover.acc[at] + area
+            cover.acc[at + 1u64] = cover.acc[at + 1u64] + (dy - area)
+            cover.from[row] = std.num.min(cover.from[row], c.to_u32())
+            cover.to[row] = std.num.max(cover.to[row], c.to_u32() + 2u32)
             return
+        }
+    } else {
+        for e in [zero, wedge] {
+            if (x0 < e && x1 > e) || (x0 > e && x1 < e) {
+                let ye = y0 + (e - x0) * (y1 - y0) / (x1 - x0)
+                line(mut cover, stride, h, x0, y0, e, ye)
+                line(mut cover, stride, h, e, ye, x1, y1)
+                return
+            }
         }
     }
     let dir: f32 = if y1 > y0 { 1.0 } else { -1.0 }
     let (ax, ay, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
     let dxdy = (bx - ax) / (by - ay)
-    let wmax = (stride - 2u64).to_f32()
     let ylo = std.f32.max(ay, 0.0)
     let yhi = std.f32.min(by, h.to_f32())
     if ylo >= yhi { return }
-    let row = ylo.floor()
-    while row < yhi {
-        let r0 = std.f32.max(row, ylo)
-        let r1 = std.f32.min(row + 1.0, yhi)
+    let k = ylo.to_u64()
+    // Where a row ends the next one begins.
+    let r0 = ylo
+    let xa = std.f32.min(std.f32.max(ax + (r0 - ay) * dxdy, 0.0), wedge)
+    while r0 < yhi {
+        let r1 = std.f32.min((k + 1u64).to_f32(), yhi)
         let dy = (r1 - r0) * dir
-        let xa = std.f32.clamp(ax + (r0 - ay) * dxdy, 0.0, wmax)
-        let xb = std.f32.clamp(ax + (r1 - ay) * dxdy, 0.0, wmax)
-        let base = row.to_u64() * stride
+        let xb = std.f32.min(std.f32.max(ax + (r1 - ay) * dxdy, 0.0), wedge)
+        let base = k * stride
         let lo = std.f32.min(xa, xb)
         let hi = std.f32.max(xa, xb)
-        let c0 = lo.floor()
-        let k = row.to_u64()
-        cover.from[k] = std.num.min(cover.from[k], c0.to_u32())
+        r0 = r1
+        xa = xb
+        let ci = lo.to_u64()
+        let c0 = ci.to_f32()
+        cover.from[k] = std.num.min(cover.from[k], ci.to_u32())
         cover.to[k] = std.num.max(cover.to[k], hi.to_u32() + 2u32)
+        k = k + 1u64
         if hi - c0 <= 1.0 {
             // The piece stays in one pixel column.
-            let ci = c0.to_u64()
             let area = dy * (1.0 - ((lo + hi) * 0.5 - c0))
             cover.acc[base + ci] = cover.acc[base + ci] + area
             cover.acc[base + ci + 1u64] = cover.acc[base + ci + 1u64] + (dy - area)
@@ -968,7 +987,6 @@ fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
                 c = c + 1.0
             }
         }
-        row = row + 1.0
     }
 }
 
