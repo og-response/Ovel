@@ -173,7 +173,7 @@ What it does not show:
 - The dock, the sidebar and the chat are measured against Organza at commit `389bc4a`.
 - Memory is the growth of the process for a copy, the instances with it. The layer that a posed card is drawn into, on the GPU, is not in it.
 - Organza's cards in depth were not in its main branch yet: those two rows are measured at commit `ebc70c2` of its pull request 46.
-- Without a video card, a frame of the 7 cards takes Ovel 11 ms at 1280x800 pixels (`--cards-cpu`): only what no nearer card hides is laid down.
+- Without a video card, a frame of the 7 cards takes Ovel 8 ms at 1280x800 pixels (`--cards-cpu`): only what no nearer card hides is laid down.
 - The texts are in Inter in Ovel and in the system's font in Organza, which also shapes them.
 
 ### In a window
