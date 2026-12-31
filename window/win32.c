@@ -46,6 +46,7 @@ typedef struct {
     uint8_t *paste;    // the clipboard's text between its two calls
     int paste_len;
     IFileOpenDialog *dialog;  // the one that is open now
+    volatile LONG asking;     // one is open, or was asked for
     int quitting;      // the app closed the window under it
 } Host;
 
@@ -474,15 +475,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         drop_files((HDROP)wp);
         return 0;
     case WM_APP_ASK:
-        if (!H.dialog) ask_file(hwnd, (Ask *)lp);
+        if (!H.quitting) ask_file(hwnd, (Ask *)lp);
         free_ask((Ask *)lp);
+        InterlockedExchange(&H.asking, 0);
         if (H.quitting) DestroyWindow(hwnd);
         return 0;
     case WM_APP_QUIT:
         H.quitting = 1;
         // An open dialog ends first; the window goes when its loop is done.
-        if (H.dialog) IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
-        else DestroyWindow(hwnd);
+        // Before the dialog shows, `Close` ends it, and after that only its own window does.
+        if (H.dialog) {
+            IOleWindow *shown = NULL;
+            HWND box = NULL;
+            IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
+            if (SUCCEEDED(IFileOpenDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
+                if (SUCCEEDED(IOleWindow_GetWindow(shown, &box)) && box) PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
+                IOleWindow_Release(shown);
+            }
+        } else if (!H.asking) DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -703,13 +713,14 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
 // Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
 // or for any file. The path comes as an EV_FILE. 0 when one is open already.
 int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
-    if (!H.hwnd || H.dialog) return 0;
+    if (!H.hwnd || InterlockedExchange(&H.asking, 1)) return 0;
     Ask *ask = calloc(1, sizeof *ask);
     // "*." before each ending.
     uint8_t *mask = malloc(kinds_len * 3 + 2);
     if (!ask || !mask) {
         free(ask);
         free(mask);
+        InterlockedExchange(&H.asking, 0);
         return 0;
     }
     size_t n = 0;
@@ -725,6 +736,7 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
     free(mask);
     if (PostMessageW(H.hwnd, WM_APP_ASK, 0, (LPARAM)ask)) return 1;
     free_ask(ask);
+    InterlockedExchange(&H.asking, 0);
     return 0;
 }
 
@@ -737,7 +749,8 @@ void ovel_window_wake(void) {
 
 void ovel_window_close(void) {
     if (H.thread) {
-        if (H.hwnd) SendMessageW(H.hwnd, WM_APP_QUIT, 0, 0);
+        // Posted, not sent: an open dialog ends when its loop takes a message.
+        if (H.hwnd) PostMessageW(H.hwnd, WM_APP_QUIT, 0, 0);
         WaitForSingleObject(H.thread, INFINITE);
         CloseHandle(H.thread);
     }
