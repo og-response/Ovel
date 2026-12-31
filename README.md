@@ -1,6 +1,6 @@
 # Ovel
 
-**Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.26`). The library has no C code; its Windows host, `win/`, is one C file on Direct3D 11, and `window/`, which shows the CPU's frame, is one C file per system.
+**Ovel** is a minimal-memory, retained-mode, visual-first GPU UI framework written in **Blood** (`v0.0.28`). The library has no C code; its Windows host, `win/`, is one C file on Direct3D 11, and `window/`, which shows the CPU's frame, is one C file per system.
 
 It combines:
 - **A — Retained SoA Core (`core.blood`)**: flat Structure-of-Arrays arena (**44 bytes/node**); all text lives in one byte arena, so a text node allocates nothing of its own: a new text that fits the node's room is written in place, one that outgrows it moves to the arena's end with half again as much room, and the arena compacts once abandoned bytes outweigh live ones; an unchanged `set_text` costs nothing; `commit_frame` keeps the drained ids (`committed`) for the renderer; a root has parent `NO_NODE` and every other parent already exists, so parents always come before their children; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
