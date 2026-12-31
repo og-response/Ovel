@@ -82,6 +82,41 @@ pub fn wrapped_lines(t: ovel.core.Tree, text: [u8], w: f32) -> u64 {
     lines.len()
 }
 
+/// `s` when it fits on one line of a box `w` units wide in the tree's UI
+/// font; else its longest beginning that does with an ellipsis after it, or
+/// nothing when not even the ellipsis fits. A line break or other control
+/// byte becomes a space.
+pub fn ellipsized(t: ovel.core.Tree, s: str, w: f32) -> str {
+    let b: [u8] = s
+    let plain = true
+    for c in b { if c < 32u8 { plain = false } }
+    if plain && text_width(t, s) <= w { return s.clone() }
+    let bytes = Vec.with_capacity<u8>(b.len())
+    for c in b { bytes.push(if c < 32u8 { 32u8 } else { c }) }
+    let flat = std.text.from_utf8_lossy(bytes)
+    if text_width(t, flat) <= w { return flat }
+    // The longest beginning that fits with the ellipsis: a longer one is
+    // never narrower, so halving finds it.
+    let lo: u64 = 0u64
+    let hi = b.len()
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if text_width(t, cut(bytes, mid)) <= w { lo = mid } else { hi = mid - 1u64 }
+    }
+    let out = cut(bytes, lo)
+    if text_width(t, out) <= w { out } else { "" }
+}
+
+/// The first `n` bytes of `b`, without spaces at their end, and an ellipsis.
+priv fn cut(b: [u8], n: u64) -> str {
+    let end = n
+    // Never inside a character.
+    while end > 0u64 && end < b.len() && !ovel.text.starts_char(b[end]) { end = end - 1u64 }
+    while end > 0u64 && b[end - 1u64] <= 32u8 { end = end - 1u64 }
+    let head = std.text.from_utf8_lossy(b[0u64..end])
+    "${head}\u{2026}"
+}
+
 /// Text with no background: only its glyphs are drawn.
 pub fn label(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
     let (w, h) = (text_width(t, text), text_height(t, 1u64))

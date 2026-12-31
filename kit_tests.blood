@@ -2,6 +2,14 @@
 // its clicks and keys, and a change writes only what it should.
 namespace ovel
 
+fn node_y(t: ovel.core.Tree, id: u32) -> f32 {
+    t.y[id.to_u64()]
+}
+
+fn node_h(t: ovel.core.Tree, id: u32) -> f32 {
+    t.h[id.to_u64()]
+}
+
 fn kit_frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer) -> u64 {
     let (_, _) = t.commit_frame()
     let written = dl.sync(t)
@@ -533,24 +541,207 @@ test "surfaces: dragging a column's edge sets its width, and the columns to its 
 test "surfaces: a tree view folds, moves rows up and walks with the keys" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(64u64)
-    let tv = ovel.surfaces.tree_view(mut t, ovel.core.NO_NODE, 0u16, theme, ["src", "core.blood", "render.blood", "docs", "guide.md"], [0u8, 1u8, 1u8, 0u8, 1u8], 0.0, 0.0, 120.0)
-    assert tv.has_kids(0u64) && !tv.has_kids(1u64) && tv.parent_of(2u64) == 0u64 && tv.parent_of(3u64) == 5u64
-    assert t.y[tv.rows[3].to_u64()] == 33.0
-    assert tv.on_click(mut t, tv.chevrons[0])
-    assert !t.shown(tv.rows[1]) && t.y[tv.rows[3].to_u64()] == 11.0
+    let tv = ovel.surfaces.tree_view(mut t, ovel.core.NO_NODE, 0u16, theme, ["src", "core.blood", "render.blood", "docs", "guide.md"], [0u8, 1u8, 1u8, 0u8, 1u8], 0.0, 0.0, 120.0, 77.0, ovel.surfaces.TreeSpec {})
+    assert tv.count() == 5u64 && tv.has_kids(0u64) && !tv.has_kids(1u64) && tv.parent_of(2u64) == 0u64 && tv.parent_of(3u64) == 5u64
+    assert node_y(t, tv.node_of(3u64)) == 33.0
+    let k: u64 = 0u64
+    assert tv.on_click(mut t, tv.chevrons[k]) && tv.chosen == tv.count()
+    assert tv.node_of(1u64) == ovel.core.NO_NODE && node_y(t, tv.node_of(3u64)) == 11.0
+    assert tv.on_key(mut t, tv.view(), ovel.input.KEY_DOWN) && tv.selected == 3u64 && tv.chosen == 3u64
+    assert tv.on_key(mut t, tv.view(), ovel.input.KEY_RIGHT) && tv.selected == 4u64
+    assert tv.on_key(mut t, tv.view(), ovel.input.KEY_LEFT) && tv.selected == 3u64
+    assert tv.on_key(mut t, tv.view(), ovel.input.KEY_LEFT) && !tv.visible(4u64) && tv.chosen == tv.count()
+    // A click on the row or its title chooses; only the view has the focus.
+    assert tv.on_click(mut t, tv.labels[k]) && tv.selected == 0u64 && tv.chosen == 0u64
+    assert t.can_focus(tv.view()) && !t.can_focus(tv.node_of(0u64))
+    assert !tv.on_key(mut t, tv.node_of(0u64), ovel.input.KEY_DOWN)
+    // A press on a row gives the view the focus.
     let st = ovel.input.InputState.new()
-    st.focus(tv.rows[0])
-    assert tv.on_key(mut t, mut st, ovel.input.KEY_DOWN) && tv.selected == 3u64
-    assert tv.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && tv.selected == 4u64 && st.focused == tv.rows[4]
-    assert tv.on_key(mut t, mut st, ovel.input.KEY_LEFT) && tv.selected == 3u64
-    assert tv.on_key(mut t, mut st, ovel.input.KEY_LEFT) && !t.shown(tv.rows[4])
+    let _ = st.pointer_down(t, 40.0, 5.0, .Left, 0u8, 0u32)
+    assert st.focused == tv.view() && st.pointer_up(t, 40.0, 5.0, .Left) == .Click(tv.labels[0])
+}
+
+/// `n` entries: a chapter every tenth, the nine after it under it.
+fn outline_of(n: u64) -> (Vec<str>, Vec<u8>) {
+    let names = Vec.with_capacity<str>(n)
+    let depths = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        names.push("Entry ${i}")
+        depths.push(if i % 10u64 == 0u64 { 0u8 } else { 1u8 })
+    }
+    (names, depths)
+}
+
+test "surfaces: a long tree has rows for the view alone, and takes another list" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let (names, depths) = outline_of(5000u64)
+    let tv = ovel.surfaces.tree_view(mut t, ovel.core.NO_NODE, 0u16, theme, names, depths, 0.0, 0.0, 120.0, 55.0, ovel.surfaces.TreeSpec {})
+    let nodes = t.len()
+    assert tv.rows.len() == 6u64 && nodes < 40u64
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(130u32, 130u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert tv.on_key(mut t, tv.view(), ovel.input.KEY_END) && tv.selected == 4999u64
+    assert t.text_str(tv.labels[tv.rows.len() - 1u64 - 1u64]) != "" && tv.node_of(4999u64) != ovel.core.NO_NODE
+    assert tv.node_of(0u64) == ovel.core.NO_NODE && t.len() == nodes
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+    // The thumb takes the view back to the top.
+    assert t.shown(tv.bar.thumb) && tv.on_thumb(tv.bar.thumb) && tv.on_drag(mut t, tv.bar.thumb, 0.0)
+    assert tv.bar.scroll == 0.0 && tv.node_of(0u64) != ovel.core.NO_NODE
+    let w = ovel.input.wheel(t, 10.0, 10.0, 0.0, 22.0)
+    assert w is .Some(_)
+    if w is .Some(turn) { assert tv.on_wheel(mut t, turn) && tv.row_of(tv.node_of(2u64)) == 2u64 && tv.bar.scroll == 22.0 }
+    // Another document: its own entries, from the top.
+    tv.set_items(mut t, ["One", "Two"], [0u8, 0u8])
+    assert tv.count() == 2u64 && tv.selected == 0u64 && tv.bar.scroll == 0.0 && !t.shown(tv.bar.rail)
+    let k: u64 = 1u64
+    assert t.shown(tv.rows[k]) && t.text_str(tv.labels[k]) == "Two" && !t.shown(tv.rows[2])
+    let none = Vec.new<str>()
+    let no_depth = Vec.new<u8>()
+    tv.set_items(mut t, none, no_depth)
+    assert tv.count() == 0u64 && !t.shown(tv.rows[0]) && !tv.on_key(mut t, tv.view(), ovel.input.KEY_DOWN)
+}
+
+test "surfaces: a tree starts closed without icons, reveals an entry and takes a new size" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let (names, depths) = outline_of(200u64)
+    let tv = ovel.surfaces.tree_view(mut t, ovel.core.NO_NODE, 0u16, theme, names, depths, 0.0, 0.0, 120.0, 55.0, ovel.surfaces.TreeSpec { icons: false, closed: true })
+    let k: u64 = 0u64
+    assert tv.visible(10u64) && !tv.visible(11u64) && !t.shown(tv.icons[k]) && t.shown(tv.chevrons[k])
+    tv.select(mut t, 155u64)
+    tv.reveal(mut t, 155u64)
+    assert tv.visible(155u64) && tv.node_of(155u64) != ovel.core.NO_NODE && !tv.visible(11u64)
+    let pick = ovel.display.with_alpha(theme.accent, 90u32)
+    assert t.bg[tv.node_of(155u64).to_u64()] == pick
+    let before = tv.rows.len()
+    tv.set_rect(mut t, 4.0, 2.0, 200.0, 110.0)
+    assert tv.rows.len() > before && node_w(t, tv.node_of(155u64)) == 195.0 && node_x(t, tv.node_of(155u64)) == 4.0
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(210u32, 120u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    tv.set_rect(mut t, 0.0, 0.0, 90.0, 33.0)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "widgets: a title that does not fit ends with an ellipsis, whole characters only" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let w = ovel.widgets.text_width(t, "Introduction")
+    assert ovel.widgets.ellipsized(t, "Introduction", w) == "Introduction"
+    assert ovel.widgets.ellipsized(t, "Introduction", w - 1.0) == "Introducti\u{2026}"
+    assert ovel.widgets.ellipsized(t, "Глава первая", ovel.widgets.text_width(t, "Глава\u{2026}")) == "Глава\u{2026}"
+    assert ovel.widgets.ellipsized(t, "a\nb", 100.0) == "a b"
+    assert ovel.widgets.ellipsized(t, "Introduction", 2.0) == ""
+    let cols: u64 = 0u64
+    while cols < 30u64 {
+        let out = ovel.widgets.ellipsized(t, "Приложение А", cols.to_f32() * 3.0)
+        assert out == "" || ovel.widgets.text_width(t, out) <= cols.to_f32() * 3.0
+        cols = cols + 1u64
+    }
+}
+
+/// Take every event: the items that entered and those that left.
+fn drain(mut g: ovel.surfaces.VirtualGrid, mut entered: Vec<u64>, mut left: Vec<u64>) {
+    entered.clear()
+    left.clear()
+    while g.next_event() is .Some(e) {
+        match e {
+            .Enter { item, .. } => { entered.push(item) }
+            .Leave { item } => { left.push(item) }
+        }
+    }
+}
+
+test "surfaces: a grid tells what enters and leaves, with a height for each row" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 65.0, 100.0, 1u64, 60.0, 500u64)
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 3u64 && entered[0] == 0u64 && left.len() == 0u64
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 0u64 && left.len() == 0u64
+    let nodes = t.len()
+    let first = g.image_of(0u64)
+    t.set_image(first, 7u32)
+    t.set_text(g.labels[0], "i")
+    assert g.scroll_by(mut t, 60.0)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 1u64 && left[0] == 0u64 && entered.len() == 1u64 && entered[0] == 3u64
+    // The place that was taken again is empty.
+    assert t.image_of(g.image_of(3u64)) == ovel.image.NO_IMAGE && g.image_of(0u64) == ovel.core.NO_NODE && t.len() == nodes
+    // A picture's shape, kept while the row only moves.
+    g.set_shape(mut t, 2u64, 1.0, 2.0)
+    let pic = g.image_of(2u64)
+    assert node_w(t, pic) == 21.0 && node_x(t, pic) == 19.0
+    let _ = g.scroll_by(mut t, 1.0)
+    assert node_w(t, pic) == 21.0
+
+    // Rows of their own heights: the row at the top stays at the top.
+    let heights = Vec.new<f32>()
+    for r in 0..500u64 { heights.push(if r % 2u64 == 0u64 { 40.0 } else { 80.0 }) }
+    g.set_row_heights(mut t, heights)
+    assert g.row_h(1u64) == 80.0 && g.bar.content_h == 30000.0 && g.bar.scroll > 39.0 && g.bar.scroll < 45.0
+    drain(mut g, mut entered, mut left)
+    assert node_h(t, t.parents[g.image_of(2u64).to_u64()]) == 40.0 && node_h(t, t.parents[g.image_of(1u64).to_u64()]) == 80.0
+    g.reveal(mut t, 401u64)
+    drain(mut g, mut entered, mut left)
+    assert g.image_of(401u64) != ovel.core.NO_NODE && entered.len() > 0u64 && left.len() > 0u64
+}
+
+test "surfaces: a grid marks one cell, moves it with the keys and changes size and count" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 85.0, 90.0, 2u64, 40.0, 101u64)
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
+    let k: u64 = 0u64
+    assert g.chosen == 0u64 && t.bg[g.cells[k].to_u64()] == theme.accent
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_RIGHT) && g.chosen == 1u64 && t.bg[g.cells[k].to_u64()] == 0u32
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 3u64
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_END) && g.chosen == 100u64 && g.bar.scroll == g.bar.max(t)
+    assert g.image_of(100u64) != ovel.core.NO_NODE && g.on_key(mut t, g.view(), ovel.input.KEY_DOWN) && g.chosen == 100u64
+    drain(mut g, mut entered, mut left)
+    assert g.on_click(mut t, g.image_of(99u64)) && g.chosen == 99u64
+    assert !g.on_click(mut t, g.view()) && !g.on_key(mut t, g.image_of(99u64), ovel.input.KEY_UP)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(220u32, 220u32, 0x000000FF)
+    let _ = kit_frame(mut t, mut dl, mut fb)
+
+    // A wider view: each cell shown leaves and enters at its new size.
+    g.set_rect(mut t, 0.0, 0.0, 125.0, 90.0)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == entered.len() && entered.len() > 0u64
+    // A taller one: more rows, a longer ring.
+    let rows = g.ring_rows
+    g.set_rect(mut t, 0.0, 0.0, 125.0, 210.0)
+    drain(mut g, mut entered, mut left)
+    assert g.ring_rows > rows && g.image_of(100u64) != ovel.core.NO_NODE
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    assert diff_from_fresh(t, fb) == 0u64
+
+    g.set_count(mut t, 3u64)
+    drain(mut g, mut entered, mut left)
+    assert g.rows() == 2u64 && g.chosen == 3u64 && g.bar.scroll == 0.0 && left.len() > 0u64
+    g.set_count(mut t, 8u64)
+    drain(mut g, mut entered, mut left)
+    assert g.chosen == 8u64 && entered.len() == 5u64 && left.len() == 0u64
+    g.reset(mut t, 4u64)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 8u64 && entered.len() == 4u64 && g.chosen == 0u64
+    g.reset(mut t, 0u64)
+    drain(mut g, mut entered, mut left)
+    assert left.len() == 4u64 && entered.len() == 0u64 && !g.on_key(mut t, g.view(), ovel.input.KEY_DOWN)
 }
 
 test "surfaces: a scroll area and a virtual grid scroll by their layers" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(256u64)
     let a = ovel.surfaces.scroll_area(mut t, ovel.core.NO_NODE, 0u16, theme, "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.", 0.0, 0.0, 60.0, 30.0)
-    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 125.0, 90.0, 4u64, 30.0, 1000u64)
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(220u32, 100u32, 0x000000FF)
     let _ = kit_frame(mut t, mut dl, mut fb)
@@ -560,17 +751,19 @@ test "surfaces: a scroll area and a virtual grid scroll by their layers" {
     assert !a.scroll_by(mut t, -50.0) || a.scroll == 0.0
     assert a.on_key(mut t, a.view, ovel.input.KEY_END) && a.scroll == a.max_scroll(t)
 
-    assert g.rows() == 250u64 && g.tiles.len() == g.ring_rows * 4u64
-    let before = g.rebinds
+    assert g.rows() == 250u64 && g.cells.len() == g.ring_rows * 4u64
+    let (entered, left) = (Vec.new<u64>(), Vec.new<u64>())
+    drain(mut g, mut entered, mut left)
     assert g.scroll_by(mut t, 10.0)
-    assert g.rebinds == before
-    assert g.scroll_by(mut t, g.tile_h)
-    assert g.rebinds == before + 1u64
-    assert g.on_key(mut t, g.view, ovel.input.KEY_END) && g.scroll == g.max_scroll(t)
-    let last = g.tiles[((g.rows() - 1u64) % g.ring_rows) * 4u64 + 3u64]
-    assert t.text_str(last) == "1000"
-    // The view takes the focus; a tile is only drawn.
-    assert t.can_focus(g.view) && !t.can_focus(g.tiles[0])
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 0u64
+    assert g.scroll_by(mut t, 30.0)
+    drain(mut g, mut entered, mut left)
+    assert entered.len() == 4u64 && left.len() == 4u64
+    assert g.on_key(mut t, g.view(), ovel.input.KEY_END) && g.bar.scroll == g.bar.max(t)
+    // The view takes the focus; a cell and its label are only drawn.
+    let k: u64 = 0u64
+    assert t.can_focus(g.view()) && !t.can_focus(g.cells[k]) && !t.can_focus(g.labels[k])
 }
 
 test "surfaces: parts of a pixel add up to a scroll both ways" {
@@ -585,9 +778,9 @@ test "surfaces: parts of a pixel add up to a scroll both ways" {
     for _k in 0u64..4u64 { let _ = a.scroll_by(mut t, -0.5) }
     assert a.scroll == 2.0
     assert a.on_key(mut t, a.view, ovel.input.KEY_HOME) && a.scroll == 0.0
-    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 125.0, 90.0, 4u64, 30.0, 1000u64)
     for _k in 0u64..4u64 { let _ = g.scroll_by(mut t, 0.25) }
-    assert g.scroll == 1.0
+    assert g.bar.scroll == 1.0
 }
 
 // ------------------------------------------------------------------ pointer, wheel, clipboard, words, composition
@@ -1161,4 +1354,25 @@ test "icons: a shape fills its square to the edge and not past it, and scales wi
     ovel.display.set_smooth_icon(mut t, id, ovel.icons.MINUS)
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert red(fb, 8u32, 5u32) == 0u32 && red(fb, 5u32, 8u32) > 60u32
+}
+
+test "surfaces: a grid that grows taller keeps the cells in view, and no picture is thinner than a point" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(512u64)
+    let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 0.0, 0.0, 92.0, 300.0, 1u64, 110.0, 100u64)
+    while g.next_event() is .Some(_) {}
+    let kept = g.image_of(1u64)
+    let _ = g.set_rect(mut t, 0.0, 0.0, 92.0, 900.0)
+    let left: u64 = 0u64
+    while true {
+        let .Some(e) = g.next_event() else { break }
+        if e is .Leave { .. } { left = left + 1u64 }
+    }
+    assert kept != ovel.core.NO_NODE && left == 0u64 && g.image_of(1u64) == kept
+    for item in 0..9 {
+        assert g.image_of(item) != ovel.core.NO_NODE
+    }
+    g.set_shape(mut t, 0u64, 1.0, 1000.0)
+    let thin = g.image_of(0u64)
+    assert t.w[thin.to_u64()] >= 1.0
 }
