@@ -1,0 +1,9 @@
+[package]
+name = "bench-masonry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+scene = { path = "../scene" }
+masonry = { version = "=0.5.0", default-features = false }
