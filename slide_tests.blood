@@ -1,0 +1,174 @@
+// A layer that scrolls is moved as it is painted, not painted again. Each
+// frame here is compared with one drawn from nothing.
+namespace ovel.slide_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x101014FFu32
+
+fn off(t: ovel.core.Tree, fb: ovel.render.FrameBuffer) -> u64 {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let all = ovel.render.FrameBuffer.new(fb.width, fb.height, BG)
+    ovel.render.rasterize(dl, mut all)
+    ovel.render.diff_pixels(all, fb)
+}
+
+/// The next number that looks random, below `n`.
+fn next(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+    (seed >> 8u32) % n
+}
+
+/// A list of `n` rows in a box of its own, with every kind of fill.
+fn list(mut t: ovel.core.Tree, n: u64) -> (u16, Vec<u32>) {
+    let view = t.add_node(NO, ovel.core.KIND_SCROLL, 0u16, 10.0, 12.0, 80.0, 70.0, 0x18202CFFu32, 0xFFFFFFFFu32)
+    let layer = t.add_scroll_layer(view)
+    let rows = Vec.new<u32>()
+    for k in 0..n {
+        let row = t.add_node(view, ovel.core.KIND_BOX, layer, 14.0, 14.0 + 15.0 * k.to_f32(), 90.0, 12.0, if k % 2u64 == 0u64 { 0x8050FFA8u32 } else { 0x30A060FFu32 }, 0xFFFFFFFFu32)
+        if k % 4u64 == 1u64 { t.set_radius(row, 4.0) }
+        if k % 5u64 == 3u64 { t.set_gradient(row, 0xFF8040FFu32, 0x4080FFFFu32) } else { t.set_text(row, "row $k") }
+        rows.push(row)
+    }
+    (layer, rows)
+}
+
+struct Seen {
+    slid: u64
+    frames: u64
+}
+
+/// Scroll and change things for `n` frames. Every frame has to be right.
+fn play(mut t: ovel.core.Tree, layer: u16, rows: Vec<u32>, still: Vec<u32>, w: u32, h: u32, n: u64) -> Seen {
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(w, h, BG)
+    let seen = Seen { slid: 0u64, frames: 0u64 }
+    let (seed, down) = (7u64, 0.0f32)
+    for k in 0..n {
+        let by = next(mut seed, 41u64).to_f32() - 20.0
+        if down + by < -30.0 || down + by > 400.0 { by = -by }
+        down = down + by
+        if k % 9u64 == 8u64 { t.scroll_layer(layer, by * 0.5, 0.0) } else { t.scroll_layer(layer, 0.0, by) }
+        let what = next(mut seed, 8u64)
+        let row = rows[next(mut seed, rows.len())]
+        if what == 0u64 { t.set_text(row, "changed $k") }
+        if what == 1u64 { t.set_bg(row, 0xC04030FFu32) }
+        if what == 2u64 { t.set_visible(row, k % 2u64 == 0u64) }
+        if what == 3u64 && still.len() > 0u64 {
+            let id = still[next(mut seed, still.len())]
+            let i = id.to_u64()
+            t.move_to(id, t.x[i], t.y[i] + if k % 2u64 == 0u64 { 5.0 } else { -5.0 })
+        }
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        if dl.slide is .Some(_) { seen.slid = seen.slid + 1u64 }
+        seen.frames = seen.frames + 1u64
+        let _ = ovel.render.repaint(mut dl, mut fb, BG)
+        assert off(t, fb) == 0u64
+    }
+    seen
+}
+
+test "slide: a list scrolls both ways and changes on the way, at every zoom" {
+    for zoom in [1.0f32, 1.5, 2.0] {
+        let t = ovel.core.Tree.new()
+        t.set_zoom(zoom)
+        let (layer, rows) = list(mut t, 30u64)
+        let seen = play(mut t, layer, rows, Vec.new<u32>(), (100.0 * zoom).to_u32(), (90.0 * zoom).to_u32(), 60u64)
+        assert seen.slid > 45u64
+    }
+}
+
+test "slide: what stands still over and under the list stays where it is" {
+    let t = ovel.core.Tree.new()
+    let still = Vec.new<u32>()
+    // Under it: a card with round corners and an edge that ends inside it.
+    let card = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 4.0, 4.0, 60.0, 50.0, 0x3040A0FFu32, 0u32)
+    t.set_radius(card, 9.0)
+    t.set_edge(card, 0xFFFFFF80u32)
+    still.push(card)
+    let (layer, rows) = list(mut t, 30u64)
+    t.set_bg(0u32, 0x18202C80u32)
+    // Over it: a bar, one that shines, a word, a line of two colors, a soft shade.
+    let bar = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 84.0, 20.0, 4.0, 24.0, 0xFFFFFFB0u32, 0u32)
+    t.set_radius(bar, 2.0)
+    still.push(bar)
+    let lit = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 30.0, 30.0, 30.0, 14.0, 0x20406080u32, 0u32)
+    t.set_sheen(lit, 60u8)
+    still.push(lit)
+    let word = t.add_node(NO, ovel.core.KIND_TEXT, 0u16, 12.0, 50.0, 40.0, 11.0, 0u32, 0xFFE080FFu32)
+    t.set_text(word, "still")
+    still.push(word)
+    let line = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 62.0, 100.0, 5.0, 0u32, 0u32)
+    t.set_gradient(line, 0xFF8040FFu32, 0x4080FFFFu32)
+    still.push(line)
+    let shade = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 70.0, 50.0, 20.0, 0x000000A0u32, 0u32)
+    t.set_soft(shade, 6.0)
+    still.push(shade)
+    let seen = play(mut t, layer, rows, still, 100u32, 90u32, 120u64)
+    assert seen.slid > 90u64
+}
+
+test "slide: a pane of glass over the list blurs what is behind it now" {
+    let t = ovel.core.Tree.new()
+    let (layer, rows) = list(mut t, 30u64)
+    let pane = t.add_node(NO, ovel.core.KIND_GLASS, 0u16, 24.0, 6.0, 50.0, 26.0, 0x20304060u32, 0u32)
+    t.set_blur(pane, 8.0)
+    t.set_radius(pane, 6.0)
+    let _ = play(mut t, layer, rows, Vec.new<u32>(), 100u32, 90u32, 60u64)
+}
+
+test "slide: rows that came after a popup go under it" {
+    let t = ovel.core.Tree.new()
+    let (layer, rows) = list(mut t, 12u64)
+    let popup = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 24.0, 20.0, 40.0, 34.0, 0x203050FFu32, 0xFFFFFFFFu32)
+    t.set_text(popup, "popup")
+    let dots = t.add_mark_list(popup, 0u16, [
+        ovel.core.Mark { a: 30.0, b: 40.0, c: 36.0, d: 46.0, size: 2.0, color: 0xFFC040FFu32 }
+        ovel.core.Mark { a: 40.0, b: 40.0, c: 8.0, d: 8.0, size: -4.0, color: 0x40C0FFFFu32 }
+    ])
+    let view = t.parents[rows[0].to_u64()]
+    let last = rows[rows.len() - 1u64]
+    for k in 12u64..40u64 {
+        let row = t.add_node(view, ovel.core.KIND_BOX, layer, 14.0, 14.0 + 15.0 * k.to_f32(), 90.0, 12.0, 0x60A020FFu32, 0xFFFFFFFFu32)
+        t.set_text(row, "later $k")
+        rows.push(row)
+    }
+    t.paint_after(rows[12], last)
+    assert t.place_of(rows[39]) < t.place_of(popup) && t.place_of(popup) < t.place_of(dots)
+    let seen = play(mut t, layer, rows, Vec.new<u32>(), 100u32, 90u32, 120u64)
+    assert seen.slid > 90u64
+}
+
+test "slide: a faded group and a list that ends past the frame" {
+    let t = ovel.core.Tree.new()
+    let (layer, rows) = list(mut t, 30u64)
+    t.set_group(rows[4], true)
+    t.set_opacity(rows[4], 0.5)
+    let veil = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 40.0, 40.0, 30.0, 20.0, 0xFFFFFFFFu32, 0u32)
+    t.set_group(veil, true)
+    t.set_opacity(veil, 0.4)
+    // The frame cuts the list off below and on the right.
+    let _ = play(mut t, layer, rows, Vec.new<u32>(), 70u32, 60u32, 60u64)
+}
+
+test "slide: a frame buffer that missed a paint is painted whole" {
+    let t = ovel.core.Tree.new()
+    let (layer, _) = list(mut t, 30u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(100u32, 90u32, BG)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    // One scroll is never painted here, and the next one is.
+    t.scroll_layer(layer, 0.0, 9.0)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    dl.clear_damage()
+    t.scroll_layer(layer, 0.0, 4.0)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert dl.slide is .Some(_)
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    assert off(t, fb) == 0u64
+}
