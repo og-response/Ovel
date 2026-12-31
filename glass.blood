@@ -43,6 +43,17 @@ struct Frost {
     points: Vec<u64>
 }
 
+/// A row of a kept picture as wide as its pane, in eighths of a color: red
+/// and blue in one number, green in the other.
+struct Veil {
+    /// The row that it holds.
+    of: u64
+    red_blue: Vec<u32>
+    green: Vec<u32>
+}
+
+fn Veil.new() -> Veil { Veil { of: 0u64, red_blue: Vec.new<u32>(), green: Vec.new<u32>() } }
+
 /// How many points a side of `n` pixels keeps.
 pub fn frost_side(n: i32) -> i32 { (n + FROST - 1i32) / FROST }
 
@@ -126,27 +137,17 @@ fn DrawList.panes_painted(mut dl: DrawList) {
 
 // A color as three lanes of 20 bits, so one sum adds red, green and blue.
 
-const LANES: u64 = 1099512676353u64
+/// What `lanes_by` takes to divide by `n`: a sum of colors that weigh `n` in
+/// all, `n` up to `(FROST_MAX + 1)` squared, comes out as if divided.
+fn inverse(n: u64) -> u64 { 1073741824u64 / n + 1u64 }
 
-fn lanes(c: u32) -> u64 {
-    ((c >> 24u32).to_u64() << 40u32) | (((c >> 16u32) & 255u32).to_u64() << 20u32) | ((c >> 8u32) & 255u32).to_u64()
-}
-
-fn unlanes(v: u64) -> u32 {
-    ((((v >> 40u32) & 255u64) << 24u32) | (((v >> 20u32) & 255u64) << 16u32) | ((v & 255u64) << 8u32) | 255u64).to_u32()
-}
-
-/// Each lane by `n`, rounded to the nearest.
-fn lanes_by(v: u64, n: u64) -> u64 {
+/// Each lane by `n`, rounded to the nearest; `inv` is `inverse(n)`.
+@inline(always)
+@overflow(wrap)
+fn lanes_by(v: u64, n: u64, inv: u64) -> u64 {
     let half = n / 2u64
     let (r, g, b) = ((v >> 40u32) & 1048575u64, (v >> 20u32) & 1048575u64, v & 1048575u64)
-    (((r + half) / n) << 40u32) | (((g + half) / n) << 20u32) | ((b + half) / n)
-}
-
-/// `b` over `a` at `alpha` of 255, as `blend_rgba` does it, lane by lane.
-fn lanes_mix(a: u64, b: u64, alpha: u64) -> u64 {
-    let v = a * (255u64 - alpha) + b * alpha + LANES * 127u64
-    ((v + LANES + ((v >> 8u32) & (LANES * 255u64))) >> 8u32) & (LANES * 255u64)
+    ((((r + half) * inv) >> 30u32) << 40u32) | ((((g + half) * inv) >> 30u32) << 20u32) | (((b + half) * inv) >> 30u32)
 }
 
 /// A channel further from the gray `l` of its color.
@@ -165,8 +166,9 @@ fn FrameBuffer.blur_behind(mut fb: FrameBuffer, k: u64, p: Pane) {
     fb.shrink(p, v, w, h, mut small)
     let r = p.reach.to_u64()
     let all = (r + 1u64) * (r + 1u64)
+    let inv = inverse(all)
     let across = Vec.with_capacity<u64>(n)
-    for y in 0..h { blur_row(small, y * w, w, r, all, mut across) }
+    for y in 0..h { blur_row(small[y * w..y * w + w], r, all, inv, mut across) }
     // Down, all columns of a row at a time: the memory is read in order.
     let out = Vec.with_capacity<u64>(n)
     let (sum, ahead, back) = (Vec.with_capacity<u64>(w), Vec.with_capacity<u64>(w), Vec.with_capacity<u64>(w))
@@ -187,59 +189,76 @@ fn FrameBuffer.blur_behind(mut fb: FrameBuffer, k: u64, p: Pane) {
         let next = std.num.min(y + 1u64, h - 1u64) * w
         let left = (if y > r { y - r } else { 0u64 }) * w
         for x in 0..w {
-            let m = lanes_by(sum[x], all)
+            let m = lanes_by(sum[x], all, inv)
             let (cr, cg, cb) = (m >> 40u32, (m >> 20u32) & 255u64, m & 255u64)
             let l = (cr * 54u64 + cg * 183u64 + cb * 19u64) >> 8u32
             out.push((vivid(cr, l) << 40u32) | (vivid(cg, l) << 20u32) | vivid(cb, l))
-            sum[x] = sum[x] + ahead[x] - back[x]
-            ahead[x] = ahead[x] + across[far + x] - across[next + x]
-            back[x] = back[x] + across[next + x] - across[left + x]
         }
+        slide(mut sum, mut ahead, mut back, across[far..far + w], across[next..next + w], across[left..left + w])
     }
     fb.frosts[k] = Frost { node: p.node, w, h, points: out }
 }
 
-/// One row of `w` points from `at`, each the sum of those up to `r` away,
-/// which count less the farther they are. Past an end the last one goes on.
-fn blur_row(from: [u64], at: u64, w: u64, r: u64, all: u64, mut to: Vec<u64>) {
+/// Take the sums of a row of points to the row under it: `far`, `next` and
+/// `left` are the rows that they gain and lose.
+@overflow(wrap)
+fn slide(mut sum: [u64], mut ahead: [u64], mut back: [u64], far: [u64], next: [u64], left: [u64]) {
+    for x in 0..sum.len() {
+        sum[x] = sum[x] + ahead[x] - back[x]
+        ahead[x] = ahead[x] + far[x] - next[x]
+        back[x] = back[x] + next[x] - left[x]
+    }
+}
+
+/// One row of points, each the sum of those up to `r` away, which count less
+/// the farther they are. Past an end the last one goes on.
+fn blur_row(from: [u64], r: u64, all: u64, inv: u64, mut to: Vec<u64>) {
+    let last = from.len() - 1u64
     let (s, a, b) = (0u64, 0u64, 0u64)
     for d in 0..r + 1u64 {
-        let (up, low) = (from[at], from[at + std.num.min(d, w - 1u64)])
+        let (up, low) = (from[0], from[std.num.min(d, last)])
         s = s + (r + 1u64 - d) * (if d == 0u64 { low } else { low + up })
-        a = a + from[at + std.num.min(d + 1u64, w - 1u64)]
+        a = a + from[std.num.min(d + 1u64, last)]
         b = b + up
     }
-    for x in 0..w {
-        to.push(lanes_by(s, all))
+    for x in 0..from.len() {
+        to.push(lanes_by(s, all, inv))
         s = s + a - b
-        let next = from[at + std.num.min(x + 1u64, w - 1u64)]
-        a = a + from[at + std.num.min(x + r + 2u64, w - 1u64)] - next
-        b = b + next - from[at + (if x > r { x - r } else { 0u64 })]
+        let next = from[std.num.min(x + 1u64, last)]
+        a = a + from[std.num.min(x + r + 2u64, last)] - next
+        b = b + next - from[if x > r { x - r } else { 0u64 }]
     }
 }
 
 /// The frame behind `p`, each point the mean of its 4 x 4 pixels. Pixels
 /// outside `v`, the part of the pane that shows, are those at its edge.
 fn FrameBuffer.shrink(fb: FrameBuffer, p: Pane, v: Clip, w: u64, h: u64, mut to: Vec<u64>) {
-    let stride = fb.width.to_u64()
+    let (stride, n) = (fb.width.to_u64(), (v.x1 - v.x0).to_u64())
+    let (red_blue, green) = (Vec.filled<u32>(n, 0u32), Vec.filled<u32>(n, 0u32))
     for ty in 0..h {
         let y0 = p.y + ty.to_i32() * FROST
+        let at = [0u64; 4]
+        for j in 0..FROST { at[j.to_u64()] = std.num.clamp(y0 + j, v.y0, v.y1 - 1i32).to_u64() * stride + v.x0.to_u64() }
+        add_rows(fb.pixels[at[0]..at[0] + n], fb.pixels[at[1]..at[1] + n], fb.pixels[at[2]..at[2] + n], fb.pixels[at[3]..at[3] + n], mut red_blue, mut green)
         for tx in 0..w {
-            let x0 = p.x + tx.to_i32() * FROST
-            let s = 0u64
-            if x0 >= v.x0 && x0 + FROST <= v.x1 {
-                for j in 0..FROST {
-                    let at = std.num.clamp(y0 + j, v.y0, v.y1 - 1i32).to_u64() * stride + x0.to_u64()
-                    s = s + lanes(fb.pixels[at]) + lanes(fb.pixels[at + 1u64]) + lanes(fb.pixels[at + 2u64]) + lanes(fb.pixels[at + 3u64])
-                }
-            } else {
-                for j in 0..FROST {
-                    let row = std.num.clamp(y0 + j, v.y0, v.y1 - 1i32).to_u64() * stride
-                    for i in 0..FROST { s = s + lanes(fb.pixels[row + std.num.clamp(x0 + i, v.x0, v.x1 - 1i32).to_u64()]) }
-                }
+            let x0 = p.x + tx.to_i32() * FROST - v.x0
+            let (rb, g) = (PAIR_ONE * 8u32, 8u32)
+            for i in 0..FROST {
+                let x = std.num.clamp(x0 + i, 0i32, n.to_i32() - 1i32).to_u64()
+                rb = rb + red_blue[x]
+                g = g + green[x]
             }
-            to.push(((s + LANES * 8u64) >> 4u32) & (LANES * 255u64))
+            to.push((((rb >> 20u32) & 255u32).to_u64() << 40u32) | ((g >> 4u32).to_u64() << 20u32) | ((rb >> 4u32) & 255u32).to_u64())
         }
+    }
+}
+
+/// Four rows of pixels, one under the other, as one row of sums.
+@overflow(wrap)
+fn add_rows(a: [u32], b: [u32], c: [u32], d: [u32], mut red_blue: [u32], mut green: [u32]) {
+    for i in 0..a.len() {
+        red_blue[i] = ((a[i] >> 8u32) & PAIR) + ((b[i] >> 8u32) & PAIR) + ((c[i] >> 8u32) & PAIR) + ((d[i] >> 8u32) & PAIR)
+        green[i] = ((a[i] >> 16u32) & 255u32) + ((b[i] >> 16u32) & 255u32) + ((c[i] >> 16u32) & 255u32) + ((d[i] >> 16u32) & 255u32)
     }
 }
 
@@ -267,53 +286,108 @@ fn FrameBuffer.draw_pane(mut fb: FrameBuffer, dl: DrawList, i: u64, x: i32, y: i
     let (w, h) = (fb.frosts[k].w, fb.frosts[k].h)
     let (shown, s) = (c.glyph & FROST_SHOWN, c.glyph & (4294967295u32 ^ FROST_SHOWN))
     let (r, edge) = (radius_of(s), edge_of(s))
-    let row = Vec.filled<u64>(w, 0u64)
+    // The kept rows above and below the row that is drawn, from its first
+    // pixel that shows to the last.
+    let (lo, hi) = (v.x0 - x, v.x1 - x)
+    fb.veils.0.of = NO_ROW
+    fb.veils.1.of = NO_ROW
     for py in v.y0..v.y1 {
         let ly = py - y
         let (up, low, fy) = frost_place(ly, h)
-        for q in 0..w { row[q] = fb.frosts[k].points[up * w + q] * (8u64 - fy) + fb.frosts[k].points[low * w + q] * fy }
+        if fb.veils.1.of == up { std.mem.swap(mut fb.veils.0, mut fb.veils.1) }
+        if fb.veils.0.of != up { fb.veils.0.widen(fb.frosts[k].points[up * w..up * w + w], up, lo, hi) }
+        if fb.veils.1.of != low { fb.veils.1.widen(fb.frosts[k].points[low * w..low * w + w], low, lo, hi) }
         let ink = sheen_row(c.color, s, ly, c.h)
         let on_edge = ly < edge || ly >= c.h - edge
         let band = std.num.max(if ly < r || ly >= c.h - r { r } else { 0i32 }, edge)
         let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
         let off = py.to_u64() * fb.width.to_u64()
         let (from, to) = (std.num.max(x + band, v.x0), std.num.min(x + c.w - band, v.x1))
-        if from < to { fb.pane_span(off, from, to, x, row, even, shown) }
-        for px in v.x0..v.x1 {
-            if px >= from && px < to { continue }
+        if from < to {
+            let (a, b) = ((from - v.x0).to_u64(), (to - v.x0).to_u64())
+            veil_row(mut fb.pixels[off + from.to_u64()..off + to.to_u64()], fb.veils.0.red_blue[a..b], fb.veils.0.green[a..b], fb.veils.1.red_blue[a..b], fb.veils.1.green[a..b], fy.to_u32(), even, shown)
+        }
+        // The two ends of the row, each pixel by itself.
+        let ends = if from < to { v.x1 - v.x0 - (to - from) } else { v.x1 - v.x0 }
+        for e in 0..ends {
+            let px = if from < to && v.x0 + e >= from { v.x0 + e + to - from } else { v.x0 + e }
             let lx = px - x
-            let (a, b, fx) = frost_place(lx, w)
-            let under = ((row[a] * (8u64 - fx) + row[b] * fx + LANES * 32u64) >> 6u32) & (LANES * 255u64)
-            let idx = off + px.to_u64()
             let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(lx, ly, c.w, c.h, s)) }
             let cov = (shown * shape_cover(lx, ly, c.w, c.h, s) + 127u32) / 255u32
-            if cov > 0u32 { fb.pixels[idx] = blend_rgba(fb.pixels[idx], unlanes(lanes_mix(under, lanes(own), (own & 255u32).to_u64())), cov) }
+            if cov == 0u32 { continue }
+            let (idx, i) = (off + px.to_u64(), (px - v.x0).to_u64())
+            let (rb, g) = veil_at(fb.veils.0.red_blue[i], fb.veils.0.green[i], fb.veils.1.red_blue[i], fb.veils.1.green[i], fy.to_u32())
+            fb.pixels[idx] = blend_rgba(fb.pixels[idx], blend_rgba((rb << 8u32) | (g << 16u32), own, own & 255u32), cov)
         }
     }
 }
 
-/// Pixels `[from, to)` of a pane's row that begins at `off`, all under one
-/// `ink`. From one pixel to the next the picture changes by the same amount
-/// until the next kept point, so most of them cost one sum.
-fn FrameBuffer.pane_span(mut fb: FrameBuffer, off: u64, from: i32, to: i32, x: i32, row: [u64], ink: u32, shown: u32) {
-    let alpha = (ink & 255u32).to_u64()
-    let (keep, add) = (255u64 - alpha, lanes(ink) * alpha + LANES * 128u64)
-    let mask = LANES * 255u64
-    let px = from
-    while px < to {
-        let (a, b, f) = frost_place(px - x, row.len())
+/// No row of a kept picture.
+const NO_ROW: u64 = 18446744073709551615u64
+
+/// Fill the veil with row `of` of a picture, `points`, from pixel `lo` of the
+/// pane to `hi`. From one pixel to the next the color changes by the same
+/// amount until the next kept point, so most of them cost one sum.
+@overflow(wrap)
+fn Veil.widen(mut e: Veil, points: [u64], of: u64, lo: i32, hi: i32) {
+    let n = (hi - lo).to_u64()
+    e.of = of
+    while e.green.len() < n {
+        e.red_blue.push(0u32)
+        e.green.push(0u32)
+    }
+    let at = lo
+    while at < hi {
+        let (a, b, f) = frost_place(at, points.len())
         // A lane may borrow from the next here, and gives it back in the sum.
-        let step = row[b].wrapping_sub(row[a])
-        let at = (row[a] * 8u64).wrapping_add(step.wrapping_mul(f)).wrapping_add(LANES * 32u64)
-        let many = if px - x < 2i32 { 1i32 } else { ((9u64 - f) / 2u64).to_i32() }
-        let end = std.num.min(px + many, to)
-        while px < end {
-            let mixed = ((at >> 6u32) & mask) * keep + add
-            let out = unlanes((mixed + (((mixed - LANES) >> 8u32) & mask)) >> 8u32)
-            let idx = off + px.to_u64()
-            fb.pixels[idx] = if shown == 255u32 { out } else { blend_rgba(fb.pixels[idx], out, shown) }
-            at = at.wrapping_add(step.wrapping_mul(2u64))
-            px = px + 1i32
+        let step = points[b] - points[a]
+        let v = points[a] * 8u64 + step * f
+        let i = (at - lo).to_u64()
+        let left = if at < 2i32 { 1u64 } else { (9u64 - f) / 2u64 }
+        let many = std.num.min(left, n - i)
+        if many == 4u64 {
+            put(mut e.red_blue[i..i + 4u64], mut e.green[i..i + 4u64], v, step * 2u64)
+        } else {
+            put(mut e.red_blue[i..i + many], mut e.green[i..i + many], v, step * 2u64)
         }
+        at = at + many.to_i32()
+    }
+}
+
+/// Pixels of a veil that begin with color `v`, each `step` further.
+@inline(always)
+@overflow(wrap)
+fn put(mut red_blue: [u32], mut green: [u32], v: u64, step: u64) {
+    for i in 0..red_blue.len() {
+        let c = v + step * i
+        red_blue[i] = (((c >> 24u32) & 4294901760u64) | (c & 65535u64)).to_u32()
+        green[i] = ((c >> 20u32) & 65535u64).to_u32()
+    }
+}
+
+/// The color `down` eighths of the way from the upper row of a picture to the
+/// lower one: red and blue, and green.
+@inline(always)
+@overflow(wrap)
+fn veil_at(up_rb: u32, up_g: u32, low_rb: u32, low_g: u32, down: u32) -> (u32, u32) {
+    let up = 8u32 - down
+    (((up_rb * up + low_rb * down + PAIR_ONE * 32u32) >> 6u32) & PAIR, (up_g * up + low_g * down + 32u32) >> 6u32)
+}
+
+/// A row of a pane's pixels, all under one `ink`: the picture between two of
+/// its rows, tinted, and `shown` of 255 of that over what is there.
+@overflow(wrap)
+fn veil_row(mut row: [u32], up_rb: [u32], up_g: [u32], low_rb: [u32], low_g: [u32], down: u32, ink: u32, shown: u32) {
+    let alpha = ink & 255u32
+    if shown == 255u32 {
+        for i in 0..row.len() {
+            let (rb, g) = veil_at(up_rb[i], up_g[i], low_rb[i], low_g[i], down)
+            row[i] = blend_rgba((rb << 8u32) | (g << 16u32), ink, alpha)
+        }
+        return
+    }
+    for i in 0..row.len() {
+        let (rb, g) = veil_at(up_rb[i], up_g[i], low_rb[i], low_g[i], down)
+        row[i] = blend_rgba(row[i], blend_rgba((rb << 8u32) | (g << 16u32), ink, alpha), shown)
     }
 }

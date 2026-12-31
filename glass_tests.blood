@@ -129,6 +129,53 @@ test "glass: in a group, and in a posed card, its tint shows without a blur" {
     assert dl.panes[0].on && off(t, fb) == 0u64
 }
 
+test "glass: sums and blends without a division round as with one" {
+    // Every sum of colors that a blur of any reach can come to.
+    for r in 1u64..33u64 {
+        let n = (r + 1u64) * (r + 1u64)
+        let inv = ovel.render.inverse(n)
+        let wrong = 0u64
+        for sum in 0..255u64 * n + 1u64 {
+            let top = 255u64 * n - sum
+            let got = ovel.render.lanes_by((sum << 40u32) | (top << 20u32) | sum, n, inv)
+            let (a, b) = ((sum + n / 2u64) / n, (top + n / 2u64) / n)
+            if got != ((a << 40u32) | (b << 20u32) | a) { wrong = wrong + 1u64 }
+        }
+        assert wrong == 0u64
+    }
+    // Every channel over every other at every third alpha.
+    let wrong = 0u64
+    for dst in 0u32..256u32 {
+        for src in 0u32..256u32 {
+            for third in 0u32..86u32 {
+                let a = third * 3u32
+                let (one, two) = ((dst * (255u32 - a) + src * a + 127u32) / 255u32, (src * (255u32 - a) + dst * a + 127u32) / 255u32)
+                let got = ovel.render.blend_rgba((dst << 24u32) | (src << 16u32) | (dst << 8u32), (src << 24u32) | (dst << 16u32) | (src << 8u32), a)
+                if got != ((one << 24u32) | (two << 16u32) | (one << 8u32) | 255u32) { wrong = wrong + 1u64 }
+            }
+        }
+    }
+    assert wrong == 0u64
+}
+
+test "glass: a small part of a pane drawn again is what the whole pane shows there" {
+    let t = ovel.core.Tree.new()
+    let _ = scene(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(160u32, 120u32, BG)
+    let _ = paint(mut t, mut dl, mut fb)
+    // Boxes that show nothing, one at a time: what is under them is drawn again.
+    for k in 0..40u64 {
+        let (x, y) = (12.0 + (k * 7u64 % 45u64).to_f32() + 0.5, 8.0 + (k * 5u64 % 33u64).to_f32())
+        let w = 0.5 + (k % 9u64).to_f32() * 0.5
+        let id = t.add_node(NO, ovel.core.KIND_BOX, 0u16, x, y, w, 2.5, 0xFFFFFFFFu32, 0u32)
+        let _ = paint(mut t, mut dl, mut fb)
+        t.set_visible(id, false)
+        let _ = paint(mut t, mut dl, mut fb)
+        assert off(t, fb) == 0u64
+    }
+}
+
 test "raised: it goes down on the side that is pressed, comes up off it, and a key dips it" {
     let t = ovel.core.Tree.new()
     let b = ovel.raised.raised_button(mut t, NO, 0u16, ovel.visual.Theme.graphite(), "Start", 10.0, 10.0)

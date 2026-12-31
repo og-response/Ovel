@@ -2697,6 +2697,8 @@ pub struct FrameBuffer {
     wide: (Vec<u64>, Vec<u64>)
     /// What is behind each pane, blurred.
     frosts: Vec<Frost>
+    /// Scratch for a pane: two rows of its picture, wide as it is drawn.
+    veils: (Veil, Veil)
     /// All of the frame is being drawn, so no kept picture counts.
     whole: bool
 }
@@ -2763,6 +2765,7 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         across: Vec.new<u32>()
         wide: (Vec.new<u64>(), Vec.new<u64>())
         frosts: Vec.new<Frost>()
+        veils: (Veil.new(), Veil.new())
         whole: false
     }
 }
@@ -2776,21 +2779,21 @@ fn lerp_u8(a: u32, b: u32, t: u32) -> u32 {
     (a * (255u32 - t) + b * t) / 255u32
 }
 
+// Two channels of a color in one number, with room between them for a product.
+const PAIR: u32 = 0x00FF00FFu32
+const PAIR_ONE: u32 = 0x00010001u32
+
 /// `src` at `alpha` over the opaque `dst`, rounded to the nearest as a GPU
 /// does: cut off instead, each see-through layer over another would darken it.
+/// Red and blue go in one sum. `(v + (v - 1 >> 8)) >> 8` is `(v - 1) / 255`
+/// for every sum that comes up here, so nothing is divided.
 @inline(always)
+@overflow(wrap)
 fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
-    let dr = (dst >> 24u32) & 255u32
-    let dg = (dst >> 16u32) & 255u32
-    let db = (dst >> 8u32) & 255u32
-    let sr = (src >> 24u32) & 255u32
-    let sg = (src >> 16u32) & 255u32
-    let sb = (src >> 8u32) & 255u32
     let keep = 255u32 - alpha
-    let rr = (dr * keep + sr * alpha + 127u32) / 255u32
-    let rg = (dg * keep + sg * alpha + 127u32) / 255u32
-    let rb = (db * keep + sb * alpha + 127u32) / 255u32
-    (rr << 24u32) | (rg << 16u32) | (rb << 8u32) | 255u32
+    let rb = ((dst >> 8u32) & PAIR) * keep + ((src >> 8u32) & PAIR) * alpha + PAIR_ONE * 128u32
+    let g = ((dst >> 16u32) & 255u32) * keep + ((src >> 16u32) & 255u32) * alpha + 128u32
+    ((rb + (((rb - PAIR_ONE) >> 8u32) & PAIR)) & 0xFF00FF00u32) | (((g + ((g - 1u32) >> 8u32)) & 0xFF00u32) << 8u32) | 255u32
 }
 
 /// `src` at `alpha` over a `dst` of alpha `da`, as inside a group's layer:
