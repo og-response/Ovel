@@ -694,6 +694,13 @@ pub fn Raster.new() -> Raster {
 const MAX_MASK: u64 = 2048u64
 
 pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mut out: Mask) {
+    r.styled(f, gid, scale, sub_x, 0.0, 0.0, mut out)
+}
+
+/// `glyph` leaning right by `slant`, x moving `slant` pixels for each pixel
+/// up, and `bold` pixels wider: the outline is drawn twice, `bold` apart,
+/// and where the two overlap they fill once.
+pub fn Raster.styled(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, slant: f32, bold: f32, mut out: Mask) {
     out.pixels.clear()
     let (x0, y0, x1, y1) = f.bounds(gid)
     if x1 <= x0 || y1 <= y0 {
@@ -703,8 +710,9 @@ pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mu
         out.top = 0i32
         return
     }
-    let left = (x0.to_f32() * scale + sub_x).floor().to_i32()
-    let right = (x1.to_f32() * scale + sub_x).ceil().to_i32()
+    let (lean0, lean1) = (slant * y0.to_f32() * scale, slant * y1.to_f32() * scale)
+    let left = (x0.to_f32() * scale + sub_x + std.f32.min(lean0, lean1)).floor().to_i32()
+    let right = (x1.to_f32() * scale + sub_x + std.f32.max(lean0, lean1) + bold).ceil().to_i32()
     let top = (y1.to_f32() * scale).ceil().to_i32()
     let bottom = (y0.to_f32() * scale).floor().to_i32()
     let w = (right - left).to_u64()
@@ -727,7 +735,10 @@ pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mu
     let start: u64 = 0u64
     for end in r.outline.ends {
         let e = end.to_u64()
-        if e > start + 1u64 { contour(mut r.cover, stride, h, r.outline.pts, start, e, scale, ox, oy) }
+        if e > start + 1u64 {
+            contour(mut r.cover, stride, h, r.outline.pts, start, e, scale, ox, oy, slant)
+            if bold > 0.0 { contour(mut r.cover, stride, h, r.outline.pts, start, e, scale, ox + bold, oy, slant) }
+        }
         start = e
     }
     out.left = left
@@ -814,23 +825,23 @@ fn Cover.resolve(mut c: Cover, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: 
     }
 }
 
-fn px_of(p: Pt, scale: f32, ox: f32, oy: f32) -> (f32, f32) {
-    (p.x * scale + ox, oy - p.y * scale)
+fn px_of(p: Pt, scale: f32, ox: f32, oy: f32, slant: f32) -> (f32, f32) {
+    ((p.x + slant * p.y) * scale + ox, oy - p.y * scale)
 }
 
 /// Accumulate one closed contour `pts[start..end]`: lines between on-curve
 /// points, quadratic curves through off-curve ones, with the on-curve point
 /// implied midway between two off-curve points.
-fn contour(mut cover: Cover, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end: u64, scale: f32, ox: f32, oy: f32) {
+fn contour(mut cover: Cover, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end: u64, scale: f32, ox: f32, oy: f32, slant: f32) {
     let n = end - start
     // Start at an on-curve point, or midway between the first two points.
     let first = start
     while first < end && !pts[first].on { first = first + 1u64 }
     let (sx, sy) = if first < end {
-        px_of(pts[first], scale, ox, oy)
+        px_of(pts[first], scale, ox, oy, slant)
     } else {
-        let (ax, ay) = px_of(pts[start], scale, ox, oy)
-        let (bx, by) = px_of(pts[start + 1u64], scale, ox, oy)
+        let (ax, ay) = px_of(pts[start], scale, ox, oy, slant)
+        let (bx, by) = px_of(pts[start + 1u64], scale, ox, oy, slant)
         ((ax + bx) * 0.5, (ay + by) * 0.5)
     }
     let base = if first < end { first - start } else { 0u64 }
@@ -842,7 +853,7 @@ fn contour(mut cover: Cover, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end:
     let i: u64 = 1u64
     while i <= n {
         let p = pts[start + (base + i) % n]
-        let (px, py) = px_of(p, scale, ox, oy)
+        let (px, py) = px_of(p, scale, ox, oy, slant)
         if p.on {
             if ctrl {
                 quad(mut cover, stride, h, cx, cy, qx, qy, px, py)

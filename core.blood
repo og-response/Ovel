@@ -100,12 +100,23 @@ pub struct TextSpan {
 }
 
 /// From byte `at` of a text on its letters have `color`, up to the next ink;
-/// 0 is the node's own text color. See `Tree.set_inks`.
+/// 0 is the node's own text color. `bg` fills behind them, as inline code
+/// has, and 0 fills nothing; `style` holds `STYLE_` bits. See `Tree.set_inks`.
 @derive(Copy, Eq, Show)
 pub struct Ink {
     at: u32
     color: u32
+    bg: u32 = 0u32
+    style: u8 = 0u8
 }
+
+/// `Ink.style` bits. Bold and italic come from the same face: a bold glyph
+/// is drawn wider and an italic one leans, and both keep their advance, so
+/// a styled word wraps, and its caret stands, where the plain one would.
+pub const STYLE_BOLD: u8 = 1u8
+pub const STYLE_ITALIC: u8 = 2u8
+pub const STYLE_UNDERLINE: u8 = 4u8
+pub const STYLE_STRIKE: u8 = 8u8
 
 /// The inks of one text node, and a hash of them.
 struct InkRuns {
@@ -798,8 +809,10 @@ pub fn Tree.set_text_bytes(mut t: Tree, id: u32, src: [u8]) {
 }
 
 /// Color parts of node `id`'s text, as code is colored: each ink holds from
-/// its byte on, and `runs` is in the order of the text. An empty list gives
-/// the node one color again. The text of a node with inks is still one node.
+/// its byte on, and `runs` is in the order of the text. An ink can also make
+/// its part bold, italic, underlined or struck through, or fill behind it.
+/// An empty list gives the node one color again. The text of a node with
+/// inks is still one node.
 pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
     let k = t.ink_slot(id)
     let has = k < t.inked.len() && t.inked[k] == id
@@ -824,6 +837,7 @@ pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
     for r in runs {
         t.inks[k].runs.push(r)
         hash = (hash ^ (r.at.to_u64() << 32u64 | r.color.to_u64())).wrapping_mul(1099511628211u64)
+        hash = (hash ^ (r.bg.to_u64() << 8u64 | r.style.to_u64())).wrapping_mul(1099511628211u64)
     }
     t.inks[k].hash = hash
     mark_dirty(mut t, id)
