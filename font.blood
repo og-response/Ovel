@@ -74,6 +74,7 @@ const ICONS: [u64; 42] = [
 ]
 
 /// Bitmap of the Unicode character `code`; one the font lacks gets the box.
+@inline(always)
 pub fn glyph_bits(code: u32) -> u64 {
     if code >= 32u32 && code <= 126u32 { return GLYPHS[(code - 32u32).to_u64()] }
     if code >= 1040u32 && code <= 1103u32 { return CYRILLIC[(code - 1040u32).to_u64()] }
@@ -87,6 +88,7 @@ pub fn glyph_bits(code: u32) -> u64 {
 }
 
 /// Pixel `(col, row)` of a glyph bitmap is lit; `col < 5`, `row < 7`.
+@inline(always)
 pub fn lit(bits: u64, col: i32, row: i32) -> bool {
     let shift = ((6i32 - row) * 5i32 + (4i32 - col)).to_u64()
     ((bits >> shift) & 1u64) == 1u64

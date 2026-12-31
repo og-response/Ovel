@@ -23,6 +23,7 @@ pub extern service Native {
     fn read(mut out: [u32]) -> i32 = "ovel_win_read"
     fn stats(mut out: [u64]) = "ovel_win_stats"
     fn cycles() -> u64 = "ovel_win_cycles"
+    fn next_blank(now: i64, blank: i64, period: i64) -> i64 = "ovel_win_next_blank"
     fn close() = "ovel_win_close"
     fn recover() -> i32 = "ovel_win_recover"
 }

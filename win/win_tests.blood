@@ -699,3 +699,16 @@ fn gpu_scenery() needs { Native, std.sys.Env } {
     }
     host.close()
 }
+
+test "win: a tick ends at the first blank from now on, whichever blank Windows names" { provide { Native } { next_blanks() } }
+
+fn next_blanks() needs { Native } {
+    if !std.os.windows() { return }
+    // One blank every 100, one of them at 1030: the next after 1000 is that
+    // one, whether Windows names an old blank, the last, the coming or a later.
+    for named in [430i64, 930i64, 1030i64, 1130i64, 1530i64] {
+        assert Native.next_blank(1000i64, named, 100i64) == 1030i64
+    }
+    // At a blank it is the one after.
+    assert Native.next_blank(1030i64, 1030i64, 100i64) == 1130i64
+}

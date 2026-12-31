@@ -616,17 +616,23 @@ void ovel_win_size(int32_t *w, int32_t *h) {
     *h = H.want_h;
 }
 
+// The first vertical blank after `now`, when one comes every `period` and
+// `blank` is any of them: Windows names the last one or the coming one.
+int64_t ovel_win_next_blank(int64_t now, int64_t blank, int64_t period) {
+    int64_t into = (now - blank) % period;
+    if (into < 0) into += period;
+    return now + period - into;
+}
+
 // Wait for the next display tick: the moment after the next vertical blank.
 static void arm_tick(void) {
     DWM_TIMING_INFO t = {sizeof t};
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&freq);
-    int64_t period = freq.QuadPart / 60, next = now.QuadPart + period;
+    int64_t next = now.QuadPart + freq.QuadPart / 60;
     if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &t)) && t.qpcRefreshPeriod > 0) {
-        period = (int64_t)t.qpcRefreshPeriod;
-        int64_t v = (int64_t)t.qpcVBlank;
-        next = v + ((now.QuadPart - v) / period + 1) * period;
+        next = ovel_win_next_blank(now.QuadPart, (int64_t)t.qpcVBlank, (int64_t)t.qpcRefreshPeriod);
     }
     LARGE_INTEGER due;
     // A relative due time, in 100 ns units.
