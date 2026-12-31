@@ -902,6 +902,19 @@ fn quad(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
 /// running sum along the row gives each pixel's coverage.
 fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
     if y0 == y1 { return }
+    // A line that crosses the mask's left or right edge is cut there: the
+    // piece past the edge then lies on it, and the piece inside keeps the
+    // line's own slope instead of one squeezed between the edges.
+    let wedge = (stride - 2u64).to_f32()
+    let zero: f32 = 0.0
+    for e in [zero, wedge] {
+        if (x0 < e && x1 > e) || (x0 > e && x1 < e) {
+            let ye = y0 + (e - x0) * (y1 - y0) / (x1 - x0)
+            line(mut cover, stride, h, x0, y0, e, ye)
+            line(mut cover, stride, h, e, ye, x1, y1)
+            return
+        }
+    }
     let dir: f32 = if y1 > y0 { 1.0 } else { -1.0 }
     let (ax, ay, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
     let dxdy = (bx - ax) / (by - ay)

@@ -1,0 +1,432 @@
+// Shapes from SVG path data and from code: parsing, fitting to a box,
+// corners, strokes, and path nodes drawn from them.
+namespace ovel
+
+fn path_near(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+/// The coverage a path draws in a `w` by `h` box at one pixel a unit.
+fn path_cover(p: ovel.path.Path, w: u64, h: u64) -> Vec<u8> {
+    let r = ovel.ttf.Raster.new()
+    let px = Vec.zeroed_u8(w * h)
+    r.path(p.bytes, 1.0, 0.0, 0.0, w, h, mut px, 0u64, w)
+    px
+}
+
+/// The ink in a coverage, in pixels.
+fn path_ink(px: Vec<u8>) -> f32 {
+    let sum: u64 = 0u64
+    for c in px { sum = sum + c.to_u64() }
+    sum.to_f32() / 255.0
+}
+
+/// SVG path data `d` in a square view `view` wide, fitted to a square box.
+fn svg_in(d: str, view: f32, stroke: f32, box: f32) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    p.svg(d, view, view, box, box, stroke)
+    p
+}
+
+test "path: parse reads every command, absolute and relative, and repeats a command" {
+    let p = ovel.path.parse("M10 20 L30 40 H50 V60 Z")
+    assert p.ops.len() == 5u64 && p.ops[0] == ovel.path.OP_MOVE && p.ops[3] == ovel.path.OP_LINE && p.ops[4] == ovel.path.OP_CLOSE
+    assert p.pts[4] == 50.0 && p.pts[5] == 40.0 && p.pts[6] == 50.0 && p.pts[7] == 60.0
+    // Small letters are relative to the current point; Z goes back to the start.
+    let r = ovel.path.parse("m10 20 l5 5 h5 v-5 z l1 1")
+    assert r.pts[2] == 15.0 && r.pts[3] == 25.0 && r.pts[4] == 20.0 && r.pts[6] == 20.0 && r.pts[7] == 20.0
+    assert r.pts[8] == 11.0 && r.pts[9] == 21.0
+    // Pairs after a move are lines; signs and dots separate numbers.
+    let q = ovel.path.parse("M0,0 10-5.5.5 1")
+    assert q.ops.len() == 3u64 && q.ops[1] == ovel.path.OP_LINE && q.pts[3] == -5.5 && q.pts[4] == 0.5
+    // Parsing stops at what it cannot read and keeps what came before.
+    let bad = ovel.path.parse("M1 2 L3 X 5 6")
+    assert bad.ops.len() == 1u64 && bad.pts[0] == 1.0
+    assert ovel.path.parse("10 10 L5 5").ops.len() == 0u64
+    let e = ovel.path.parse("M1e1 2.5E-1")
+    assert e.pts[0] == 10.0 && path_near(e.pts[1], 0.25, 0.0001)
+}
+
+test "path: S and T mirror the last handle, and an arc ends where it is told" {
+    let c = ovel.path.parse("M0 0 C0 10 10 10 10 0 S20 -10 20 0")
+    // The second curve's first handle mirrors (10, 10) through (10, 0).
+    assert c.ops[2] == ovel.path.OP_CUBIC && c.pts[8] == 10.0 && c.pts[9] == -10.0
+    let q = ovel.path.parse("M0 0 Q5 10 10 0 T20 0")
+    assert q.ops[2] == ovel.path.OP_QUAD && q.pts[6] == 15.0 && q.pts[7] == -10.0
+    // A half circle clockwise on screen from (0, 0) to (20, 0) goes up through (10, -10).
+    let a = ovel.path.parse("M0 0 A10 10 0 0 1 20 0")
+    assert a.ops.len() == 3u64 && a.ops[1] == ovel.path.OP_CUBIC && a.ops[2] == ovel.path.OP_CUBIC
+    assert path_near(a.pts[6], 10.0, 0.001) && path_near(a.pts[7], -10.0, 0.001)
+    assert a.pts[12] == 20.0 && a.pts[13] == 0.0
+    // Of the two circles through both points, the small clockwise arc takes
+    // the one centered at (0, 10): one curve that leaves (0, 0) going right.
+    let q1 = ovel.path.parse("M0 0 A10 10 0 0 1 10 10")
+    assert q1.ops.len() == 2u64 && path_near(q1.pts[2], 5.523, 0.01) && path_near(q1.pts[3], 0.0, 0.001)
+    // The large arc goes the long way round: three quarters, three curves.
+    assert ovel.path.parse("M0 0 A10 10 0 1 1 10 10").ops.len() == 4u64
+    // Flags need no space after them; a radius too small to reach grows to fit.
+    let f = ovel.path.parse("M0 0 A1 1 0 0020 0")
+    assert f.ops.len() == 3u64 && path_near(f.pts[7], 10.0, 0.001) && f.pts[12] == 20.0
+    // A radius of 0 draws a line.
+    let l = ovel.path.parse("M0 0 A0 5 0 0 1 8 0")
+    assert l.ops[1] == ovel.path.OP_LINE && l.pts[2] == 8.0
+}
+
+test "path: SVG data fits its box, curves are smooth, a hole cuts, a stroke covers its width" {
+    // A square of 10 in a view of 20 fitted to a box of 20: exact pixels.
+    let sq = path_cover(svg_in("M5 5 H15 V15 H5 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_ink(sq) == 100.0 && sq[5u64 * 20u64 + 5u64] == 255u8 && sq[4u64 * 20u64 + 5u64] == 0u8
+    // Twice the box doubles every side.
+    assert path_ink(path_cover(svg_in("M5 5 H15 V15 H5 Z", 20.0, 0.0, 40.0), 40u64, 40u64)) == 400.0
+    // A circle of radius 8 covers about pi * 64 pixels.
+    assert path_near(path_ink(path_cover(svg_in("M2 10 A8 8 0 0 1 18 10 A8 8 0 0 1 2 10 Z", 20.0, 0.0, 20.0), 20u64, 20u64)), 201.06, 1.5)
+    // An inner square wound the other way is a hole.
+    assert path_near(path_ink(path_cover(svg_in("M0 0 H20 V20 H0 Z M5 5 V15 H15 V5 Z", 20.0, 0.0, 20.0), 20u64, 20u64)), 300.0, 0.5)
+    // A line 16 long and 2 wide with round ends: 32 plus a disc of radius 1.
+    let st = path_cover(svg_in("M2 10 H18", 20.0, 2.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(st), 35.1, 1.0)
+    assert st[9u64 * 20u64 + 10u64] == 255u8 && st[10u64 * 20u64 + 10u64] == 255u8
+    assert st[8u64 * 20u64 + 10u64] == 0u8 && st[11u64 * 20u64 + 10u64] == 0u8
+    // A closed stroke draws its last side too: four sides of 12 by 2 that
+    // overlap at the corners, which round outside.
+    assert path_near(path_ink(path_cover(svg_in("M4 4 H16 V16 H4 Z", 20.0, 2.0, 20.0), 20u64, 20u64)), 92.0 + 3.14, 1.5)
+    // A tall view in a square box scales to fit and centers.
+    let p = ovel.path.Path.new()
+    p.svg("M0 0 H10 V20 H0 Z", 10.0, 20.0, 40.0, 40.0, 0.0)
+    let tall = path_cover(p, 40u64, 40u64)
+    assert path_ink(tall) == 800.0 && tall[20u64 * 40u64 + 9u64] == 0u8 && tall[20u64 * 40u64 + 10u64] == 255u8
+    // Ink past the box is cut off; nothing to draw adds no corner.
+    assert path_ink(path_cover(svg_in("M-10 -10 H30 V30 H-10 Z", 20.0, 0.0, 20.0), 20u64, 20u64)) == 400.0
+    assert svg_in("", 20.0, 0.0, 20.0).bytes.len() == 0u64 && svg_in("M5 5", 20.0, 0.0, 20.0).bytes.len() == 0u64
+    assert svg_in("M5 5 H15 V15 Z", 0.0, 0.0, 20.0).bytes.len() == 0u64
+}
+
+test "path: a shape built in code takes the same arcs, and draws on a node" {
+    let s = ovel.path.Shape.new()
+    s.move_to(2.0, 2.0)
+    s.line_to(18.0, 2.5)
+    s.quad_to(18.0, 18.0, 2.0, 18.0)
+    s.cubic_to(1.0, 12.0, -1.0, 6.0, 2.0, 2.0)
+    s.close()
+    s.circle(10.0, 10.0, 3.0)
+    // The long way round, anticlockwise: three quarter turns.
+    s.move_to(0.0, 0.0)
+    s.arc_to(10.0, 10.0, 0.0, ovel.path.Arc.LargeAnticlockwise, 10.0, 10.0)
+    assert s.ops.len() == 15u64
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 20.0, 20.0, 0x000000FFu32, 0u32)
+    let ring = ovel.path.Shape.new()
+    ring.circle(10.0, 10.0, 8.0)
+    let p = ovel.path.Path.new()
+    p.shape(ring, 20.0, 20.0, 20.0, 20.0, 2.0)
+    let n = t.add_node(root, ovel.core.KIND_PATH, 0u16, 0.0, 0.0, 20.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    t.set_path(n, p)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(20u32, 20u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    // A ring: ink on the line, none in the middle or the corners.
+    assert red(fb, 10u32, 2u32) > 200u32 && red(fb, 17u32, 10u32) > 200u32
+    assert red(fb, 10u32, 10u32) == 0u32 && red(fb, 0u32, 0u32) == 0u32
+    assert diff_from_fresh(t, fb) == 0u64
+}
+
+test "path: an icon from SVG data on a node takes a new ink, a new shape and a new size" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 30.0, 0x000000FFu32, 0u32)
+    let icon = t.add_node(root, ovel.core.KIND_PATH, 0u16, 10.0, 5.0, 20.0, 20.0, 0u32, 0xFF0000FFu32)
+    t.set_path(icon, svg_in("M5 5 H15 V15 H5 Z", 20.0, 0.0, 20.0))
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert px(fb, 20u32, 15u32) == 0xFF0000FFu32 && px(fb, 15u32, 10u32) == 0xFF0000FFu32
+    assert px(fb, 14u32, 9u32) == 0x000000FFu32 && px(fb, 25u32, 20u32) == 0x000000FFu32
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_fg(icon, 0x00FF00FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert px(fb, 20u32, 15u32) == 0x00FF00FFu32
+    t.set_path(icon, svg_in("M0 0 H10 V10 H0 Z", 20.0, 0.0, 20.0))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert px(fb, 20u32, 15u32) == 0x000000FFu32 && px(fb, 12u32, 7u32) == 0x00FF00FFu32
+    assert diff_from_fresh(t, fb) == 0u64
+    // A new size takes the path fitted to it.
+    let _ = t.set_rect(icon, 10.0, 5.0, 10.0, 10.0)
+    t.set_path(icon, svg_in("M0 0 H10 V10 H0 Z", 20.0, 0.0, 10.0))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert px(fb, 12u32, 7u32) == 0x00FF00FFu32 && px(fb, 16u32, 11u32) == 0x000000FFu32
+    assert diff_from_fresh(t, fb) == 0u64
+    // Hidden, it asks the atlas for nothing new and draws nothing.
+    t.set_path(icon, svg_in("M2 2 L18 18 M18 2 L2 18", 20.0, 2.0, 10.0))
+    t.set_fg(icon, 0xFFFFFFFFu32)
+    t.set_visible(icon, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 15u32, 10u32) == 0u32 && diff_from_fresh(t, fb) == 0u64
+    t.set_visible(icon, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 15u32, 10u32) > 200u32 && diff_from_fresh(t, fb) == 0u64
+}
+
+test "path: a stroke covers its edge once: a ring weighs what its band does, dots and crossings draw" {
+    // A ring of radius 30 stroked 2 wide covers pi * (31^2 - 29^2) pixels; 1 wide, pi * 60.
+    let ring = ovel.path.Shape.new()
+    ring.circle(35.0, 35.0, 30.0)
+    let p2 = ovel.path.Path.new()
+    p2.shape(ring, 70.0, 70.0, 70.0, 70.0, 2.0)
+    assert path_near(path_ink(path_cover(p2, 70u64, 70u64)), 376.99, 3.0)
+    let p1 = ovel.path.Path.new()
+    p1.shape(ring, 70.0, 70.0, 70.0, 70.0, 1.0)
+    assert path_near(path_ink(path_cover(p1, 70u64, 70u64)), 188.5, 2.0)
+    // A sharp turn's outer side is round: ink reaches past the corner, above y 4.
+    let zig = path_cover(svg_in("M2 18 L6 4 L10 18 L14 4 L18 18", 20.0, 1.0, 20.0), 20u64, 20u64)
+    assert zig[3u64 * 20u64 + 5u64].to_u32() + zig[3u64 * 20u64 + 6u64].to_u32() > 40u32
+    // A closed point and a line to the same point are dots.
+    assert path_near(path_ink(path_cover(svg_in("M5 5 Z", 20.0, 2.0, 20.0), 20u64, 20u64)), 3.14, 0.3)
+    assert path_near(path_ink(path_cover(svg_in("M5 5 L5 5", 20.0, 2.0, 20.0), 20u64, 20u64)), 3.14, 0.3)
+    // A square drawn either way round, crossed by a line: neither cuts the other.
+    for d in ["M4 4 V16 H16 V4 Z M0 10 H20", "M4 4 H16 V16 H4 Z M0 10 H20"] {
+        let x = path_cover(svg_in(d, 20.0, 2.0, 20.0), 20u64, 20u64)
+        assert x[10u64 * 20u64 + 4u64] == 255u8 && x[10u64 * 20u64 + 10u64] == 255u8 && x[4u64 * 20u64 + 10u64] == 255u8
+        assert x[7u64 * 20u64 + 10u64] == 0u8
+    }
+}
+
+test "path: data starts with a move, a shape drawn without one starts at the origin" {
+    assert ovel.path.parse("Q20 0 20 20 Z").ops.len() == 0u64 && ovel.path.parse("L10 0 L10 10 Z").ops.len() == 0u64
+    assert ovel.path.parse("m1 1 l2 2").ops.len() == 2u64
+    let s = ovel.path.Shape.new()
+    s.line_to(10.0, 0.0)
+    s.line_to(10.0, 10.0)
+    s.close()
+    let p = ovel.path.Path.new()
+    p.shape(s, 20.0, 20.0, 20.0, 20.0, 0.0)
+    assert path_near(path_ink(path_cover(p, 20u64, 20u64)), 50.0, 0.1)
+    // In a box of another shape the view is centered: the origin moves with it.
+    let q = ovel.path.Path.new()
+    q.shape(s, 10.0, 20.0, 40.0, 40.0, 0.0)
+    let px = path_cover(q, 40u64, 40u64)
+    assert path_near(path_ink(px), 200.0, 0.5) && px[1u64 * 40u64 + 5u64] == 0u8
+}
+
+test "path: numbers past an f32 stop the data, overflowing radii make a line, short radii grow, a second close does nothing" {
+    assert ovel.path.parse("M0 0 L1e39 0 L5 5").ops.len() == 1u64
+    assert ovel.path.parse("M0 0 L99999999999999999999999999999999999999999 0").ops.len() == 1u64
+    let arc = ovel.path.parse("M0 0 A1e20 1e20 0 0 1 10 10 Z")
+    assert arc.ops.len() == 3u64 && arc.ops[1] == ovel.path.OP_LINE && arc.pts[2] == 10.0 && arc.pts[3] == 10.0
+    // Radii far too short for ends 2e30 apart grow to reach them: a half
+    // ellipse of curves, every corner a number.
+    let far = ovel.path.parse("M1e30 0 A5 5 0 0 1 3e30 1e30")
+    assert far.ops.len() > 2u64 && far.ops[1] == ovel.path.OP_CUBIC
+    for v in far.pts { assert v - v == 0.0 }
+    // A curve with infinite handles from code: its corners are held within
+    // reach of a float, and it ends at its end.
+    let zero: f32 = 0.0
+    let inf = 1.0f32 / zero
+    let wild = ovel.path.Shape.new()
+    wild.move_to(0.0, 0.0)
+    wild.cubic_to(inf, 0.0, inf, 0.0, 10.0, 10.0)
+    let flat = ovel.path.Poly.new()
+    wild.flatten(1.0, 0.0, 0.0, mut flat)
+    let last = flat.pts.len() - 2u64
+    for v in flat.pts { assert v - v == 0.0 }
+    assert flat.pts[last] == 10.0 && flat.pts[last + 1u64] == 10.0
+    // Closed twice, stroked: the same ink as closed once, no dot at the start.
+    let once = path_ink(path_cover(svg_in("M4 4 H16 V16 Z", 20.0, 2.0, 20.0), 20u64, 20u64))
+    let twice = path_ink(path_cover(svg_in("M4 4 H16 V16 Z Z", 20.0, 2.0, 20.0), 20u64, 20u64))
+    assert once == twice
+}
+
+test "path: an edge that runs past the box keeps its slope inside it" {
+    // A top edge from y 5 to y 6 over 420 units crosses row 5 at its middle
+    // inside the box: half a pixel of ink in every column.
+    let p = ovel.path.Path.new()
+    p.point(-200.0, 5.0)
+    p.point(220.0, 6.0)
+    p.point(220.0, 15.0)
+    p.point(-200.0, 15.0)
+    p.close()
+    let px = path_cover(p, 20u64, 20u64)
+    for x in 0..20u64 {
+        let c = px[5u64 * 20u64 + x].to_i32()
+        assert c >= 122i32 && c <= 133i32 && px[10u64 * 20u64 + x] == 255u8
+    }
+}
+
+test "path: a box past the reach of a corner gets the whole shape, fitted to what it reaches" {
+    // A 24 x 12 view in a 1500 x 1500 box: as wide as the reach, in the
+    // middle of it from top to bottom, never squashed against its edge.
+    let p = ovel.path.Path.new()
+    p.svg("M0 0 H24 V12 H0 Z", 24.0, 12.0, 1500.0, 1500.0, 0.0)
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for k in 0..ovel.path.count(p.bytes) {
+        if ovel.path.at(p.bytes, k) is .Some((x, y)) {
+            x0 = std.f32.min(x0, x)
+            y0 = std.f32.min(y0, y)
+            x1 = std.f32.max(x1, x)
+            y1 = std.f32.max(y1, y)
+        }
+    }
+    assert x0 == 0.0 && path_near(x1, ovel.path.REACH, 0.05)
+    assert path_near(y0, 0.25 * ovel.path.REACH, 0.05) && path_near(y1, 0.75 * ovel.path.REACH, 0.05)
+}
+
+test "path: a fill, a stroke, a star and a sector in one path add up, and a hole stays a hole" {
+    for d in ["M5 5 H15 V15 H5 Z", "M5 5 V15 H15 V5 Z"] {
+        let p = ovel.path.Path.new()
+        p.svg(d, 20.0, 20.0, 20.0, 20.0, 0.0)
+        p.svg(d, 20.0, 20.0, 20.0, 20.0, 2.0)
+        let px = path_cover(p, 20u64, 20u64)
+        // The square and its border's outer half: 12 by 12, less what the
+        // round corners cut off.
+        assert path_near(path_ink(px), 144.0 - 4.0 * (1.0 - 0.7853982), 0.5) && px[10u64 * 20u64 + 5u64] == 255u8
+    }
+    for d in ["M2 2 H18 V18 H2 Z M6 6 V14 H14 V6 Z", "M2 2 V18 H18 V2 Z M6 6 H14 V14 H6 Z"] {
+        let px = path_cover(svg_in(d, 20.0, 0.0, 20.0), 20u64, 20u64)
+        assert path_near(path_ink(px), 192.0, 0.5) && px[10u64 * 20u64 + 10u64] == 0u8
+    }
+    // A stroke across the middle of a star, and across a ring's part.
+    let st = ovel.path.Path.new()
+    st.star(10.0, 10.0, 9.0)
+    st.stroke(2.0, 10.0, 18.0, 10.0, 2.0, 0.0)
+    assert path_cover(st, 20u64, 20u64)[10u64 * 20u64 + 10u64] == 255u8
+    let sc = ovel.path.Path.new()
+    sc.sector(10.0, 10.0, 4.0, 9.0, 0.0, 0.5)
+    sc.stroke(10.0, 2.0, 10.0, 18.0, 2.0, 0.0)
+    sc.stroke(2.0, 10.0, 18.0, 10.0, 2.0, 0.0)
+    let sp = path_cover(sc, 20u64, 20u64)
+    assert sp[10u64 * 20u64 + 16u64] == 255u8 && sp[3u64 * 20u64 + 10u64] == 255u8
+}
+
+test "path: subpaths that turn apart each meet their stroke, a contour inside another keeps its meaning, a corner past the reach is cut off" {
+    let d = "M2 6 H8 V12 H2 Z M12 6 V12 H18 V6 Z"
+    let p = ovel.path.Path.new()
+    p.svg(d, 20.0, 20.0, 20.0, 20.0, 0.0)
+    p.svg(d, 20.0, 20.0, 20.0, 20.0, 2.0)
+    let px = path_cover(p, 20u64, 20u64)
+    assert px[9u64 * 20u64 + 2u64] == 255u8 && px[9u64 * 20u64 + 17u64] == 255u8
+    // Inside a square that turns the same way, a square is no hole.
+    let same = path_cover(svg_in("M2 2 H18 V18 H2 Z M6 6 H14 V14 H6 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(same), 256.0, 0.5) && same[10u64 * 20u64 + 10u64] == 255u8
+    // A corner at x 1500: the edge to it keeps its slope, at y 166.6 where x is 299.5.
+    let far = ovel.path.Path.new()
+    far.svg("M12 12 L120 24 L12 24 Z", 24.0, 24.0, 300.0, 300.0, 0.0)
+    let fp = path_cover(far, 300u64, 300u64)
+    assert fp[165u64 * 300u64 + 299u64] == 0u8 && fp[167u64 * 300u64 + 299u64] == 255u8
+    let down = ovel.path.Path.new()
+    down.svg("M12 12 L24 120 L24 12 Z", 24.0, 24.0, 300.0, 300.0, 0.0)
+    let dp = path_cover(down, 300u64, 300u64)
+    assert dp[299u64 * 300u64 + 165u64] == 0u8 && dp[299u64 * 300u64 + 167u64] == 255u8
+    // An island in a hole in a square: the island turns with the square,
+    // the largest contour round it, and its fill meets its stroke.
+    let nest = "M1 1 H19 V19 H1 Z M5 5 V15 H15 V5 Z M8 8 H12 V12 H8 Z"
+    let isle = ovel.path.Path.new()
+    isle.svg(nest, 20.0, 20.0, 20.0, 20.0, 0.0)
+    isle.svg(nest, 20.0, 20.0, 20.0, 20.0, 1.0)
+    let ip = path_cover(isle, 20u64, 20u64)
+    assert ip[10u64 * 20u64 + 8u64] == 255u8 && ip[10u64 * 20u64 + 6u64] == 0u8
+}
+
+test "path: overlapping contours keep cutting each other, a hole on its square's edge stays a hole, a long arc to a point by its start goes round" {
+    // A square on the left that turns clockwise, and one that turns the
+    // other way over its right side, starting outside it: they cut out
+    // where they overlap, as SVG fills them.
+    let cut = path_cover(svg_in("M2 2 H14 V14 H2 Z M18 6 H10 V18 H18 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert cut[10u64 * 20u64 + 12u64] == 0u8 && cut[4u64 * 20u64 + 4u64] == 255u8 && cut[16u64 * 20u64 + 16u64] == 255u8
+    // They turn with the larger, so its fill meets its stroke.
+    let both = ovel.path.Path.new()
+    both.svg("M2 2 H14 V14 H2 Z M18 6 H10 V18 H18 Z", 20.0, 20.0, 20.0, 20.0, 0.0)
+    both.svg("M2 2 H14 V14 H2 Z M18 6 H10 V18 H18 Z", 20.0, 20.0, 20.0, 20.0, 1.0)
+    assert path_cover(both, 20u64, 20u64)[10u64 * 20u64 + 2u64] == 255u8
+    // Two bars that cross, no corner of either inside the other.
+    let plus = path_cover(svg_in("M2 8 H18 V12 H2 Z M8 2 V18 H12 V2 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert plus[10u64 * 20u64 + 10u64] == 0u8 && plus[10u64 * 20u64 + 4u64] == 255u8
+    // A diamond that turns the other way inside a square, a corner on its right edge.
+    let hole = path_cover(svg_in("M2 2 H18 V18 H2 Z M18 10 L14 6 L10 10 L14 14 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert hole[10u64 * 20u64 + 14u64] == 0u8 && hole[4u64 * 20u64 + 4u64] == 255u8
+    // A hole that comes before its square.
+    let first = path_cover(svg_in("M6 6 V14 H14 V6 Z M2 2 H18 V18 H2 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert first[10u64 * 20u64 + 10u64] == 0u8 && first[4u64 * 20u64 + 4u64] == 255u8
+    // The whole-circle trick: an arc of radius 10 to a point 0.0001 away.
+    let ring = path_cover(svg_in("M12 2 a10 10 0 1 0 0.0001 0", 24.0, 0.0, 24.0), 24u64, 24u64)
+    assert path_near(path_ink(ring), 314.16, 3.0)
+}
+
+test "path: a number's digits and exponent meet before it is scaled" {
+    // 41 digits, then e-40: 10.
+    let long = ovel.path.parse("M0 0 L100000000000000000000000000000000000000000e-40 5")
+    assert long.ops.len() == 2u64 && long.pts[2] == 10.0 && long.pts[3] == 5.0
+    // 44 places, then e80: 1e36.
+    let tiny = ovel.path.parse("M0 0 L0.00000000000000000000000000000000000000000001e80 0")
+    assert tiny.ops.len() == 2u64 && path_near(tiny.pts[2] / 1.0e36, 1.0, 0.0001)
+    let plain = ovel.path.parse("M-1.5 .25 L2e1 -3.75E-1")
+    assert plain.pts[0] == -1.5 && plain.pts[1] == 0.25 && plain.pts[2] == 20.0 && plain.pts[3] == -0.375
+}
+
+test "path: squares that only share an edge each meet their stroke, a diamond whose corners touch its square's sides is a hole" {
+    let d = "M2 6 H8 V12 H2 Z M8 6 V12 H14 V6 Z"
+    let p = ovel.path.Path.new()
+    p.svg(d, 20.0, 20.0, 20.0, 20.0, 0.0)
+    p.svg(d, 20.0, 20.0, 20.0, 20.0, 2.0)
+    let px = path_cover(p, 20u64, 20u64)
+    assert px[9u64 * 20u64 + 2u64] == 255u8 && px[9u64 * 20u64 + 13u64] == 255u8
+    let diamond = path_cover(svg_in("M2 2 H18 V18 H2 Z M10 2 L2 10 L10 18 L18 10 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert diamond[10u64 * 20u64 + 10u64] == 0u8 && diamond[3u64 * 20u64 + 3u64] == 255u8
+}
+
+test "path: numbers that overflow once fitted keep their slope, a long arc of radii past a float's square goes round" {
+    // A corner at 3e38, twice that once fitted: the edge back from it is
+    // flat over the box, so the shape is the strip 20 high.
+    let strip = ovel.path.Path.new()
+    strip.svg("M0 0 L3e38 0 L0 10 Z", 20.0, 20.0, 40.0, 40.0, 0.0)
+    let sp = path_cover(strip, 40u64, 40u64)
+    assert path_near(path_ink(sp), 800.0, 2.0) && sp[25u64 * 40u64 + 5u64] == 0u8
+    // The long arc of a circle of radius 1e20 from (0, 0) to (10, 10) goes
+    // round far away: it fills the side of their line that holds its centre.
+    let big = ovel.path.parse("M0 0 A1e20 1e20 0 1 1 10 10 Z")
+    for v in big.pts { assert v - v == 0.0 }
+    let bp = path_cover(svg_in("M0 0 A1e20 1e20 0 1 1 10 10 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(bp), 200.0, 12.0) && bp[2u64 * 20u64 + 17u64] == 255u8 && bp[17u64 * 20u64 + 2u64] == 0u8
+    // Radii far too short for their chord grow until they reach: a half
+    // circle 5 in radius.
+    let half = path_cover(svg_in("M0 0 A1e-30 1e-30 0 0 0 10 0 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(half), 39.27, 1.0)
+    // Ends so far apart their difference overflows: a half circle round
+    // the box's corner, below it, covers the box.
+    let wide = path_cover(svg_in("M-3e38 0 A1e20 1e20 0 0 0 3e38 0 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(wide), 400.0, 1.0)
+    // Ends whose sum overflows, in a view as wide as an f32 goes: a half
+    // disc 10 in radius, on the left of its chord.
+    let edge = path_cover(svg_in("M3e38 1e38 A1e38 1e38 0 0 0 3e38 3e38 Z", 3.4e38, 0.0, 34.0), 34u64, 34u64)
+    assert path_near(path_ink(edge), 157.08, 2.0) && edge[20u64 * 34u64 + 25u64] == 255u8
+    // A corner far out on a slope keeps the slope of the edges to it.
+    let lean = ovel.path.Path.new()
+    lean.svg("M0 0 L3e38 1.5e38 L0 10 Z", 20.0, 20.0, 40.0, 40.0, 0.0)
+    let lp = path_cover(lean, 40u64, 40u64)
+    assert lp[20u64 * 40u64 + 30u64] == 255u8 && lp[12u64 * 40u64 + 30u64] == 0u8 && lp[37u64 * 40u64 + 30u64] == 0u8
+}
+
+test "path: a contour that ends at its start before closing keeps its hole, a long arc just reaching turns half way" {
+    // Circles drawn by arcs end where they start, as the square does with
+    // its last V: their holes stay holes.
+    let donut = path_cover(svg_in("M12 2a10 10 0 1 0 0 20a10 10 0 1 0 0-20z m0 4a6 6 0 1 1 0 12a6 6 0 1 1 0-12z", 24.0, 0.0, 24.0), 24u64, 24u64)
+    assert donut[12u64 * 24u64 + 12u64] == 0u8 && donut[12u64 * 24u64 + 4u64] == 255u8
+    assert path_near(path_ink(donut), 201.06, 3.0)
+    let square = path_cover(svg_in("M2 2 H18 V18 H2 V2 Z M6 6 V14 H14 V6 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert square[10u64 * 20u64 + 10u64] == 0u8 && path_near(path_ink(square), 192.0, 0.5)
+    // Long arcs whose radii are just half their chords, where an f32 puts
+    // the turn a hair under half way: half discs, not one and a half turns.
+    let a = path_cover(svg_in("M14.76 5.47 A11.1220198 11.1220198 0 1 1 28.58 22.9 Z", 40.0, 0.0, 40.0), 40u64, 40u64)
+    assert path_near(path_ink(a), 194.31, 2.0)
+    let b = path_cover(svg_in("M10.48 5.63 A9.6483068 9.6483068 0 1 1 20.6 22.06 Z", 40.0, 0.0, 40.0), 40u64, 40u64)
+    assert path_near(path_ink(b), 146.23, 2.0)
+}
+
+test "path: contours lying on each other cancel when they turn apart and fill when they turn together" {
+    let apart = ovel.path.Path.new()
+    apart.svg("M0 0 H10 V10 H0 Z M0 0 V10 H10 V0 Z", 10.0, 10.0, 10.0, 10.0, 0.0)
+    assert path_ink(path_cover(apart, 10u64, 10u64)) == 0.0
+    let together = ovel.path.Path.new()
+    together.svg("M0 0 H10 V10 H0 Z M0 0 H10 V10 H0 Z", 10.0, 10.0, 10.0, 10.0, 0.0)
+    assert path_near(path_ink(path_cover(together, 10u64, 10u64)), 100.0, 0.1)
+    // A triangle lying on half a square, turning against it: the other half.
+    let half = path_cover(svg_in("M2 2 H18 V18 H2 Z M2 2 L2 18 L18 18 Z", 20.0, 0.0, 20.0), 20u64, 20u64)
+    assert path_near(path_ink(half), 128.0, 0.5) && half[15u64 * 20u64 + 4u64] == 0u8 && half[4u64 * 20u64 + 15u64] == 255u8
+}
