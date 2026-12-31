@@ -34,6 +34,9 @@ It combines:
 - **Depth (`depth.blood`)**: `Tree.set_pose` turns a node and all in it out of the page: leaned about three axes, scaled, moved, nearer or further from an eye, with a spot of light and a veil of color over it. The node is drawn flat into a group's layer, and the layer is laid down as the eye sees it, so a new pose writes no instance and lays out no text. Posed neighbours are painted by their `order`, not by their place in the tree, and `hit_test` finds a card where it is seen. The flat rect of a posed node has to be in the window.
 - **Cards (`cards.blood`)**: `tilt_card`, which leans to the pointer and catches the light, `flip_card` with two sides, and `cards` in a row (`FLOW`), on a ring (`RING`) or in a pile (`PILE`), turned by a drag, a press or the arrow keys.
 - **Letters and effects (`Tree.add_letter`, `effects.blood`)**: a `KIND_LETTER` node is one letter of any size, drawn from a mask in the atlas that the shader scales, so a letter that grows or moves writes one instance and rasterizes nothing. `letters` lays out a title of them, `lens_text` lets those near the pointer grow, and `reveal_text` lets them come in one after another. A mask is at most 255 pixels a side.
+- **Dock (`dock.blood`)**: panels in places side by side or under each other. A tab that is dragged goes among other tabs, to a side of a place or along an edge of the dock; a gap that is dragged moves an edge; the keys do all of that too. Each panel's content is in a layer of its own, so moving a panel writes none of it. `Dock.layout` is a text to save, and `set_layout` reads it back.
+- **Sidebar (`sidebar.blood`)**: the places of an app with icons, counts and titled parts, a mark that glides to the chosen one, and a narrow form with the icons alone.
+- **Chat (`chat.blood`)**: messages that stay at the newest one, or where the user reads, with a button that counts what came since. An answer can grow word by word, older messages can come in above, and dots move while someone writes. Only the messages in view have nodes.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each of the 48 components, and it pins this repository by commit.
 
@@ -58,7 +61,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws two pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws four pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -159,8 +162,15 @@ What it does not show:
 | 7 cards in a row that turn | **1.4** | 5.8 | **8** | 49 |
 | a card that leans to the pointer | **1.0** | 3.8 | **2** | 12 |
 | a title of 9 letters under a lens | 1.9 | 2.0 | **3** | 8 |
+| an edge between panels of a dock | **4.2** | 14.9 | **11** | 71 |
+| the panel that shows in a dock | **4.9** | 10.5 | **11** | 71 |
+| the chosen place of a sidebar of 12 | **0.5** | 1.0 | **21** | 69 |
+| a word more in an answer, in a chat of 200 | **4.9** | 66.9 | **59** | 2,388 |
+| a chat of 200 that scrolls | **0.5** | 2.8 | **59** | 2,388 |
 
-- Ovel allocates nothing in these frames; Organza makes 1 to 76 allocations a frame.
+- Ovel allocates nothing in these frames, but for one in ten of a chat's answer; Organza makes 1 to 93 allocations a frame.
+- A chat that scrolls takes Ovel 15.7 µs at the 95th percentile, when a message comes into view and gets its nodes, and Organza 3.0; the means are 3.1 and 2.9. Organza keeps the nodes of all messages, which is also where its memory goes.
+- The dock, the sidebar and the chat are measured against Organza at commit `389bc4a`.
 - Memory is the growth of the process for a copy, the instances with it. The layer that a posed card is drawn into, on the GPU, is not in it.
 - Organza's cards in depth were not in its main branch yet: those two rows are measured at commit `ebc70c2` of its pull request 46.
 - The texts are in Inter in Ovel and in the system's font in Organza, which also shapes them.

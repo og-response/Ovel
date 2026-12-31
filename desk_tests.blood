@@ -1,0 +1,361 @@
+/// The dock, the sidebar and the chat.
+namespace ovel.desk_tests
+
+const NO: u32 = 4294967295u32
+const BLACK: u32 = 0x000000FFu32
+
+fn four(mut t: ovel.core.Tree) -> ovel.dock.Dock {
+    ovel.dock.dock(mut t, NO, 0u16, ovel.visual.Theme.crimson(), ["Files", "Code", "Notes", "Log"], 10.0, 20.0, 404.0, 300.0, true)
+}
+
+/// The rect of a panel's content on the screen.
+fn at(d: ovel.dock.Dock, t: ovel.core.Tree, k: u64) -> (f32, f32, f32, f32) {
+    let b = d.body(k).to_u64()
+    (t.x[b], t.y[b], t.w[b], t.h[b])
+}
+
+fn drag_of(node: u32, x: f32, y: f32) -> ovel.input.Drag {
+    ovel.input.Drag { node, button: .Left, x0: 0.0, y0: 0.0, x, y, dx: 0.0, dy: 0.0, over: NO }
+}
+
+/// Panel `k` is taken by its tab and let go at (`x`, `y`).
+fn carry(mut d: ovel.dock.Dock, mut t: ovel.core.Tree, k: u64, x: f32, y: f32) {
+    let e = drag_of(d.panels[k].tab, x, y)
+    assert d.on_drag(mut t, e) && d.on_drop(mut t, e)
+}
+
+/// The open places fill the dock and no two of them overlap; each panel is
+/// in one place at most, and each place shows a panel of its own.
+fn is_whole(d: ovel.dock.Dock, t: ovel.core.Tree) {
+    let (area, leaves, splits) = (0.0f32, 0u64, 0u64)
+    for i in 0..d.places.len() {
+        let p = d.places[i]
+        if !p.used { continue }
+        if p.up != NO { assert d.places[p.up.to_u64()].used && (d.places[p.up.to_u64()].a == i.to_u32() || d.places[p.up.to_u64()].b == i.to_u32()) } else { assert d.root == i.to_u32() }
+        if p.split {
+            splits = splits + 1u64
+            area = area + 4.0 * (if p.beside { p.h } else { p.w })
+            continue
+        }
+        leaves = leaves + 1u64
+        area = area + p.w * p.h
+        if p.shown == NO { assert d.root == i.to_u32() } else { assert d.panels[p.shown.to_u64()].place == i.to_u32() && t.shown(d.body(p.shown.to_u64())) }
+    }
+    assert leaves == splits + 1u64 && d.place_count() == leaves
+    let v = d.view.to_u64()
+    assert std.f32.abs(area - t.w[v] * t.h[v]) < 0.5
+    assert d.order.len() == d.panels.len()
+}
+
+test "dock: a tab goes to a side, among other tabs, and to an edge of the whole" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    assert d.layout() == "(0* 1 2 3)" && at(d, t, 0u64) == (10.0, 37.0, 404.0, 283.0)
+    // To the right half of the only place.
+    carry(mut d, mut t, 1u64, 400.0, 200.0)
+    assert d.layout() == "row 500 (0* 2 3) (1*)" && at(d, t, 1u64) == (214.0, 37.0, 200.0, 283.0)
+    // To the lower half of that one, then to its middle: among its tabs.
+    carry(mut d, mut t, 3u64, 300.0, 310.0)
+    assert d.layout() == "row 500 (0* 2) column 500 (1*) (3*)"
+    carry(mut d, mut t, 2u64, 314.0, 100.0)
+    assert d.layout() == "row 500 (0*) column 500 (1 2*) (3*)"
+    // Before the first tab there.
+    carry(mut d, mut t, 3u64, 216.0, 25.0)
+    assert d.layout() == "row 500 (0*) (3* 1 2)"
+    // Along the top of the whole dock.
+    carry(mut d, mut t, 2u64, 200.0, 21.0)
+    assert d.layout() == "column 250 (2*) row 500 (0*) (3* 1)"
+    is_whole(d, t)
+    // Outside, or onto itself, nothing changes, and no hint stays.
+    carry(mut d, mut t, 2u64, 500.0, 500.0)
+    carry(mut d, mut t, 0u64, 60.0, 200.0)
+    carry(mut d, mut t, 3u64, 216.0, 100.0)
+    assert d.layout() == "column 250 (2*) row 500 (0*) (3* 1)"
+    assert !t.shown(d.hint) && !t.shown(d.ghost)
+}
+
+test "dock: a panel that moves writes none of its content, and is hit where it is" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    let ids = Vec.new<u32>()
+    for i in 0..50u64 { ids.push(t.add_node(d.body(1u64), ovel.core.KIND_BOX, d.layer_of(1u64), 4.0, 5.0 * i.to_f32(), 20.0, 4.0, 0xFFFFFFFFu32, 0u32)) }
+    d.open(mut t, 1u64)
+    let (_, _) = t.commit_frame()
+    d.split(mut t, 1u64, 0u64, ovel.dock.RIGHT, 0.5)
+    let (_, stats) = t.commit_frame()
+    assert stats.nodes_encoded < 25u64
+    assert ovel.input.hit_test(t, 214.0 + 5.0, 37.0 + 11.0) == ids[2]
+    // Hidden behind another tab it is not hit.
+    d.open(mut t, 0u64)
+    carry(mut d, mut t, 0u64, 314.0, 150.0)
+    assert d.layout() == "row 500 (2* 3) (1 0*)" || d.shows(0u64)
+    assert ovel.input.hit_test(t, 214.0 + 5.0, 37.0 + 11.0) != ids[2]
+}
+
+test "dock: a gap moves an edge, no farther than the least length" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    assert d.set_layout(mut t, "row 500 (0*) (1* 2 3)")
+    let grip = ovel.input.hit_test(t, 212.0, 100.0)
+    assert d.on_press(grip) is .Some(_) && d.grip_at(grip) == .Some(true)
+    assert d.on_drag(mut t, drag_of(grip, 112.0, 100.0))
+    assert at(d, t, 0u64).2 == 100.0 && at(d, t, 1u64).2 == 300.0
+    assert d.on_drag(mut t, drag_of(grip, -50.0, 100.0)) && d.on_drop(mut t, drag_of(grip, -50.0, 100.0))
+    assert at(d, t, 0u64).2 == 40.0
+    let st = ovel.input.InputState.new()
+    st.focus(grip)
+    assert d.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) && at(d, t, 0u64).2 == 48.0
+    is_whole(d, t)
+}
+
+test "dock: keys show, move and close panels, and the focus goes along" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    let st = ovel.input.InputState.new()
+    st.focus(d.panels[0].tab)
+    assert d.on_key(mut t, mut st, ovel.input.KEY_LEFT, 0u8) && d.shows(3u64) && st.focused == d.panels[3].tab
+    assert d.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_SHIFT)
+    assert d.layout() == "row 500 (0 1 2*) (3*)"
+    // Alone, it goes into the next place, and there is none at the right.
+    assert !d.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_SHIFT)
+    assert d.on_key(mut t, mut st, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT) && d.layout() == "(0 1 2 3*)"
+    for _ in 0..4u64 { assert d.on_key(mut t, mut st, ovel.input.KEY_DELETE, 0u8) }
+    assert d.layout() == "()" && st.focused == NO && !d.is_open(2u64)
+    is_whole(d, t)
+    d.open(mut t, 2u64)
+    assert d.layout() == "(2*)"
+    // The cross closes it, and a press on a tab shows its panel.
+    d.open(mut t, 1u64)
+    assert d.on_click(mut t, d.panels[2].title) && d.shows(2u64)
+    assert d.on_click(mut t, d.panels[2].cross) && d.layout() == "(1*)"
+}
+
+test "dock: a saved layout reads back, and a text that is none changes nothing" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    for s in ["(3* 1)", "()", "row 250 (0 2*) column 700 (1*) (3*)", "column 1 row 999 (0*) (1*) row 2 (2*) (3*)"] {
+        assert d.set_layout(mut t, s) && d.layout() == s
+        is_whole(d, t)
+    }
+    let was = d.layout()
+    for s in ["", "(", "(0", "(4)", "(0 0)", "(0*) ", "row 0 (0) (1)", "row 1000 (0) (1)", "row 5 (0) (0)", "row 5 (0) ()", "row 5 (0)", "row (0) (1)", "(99999999999999)", "row 5 row 5 row 5 row 5 row 5 (0) (1)", "tabs"] {
+        assert !d.set_layout(mut t, s) && d.layout() == was
+    }
+}
+
+test "dock: any moves leave it whole, and a repaint of the damage is the whole frame" {
+    let t = ovel.core.Tree.new()
+    let d = four(mut t)
+    for k in 0..4u64 {
+        let _ = t.add_node(d.body(k), ovel.core.KIND_BOX, d.layer_of(k), 3.0, 3.0, 30.0 + 9.0 * k.to_f32(), 500.0, 0x40608000u32 + 0x20101000u32 * k.to_u32() + 255u32, 0u32)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(424u32, 330u32, BLACK)
+    let seed: u32 = 7u32
+    for n in 0..160u64 {
+        seed = (seed * 1103u32 + 12345u32) % 1000003u32
+        let (x, y, k) = (10.0 + (seed % 404u32).to_f32(), 20.0 + (seed / 404u32 % 300u32).to_f32(), (seed % 4u32).to_u64())
+        if n % 11u64 == 5u64 { d.close(mut t, k) } else if !d.is_open(k) { d.open(mut t, k) } else { carry(mut d, mut t, k, x, y) }
+        is_whole(d, t)
+        let text = d.layout()
+        assert d.set_layout(mut t, text) && d.layout() == text
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+        if n % 8u64 == 0u64 {
+            let all = ovel.render.FrameBuffer.new(424u32, 330u32, BLACK)
+            ovel.render.rasterize(dl, mut all)
+            assert ovel.render.diff_pixels(fb, all) == 0u64
+        }
+    }
+}
+
+fn places(mut t: ovel.core.Tree, h: f32) -> ovel.sidebar.Sidebar {
+    let items = [
+        ovel.sidebar.Item { icon: ovel.icons.HOME, title: "Home" },
+        ovel.sidebar.Item { icon: ovel.icons.MAIL, title: "Inbox", badge: "12" },
+        ovel.sidebar.Item { icon: ovel.icons.GEAR, title: "Settings", section: "More" },
+    ]
+    ovel.sidebar.sidebar(mut t, NO, 0u16, ovel.visual.Theme.crimson(), items, 0.0, 0.0, 120.0, h, 0u64)
+}
+
+test "sidebar: a press or a key opens a place, and the mark glides there with one write a frame" {
+    let t = ovel.core.Tree.new()
+    let s = places(mut t, 200.0)
+    let st = ovel.input.InputState.new()
+    let hit = ovel.input.hit_test(t, 60.0, 30.0)
+    assert s.index_of(hit) == 1u64 && s.on_click(mut t, hit) && s.chosen == 1u64
+    let _ = s.tick(mut t, 0.016)
+    let (_, _) = t.commit_frame()
+    assert s.tick(mut t, 0.016)
+    let (_, stats) = t.commit_frame()
+    assert stats.nodes_encoded == 1u64
+    while s.tick(mut t, 0.016) {}
+    assert t.y[s.mark.to_u64()] == t.y[s.rows[1].id.to_u64()]
+    let (_, _) = t.commit_frame()
+    assert !s.tick(mut t, 0.016) && !t.has_changes()
+    assert st.tab_focus(t, false) == s.rows[1].id
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN) && s.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    assert s.chosen == 0u64 && st.focused == s.rows[0].id
+    // Of none chosen, Tab stops at the first.
+    s.choose(mut t, 99u64)
+    assert !t.shown(s.mark) && t.can_focus(s.rows[0].id) && !t.can_focus(s.rows[1].id)
+}
+
+test "sidebar: folded it shows icons and dots, and each frame of that writes the view and the mark" {
+    let t = ovel.core.Tree.new()
+    let s = places(mut t, 200.0)
+    s.fold(mut t, true)
+    let _ = s.tick(mut t, 0.016)
+    let (_, _) = t.commit_frame()
+    let _ = s.tick(mut t, 0.016)
+    let (_, stats) = t.commit_frame()
+    assert stats.nodes_encoded == 2u64
+    while s.tick(mut t, 0.016) {}
+    assert s.width_now() == ovel.sidebar.RAIL && t.shown(s.rows[1].dot) && !t.shown(s.rows[1].badge)
+    assert t.shown(s.rows[2].rule) && !t.shown(s.rows[2].head) && !t.shown(s.rows[0].dot)
+    s.set_badge(mut t, 0u64, "1")
+    s.set_badge(mut t, 1u64, "")
+    assert t.shown(s.rows[0].dot) && !t.shown(s.rows[1].dot)
+    s.fold(mut t, false)
+    while s.tick(mut t, 0.016) {}
+    assert s.width_now() == 120.0 && t.shown(s.rows[0].badge) && !t.shown(s.rows[0].dot)
+}
+
+test "sidebar: one that is too low scrolls to the place that is chosen" {
+    let t = ovel.core.Tree.new()
+    let s = places(mut t, 30.0)
+    s.choose(mut t, 2u64)
+    let r = s.rows[2].id.to_u64()
+    let v = t.layer_view(s.layer)
+    assert t.y[r] - v.dy >= 0.0 && t.y[r] + t.h[r] - v.dy <= 30.0
+    let w = ovel.input.Wheel { layer: s.layer, view: s.view, dx: 0.0, dy: -500.0 }
+    assert s.on_wheel(mut t, w) && !s.on_wheel(mut t, w) && s.scroll == 0.0
+}
+
+fn msg(author: str, text: str) -> ovel.chat.Message { ovel.chat.Message { author: author.clone(), text: text.clone(), time: "10:02" } }
+
+fn talk(mut t: ovel.core.Tree, n: u64) -> ovel.chat.Chat {
+    let c = ovel.chat.chat(mut t, NO, 0u16, ovel.visual.Theme.crimson(), 5.0, 5.0, 200.0, 150.0)
+    for i in 0..n { c.push(mut t, msg(["Ada", "Ada", "", "Joseph"][i % 4u64], "message $i${if i % 3u64 == 0u64 { " that is long enough to go on for a line or two more" } else { "" }}")) }
+    c.settle(mut t)
+    c
+}
+
+/// The screen y of message `i`'s bubble, if it has one.
+fn seen_at(c: ovel.chat.Chat, t: ovel.core.Tree, i: u64) -> Option<f32> {
+    for s in c.slots { if s.line == i { return .Some(t.y[s.bubble.to_u64()] - t.layer_view(c.layer).dy) } }
+    .None
+}
+
+fn turn(c: ovel.chat.Chat, dy: f32) -> ovel.input.Wheel { ovel.input.Wheel { layer: c.layer, view: c.view, dx: 0.0, dy } }
+
+test "chat: ten thousand messages have the nodes of a view, and each one in it is bound" {
+    let t = ovel.core.Tree.new()
+    let c = talk(mut t, 10000u64)
+    assert t.len() < 100u64 && c.len() == 10000u64
+    assert seen_at(c, t, 9999u64) is .Some(_) && c.is_at_end()
+    let going = true
+    let steps = 0u64
+    while going && steps < 40u64 {
+        going = c.on_wheel(mut t, turn(c, -333.0))
+        steps = steps + 1u64
+        assert !c.is_at_end()
+        // Without a hole: every message that crosses the view has a slot of its own.
+        for i in c.from..c.to {
+            let .Some(y) = seen_at(c, t, i) else { assert false; return }
+            assert y < 155.0 + 20.0
+        }
+        assert c.lines[c.from].y <= c.top.value + 0.01 && (c.to == c.len() || c.lines[c.to].y >= c.top.value + 150.0)
+    }
+}
+
+test "chat: it stays at the newest message, or where the user reads, and counts what came" {
+    let t = ovel.core.Tree.new()
+    let c = talk(mut t, 40u64)
+    c.push(mut t, msg("Ada", "one more"))
+    while c.tick(mut t, 0.016) {}
+    assert c.unread_count() == 0u64 && seen_at(c, t, 40u64) is .Some(_) && !t.shown(c.pill)
+    assert c.on_wheel(mut t, turn(c, -60.0))
+    let k = c.from + 1u64
+    let y = seen_at(c, t, k)
+    c.push(mut t, msg("Ada", "two more"))
+    c.push(mut t, msg("Joseph", "three more"))
+    assert c.unread_count() == 2u64 && t.shown(c.pill) && seen_at(c, t, k) == y
+    assert c.on_click(mut t, c.pill)
+    while c.tick(mut t, 0.016) {}
+    assert c.unread_count() == 0u64 && !t.shown(c.pill) && seen_at(c, t, 42u64) is .Some(_)
+    // The user's own message goes to the end from anywhere.
+    assert c.on_key(mut t, c.view, ovel.input.KEY_HOME)
+    while c.tick(mut t, 0.016) {}
+    assert seen_at(c, t, 0u64) is .Some(_)
+    c.push(mut t, msg("", "mine"))
+    while c.tick(mut t, 0.016) {}
+    assert seen_at(c, t, 43u64) is .Some(_) && c.is_at_end()
+}
+
+test "chat: older messages leave what is read in place, and join those of one author" {
+    let t = ovel.core.Tree.new()
+    let c = talk(mut t, 40u64)
+    let _ = c.on_key(mut t, c.view, ovel.input.KEY_HOME)
+    c.settle(mut t)
+    assert c.wants_older(t)
+    let y = seen_at(c, t, 1u64)
+    let had = c.end
+    c.add_older(mut t, [msg("", "a"), msg("Joseph", "b"), msg("Ada", "c")])
+    assert c.len() == 43u64 && seen_at(c, t, 4u64) == y && c.end == had
+    assert !c.lines[3].first && c.lines[2].first && c.message(3u64).text != "c"
+    for i in 1..43u64 { assert std.f32.abs(c.lines[i].y - c.lines[i - 1u64].y - c.lines[i - 1u64].h) < 0.01 }
+    let e = ovel.core.Tree.new()
+    let d = talk(mut e, 0u64)
+    d.add_older(mut e, [msg("Ada", "a")])
+    assert d.len() == 1u64 && seen_at(d, e, 0u64) is .Some(_) && d.on_wheel(mut e, turn(d, -9.0)) == false
+}
+
+test "chat: an answer grows in place, dots move while someone writes, and it rests after" {
+    let t = ovel.core.Tree.new()
+    let c = talk(mut t, 12u64)
+    c.set_typing(mut t, "Ada is writing")
+    assert c.tick(mut t, 0.1) && t.shown(c.dots[1])
+    c.set_typing(mut t, "")
+    c.push(mut t, msg("Ada", ""))
+    let h = c.lines[12].h
+    for _ in 0..30u64 { c.append(mut t, "word ") }
+    assert c.lines[12].h > 2.0 * h && c.message(12u64).text.len() == 150u64
+    while c.tick(mut t, 0.016) {}
+    let (_, _) = t.commit_frame()
+    assert !c.tick(mut t, 0.016) && !t.has_changes()
+    // The last line of it shows, with the edge under it.
+    let .Some(y) = seen_at(c, t, 12u64) else { assert false; return }
+    let bubble = c.slots[12u64 % c.slots.len()].bubble.to_u64()
+    assert std.f32.abs(y + t.h[bubble] - 147.0) < 1.0
+    c.clear(mut t)
+    assert c.len() == 0u64 && !t.shown(c.slots[0].bubble)
+    c.append(mut t, "nothing")
+    c.push(mut t, msg("Ada", "again"))
+    assert seen_at(c, t, 0u64) is .Some(_)
+}
+
+test "chat: another size keeps the place, and a repaint of the damage is the whole frame" {
+    let t = ovel.core.Tree.new()
+    let c = talk(mut t, 60u64)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(320u32, 320u32, BLACK)
+    for n in 0..60u64 {
+        if n % 7u64 == 1u64 { let _ = c.on_wheel(mut t, turn(c, -90.0)) }
+        if n % 9u64 == 2u64 { c.push(mut t, msg(if n % 2u64 == 0u64 { "Ada" } else { "" }, "message $n")) }
+        if n % 10u64 == 3u64 {
+            let (at, old) = (c.from, c.at_end)
+            c.resize(mut t, 5.0, 5.0, 150.0 + (n * 3u64).to_f32(), 100.0 + (n * 3u64).to_f32())
+            assert old || c.at_end || c.from == at || c.top.value == c.ends(t).1
+        }
+        if n == 30u64 { c.set_typing(mut t, "Ada is writing") }
+        let _ = c.tick(mut t, 0.03)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+        let all = ovel.render.FrameBuffer.new(320u32, 320u32, BLACK)
+        ovel.render.rasterize(dl, mut all)
+        assert ovel.render.diff_pixels(fb, all) == 0u64
+    }
+}

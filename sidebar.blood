@@ -1,0 +1,263 @@
+/// Ovel Sidebar — the places of an app under each other, one of them open. A
+/// mark glides to the one that is chosen, and the sidebar folds to a narrow
+/// one with the icons alone. Its content does not move when it folds: the
+/// view is cut narrower, so each frame of that writes two nodes, whatever
+/// the number of places.
+namespace ovel.sidebar
+
+const NONE: u32 = ovel.core.NO_NODE
+
+/// The width that a folded sidebar has.
+pub const RAIL: f32 = 28.0
+const EDGE: f32 = 4.0
+const ROW: f32 = 17.0
+const STEP: f32 = 18.0
+const HEAD: f32 = 17.0
+const ICON_X: f32 = 11.5
+const TITLE_X: f32 = 29.0
+const DOT: f32 = 4.0
+
+/// A place: its icon from `ovel.icons` and its title. `badge` is a count or
+/// a word at the right, and `section` a title over it that starts a part.
+@derive(Eq, Show)
+pub struct Item {
+    icon: u32
+    title: str
+    badge: str = ""
+    section: str = ""
+}
+
+@derive(Copy, Eq, Show)
+struct Row {
+    id: u32
+    icon: u32
+    title: u32
+    badge: u32
+    /// It stands for the badge in a folded sidebar.
+    dot: u32
+    /// The title over the row, and the line that stands for it when folded.
+    head: u32
+    rule: u32
+}
+
+pub struct Sidebar {
+    view: u32
+    layer: u16
+    rows: Vec<Row>
+    chosen: u64
+    hovered: u64
+    /// The mark behind the chosen place, and the one behind that under the pointer.
+    mark: u32
+    glow: u32
+    folded: bool
+    /// The width when it is open.
+    wide: f32
+    at: ovel.visual.Spring
+    width: ovel.visual.Spring
+    scroll: f32
+    content: f32
+    ink: u32
+    muted: u32
+}
+
+/// A sidebar with `items` and the one with the index `chosen` open; none is
+/// for an index past the end. It scrolls when it is higher than `h`.
+pub fn sidebar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, items: [Item], x: f32, y: f32, w: f32, h: f32, chosen: u64) -> Sidebar requires w >= RAIL {
+    let v = ovel.widgets.scroll_view(mut t, parent, layer, theme, w, h)
+    let (view, inner) = (v.node_id, v.layer_id)
+    t.move_to(view, x, y)
+    t.set_bg(view, theme.surface)
+    let glow = t.add_node(view, ovel.core.KIND_BOX, inner, x + EDGE, y, w - 2.0 * EDGE, ROW, faint(theme, 14u32), theme.text)
+    let mark = t.add_node(view, ovel.core.KIND_BOX, inner, x + EDGE, y, w - 2.0 * EDGE, ROW, faint(theme, 32u32), theme.text)
+    for id in [glow, mark] {
+        t.set_radius(id, theme.radius)
+        t.set_visible(id, false)
+    }
+    let s = Sidebar {
+        view
+        layer: inner
+        rows: Vec.with_capacity<Row>(items.len())
+        chosen: items.len()
+        hovered: items.len()
+        mark
+        glow
+        folded: false
+        wide: w
+        at: ovel.cards.spring(y, 0.26, 0.12)
+        width: ovel.cards.spring(w, 0.3, 0.0)
+        scroll: 0.0
+        content: 0.0
+        ink: theme.text
+        muted: theme.text_muted
+    }
+    let pen = y + EDGE
+    for i in 0..items.len() {
+        let (head, rule) = (NONE, NONE)
+        if items[i].section != "" {
+            head = ovel.widgets.label(mut t, view, inner, theme, items[i].section, x + ICON_X - 2.0, pen + 4.0).node_id
+            t.set_fg(head, theme.text_muted)
+            rule = ovel.widgets.divider(mut t, view, inner, theme, x + 7.0, pen + (0.5 * HEAD).floor(), RAIL - 14.0).node_id
+            t.set_visible(rule, false)
+            pen = pen + HEAD
+        }
+        let id = t.add_node(view, ovel.core.KIND_BOX, inner, x + EDGE, pen, w - 2.0 * EDGE, ROW, 0u32, theme.text)
+        t.set_radius(id, theme.radius)
+        let up = pen + ((ROW - ovel.widgets.text_height(t, 1u64)) * 0.5).round()
+        let icon = ovel.display.icon(mut t, id, inner, items[i].icon, x + ICON_X, up, theme.text_muted)
+        let title = ovel.widgets.label(mut t, id, inner, theme, items[i].title, x + TITLE_X, up).node_id
+        let badge = ovel.widgets.label(mut t, id, inner, theme, "", x, up).node_id
+        t.set_fg(badge, theme.text_muted)
+        let dot = t.add_node(id, ovel.core.KIND_BOX, inner, x + RAIL - EDGE - DOT - 1.0, pen + 1.0, DOT, DOT, theme.accent, theme.text)
+        t.set_radius(dot, 0.5 * DOT)
+        t.set_visible(dot, false)
+        s.rows.push(Row { id, icon, title, badge, dot, head, rule })
+        s.set_badge(mut t, i, items[i].badge)
+        pen = pen + STEP
+    }
+    s.content = pen - y + EDGE - (STEP - ROW)
+    s.choose(mut t, chosen)
+    s.at.value = s.at.target
+    s.place(mut t)
+    s
+}
+
+/// The text's color, `a` of 255 strong.
+fn faint(theme: ovel.visual.Theme, a: u32) -> u32 { (theme.text & 0xFFFFFF00u32) | a }
+
+/// Open the place `i`; an index past the end marks none.
+pub fn Sidebar.choose(mut s: Sidebar, mut t: ovel.core.Tree, i: u64) {
+    if i == s.chosen { return }
+    let had = s.chosen < s.rows.len()
+    if had {
+        t.set_fg(s.rows[s.chosen].icon, s.muted)
+        t.set_focusable(s.rows[s.chosen].id, false)
+    }
+    s.chosen = std.num.min(i, s.rows.len())
+    let on = s.chosen < s.rows.len()
+    t.set_visible(s.mark, on)
+    // Tab stops at the chosen place, or at the first one.
+    if s.rows.len() > 0u64 { t.set_focusable(s.rows[0].id, !on || s.chosen == 0u64) }
+    if !on { return }
+    let r = s.rows[s.chosen]
+    t.set_fg(r.icon, s.ink)
+    t.set_focusable(r.id, true)
+    s.at.set_target(t.y[r.id.to_u64()])
+    if !had { s.at.value = s.at.target }
+    s.reveal(mut t)
+    s.place(mut t)
+}
+
+/// Give place `i` another count or word; an empty one shows none.
+pub fn Sidebar.set_badge(s: Sidebar, mut t: ovel.core.Tree, i: u64, words: str) {
+    let r = s.rows[i]
+    let b = r.badge.to_u64()
+    t.set_text(r.badge, words)
+    let w = ovel.widgets.text_width(t, words)
+    let _ = t.set_rect(r.badge, t.x[s.view.to_u64()] + s.wide - EDGE - 4.0 - w, t.y[b], w, t.h[b])
+    t.set_visible(r.badge, words != "" && !s.folded)
+    t.set_visible(r.dot, words != "" && s.folded)
+}
+
+/// Fold it to `RAIL` with the icons alone, or open it. `tick` moves it.
+pub fn Sidebar.fold(mut s: Sidebar, mut t: ovel.core.Tree, on: bool) {
+    if on == s.folded { return }
+    s.folded = on
+    s.width.set_target(if on { RAIL } else { s.wide })
+    for r in s.rows {
+        let has = t.text(r.badge).len() > 0u64
+        t.set_visible(r.badge, has && !on)
+        t.set_visible(r.dot, has && on)
+        if r.head != NONE {
+            t.set_visible(r.head, !on)
+            t.set_visible(r.rule, on)
+        }
+    }
+}
+
+/// The width it has now: what is beside it begins there.
+pub fn Sidebar.width_now(s: Sidebar) -> f32 { s.width.value }
+
+/// Move what moves. False when nothing does.
+pub fn Sidebar.tick(mut s: Sidebar, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = ovel.cards.step(mut s.at, dt_s, 0.05)
+    let b = ovel.cards.step(mut s.width, dt_s, 0.05)
+    s.place(mut t)
+    a || b
+}
+
+fn Sidebar.place(s: Sidebar, mut t: ovel.core.Tree) {
+    let v = s.view.to_u64()
+    let w = s.width.value - 2.0 * EDGE
+    let _ = t.set_rect(s.view, t.x[v], t.y[v], s.width.value, t.h[v])
+    let _ = t.set_rect(s.mark, t.x[v] + EDGE, s.at.value, w, ROW)
+    let on = s.hovered < s.rows.len() && s.hovered != s.chosen
+    if on { let _ = t.set_rect(s.glow, t.x[v] + EDGE, t.y[s.rows[s.hovered].id.to_u64()], w, ROW) }
+    t.set_visible(s.glow, on)
+}
+
+/// The place that `node` is, or is in; the number of places for none.
+pub fn Sidebar.index_of(s: Sidebar, node: u32) -> u64 {
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if node == r.id || node == r.icon || node == r.title || node == r.badge || node == r.dot { return i }
+    }
+    s.rows.len()
+}
+
+/// The pointer is over `hovered`, whatever that is. A folded sidebar shows
+/// no titles: `ovel.controls.Tooltip` can say that of `index_of(hovered)`.
+pub fn Sidebar.on_move(mut s: Sidebar, mut t: ovel.core.Tree, hovered: u32) {
+    let i = s.index_of(hovered)
+    if i == s.hovered { return }
+    s.hovered = i
+    s.place(mut t)
+}
+
+/// A press on a place opens it: `chosen` tells which.
+pub fn Sidebar.on_click(mut s: Sidebar, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = s.index_of(node)
+    if i == s.rows.len() { return false }
+    s.choose(mut t, i)
+    true
+}
+
+/// Up, Down, Home and End open another place while one has the focus.
+pub fn Sidebar.on_key(mut s: Sidebar, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let (i, n) = (s.index_of(st.focused), s.rows.len())
+    if i == n { return false }
+    let to = if key == ovel.input.KEY_UP { (i + n - 1u64) % n } else if key == ovel.input.KEY_DOWN { (i + 1u64) % n } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { n - 1u64 } else if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE { i } else { return false }
+    s.choose(mut t, to)
+    st.focus(s.rows[to].id)
+    true
+}
+
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn Sidebar.on_wheel(mut s: Sidebar, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != s.layer { return false }
+    let was = s.scroll
+    s.scroll_to(mut t, was + w.dy)
+    s.scroll != was
+}
+
+fn Sidebar.scroll_to(mut s: Sidebar, mut t: ovel.core.Tree, y: f32) {
+    let to = std.f32.clamp(y, 0.0, std.f32.max(s.content - t.h[s.view.to_u64()], 0.0))
+    if to == s.scroll { return }
+    t.scroll_layer(s.layer, 0.0, to - s.scroll)
+    s.scroll = to
+}
+
+/// Scroll as little as shows the chosen place.
+fn Sidebar.reveal(mut s: Sidebar, mut t: ovel.core.Tree) {
+    let v = s.view.to_u64()
+    let y = t.y[s.rows[s.chosen].id.to_u64()] - t.y[v]
+    if y - EDGE < s.scroll { s.scroll_to(mut t, y - EDGE) }
+    if y + ROW + EDGE > s.scroll + t.h[v] { s.scroll_to(mut t, y + ROW + EDGE - t.h[v]) }
+}
+
+/// The window has another height.
+pub fn Sidebar.set_height(mut s: Sidebar, mut t: ovel.core.Tree, h: f32) {
+    let v = s.view.to_u64()
+    let _ = t.set_rect(s.view, t.x[v], t.y[v], t.w[v], h)
+    let at = s.scroll
+    s.scroll_to(mut t, at)
+}

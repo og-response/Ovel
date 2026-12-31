@@ -1,0 +1,773 @@
+/// Ovel Dock — panels in places side by side or under each other, which the
+/// user moves by their tabs. A place shows one of its panels under a row of
+/// tabs. A tab that is dragged goes among those of another place, or gets a
+/// place of its own at a side of one or of the whole dock, and a gap between
+/// two places moves their edge.
+///
+/// Every node is made once. A panel's content is in a layer of its own, from
+/// (0, 0) on, so a panel that moves writes none of what is in it: put its
+/// nodes under `Dock.body` and into `Dock.layer`, and size them by `Dock.room`.
+///
+/// Input: give the pointer to what `on_press` returns, then pass its drags on:
+///
+///     if d.on_press(t, hit) is .Some(h) { st.capture(h.0, h.1) }
+///     d.on_drag(mut t, drag); d.on_drop(mut t, drag); d.cancel(mut t)
+namespace ovel.dock
+
+const NONE: u32 = ovel.core.NO_NODE
+
+/// A side of a place.
+pub const LEFT: u8 = 0u8
+pub const RIGHT: u8 = 1u8
+pub const UP: u8 = 2u8
+pub const DOWN: u8 = 3u8
+/// Among the tabs of a place, and not at a side of it.
+const AMONG: u8 = 4u8
+
+/// The height of a row of tabs, and the gap between two places.
+pub const BAR: f32 = 17.0
+const GAP: f32 = 4.0
+const MARK: f32 = 1.5
+const PAD: f32 = 6.0
+/// The least length a gap that is dragged leaves on both its sides.
+const LEAST: f32 = 40.0
+/// How far an arrow key moves one.
+const STEP: f32 = 8.0
+/// How near a side of a place, as a share of it, a panel gets a place of its
+/// own there, and how near an edge of the dock it gets one along all of it.
+const NEAR: f32 = 0.25
+const RIM: f32 = 6.0
+const RIM_OF_TABS: f32 = 1.5
+
+/// A place with tabs, or two parts beside or under each other.
+@derive(Copy, Eq, Show)
+struct Place {
+    used: bool = true
+    up: u32 = NONE
+    split: bool = false
+    /// The parts of a split are side by side, and `share` is the first one's.
+    beside: bool = false
+    share: f32 = 0.5
+    a: u32 = NONE
+    b: u32 = NONE
+    /// The panel that shows; `NONE` in a place that has none.
+    shown: u32 = NONE
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+struct Panel {
+    tab: u32
+    title: u32
+    cross: u32
+    body: u32
+    layer: u16
+    /// The width its tab likes to have.
+    wide: f32
+    /// `NONE` while it is closed.
+    place: u32
+}
+
+/// Where a panel that is dragged would go, and the box that shows it.
+@derive(Copy, Eq, Show)
+struct Target {
+    /// `NONE` for the whole dock.
+    place: u32
+    side: u8
+    /// The panel whose tab it comes before; `NONE` for the end.
+    before: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+pub struct Dock {
+    root: u32
+    layer: u16
+    closable: bool
+    places: Vec<Place>
+    panels: Vec<Panel>
+    /// The panels in the order of their tabs, over all places.
+    order: Vec<u32>
+    /// A row and a mark for each place there can be, and a grip for each gap.
+    bars: Vec<u32>
+    marks: Vec<u32>
+    grips: Vec<u32>
+    /// The split that each grip in use moves.
+    grip_of: Vec<u32>
+    bars_used: u64
+    view: u32
+    /// Made at the first drag, so that they are above the content.
+    hint: u32
+    ghost: u32
+    target: Option<Target>
+    theme: ovel.visual.Theme
+}
+
+/// A dock with a panel for each of `titles`, all of them in one place, the
+/// first one showing. `Dock.split` and `Dock.set_layout` move them.
+pub fn dock(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, titles: [str], x: f32, y: f32, w: f32, h: f32, closable: bool) -> Dock requires titles.len() > 0u64 {
+    let n = titles.len()
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.bg, theme.text)
+    let d = Dock {
+        root: 0u32
+        layer
+        closable
+        places: Vec.with_capacity<Place>(2u64 * n)
+        panels: Vec.with_capacity<Panel>(n)
+        order: Vec.with_capacity<u32>(n)
+        bars: Vec.with_capacity<u32>(n)
+        marks: Vec.with_capacity<u32>(n)
+        grips: Vec.with_capacity<u32>(n)
+        grip_of: Vec.with_capacity<u32>(n)
+        bars_used: 0u64
+        view
+        hint: NONE
+        ghost: NONE
+        target: .None
+        theme
+    }
+    for _ in 0..n { d.bars.push(d.piece(mut t, view, theme.bg)) }
+    for i in 0..n {
+        let tab = d.piece(mut t, view, 0u32)
+        t.set_radius(tab, theme.radius)
+        let title = ovel.widgets.label(mut t, tab, layer, theme, titles[i], x, y).node_id
+        let cross = ovel.display.icon(mut t, tab, layer, ovel.icons.CLOSE, x, y, theme.text_muted)
+        t.set_visible(cross, closable)
+        let wide = t.w[title.to_u64()] + 2.0 * PAD + (if closable { ovel.display.ICON_W + 2.0 } else { 0.0 })
+        d.panels.push(Panel { tab, title, cross, body: NONE, layer, wide, place: 0u32 })
+        d.order.push(i.to_u32())
+    }
+    for _ in 0..n { d.marks.push(d.piece(mut t, view, theme.accent)) }
+    for _ in 1..n {
+        let g = d.piece(mut t, view, theme.bg)
+        t.set_radius(g, 0.5 * GAP)
+        t.set_focusable(g, true)
+        d.grips.push(g)
+    }
+    for i in 0..n {
+        let v = ovel.widgets.scroll_view(mut t, view, layer, theme, 0.0, 0.0)
+        t.set_bg(v.node_id, theme.surface)
+        let p = d.panels[i]
+        d.panels[i] = Panel { body: v.node_id, layer: v.layer_id, ..p }
+    }
+    d.places.push(Place { shown: 0u32 })
+    d.arrange(mut t)
+    d
+}
+
+fn Dock.piece(d: Dock, mut t: ovel.core.Tree, parent: u32, bg: u32) -> u32 {
+    t.add_node(parent, ovel.core.KIND_BOX, d.layer, 0.0, 0.0, 0.0, 0.0, bg, d.theme.text)
+}
+
+/// The node that a panel's content goes under, and the layer it goes into.
+pub fn Dock.body(d: Dock, panel: u64) -> u32 { d.panels[panel].body }
+pub fn Dock.layer_of(d: Dock, panel: u64) -> u16 { d.panels[panel].layer }
+
+/// The width and height a panel's content has. A panel that does not show
+/// keeps those it had last.
+pub fn Dock.room(d: Dock, t: ovel.core.Tree, panel: u64) -> (f32, f32) {
+    let b = d.panels[panel].body.to_u64()
+    (t.w[b], t.h[b])
+}
+
+/// The panel is open and the one that shows in its place.
+pub fn Dock.shows(d: Dock, panel: u64) -> bool {
+    let p = d.panels[panel].place
+    p != NONE && d.places[p.to_u64()].shown == panel.to_u32()
+}
+
+pub fn Dock.is_open(d: Dock, panel: u64) -> bool { d.panels[panel].place != NONE }
+
+/// How many places there are.
+pub fn Dock.place_count(d: Dock) -> u64 { d.bars_used }
+
+// ------------------------------------------------------------------ the tree of places
+
+fn Dock.new_place(mut d: Dock, p: Place) -> u32 {
+    for i in 0..d.places.len() {
+        if !d.places[i].used {
+            d.places[i] = p
+            return i.to_u32()
+        }
+    }
+    d.places.push(p)
+    (d.places.len() - 1u64).to_u32()
+}
+
+/// Have `to` where `was` is in the tree.
+fn Dock.replace(mut d: Dock, was: u32, up: u32, to: u32) {
+    let c = d.places[to.to_u64()]
+    d.places[to.to_u64()] = Place { up, ..c }
+    if up == NONE {
+        d.root = to
+        return
+    }
+    let u = d.places[up.to_u64()]
+    d.places[up.to_u64()] = if u.a == was { Place { a: to, ..u } } else { Place { b: to, ..u } }
+}
+
+fn Dock.show_in(mut d: Dock, place: u32, panel: u32) {
+    let p = d.places[place.to_u64()]
+    d.places[place.to_u64()] = Place { shown: panel, ..p }
+}
+
+/// The tab after (or before) `panel` in its place; `NONE` at the end.
+fn Dock.beside_tab(d: Dock, panel: u32, back: bool) -> u32 {
+    let place = d.panels[panel.to_u64()].place
+    let (last, found) = (NONE, false)
+    for k in d.order {
+        if d.panels[k.to_u64()].place != place { continue }
+        if k == panel {
+            if back { return last }
+            found = true
+        } else if found {
+            return k
+        }
+        last = k
+    }
+    NONE
+}
+
+fn Dock.count_in(d: Dock, place: u32) -> u64 {
+    let n = 0u64
+    for p in d.panels { if p.place == place { n = n + 1u64 } }
+    n
+}
+
+/// Take a panel out of its place, and the place away when it was alone there.
+fn Dock.take(mut d: Dock, panel: u32) {
+    let it = d.panels[panel.to_u64()]
+    let place = it.place
+    if place == NONE { return }
+    let next = d.beside_tab(panel, true)
+    if next == NONE { next = d.beside_tab(panel, false) }
+    d.panels[panel.to_u64()] = Panel { place: NONE, ..it }
+    let p = d.places[place.to_u64()]
+    if p.shown == panel { d.show_in(place, next) }
+    if next != NONE || p.up == NONE { return }
+    let u = d.places[p.up.to_u64()]
+    d.replace(p.up, u.up, if u.a == place { u.b } else { u.a })
+    d.places[place.to_u64()] = Place { used: false, ..p }
+    d.places[p.up.to_u64()] = Place { used: false, ..u }
+}
+
+/// Move a panel to the tabs of `place`, before that of `before`, and show it.
+fn Dock.join(mut d: Dock, panel: u32, place: u32, before: u32) {
+    let next = if before == panel { d.beside_tab(panel, false) } else { before }
+    d.take(panel)
+    let it = d.panels[panel.to_u64()]
+    d.panels[panel.to_u64()] = Panel { place, ..it }
+    let order = Vec.with_capacity<u32>(d.order.len())
+    for k in d.order {
+        if k == next { order.push(panel) }
+        if k != panel { order.push(k) }
+    }
+    if next == NONE { order.push(panel) }
+    d.order = order
+    d.show_in(place, panel)
+}
+
+/// Give a panel a place of its own at a side of `place`, or of the whole
+/// dock for `NONE`, with `share` of the room there.
+fn Dock.set_beside(mut d: Dock, panel: u32, place: u32, side: u8, share: f32) {
+    d.take(panel)
+    let old = if place == NONE { d.root } else { place }
+    let up = d.places[old.to_u64()].up
+    let first = side == LEFT || side == UP
+    let own = d.new_place(Place { shown: panel })
+    let (a, b) = if first { (own, old) } else { (old, own) }
+    let pair = d.new_place(Place { split: true, beside: side == LEFT || side == RIGHT, share: if first { share } else { 1.0 - share }, a, b })
+    d.replace(old, up, pair)
+    for k in [a, b] {
+        let c = d.places[k.to_u64()]
+        d.places[k.to_u64()] = Place { up: pair, ..c }
+    }
+    let it = d.panels[panel.to_u64()]
+    d.panels[panel.to_u64()] = Panel { place: own, ..it }
+}
+
+/// Move `panel` to a place of its own at `side` of the place that `of` is
+/// in, with `share` of its room. It opens when it was closed. Nothing
+/// happens when `of` is closed, or alone with it.
+pub fn Dock.split(mut d: Dock, mut t: ovel.core.Tree, panel: u64, of: u64, side: u8, share: f32) requires share > 0.0 && share < 1.0 && side <= DOWN {
+    let place = d.panels[of].place
+    if place == NONE || (d.panels[panel].place == place && d.count_in(place) == 1u64) { return }
+    d.set_beside(panel.to_u32(), place, side, share)
+    d.arrange(mut t)
+}
+
+/// Show a panel where it is. One that is closed comes to the end of the first place.
+pub fn Dock.open(mut d: Dock, mut t: ovel.core.Tree, panel: u64) {
+    let place = d.panels[panel].place
+    if place == NONE {
+        place = d.root
+        while d.places[place.to_u64()].split { place = d.places[place.to_u64()].a }
+        d.join(panel.to_u32(), place, NONE)
+    } else {
+        d.show_in(place, panel.to_u32())
+    }
+    d.arrange(mut t)
+}
+
+pub fn Dock.close(mut d: Dock, mut t: ovel.core.Tree, panel: u64) {
+    d.take(panel.to_u32())
+    d.arrange(mut t)
+}
+
+/// Move the dock, or give it another size.
+pub fn Dock.resize(mut d: Dock, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if t.set_rect(d.view, x, y, w, h) { d.arrange(mut t) }
+}
+
+// ------------------------------------------------------------------ where all is
+
+/// Put every node where the tree of places has it. What is there already
+/// writes nothing.
+fn Dock.arrange(mut d: Dock, mut t: ovel.core.Tree) {
+    let v = d.view.to_u64()
+    d.bars_used = 0u64
+    d.grip_of.clear()
+    d.lay(mut t, d.root, t.x[v], t.y[v], t.w[v], t.h[v])
+    for i in d.bars_used..d.bars.len() {
+        t.set_visible(d.bars[i], false)
+        t.set_visible(d.marks[i], false)
+    }
+    for i in d.grip_of.len()..d.grips.len() { t.set_visible(d.grips[i], false) }
+    for i in 0..d.panels.len() {
+        let p = d.panels[i]
+        let on = d.shows(i)
+        t.set_visible(p.tab, p.place != NONE)
+        t.set_focusable(p.tab, on)
+        t.set_bg(p.tab, if on { d.theme.surface } else { 0u32 })
+        t.set_fg(p.title, if on { d.theme.text } else { d.theme.text_muted })
+        t.set_visible(p.body, on)
+    }
+}
+
+fn Dock.lay(mut d: Dock, mut t: ovel.core.Tree, place: u32, x: f32, y: f32, w: f32, h: f32) {
+    let was = d.places[place.to_u64()]
+    let p = Place { x, y, w, h, ..was }
+    d.places[place.to_u64()] = p
+    if !p.split {
+        d.lay_tabs(mut t, place, p)
+        return
+    }
+    let g = d.grips[d.grip_of.len()]
+    d.grip_of.push(place)
+    t.set_visible(g, true)
+    let room = std.f32.max((if p.beside { w } else { h }) - GAP, 0.0)
+    // Whole units, so that no edge is blurred.
+    let first = (p.share * room).round()
+    if p.beside {
+        let _ = t.set_rect(g, x + first, y, GAP, h)
+        d.lay(mut t, p.a, x, y, first, h)
+        d.lay(mut t, p.b, x + first + GAP, y, room - first, h)
+    } else {
+        let _ = t.set_rect(g, x, y + first, w, GAP)
+        d.lay(mut t, p.a, x, y, w, first)
+        d.lay(mut t, p.b, x, y + first + GAP, w, room - first)
+    }
+}
+
+fn Dock.lay_tabs(mut d: Dock, mut t: ovel.core.Tree, place: u32, p: Place) {
+    let (bar, mark) = (d.bars[d.bars_used], d.marks[d.bars_used])
+    d.bars_used = d.bars_used + 1u64
+    let high = std.f32.min(BAR, p.h)
+    t.set_visible(bar, true)
+    t.set_visible(mark, p.shown != NONE)
+    let _ = t.set_rect(bar, p.x, p.y, p.w, high)
+    let all: f32 = 0.0
+    for q in d.panels { if q.place == place { all = all + q.wide } }
+    // Tabs that have no room get narrower, all of them alike.
+    let fit = if all > p.w { p.w / all } else { 1.0 }
+    let pen = p.x
+    for k in d.order {
+        let q = d.panels[k.to_u64()]
+        if q.place != place { continue }
+        let w = q.wide * fit
+        let _ = t.set_rect(q.tab, pen, p.y, w, high + d.theme.radius)
+        let aside = if d.closable { ovel.display.ICON_W + 2.0 } else { 0.0 }
+        let (ty, room) = (p.y + ((high - t.h[q.title.to_u64()]) * 0.5).round(), std.f32.max(w - 2.0 * PAD * fit - aside, 0.0))
+        let _ = t.set_rect(q.title, pen + PAD * fit, ty, if fit == 1.0 { q.wide - 2.0 * PAD - aside } else { room }, t.h[q.title.to_u64()])
+        if d.closable {
+            t.move_to(q.cross, pen + w - PAD * fit - ovel.display.ICON_W + 2.0, ty)
+            t.set_visible(q.cross, w > 24.0)
+        }
+        if k == p.shown {
+            let _ = t.set_rect(mark, pen, p.y, w, MARK)
+            let _ = t.set_rect(q.body, p.x, p.y + high, p.w, p.h - high)
+            let l = t.layers[q.layer.to_u64()]
+            let (dx, dy) = (-p.x - l.scroll_x, -(p.y + high) - l.scroll_y)
+            if dx != 0.0 || dy != 0.0 { t.scroll_layer(q.layer, dx, dy) }
+        }
+        pen = pen + w
+    }
+}
+
+// ------------------------------------------------------------------ the pointer
+
+/// The panel whose tab, or whose title or cross, `node` is.
+fn Dock.tab_at(d: Dock, node: u32) -> u32 {
+    for i in 0..d.panels.len() {
+        let p = d.panels[i]
+        if node == p.tab || node == p.title || node == p.cross { return i.to_u32() }
+    }
+    NONE
+}
+
+/// Whether `node` is a gap that a drag moves, and if it goes left and right:
+/// for the shape of the pointer.
+pub fn Dock.grip_at(d: Dock, node: u32) -> Option<bool> {
+    for i in 0..d.grip_of.len() {
+        if d.grips[i] == node { return .Some(d.places[d.grip_of[i].to_u64()].beside) }
+    }
+    .None
+}
+
+/// Light up the gap under the pointer. `hovered` is the node there.
+pub fn Dock.on_move(d: Dock, mut t: ovel.core.Tree, hovered: u32) {
+    for g in d.grips { t.set_bg(g, if g == hovered { d.theme.accent } else { d.theme.bg }) }
+}
+
+/// The node to give the pointer to, and how far it goes before it drags.
+pub fn Dock.on_press(d: Dock, hit: u32) -> Option<(u32, f32)> {
+    if d.grip_at(hit) is .Some(_) { return .Some((hit, 0.0)) }
+    let k = d.tab_at(hit)
+    if k == NONE || hit == d.panels[k.to_u64()].cross { return .None }
+    .Some((d.panels[k.to_u64()].tab, ovel.input.DRAG_START))
+}
+
+/// A press on a tab shows its panel, one on its cross closes it.
+pub fn Dock.on_click(mut d: Dock, mut t: ovel.core.Tree, node: u32) -> bool {
+    let k = d.tab_at(node)
+    if k == NONE { return false }
+    if node == d.panels[k.to_u64()].cross { d.close(mut t, k.to_u64()) } else { d.open(mut t, k.to_u64()) }
+    true
+}
+
+/// False when the drag is of nothing here.
+pub fn Dock.on_drag(mut d: Dock, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    let v = t.layer_view(d.layer)
+    let (x, y) = (e.x + v.dx, e.y + v.dy)
+    for i in 0..d.grip_of.len() {
+        if d.grips[i] == e.node {
+            let place = d.grip_of[i]
+            let p = d.places[place.to_u64()]
+            d.set_edge(mut t, place, (if p.beside { x - p.x } else { y - p.y }) - 0.5 * GAP)
+            return true
+        }
+    }
+    let k = d.tab_at(e.node)
+    if k == NONE { return false }
+    d.target = d.aim(t, k, x, y)
+    d.show_target(mut t, k, x, y)
+    true
+}
+
+/// Have the first part of the split `place` end at `at`.
+fn Dock.set_edge(mut d: Dock, mut t: ovel.core.Tree, place: u32, at: f32) {
+    let p = d.places[place.to_u64()]
+    let room = (if p.beside { p.w } else { p.h }) - GAP
+    if room <= 0.0 { return }
+    let least = std.f32.min(LEAST, 0.5 * room)
+    let share = std.f32.clamp(at, least, room - least) / room
+    if share == p.share { return }
+    d.places[place.to_u64()] = Place { share, ..p }
+    d.arrange(mut t)
+}
+
+/// The pointer let go. A tab goes to where the hint was.
+pub fn Dock.on_drop(mut d: Dock, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    let k = d.tab_at(e.node)
+    if k == NONE { return d.grip_at(e.node) is .Some(_) }
+    if d.target is .Some(to) {
+        if to.side == AMONG { d.join(k, to.place, to.before) } else { d.set_beside(k, to.place, to.side, if to.place == NONE { NEAR } else { 0.5 }) }
+        d.arrange(mut t)
+    }
+    d.cancel(mut t)
+    true
+}
+
+/// A drag ended without a drop, as on Escape: the tab stays where it was.
+pub fn Dock.cancel(mut d: Dock, mut t: ovel.core.Tree) {
+    d.target = .None
+    if d.hint == NONE { return }
+    t.set_visible(d.hint, false)
+    t.set_visible(d.ghost, false)
+}
+
+fn half(x: f32, y: f32, w: f32, h: f32, side: u8, share: f32) -> (f32, f32, f32, f32) {
+    if side == LEFT { (x, y, w * share, h) } else if side == RIGHT { (x + w * (1.0 - share), y, w * share, h) } else if side == UP { (x, y, w, h * share) } else { (x, y + h * (1.0 - share), w, h * share) }
+}
+
+fn nearest(far: [f32]) -> (u8, f32) {
+    let (side, least) = (LEFT, far[0])
+    for i in 1..far.len() {
+        if far[i] < least {
+            side = i.to_u8()
+            least = far[i]
+        }
+    }
+    (side, least)
+}
+
+/// Where `panel` goes when it is let go at (`x`, `y`). `.None` where it
+/// would stay as it is.
+fn Dock.aim(d: Dock, t: ovel.core.Tree, panel: u32, x: f32, y: f32) -> Option<Target> {
+    let v = d.view.to_u64()
+    let far = [x - t.x[v], t.x[v] + t.w[v] - x, y - t.y[v], t.y[v] + t.h[v] - y]
+    let (edge, off) = nearest(far)
+    if off < 0.0 { return .None }
+    let own = d.panels[panel.to_u64()].place
+    let alone = d.count_in(own) == 1u64
+    let at = NONE
+    for i in 0..d.places.len() {
+        let p = d.places[i]
+        if p.used && !p.split && x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h { at = i.to_u32() }
+    }
+    let on_tabs = at != NONE && y < d.places[at.to_u64()].y + BAR
+    if off < (if on_tabs { RIM_OF_TABS } else { RIM }) && d.bars_used > 1u64 {
+        // It is there already, along all of that edge.
+        if alone && d.lines(own, edge) { return .None }
+        let (bx, by, bw, bh) = half(t.x[v], t.y[v], t.w[v], t.h[v], edge, NEAR)
+        return .Some(Target { place: NONE, side: edge, before: NONE, x: bx, y: by, w: bw, h: bh })
+    }
+    if at == NONE { return .None }
+    let p = d.places[at.to_u64()]
+    if on_tabs {
+        let (before, pen) = (NONE, p.x)
+        for k in d.order {
+            let q = d.panels[k.to_u64()]
+            if q.place != at { continue }
+            let i = q.tab.to_u64()
+            if x < t.x[i] + 0.5 * t.w[i] {
+                before = k
+                break
+            }
+            pen = t.x[i] + t.w[i]
+        }
+        if own == at && (before == panel || d.beside_tab(panel, false) == before) { return .None }
+        return .Some(Target { place: at, side: AMONG, before, x: std.f32.max(pen - 1.0, p.x), y: p.y, w: 2.0, h: BAR })
+    }
+    if own == at && alone { return .None }
+    let top = p.y + BAR
+    let high = p.h - BAR
+    let (side, near) = nearest([(x - p.x) / p.w, (p.x + p.w - x) / p.w, (y - top) / high, (p.y + p.h - y) / high])
+    if near < NEAR {
+        let (bx, by, bw, bh) = half(p.x, p.y, p.w, p.h, side, 0.5)
+        return .Some(Target { place: at, side, before: NONE, x: bx, y: by, w: bw, h: bh })
+    }
+    if own == at { return .None }
+    .Some(Target { place: at, side: AMONG, before: NONE, x: p.x, y: p.y, w: p.w, h: p.h })
+}
+
+/// The place `place` takes all of one edge of the dock.
+fn Dock.lines(d: Dock, place: u32, side: u8) -> bool {
+    let r = d.places[d.root.to_u64()]
+    if !r.split || r.beside != (side == LEFT || side == RIGHT) { return false }
+    place == (if side == LEFT || side == UP { r.a } else { r.b })
+}
+
+fn Dock.show_target(mut d: Dock, mut t: ovel.core.Tree, panel: u32, x: f32, y: f32) {
+    if d.hint == NONE {
+        d.hint = t.add_node(d.view, ovel.core.KIND_BOX, d.layer, 0.0, 0.0, 0.0, 0.0, (d.theme.accent & 0xFFFFFF00u32) | 90u32, d.theme.text)
+        t.set_radius(d.hint, d.theme.radius)
+        d.ghost = t.add_node(d.view, ovel.core.KIND_BUTTON, d.layer, 0.0, 0.0, 0.0, 0.0, d.theme.surface_alt, d.theme.text)
+        t.set_focusable(d.ghost, false)
+        t.set_radius(d.ghost, d.theme.radius)
+    }
+    let title = d.panels[panel.to_u64()].title
+    t.set_text(d.ghost, t.text_str(title))
+    let _ = t.set_rect(d.ghost, x + 4.0, y + 6.0, ovel.widgets.text_width(t, t.text(title)) + PAD, BAR - 2.0)
+    t.set_visible(d.ghost, true)
+    if d.target is .Some(to) { let _ = t.set_rect(d.hint, to.x, to.y, to.w, to.h) }
+    t.set_visible(d.hint, d.target is .Some(_))
+}
+
+// ------------------------------------------------------------------ the keys
+
+/// On a tab: Left, Right, Home and End show another panel of its place,
+/// Delete closes it, and Shift with an arrow moves it that way, out of a
+/// place it shares or into the next one. On a gap the arrows move the edge.
+pub fn Dock.on_key(mut d: Dock, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    for i in 0..d.grip_of.len() {
+        if d.grips[i] != st.focused { continue }
+        let p = d.places[d.grip_of[i].to_u64()]
+        let (less, more) = if p.beside { (ovel.input.KEY_LEFT, ovel.input.KEY_RIGHT) } else { (ovel.input.KEY_UP, ovel.input.KEY_DOWN) }
+        if key != less && key != more { return false }
+        let room = (if p.beside { p.w } else { p.h }) - GAP
+        d.set_edge(mut t, d.grip_of[i], p.share * room + (if key == less { -STEP } else { STEP }))
+        return true
+    }
+    let k = d.tab_at(st.focused)
+    if k == NONE { return false }
+    let place = d.panels[k.to_u64()].place
+    if mods == ovel.input.MOD_SHIFT {
+        let side = if key == ovel.input.KEY_LEFT { LEFT } else if key == ovel.input.KEY_RIGHT { RIGHT } else if key == ovel.input.KEY_UP { UP } else if key == ovel.input.KEY_DOWN { DOWN } else { return false }
+        if d.count_in(place) > 1u64 {
+            d.set_beside(k, place, side, 0.5)
+        } else {
+            let to = d.neighbour(place, side)
+            if to == NONE { return false }
+            d.join(k, to, NONE)
+        }
+        d.arrange(mut t)
+        return true
+    }
+    if mods != 0u8 { return false }
+    if key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE {
+        if !d.closable { return false }
+        let next = d.beside_tab(k, true)
+        if next == NONE { next = d.beside_tab(k, false) }
+        d.close(mut t, k.to_u64())
+        // The focus goes to what shows now, there or in the first place.
+        if next == NONE { for i in 0..d.panels.len() { if d.shows(i) && next == NONE { next = i.to_u32() } } }
+        st.focus(if next == NONE { NONE } else { d.panels[next.to_u64()].tab })
+        return true
+    }
+    let (first, last) = (NONE, NONE)
+    for i in d.order {
+        if d.panels[i.to_u64()].place != place { continue }
+        if first == NONE { first = i }
+        last = i
+    }
+    let to = if key == ovel.input.KEY_LEFT { d.beside_tab(k, true) } else if key == ovel.input.KEY_RIGHT { d.beside_tab(k, false) } else if key == ovel.input.KEY_HOME { first } else if key == ovel.input.KEY_END { last } else { return false }
+    if to == NONE { to = if key == ovel.input.KEY_LEFT { last } else { first } }
+    d.open(mut t, to.to_u64())
+    st.focus(d.panels[to.to_u64()].tab)
+    true
+}
+
+/// The place next to `from` at `side`: of several the one with the longest common edge.
+fn Dock.neighbour(d: Dock, from: u32, side: u8) -> u32 {
+    let r = d.places[from.to_u64()]
+    let (best, most) = (NONE, 0.0f32)
+    for i in 0..d.places.len() {
+        let p = d.places[i]
+        if !p.used || p.split || i.to_u32() == from { continue }
+        let gap = if side == LEFT { r.x - p.x - p.w } else if side == RIGHT { p.x - r.x - r.w } else if side == UP { r.y - p.y - p.h } else { p.y - r.y - r.h }
+        let common = if side == LEFT || side == RIGHT { std.f32.min(p.y + p.h, r.y + r.h) - std.f32.max(p.y, r.y) } else { std.f32.min(p.x + p.w, r.x + r.w) - std.f32.max(p.x, r.x) }
+        if std.f32.abs(gap - GAP) < 0.5 && common > most {
+            best = i.to_u32()
+            most = common
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ to save it
+
+/// Where the panels are, as a text for the app to save: `set_layout` reads
+/// it. Such as `row 250 (0* 2) column 700 (1*) (3*)`: two parts beside each
+/// other, of which the first has 250 of 1000 parts of the width and the
+/// panels 0 and 2, and 0 shows. A closed panel is not in it.
+pub fn Dock.layout(d: Dock) -> str {
+    let out = ""
+    d.write(d.root, mut out)
+    out
+}
+
+fn Dock.write(d: Dock, place: u32, mut out: str) {
+    let p = d.places[place.to_u64()]
+    if p.split {
+        let share = std.num.max(std.num.min((p.share * 1000.0).round().to_u32(), 999u32), 1u32)
+        out.push("${if p.beside { "row" } else { "column" }} $share ")
+        d.write(p.a, mut out)
+        out.push(" ")
+        d.write(p.b, mut out)
+        return
+    }
+    let gap = "("
+    for k in d.order {
+        if d.panels[k.to_u64()].place != place { continue }
+        out.push("$gap$k${if k == p.shown { "*" } else { "" }}")
+        gap = " "
+    }
+    out.push(if gap == "(" { "()" } else { ")" })
+}
+
+/// What `set_layout` has read so far.
+struct Reader {
+    at: u64
+    places: Vec<Place>
+    /// The place of each panel, and the panels in the order they came.
+    seats: Vec<u32>
+    order: Vec<u32>
+    splits: u64
+}
+
+/// Take a layout that `Dock.layout` wrote. False, and nothing changes, for a
+/// text that is none, or that names a panel twice or one there is not.
+pub fn Dock.set_layout(mut d: Dock, mut t: ovel.core.Tree, s: str) -> bool {
+    let b: [u8] = s
+    let r = Reader { at: 0u64, places: Vec.new<Place>(), seats: Vec.new<u32>(), order: Vec.new<u32>(), splits: 0u64 }
+    for _ in d.panels { r.seats.push(NONE) }
+    let .Some(root) = r.part(b, NONE) else { return false }
+    if r.at != b.len() { return false }
+    d.root = root
+    for i in 0..d.panels.len() {
+        let p = d.panels[i]
+        d.panels[i] = Panel { place: r.seats[i], ..p }
+        if r.seats[i] == NONE { r.order.push(i.to_u32()) }
+    }
+    d.places = r.places
+    d.order = r.order
+    d.arrange(mut t)
+    true
+}
+
+fn Reader.word(mut r: Reader, b: [u8], w: [u8]) -> bool {
+    if r.at + w.len() > b.len() { return false }
+    for i in 0..w.len() { if b[r.at + i] != w[i] { return false } }
+    r.at = r.at + w.len()
+    true
+}
+
+fn Reader.number(mut r: Reader, b: [u8]) -> Option<u32> {
+    let (from, v) = (r.at, 0u32)
+    while r.at < b.len() && r.at < from + 6u64 && b[r.at] >= 48u8 && b[r.at] <= 57u8 {
+        v = v * 10u32 + (b[r.at] - 48u8).to_u32()
+        r.at = r.at + 1u64
+    }
+    if r.at == from { .None } else { .Some(v) }
+}
+
+fn Reader.part(mut r: Reader, b: [u8], up: u32) -> Option<u32> {
+    let id = r.places.len()
+    let beside = r.word(b, "row ")
+    if beside || r.word(b, "column ") {
+        // More splits than panels leave a place empty; so the depth has an end too.
+        r.splits = r.splits + 1u64
+        if r.splits >= r.seats.len() { return .None }
+        let .Some(share) = r.number(b) else { return .None }
+        if share == 0u32 || share >= 1000u32 || !r.word(b, " ") { return .None }
+        r.places.push(Place { up })
+        let .Some(first) = r.part(b, id.to_u32()) else { return .None }
+        if !r.word(b, " ") { return .None }
+        let .Some(second) = r.part(b, id.to_u32()) else { return .None }
+        r.places[id] = Place { up, split: true, beside, share: share.to_f32() / 1000.0, a: first, b: second }
+        return .Some(id.to_u32())
+    }
+    if up == NONE && r.word(b, "()") {
+        r.places.push(Place {})
+        return .Some(id.to_u32())
+    }
+    if !r.word(b, "(") { return .None }
+    let shown = NONE
+    loop {
+        let .Some(k) = r.number(b) else { return .None }
+        if k.to_u64() >= r.seats.len() || r.seats[k.to_u64()] != NONE { return .None }
+        r.seats[k.to_u64()] = id.to_u32()
+        r.order.push(k)
+        if r.word(b, "*") || shown == NONE { shown = k }
+        if r.word(b, ")") { break }
+        if !r.word(b, " ") { return .None }
+    }
+    r.places.push(Place { up, shown })
+    .Some(id.to_u32())
+}
