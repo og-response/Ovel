@@ -249,3 +249,38 @@ test "cards: a row that moves writes no instance" {
     }
     assert frames > 5u64 && dl.uploads.len() == 0u64
 }
+
+test "depth: what a card hides from the others shows nothing of what is under it" {
+    let seen = 0u64
+    for n in 0..60u64 {
+        let k = n.to_f32()
+        let t = ovel.core.Tree.new()
+        let id = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 50.0, 40.0, 60.0, 80.0, 0x204060FFu32, 0u32)
+        t.set_radius(id, (n % 5u64).to_f32() * 6.0)
+        if n % 2u64 == 0u64 { t.set_gradient(id, 0x204060FFu32, 0xF0A020FFu32) }
+        // It hides nothing when it is see-through, or fades as a whole.
+        let clear = n % 10u64 == 9u64
+        if clear { if n % 20u64 == 9u64 { t.set_bg(id, 0x20406080u32) } else { t.set_opacity(id, 0.5) } }
+        if n % 20u64 == 9u64 { t.set_radius(id, 0.0) }
+        t.set_pose(id, ovel.depth.Pose { turn_x: 13.0 * (k * 1.7).sin(), turn_y: 70.0 * (k * 0.9).sin(), turn_z: 40.0 * (k * 2.3).sin(), scale: 0.6 + 0.02 * k, z: 30.0 * (k * 3.1).sin(), dx: 30.0 * (k * 1.1).sin(), eye: 300.0, light: 0.4, veil: 0x00000040u32 })
+        let (_, _) = t.commit_frame()
+        let dl = ovel.render.DrawList.new()
+        let _ = dl.sync(t)
+        let (a, b) = (ovel.render.FrameBuffer.new(160u32, 160u32, 0x000000FFu32), ovel.render.FrameBuffer.new(160u32, 160u32, 0xFFFFFFFFu32))
+        ovel.render.rasterize(dl, mut a)
+        ovel.render.rasterize(dl, mut b)
+        assert a.covers.len() == (if clear { 0u64 } else { 1u64 })
+        for c in a.covers {
+            for y in 0i32..160i32 {
+                let (lo, hi) = c.on_row(y)
+                for x in lo..hi {
+                    seen = seen + 1u64
+                    // On black and on white it looks the same, but for the last bit of a rounding.
+                    let (p, q) = (a.pixel_at(x.cast_unsigned(), y.cast_unsigned()), b.pixel_at(x.cast_unsigned(), y.cast_unsigned()))
+                    for bits in [8u32, 16u32, 24u32] { assert std.num.max((p >> bits) & 255u32, (q >> bits) & 255u32) - std.num.min((p >> bits) & 255u32, (q >> bits) & 255u32) <= 1u32 }
+                }
+            }
+        }
+    }
+    assert seen > 50000u64
+}

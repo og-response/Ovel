@@ -188,6 +188,29 @@ fn part_memory(k: u64) -> u64 needs { std.sys.Fs } {
     ((std.perf.rss_bytes() ?? 0u64) - before) / COPIES
 }
 
+/// `--cards-cpu`: a frame of seven cards on their way, drawn without a video
+/// card into 1280x800 pixels, and a hash of all the frames.
+pub fn time_cards() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let t = part_stage()
+    let c = a_flow(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(1280u32, 800u32, 255u32)
+    let us = Vec.new<u64>()
+    let hash = 0u64
+    for n in 0..120u64 {
+        if n % 20u64 == 0u64 { c.go_to((c.chosen + 1u64) % 7u64) }
+        let _ = c.tick(mut t, 1.0 / 60.0)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let t0 = std.perf.now_ns()
+        let _ = ovel.render.repaint(mut dl, mut fb, 255u32)
+        us.push((std.perf.now_ns() - t0) / 1000u64)
+        for p in fb.pixels { hash = hash.wrapping_mul(1099511628211u64).wrapping_add(p.to_u64()) }
+    }
+    us.sort()
+    std.sys.Stdio.write_out("cards on the CPU: p50 ${us[60]} us, p95 ${us[114]} us, hash $hash\n")?
+}
+
 /// `--components`, or `--components-memory K` for component `K` alone: memory
 /// that an earlier one gave back would hide what a later one takes.
 pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
