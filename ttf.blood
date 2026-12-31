@@ -242,6 +242,36 @@ pub fn Face.glyph_id(f: Face, code: u32) -> u32 {
     if g == 0u32 { 0u32 } else { (g + delta) & 65535u32 }
 }
 
+/// `glyph_id` of the codes from 0 to `n`, without `n`. The groups of a format
+/// 12 table lie in order, so it is read from the front once.
+pub fn Face.glyph_ids(f: Face, n: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(n.to_u64())
+    if f.cmap_fmt != 12u32 {
+        for c in 0u32..n { out.push(f.glyph_id(c)) }
+        return out
+    }
+    let d = f.data.view_of()
+    let groups = u32_at(d, f.cmap + 12u64)
+    let (k, count) = (0u64, n.to_u64())
+    while k < groups && out.len() < count {
+        let g = f.cmap + 16u64 + k * 12u64
+        let (start, end, id) = (u32_at(d, g), u32_at(d, g + 4u64), u32_at(d, g + 8u64))
+        // Out of order: a broken table, which the search reads as it can.
+        if start < out.len() || end < start { break }
+        while out.len() < std.num.min(start, count) { out.push(0u32) }
+        while out.len() < std.num.min(end + 1u64, count) {
+            let to = id + out.len() - start
+            out.push(if to < f.glyphs.to_u64() { to.to_u32() } else { 0u32 })
+        }
+        k = k + 1u64
+    }
+    while out.len() < count {
+        let code = out.len().to_u32()
+        out.push(if k < groups { f.glyph_id(code) } else { 0u32 })
+    }
+    out
+}
+
 /// Advance width of glyph `gid` in font units.
 pub fn Face.advance(f: Face, gid: u32) -> u32 {
     let d = f.data.view_of()
@@ -621,6 +651,74 @@ pub fn Face.kerning(f: Face, left: u32, right: u32) -> i32 {
         }
     }
     total
+}
+
+/// `kerning` of every two of `gids`, those of the first one first. It reads
+/// what a table says of a glyph once, not once for every pair.
+pub fn Face.kerning_of(f: Face, gids: [u32]) -> Vec<i32> {
+    let d = f.data.view_of()
+    let n = gids.len()
+    let total = Vec.filled<i32>(n * n, 0i32)
+    let done = Vec.filled<bool>(n * n, false)
+    let by_id = Vec.with_capacity<(u32, u64)>(n)
+    for k in 0..n { by_id.push((gids[k], k)) }
+    by_id.sort()
+    let classes = Vec.filled<u64>(n, 0u64)
+    for sub in f.kern {
+        if sub == 0u64 {
+            for k in 0..n * n { done[k] = false }
+            continue
+        }
+        let fmt = u16_at(d, sub)
+        let (v1, v2) = (u16_at(d, sub + 4u64), u16_at(d, sub + 6u64))
+        let (cov, one, two) = (sub + u16_at(d, sub + 2u64).to_u64(), value_len(v1), value_len(v2))
+        if fmt == 2u32 { for k in 0..n { classes[k] = class_of(d, sub + u16_at(d, sub + 10u64).to_u64(), gids[k]) } }
+        for a in 0..n {
+            let .Some(ci) = coverage(d, cov, gids[a]) else { continue }
+            if fmt == 1u32 {
+                let set = sub + u16_at(d, sub + 10u64 + ci * 2u64).to_u64()
+                let (count, rec) = (u16_at(d, set).to_u64(), 2u64 + one + two)
+                let at: u64 = 0u64
+                for (g, b) in by_id {
+                    at = pair_from(d, set + 2u64, rec, at, count, g)
+                    if at >= count { break }
+                    let r = set + 2u64 + at * rec
+                    if u16_at(d, r) != g || done[a * n + b] { continue }
+                    total[a * n + b] = total[a * n + b] + x_advance(d, v1, r + 2u64)
+                    done[a * n + b] = true
+                }
+            } else if fmt == 2u32 {
+                let c1 = class_of(d, sub + u16_at(d, sub + 8u64).to_u64(), gids[a])
+                let (n1, n2) = (u16_at(d, sub + 12u64).to_u64(), u16_at(d, sub + 14u64).to_u64())
+                for b in 0..n {
+                    if done[a * n + b] { continue }
+                    if c1 < n1 && classes[b] < n2 {
+                        total[a * n + b] = total[a * n + b] + x_advance(d, v1, sub + 16u64 + (c1 * n2 + classes[b]) * (one + two))
+                    }
+                    done[a * n + b] = true
+                }
+            }
+        }
+    }
+    total
+}
+
+/// The first of `count` pair records at `set`, `rec` bytes each, that is not
+/// before `from` and whose second glyph is `g` or one after it. The steps
+/// grow, so a near one is found at once, and a far one still soon.
+fn pair_from(d: [u8], set: u64, rec: u64, from: u64, count: u64, g: u32) -> u64 {
+    let (lo, hi, step) = (from, from, 1u64)
+    while hi < count && u16_at(d, set + hi * rec) < g {
+        lo = hi + 1u64
+        hi = hi + step
+        step = step * 2u64
+    }
+    hi = std.num.min(hi, count)
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if u16_at(d, set + mid * rec) < g { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
 }
 
 /// The X advance pair subtable `sub` gives `left` then `right`, if it
