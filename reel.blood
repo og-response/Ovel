@@ -360,6 +360,7 @@ const BY_KEY: f32 = 0.05
 
 /// Two pictures of one thing on each other with a line between them. A press
 /// or a drag anywhere on them moves the line, and so do the arrow keys.
+/// Call `cover` once the pictures are there: it lays the line over them.
 pub struct BeforeAfter {
     /// Takes the focus and the pointer.
     node: u32
@@ -387,16 +388,25 @@ pub fn before_after(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
     let inner = t.add_scroll_layer(cut)
     let before = t.add_node(cut, ovel.core.KIND_BOX, inner, x, y, w, h, 0u32, theme.text)
     let b = BeforeAfter { node, before, before_layer: inner, after, cut, line: NO_NODE, shade: NO_NODE, knob: NO_NODE, marks: [NO_NODE; 4], at: std.f32.clamp(at, 0.0, 1.0), held: false }
-    // The line is over both pictures, in a layer that is cut at their edges.
-    let over = t.add_scroll_layer(node)
-    b.line = t.add_node(node, ovel.core.KIND_BOX, over, x, y, 1.0, h, 0xFFFFFFFFu32, theme.text)
-    b.shade = t.add_node(node, ovel.core.KIND_BOX, over, x, y, KNOB + 6.0, KNOB + 6.0, 0x00000060u32, theme.text)
-    t.set_radius(b.shade, 0.5 * KNOB)
-    t.set_soft(b.shade, 6.0)
-    b.knob = t.add_node(node, ovel.core.KIND_BOX, over, x, y, KNOB, KNOB, 0xFFFFFFFFu32, theme.text)
-    for i in 0..4u64 { b.marks[i] = t.add_node(node, ovel.core.KIND_LINE, over, x, y, 0.0, 0.0, 0x27272AFFu32, theme.text) }
     b.place(mut t)
     b
+}
+
+/// Lay the line and its knob over the pictures. Nodes paint in the order they
+/// were added, so this comes after all that is on them.
+pub fn BeforeAfter.cover(mut b: BeforeAfter, mut t: ovel.core.Tree) {
+    if b.line != NO_NODE { return }
+    let i = b.node.to_u64()
+    let (x, y, h) = (t.x[i], t.y[i], t.h[i])
+    // Its layer is cut at the edges of the pictures.
+    let over = t.add_scroll_layer(b.node)
+    b.line = t.add_node(b.node, ovel.core.KIND_BOX, over, x, y, 1.0, h, 0xFFFFFFFFu32, 0u32)
+    b.shade = t.add_node(b.node, ovel.core.KIND_BOX, over, x, y, KNOB + 6.0, KNOB + 6.0, 0x00000060u32, 0u32)
+    t.set_radius(b.shade, 0.5 * KNOB)
+    t.set_soft(b.shade, 6.0)
+    b.knob = t.add_node(b.node, ovel.core.KIND_BOX, over, x, y, KNOB, KNOB, 0xFFFFFFFFu32, 0u32)
+    for k in 0..4u64 { b.marks[k] = t.add_node(b.node, ovel.core.KIND_LINE, over, x, y, 0.0, 0.0, 0x27272AFFu32, 0u32) }
+    b.place(mut t)
 }
 
 fn BeforeAfter.place(b: BeforeAfter, mut t: ovel.core.Tree) {
@@ -404,6 +414,7 @@ fn BeforeAfter.place(b: BeforeAfter, mut t: ovel.core.Tree) {
     let (x, y, w, h) = (t.x[i], t.y[i], t.w[i], t.h[i])
     let at = on_pixel(t, w * b.at)
     let _ = t.set_rect(b.cut, x, y, at, h)
+    if b.line == NO_NODE { return }
     let _ = t.set_rect(b.line, x + at - 0.5, y, 1.0, h)
     let (mx, my) = (x + at, y + 0.5 * h)
     // The knob is a little larger while it is held.

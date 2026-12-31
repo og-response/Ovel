@@ -371,6 +371,7 @@ test "endless row: it stands under the pointer, and an item with the focus comes
 test "before and after: the line follows the pointer and the keys, and the pictures stay" {
     let t = ovel.core.Tree.new()
     let b = ovel.reel.before_after(mut t, NO, 0u16, theme(), 10.0, 10.0, 200.0, 80.0, 0.5)
+    b.cover(mut t)
     let cut = b.cut.to_u64()
     assert t.w[cut] == 100.0 && b.on_press(mut t, b.knob, 60.0) && near(b.at, 0.25) && t.w[cut] == 50.0
     assert t.w[b.knob.to_u64()] > 19.0 && t.w[b.before.to_u64()] == 200.0
@@ -381,6 +382,24 @@ test "before and after: the line follows the pointer and the keys, and the pictu
     assert b.at == 1.0 && t.w[b.knob.to_u64()] == 18.0
     assert b.on_key(mut t, b.node, ovel.input.KEY_LEFT) && near(b.at, 0.95) && b.on_key(mut t, b.node, ovel.input.KEY_HOME) && b.at == 0.0
     assert !b.on_key(mut t, NO, ovel.input.KEY_LEFT) && !b.on_key(mut t, b.node, ovel.input.KEY_TAB)
+}
+
+test "before and after: the line lies over pictures made of nodes" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.reel.before_after(mut t, NO, 0u16, theme(), 0.0, 0.0, 60.0, 40.0, 0.5)
+    let _ = t.add_node(b.after, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60.0, 40.0, theme().ok, 0u32)
+    let _ = t.add_node(b.before, ovel.core.KIND_BOX, b.before_layer, 0.0, 0.0, 60.0, 40.0, theme().warn, 0u32)
+    b.cover(mut t)
+    b.cover(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 40u32, BLACK)
+    let _ = t.commit_frame()
+    let _ = dl.sync(t)
+    ovel.render.rasterize(dl, mut fb)
+    let row = 20u64 * 60u64
+    assert fb.pixels[row + 2u64] == theme().warn && fb.pixels[row + 57u64] == theme().ok
+    // The knob, clear of the marks on it.
+    assert fb.pixels[24u64 * 60u64 + 26u64] == 0xFFFFFFFFu32
 }
 
 test "confetti: it lets clicks through, has fallen after a while, and uses its nodes again" {
@@ -426,6 +445,7 @@ test "alive: a repaint of the damage is the whole frame, whatever moves" {
     let photo = ovel.reel.before_after(mut t, NO, 0u16, th, 100.0, 130.0, 80.0, 40.0, 0.5)
     t.set_bg(photo.before, th.warn)
     t.set_bg(photo.after, th.accent)
+    photo.cover(mut t)
     let paper = ovel.reel.confetti(NO, 0u16, th, 0.0, 0.0, 260.0, 200.0)
     card.lay_page(mut t, 0u16, th, 260.0, 200.0, 180.0, 220.0)
     let _ = t.add_node(card.page, ovel.core.KIND_BOX, card.layer, 60.0, 30.0, 80.0, 60.0, th.ok, th.text)

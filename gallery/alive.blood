@@ -87,6 +87,7 @@ pub fn build_alive(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, 
     let photo = ovel.reel.before_after(mut t, NONE, layer, theme, 264.0, top + 140.0, 160.0, 94.0, 0.5)
     hills(mut t, photo.after, layer, 264.0, top + 140.0, 160.0, 94.0, 0x7C3AEDFFu32, 0xFB923CFFu32, 0xFDE68AFFu32, 0x4C1D95FFu32, 0x1E1B4BFFu32)
     hills(mut t, photo.before, photo.before_layer, 264.0, top + 140.0, 160.0, 94.0, 0x6B7280FFu32, 0x9CA3AFFFu32, 0xD1D5DBFFu32, 0x4B5563FFu32, 0x1F2937FFu32)
+    photo.cover(mut t)
 
     heading(mut t, theme, layer, "A card that opens", 440.0, top + 126.0)
     let story = ovel.launch.opening_card(mut t, NONE, layer, theme, 440.0, top + 140.0, 184.0, 94.0)
