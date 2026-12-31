@@ -298,7 +298,7 @@ fn same_page(mut t: ovel.core.Tree, zoom: f32, bg: u32) needs { Native, std.sys.
 test "win: the gallery's second page matches the CPU, at rest and while it moves" { provide { std.sys.Host } { provide { Native } { gpu_lively() } } }
 
 /// Paths, gradients and the controls that move, on the GPU host.
-fn gpu_lively() needs { Native, std.sys.Fs } {
+fn gpu_lively() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
     let theme = ovel.visual.Theme.crimson()
     let small = ovel.core.Tree.new()
@@ -314,7 +314,7 @@ fn gpu_lively() needs { Native, std.sys.Fs } {
     b.pose(mut t)
     let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
     let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
-    let .Some(host) = WinHost.offscreen(w.to_i32(), h.to_i32(), theme.bg, true) else { assert false; return }
+    let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
     // At rest, then halfway through a rolling number and a new mark on the
     // chart, drawn from damage rects only.
     for step in 0..4u64 {
