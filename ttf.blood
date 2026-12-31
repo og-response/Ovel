@@ -272,6 +272,19 @@ pub fn Face.bounds(f: Face, gid: u32) -> (i32, i32, i32, i32) {
     (i16_at(d, lo + 2u64), i16_at(d, lo + 4u64), i16_at(d, lo + 6u64), i16_at(d, lo + 8u64))
 }
 
+/// Glyph `gid` fills nothing: it has no outline, or one of fewer than three
+/// points, which enclose no area. A space is like that, and so are the glyphs
+/// of a font that keeps its signs as pictures.
+pub fn Face.is_blank(f: Face, gid: u32) -> bool {
+    let (lo, hi) = f.glyph_range(gid)
+    if hi < lo + 10u64 { return true }
+    let d = f.data.view_of()
+    let contours = i16_at(d, lo)
+    // A compound glyph takes its outline from others.
+    if contours < 0i32 { return false }
+    contours == 0i32 || u16_at(d, lo + 8u64 + contours.to_u64() * 2u64) < 2u32
+}
+
 const ON_CURVE: u32 = 1u32
 const X_SHORT: u32 = 2u32
 const Y_SHORT: u32 = 4u32

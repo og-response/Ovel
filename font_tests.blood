@@ -1144,6 +1144,71 @@ fn render_fallback() needs { std.sys.Fs } {
     assert (two.x - one.x - 8i32).abs() <= 1i32
 }
 
+test "font: a fallback whose glyph for a character is blank does not have it, unless it is a space" { provide { std.sys.Host } { fallback_blank() } }
+
+fn fallback_blank() needs { std.sys.Fs } {
+    // A font of pictures: it lists the emoji, and its glyph has no outline.
+    let pictures = [(0x3000u32, 32u32), (0x1F389u32, 32u32)]
+    let f = inter(13.0)
+    let .Some(face) = remapped(pictures) else { assert false; return }
+    f.add_fallback(move face)
+    assert f.glyph(0x1F389u32) == 0u32 && f.advance_px(0x1F389u32) == inter(13.0).advance_px(0x1F389u32)
+    // The wide space is there, and it is as wide as that font says.
+    assert f.glyph(0x3000u32) != 0u32 && near(f.advance_px(0x3000u32), 0.6 * 13.0)
+    // The next fallback draws it.
+    let .Some(face) = remapped([(0x1F389u32, 71u32)]) else { assert false; return }
+    let r = ovel.ttf.Raster.new()
+    let want = ovel.ttf.Mask.new()
+    r.glyph(face, face.glyph_id(0x1F389u32), 13.0 / face.upem.to_f32(), 0.0, mut want)
+    f.add_fallback(move face)
+    let got = ovel.ttf.Mask.new()
+    f.rasterize(f.glyph(0x1F389u32), 1.0, 0.0, mut r, mut got)
+    assert got.pixels == want.pixels && mask_ink(got) > 0u64
+}
+
+test "ttf: a glyph with nothing to fill is blank" { provide { std.sys.Host } { ttf_blank() } }
+
+fn ttf_blank() needs { std.sys.Fs } {
+    let d = test_font_bytes("JetBrainsMonoNL-Regular.ttf")
+    let .Some(face) = ovel.ttf.Face.parse(d.clone()) else { assert false; return }
+    assert face.is_blank(face.glyph_id(32u32)) && face.is_blank(face.glyphs)
+    // Letters, a dot, and one made of two others.
+    for code in [73u32, 46u32, 233u32] { assert !face.is_blank(face.glyph_id(code)) }
+    // Two points enclose nothing.
+    let gid = face.glyph_id(73u32)
+    let (lo, _) = face.glyph_range(gid)
+    put(mut d, lo, 2u64, 1u64)
+    put(mut d, lo + 10u64, 2u64, 1u64)
+    let .Some(cut) = ovel.ttf.Face.parse(d.clone()) else { assert false; return }
+    let r = ovel.ttf.Raster.new()
+    let m = ovel.ttf.Mask.new()
+    r.glyph(cut, gid, 0.1, 0.0, mut m)
+    assert cut.is_blank(gid) && mask_ink(m) == 0u64
+    put(mut d, lo + 10u64, 2u64, 2u64)
+    let .Some(cut) = ovel.ttf.Face.parse(move d) else { assert false; return }
+    assert !cut.is_blank(gid)
+}
+
+test "font: a system's own emoji font never leaves an emoji unseen" { provide { std.sys.Host } { system_emoji()? } }
+
+/// Apple's keeps its emoji as pictures, and Microsoft's has outlines too.
+fn system_emoji() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in ["/System/Library/Fonts/Apple Color Emoji.ttc", "C:/Windows/Fonts/seguiemj.ttf"] {
+        if !std.sys.Fs.exists(path)? { continue }
+        let data = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut data)?
+        let .Some(face) = ovel.ttf.Face.parse(data.into_vec()) else { continue }
+        let f = inter(13.0)
+        f.add_fallback(move face)
+        let r = ovel.ttf.Raster.new()
+        let m = ovel.ttf.Mask.new()
+        for c in [0x1F389u32, 0x1F600u32, 0x1F680u32, 0x1F4C1u32, 0x1F44Du32, 0x1F331u32] {
+            f.rasterize(f.glyph(c), 4.0, 0.0, mut r, mut m)
+            assert mask_ink(m) > 0u64
+        }
+    }
+}
+
 test "font: a letter node takes its glyph from a fallback too" { provide { std.sys.Host } { fallback_letter() } }
 
 /// The first character of `s` as a letter, three times the size of `ui`.

@@ -228,9 +228,10 @@ pub fn Font.from_ttf(move data: Vec<u8>, size_px: f32) -> Option<Font> {
 
 /// Draw the characters this font lacks from `face`, at the same size and on
 /// the same baseline. With several fallbacks, the first that has a character
-/// draws it, so their order picks between Japanese and Chinese shapes. Line
-/// height stays the font's own. Add them before a tree takes the font. The
-/// bitmap font takes none.
+/// draws it, so their order picks between Japanese and Chinese shapes. One
+/// that keeps a character as a picture, as fonts of color emoji do, does not
+/// have it. Line height stays the font's own. Add them before a tree takes
+/// the font. The bitmap font takes none.
 pub fn Font.add_fallback(mut f: Font, move face: ovel.ttf.Face) {
     if f.face is .None { return }
     f.fallbacks.push(Fallback { face, scale: 0.0 })
@@ -331,7 +332,20 @@ pub fn Font.glyph(f: Font, code: u32) -> u32 {
     f.find_glyph(code)
 }
 
-/// `glyph`, looked up in the faces.
+/// `code` shows nothing in any font: a space, a control character, or one
+/// that only acts on its neighbours, as a joiner does.
+fn is_unseen(code: u32) -> bool {
+    if code <= 32u32 || (code >= 127u32 && code <= 160u32) { return true }
+    if code >= 0x2000u32 && code <= 0x206Fu32 { return code <= 0x200Fu32 || (code >= 0x2028u32 && code <= 0x202Fu32) || code >= 0x205Fu32 }
+    if code == 0xADu32 || code == 0x34Fu32 || code == 0x61Cu32 || code == 0x115Fu32 || code == 0x1160u32 { return true }
+    if code == 0x1680u32 || code == 0x17B4u32 || code == 0x17B5u32 || (code >= 0x180Bu32 && code <= 0x180Fu32) { return true }
+    if code == 0x2800u32 || code == 0x3000u32 || code == 0x3164u32 { return true }
+    if (code >= 0xFE00u32 && code <= 0xFE0Fu32) || code == 0xFEFFu32 || code == 0xFFA0u32 || (code >= 0xFFF0u32 && code <= 0xFFF8u32) { return true }
+    (code >= 0x1D173u32 && code <= 0x1D17Au32) || (code >= 0xE0000u32 && code <= 0xE0FFFu32)
+}
+
+/// `glyph`, looked up in the faces. A fallback whose glyph is blank does not
+/// have the character, unless it is one that shows nothing.
 fn Font.find_glyph(f: Font, code: u32) -> u32 {
     let .Some(face) = f.face else { return 0u32 }
     let g = face.glyph_id(code)
@@ -339,7 +353,7 @@ fn Font.find_glyph(f: Font, code: u32) -> u32 {
     let n: u32 = 1u32
     for b in f.fallbacks {
         let g = b.face.glyph_id(code)
-        if g != 0u32 { return (n << FACE_SHIFT) | g }
+        if g != 0u32 && (!b.face.is_blank(g) || is_unseen(code)) { return (n << FACE_SHIFT) | g }
         n = n + 1u32
     }
     0u32
