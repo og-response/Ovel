@@ -1,0 +1,38 @@
+/// The moving backgrounds, each at 640x400 pixels: what one picture costs to
+/// work out and what the frame that shows it costs to prepare and to draw.
+namespace ovel_vs_organza
+
+pub fn time_backdrops() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for kind in 0u8..ovel.backdrop.KINDS {
+        let t = ovel.core.Tree.with_capacity(1024u64)
+        t.set_zoom(2.0)
+        let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 640.0, 400.0, 0x101010FFu32, 0u32)
+        let dl = ovel.render.DrawList.with_capacity(1024u64)
+        let b = ovel.backdrop.backdrop(mut t, 0u32, 0u16, kind, 40.0, 40.0, 320.0, 200.0)
+        let fb = ovel.render.FrameBuffer.new(1280u32, 800u32, 0x101010FFu32)
+        let (made, sent, drawn) = (Vec.with_capacity<u64>(200u64), Vec.with_capacity<u64>(200u64), Vec.with_capacity<u64>(200u64))
+        for n in 0..220u64 {
+            let t0 = std.perf.now_ns()
+            let _ = b.tick(mut t, mut dl.images, 0.0334)
+            let t1 = std.perf.now_ns()
+            let (_, _) = t.commit_frame()
+            let _ = dl.sync(t)
+            let t2 = std.perf.now_ns()
+            let _ = ovel.render.repaint(mut dl, mut fb, 0x101010FFu32)
+            let t3 = std.perf.now_ns()
+            if n >= 20u64 {
+                made.push(t1 - t0)
+                sent.push(t2 - t1)
+                drawn.push(t3 - t2)
+            }
+        }
+        let bytes = dl.images.bytes_used() + b.field.len() * 4u64
+        std.sys.Stdio.write_out("${ovel.backdrop.name(kind)}: picture ${middle(mut made)} us, frame ${middle(mut sent)} us, drawing ${middle(mut drawn)} us, picture and field ${bytes / 1024u64} KB\n")?
+    }
+}
+
+/// The median of some times in nanoseconds, in microseconds.
+fn middle(mut v: Vec<u64>) -> u64 {
+    v.sort()
+    v[v.len() / 2u64] / 1000u64
+}

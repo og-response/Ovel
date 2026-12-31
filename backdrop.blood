@@ -1,0 +1,1062 @@
+/// Ovel Backdrop — moving backgrounds: satin, northern lights, ink in water,
+/// a pond of dots, light from above, a flight among stars, liquid metal, the
+/// lines of a map, threads of light, dunes, a lagoon and glowing tiles.
+///
+/// Each is worked out on the CPU into a picture that one `KIND_IMAGE` node
+/// shows. The soft ones are worked out at a quarter of the node's pixels a
+/// side or fewer and stretched; the crisp ones at every pixel, up to `MOST`
+/// of them. So a backdrop costs the same at any size past that, needs no
+/// video card, and looks the same on every system.
+///
+/// The app calls `tick` each frame. A picture is made only when the last one
+/// is older than the look's `fps` allows, and none while the node is
+/// scrolled out of its view.
+namespace ovel.backdrop
+
+pub const SATIN: u8 = 0u8
+pub const BOREALIS: u8 = 1u8
+pub const BLOOM: u8 = 2u8
+pub const POND: u8 = 3u8
+pub const SKYLIGHT: u8 = 4u8
+pub const DRIFT: u8 = 5u8
+pub const MERCURY: u8 = 6u8
+pub const TERRAIN: u8 = 7u8
+pub const STRINGS: u8 = 8u8
+pub const DUNE: u8 = 9u8
+pub const LAGOON: u8 = 10u8
+pub const MOSAIC: u8 = 11u8
+/// How many there are.
+pub const KINDS: u8 = 12u8
+
+/// The most points a picture is worked out at.
+const MOST: f32 = 300000.0
+const TURN: f32 = 6.2831853
+
+/// How a backdrop looks. `look` gives each kind its own.
+@derive(Copy)
+pub struct Look {
+    /// `0xRRGGBBAA` with full alpha; mostly from the ground to the light.
+    colors: [u32; 4]
+    /// How large the pattern is.
+    scale: f32
+    /// How deep its folds, waves and lights are.
+    strength: f32
+    /// How fast time goes in it.
+    speed: f32
+    /// Satin: shine. Borealis, drift, skylight: how many stars or how much
+    /// dust. Bloom: how sharp the borders are. Pond, mosaic: the size of a
+    /// cell. Mercury: the color on edges. Terrain: how many lines. Strings:
+    /// how thick. Dune: how soft the light is. Lagoon: how thin the net is.
+    detail: f32
+    /// The grain of a film over dunes.
+    grain: f32
+    /// The most pictures in a second.
+    fps: f32
+}
+
+/// The look a kind has unless the app gives another.
+pub fn look(kind: u8) -> Look requires kind < KINDS {
+    let colors: [[u32; 4]; 12] = [
+        [0x150722FFu32, 0x5A2799FFu32, 0xA86CF2FFu32, 0xF6E9FFFFu32],
+        [0x07101FFFu32, 0x2FE6A0FFu32, 0x2AA6E8FFu32, 0x9A4DFFFFu32],
+        [0xFF6A3DFFu32, 0xFFC371FFu32, 0xE0457BFFu32, 0x4A2BE0FFu32],
+        [0x0B0F1AFFu32, 0x27406EFFu32, 0x3F8CFFFFu32, 0xB8F2FFFFu32],
+        [0x090B14FFu32, 0x2B4ACBFFu32, 0x7FA8FFFFu32, 0xFFF1D6FFu32],
+        [0x05060FFFu32, 0x5A2BD0FFu32, 0xD0457BFFu32, 0xEAF1FFFFu32],
+        [0x07080BFFu32, 0x3B4252FFu32, 0xA9B4C6FFu32, 0xFFFFFFFFu32],
+        [0x0A1210FFu32, 0x1F6B57FFu32, 0x39C58FFFu32, 0xE9FFD9FFu32],
+        [0x0A0814FFu32, 0x3D7BFFFFu32, 0xB05CFFFFu32, 0xFF6FA8FFu32],
+        [0x2B1B5AFFu32, 0xB23A6EFFu32, 0xF47A2FFFu32, 0xFFDF9EFFu32],
+        [0x04364FFFu32, 0x0B7A94FFu32, 0x2FC4C4FFu32, 0xEAFFF4FFu32],
+        [0x0B0B12FFu32, 0x1C1F33FFu32, 0x5B5BF0FFu32, 0xFFA9D6FFu32],
+    ]
+    Look { colors: colors[kind.to_u64()], scale: 1.0, strength: 1.0, speed: 1.0, detail: 1.0, grain: if kind == DUNE { 0.2 } else { 0.0 }, fps: 30.0 }
+}
+
+pub fn name(kind: u8) -> str requires kind < KINDS {
+    ["Satin", "Borealis", "Bloom", "Pond", "Skylight", "Drift", "Mercury", "Terrain", "Strings", "Dune", "Lagoon", "Mosaic"][kind.to_u64()].clone()
+}
+
+/// The pointer changes this kind.
+pub fn answers(kind: u8) -> bool { kind != SATIN && kind != BOREALIS && kind != DUNE }
+
+pub struct Backdrop {
+    /// The picture. Give it a radius to round the backdrop's corners.
+    node: u32
+    kind: u8
+    /// Read by the next picture; `set_look` changes it.
+    look: Look
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// The stars or the dust, over the picture.
+    stars: Vec<u32>
+    /// Heights, columns and the like while a picture is worked out.
+    field: Vec<f32>
+    row: Vec<u32>
+    /// Seconds in the pattern, and since the last picture.
+    time: f32
+    since: f32
+    /// The pointer from the corner, if it is over it, and how near it counts.
+    at: (f32, f32)
+    over: bool
+    near: f32
+    stale: bool
+}
+
+/// What a picture is told. Lengths are in pixels of a screen of two pixels
+/// a unit, so that a pattern has the same size on any screen.
+@derive(Copy)
+struct Shot {
+    t: f32
+    w: f32
+    h: f32
+    /// Points across and down, and how far apart they are.
+    gw: u64
+    gh: u64
+    step: f32
+    /// One unit of the pattern.
+    unit: f32
+    px: f32
+    py: f32
+    near: f32
+    strength: f32
+    detail: f32
+    scale: f32
+    grain: f32
+}
+
+/// A backdrop of `kind` over the rect. What goes on it is added after it.
+pub fn backdrop(mut t: ovel.core.Tree, parent: u32, layer: u16, kind: u8, x: f32, y: f32, w: f32, h: f32) -> Backdrop requires kind < KINDS {
+    let node = t.add_node(parent, ovel.core.KIND_IMAGE, layer, x, y, w, h, 0u32, 0xFFFFFFFFu32)
+    let area = 4.0 * w * h
+    let share = if kind == BOREALIS { 0.0005f32 } else if kind == SKYLIGHT { 0.0006f32 } else if kind == DRIFT { 0.0011f32 } else { 0.0f32 }
+    let count = std.f32.min(area * share, 400.0).to_u64()
+    let stars = Vec.with_capacity<u32>(count)
+    for _ in 0..count { stars.push(t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, 0u32)) }
+    let b = Backdrop {
+        node, kind, look: look(kind), x, y, w, h, stars, field: Vec.new<f32>(), row: Vec.new<u32>()
+        time: 0.0, since: 0.0, at: (0.0, 0.0), over: false, near: 0.0, stale: true
+    }
+    b
+}
+
+/// Other colors, another scale, speed or strength, from the next `tick` on.
+pub fn Backdrop.set_look(mut b: Backdrop, look: Look) {
+    b.look = look
+    b.stale = true
+}
+
+/// The backdrop fills another rect.
+pub fn Backdrop.set_rect(mut b: Backdrop, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if b.x == x && b.y == y && b.w == w && b.h == h { return }
+    b.x = x
+    b.y = y
+    b.w = w
+    b.h = h
+    b.stale = true
+    let _ = t.set_rect(b.node, x, y, w, h)
+}
+
+/// The pointer is at (`x`, `y`) on the screen, over `node`: the backdrop
+/// answers while that is itself or something on the same layer over it.
+pub fn Backdrop.on_move(mut b: Backdrop, t: ovel.core.Tree, x: f32, y: f32) {
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let (px, py) = (x + v.dx - b.x, y + v.dy - b.y)
+    b.over = answers(b.kind) && x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1 && px >= 0.0 && px < b.w && py >= 0.0 && py < b.h
+    if b.over { b.at = (px, py) }
+}
+
+/// The pointer left the window.
+pub fn Backdrop.on_leave(mut b: Backdrop) { b.over = false }
+
+/// `dt_s` seconds went by. Makes a new picture when it is time for one and
+/// the backdrop is in view. True while it goes on: always, unless its speed
+/// is 0 and the pointer is not at it.
+pub fn Backdrop.tick(mut b: Backdrop, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let to: f32 = if b.over { 1.0 } else { 0.0 }
+    b.time = b.time + dt * b.look.speed
+    // Hours on, the steps of a number this size would show: it begins again.
+    if b.time > 14400.0 { b.time = b.time - 14400.0 }
+    b.since = b.since + dt
+    let pulled = b.near != to
+    b.near = b.near + (to - b.near) * std.f32.min(6.0 * dt, 1.0)
+    if std.f32.abs(to - b.near) < 0.004 { b.near = to }
+    let moves = b.look.speed != 0.0 || pulled || b.near > 0.0
+    if !b.stale && (!moves || b.since + 0.002 < 1.0 / b.look.fps || !b.in_view(t)) { return moves }
+    b.since = 0.0
+    b.stale = false
+    b.paint(mut t, mut images)
+    moves
+}
+
+fn Backdrop.in_view(b: Backdrop, t: ovel.core.Tree) -> bool {
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let (x, y) = (b.x - v.dx, b.y - v.dy)
+    x < v.x1 && x + b.w > v.x0 && y < v.y1 && y + b.h > v.y0
+}
+
+/// How many screen pixels, at two a unit, the points of a kind are apart.
+fn spacing(kind: u8) -> f32 {
+    let of: [f32; 12] = [4.0f32, 4.0, 8.0, 1.0, 4.0, 8.0, 2.0, 1.0, 1.0, 2.0, 3.0, 1.0]
+    of[kind.to_u64()]
+}
+
+fn Backdrop.paint(mut b: Backdrop, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let zoom = t.zoom
+    let (w, h) = (std.f32.max((b.w * zoom).round(), 1.0), std.f32.max((b.h * zoom).round(), 1.0))
+    let apart = std.f32.max((spacing(b.kind) * 0.5 * zoom).round(), 1.0)
+    while w * h > MOST * apart * apart { apart = apart + 1.0 }
+    let (gw, gh) = ((w / apart).ceil().to_u64(), (h / apart).ceil().to_u64())
+    let step = b.w * 2.0 / gw.to_f32()
+    let s = Shot {
+        t: b.time, w: b.w * 2.0, h: b.h * 2.0, gw, gh, step
+        unit: (4.0 * b.w * b.h).sqrt() * std.f32.max(b.look.scale, 0.01)
+        px: b.at.0 * 2.0, py: b.at.1 * 2.0, near: b.near
+        strength: b.look.strength, detail: b.look.detail, scale: b.look.scale, grain: b.look.grain
+    }
+    // The last picture's pixels are used again.
+    let px = images.remove(t.image_of(b.node))
+    let n = gw * gh
+    px.truncate(std.num.min(px.len(), n))
+    while px.len() < n { px.push(255u32) }
+    // A row in whole eights.
+    b.row.clear()
+    for _ in 0..(gw + 7u64) / 8u64 * 8u64 { b.row.push(255u32) }
+    match b.kind {
+        0u8 => { satin(s, b.look, mut b.field, mut b.row, mut px) }
+        1u8 => { borealis(s, b.look, mut b.field, mut b.row, mut px) }
+        2u8 => { bloom(s, b.look, mut b.row, mut px) }
+        3u8 => { pond(s, b.look, mut b.field, mut b.row, mut px) }
+        4u8 => { skylight(s, b.look, mut b.row, mut px) }
+        5u8 => { drift(s, b.look, mut b.row, mut px) }
+        6u8 => { mercury(s, b.look, mut b.field, mut b.row, mut px) }
+        7u8 => { terrain(s, b.look, mut b.field, mut b.row, mut px) }
+        8u8 => { strings(s, b.look, mut b.field, mut b.row, mut px) }
+        9u8 => { dune(s, b.look, mut b.field, mut b.row, mut px) }
+        10u8 => { lagoon(s, b.look, mut b.row, mut px) }
+        _ => { mosaic(s, b.look, mut b.field, mut b.row, mut px) }
+    }
+    t.set_image(b.node, images.add(gw.to_u32(), gh.to_u32(), px))
+    b.place_stars(mut t, s)
+}
+
+// --------------------------------------------------------------- patterns
+
+/// Between 0 and 1.
+fn unit_of(v: f32) -> f32 { std.f32.min(std.f32.max(v, 0.0), 1.0) }
+
+/// From 0 at `a` to 1 at `b`, without a corner.
+fn ease_of(a: f32, b: f32, v: f32) -> f32 {
+    let k = unit_of((v - a) / (b - a))
+    k * k * (3.0 - 2.0 * k)
+}
+
+fn room_for(mut v: Vec<f32>, n: u64) { while v.len() < n { v.push(0.0) } }
+
+/// The colors of a look as light, which is how they mix.
+fn lights(look: Look) -> [Ink; 4] {
+    [ink(look.colors[0]).light(), ink(look.colors[1]).light(), ink(look.colors[2]).light(), ink(look.colors[3]).light()]
+}
+
+/// The four colors one after the other, from 0 to 1, as light.
+@inline(always)
+fn ramp(c: [Ink; 4], v: simd<f32, 8>) -> Inks {
+    let at = v * all(3.0)
+    c[0].wide().mix(c[1].wide(), ease(0.0, 1.0, at)).mix(c[2].wide(), ease(1.0, 2.0, at)).mix(c[3].wide(), ease(2.0, 3.0, at))
+}
+
+/// From `a` over `b` to `c`, as light: `b` is there where `one` is 1, `c` where `two` is.
+@inline(always)
+fn hue(a: Ink, b: Ink, c: Ink, one: simd<f32, 8>, two: simd<f32, 8>) -> Inks {
+    a.wide().mix(b.wide(), unit(one)).mix(c.wide(), unit(two))
+}
+
+/// A place in the middle of points `i` to `i + 7`, from the middle of the box, in units.
+@inline(always)
+fn places(s: Shot, i: u64) -> simd<f32, 8> {
+    let by = s.step / s.unit
+    steps((i.to_f32() + 0.5) * by - 0.5 * s.w / s.unit, by)
+}
+
+fn place(s: Shot, j: u64) -> f32 { ((j.to_f32() + 0.5) * s.step - 0.5 * s.h) / s.unit }
+
+@inline(always)
+fn cloth(x: simd<f32, 8>, y: simd<f32, 8>, t: f32) -> simd<f32, 8> {
+    let qx = x + all(0.42) * wave(y * all(1.5) + all(t * 0.7)) + all(0.16) * wave(y * all(3.7) + all(1.7 - t * 0.9))
+    let qy = y + all(0.30) * wave(qx * all(1.9) - all(t * 0.5)) + all(0.10) * wave(qx * all(4.3) + all(t * 0.8))
+    let long = wave(qx * all(4.2) + all(0.9) * wave(qy * all(1.3) + all(t * 0.4)))
+    let short = wave(qx * all(9.7) + qy * all(1.9) - all(t * 0.6) + all(1.6) * wave(qy * all(2.1)))
+    all(0.50) * long + all(0.20) * short * (all(0.65) + all(0.35) * long)
+}
+
+/// Satin in slow folds. The cloth is a height; its slope gives the light.
+fn satin(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.55
+    let c = lights(look)
+    let (cs, sn) = (0.825336f32, -0.564642f32)
+    let wide = row.len() + 8u64
+    room_for(mut field, wide * (s.gh + 1u64))
+    for j in 0..s.gh + 1u64 {
+        let y = all(place(s, j) * 1.5)
+        let i: u64 = 0u64
+        while i < wide {
+            let x = places(s, i) * all(1.5)
+            store(cloth(x * all(cs) - y * all(sn), x * all(sn) + y * all(cs), t), mut field, j * wide + i)
+            i = i + 8u64
+        }
+    }
+    let steep = 0.42 * s.strength / (s.step * 1.5 / s.unit)
+    let (bright, soft_edge) = (ink(look.colors[3]).times(0.75 * s.detail).wide(), ink(look.colors[2]).times(0.4).wide())
+    for j in 0..s.gh {
+        let i: u64 = 0u64
+        while i < row.len() {
+            let h = load(field, j * wide + i)
+            let (gx, gy) = ((h - load(field, j * wide + i + 1u64)) * all(steep), (h - load(field, (j + 1u64) * wide + i)) * all(steep))
+            let (sx, sy) = (gx * all(cs) - gy * all(sn), gx * all(sn) + gy * all(cs))
+            let nz = all(1.0) / root(sx * sx + sy * sy + all(1.0))
+            let toward = (all(0.6611) - sx * all(0.6210) - sy * all(0.4207)) * nz
+            // Light goes a little round the folds, so that the dark side has shape too.
+            let v = all(0.5) + all(0.5) * toward
+            let soft = v * v * (all(0.78) + all(0.22) * v)
+            let sharp = unit((all(0.9114) - sx * all(0.3407) - sy * all(0.2308)) * nz)
+            let p2 = sharp * sharp
+            let p4 = p2 * p2
+            let p8 = p4 * p4
+            let p16 = p8 * p8
+            // Cloth shines where it turns away.
+            let turned = all(1.0) - nz
+            let edge = turned * root(turned) * unit(toward + all(0.35))
+            let color = ramp(c, soft * (all(0.45) + all(0.42) * ease(-0.75, 0.65, h))).root()
+            color.lit(bright.times(p16 * p16 * p4 * p2).plus(soft_edge.times(edge))).put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// Row `j` of the picture is `row`, which is a little longer.
+fn keep(row: [u32], j: u64, s: Shot, mut px: [u32]) {
+    let _ = std.slice.copy_from(mut px[j * s.gw..j * s.gw + s.gw], row[0u64..s.gw])
+}
+
+/// Curtains of light over a night sky.
+fn borealis(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.9
+    let c = lights(look)
+    let (night, first) = (ink(look.colors[0]), ink(look.colors[1]))
+    // A curtain is the same all the way up a column: its foot, and how bright it is there.
+    let n = row.len()
+    room_for(mut field, n * 6u64)
+    for k in 0..3u64 {
+        let depth = k.to_f32() * 0.5
+        let i: u64 = 0u64
+        while i < n {
+            let x = places(s, i)
+            let bend = noise(x * all(0.85) + all(depth * 7.3), all(t * 0.16 + depth)) * all(0.42) + noise(x * all(2.3) - all(t * 0.10), all(depth * 3.1 + t * 0.11)) * all(0.13)
+            let rays = all(0.62) + all(0.38) * noise(x * all(11.0) + bend * all(9.0) + all(t * 0.35), all(t * 0.22 + depth * 5.0))
+                + all(0.22) * noise(x * all(29.0) - bend * all(14.0) - all(t * 0.5), all(depth * 11.0 + t * 0.3))
+            let there = ease(-0.55, 0.65, noise(x * all(0.9) - all(t * 0.13), all(depth * 9.0 + t * 0.07)) + all(0.12))
+            store(bend + all(0.24 - depth * 0.20), mut field, 2u64 * k * n + i)
+            store(above(rays, 0.0) * there * all((2.1 - depth * 0.8) * s.strength), mut field, (2u64 * k + 1u64) * n + i)
+            i = i + 8u64
+        }
+    }
+    for j in 0..s.gh {
+        let y = all(place(s, j))
+        let down = (j.to_f32() + 0.5) * s.step / s.h
+        let sky = night.times(0.55 + 0.75 * down).plus(first.times(0.10 * ease_of(0.45, 1.05, down)))
+        let i: u64 = 0u64
+        while i < n {
+            let color = sky.wide()
+            for k in 0..3u64 {
+                let up = load(field, 2u64 * k * n + i) - y
+                if !any(up > all(-0.07)) { continue }
+                let high = above(up, 0.0)
+                // Brightest at the foot, and then up as far as the rays reach.
+                let light = ease(-0.07, 0.035, up) * (fade(high * all(2.9 - k.to_f32() * 0.5)) + all(0.55) * fade(high * all(13.0))) * load(field, (2u64 * k + 1u64) * n + i)
+                let at = high * all(3.23)
+                let h = hue(c[1], c[2], c[3], at, at - all(0.75)).root()
+                color = color.lit(Inks { r: h.r * root(h.r), g: h.g * root(h.g), b: h.b * root(h.b) }.times(light))
+            }
+            color.put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// Four colors that flow into each other like ink in water.
+fn bloom(s: Shot, look: Look, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.32
+    let c = lights(look)
+    let mid: [(f32, f32); 4] = [
+        (0.46 * (t * 0.9).cos(), 0.34 * (t * 1.1).sin()), (0.50 * (t * 0.7 + 2.2).cos(), 0.36 * (t * 0.8 + 1.4).sin()),
+        (0.48 * (t * 0.8 + 4.1).cos(), 0.38 * (t + 3.6).sin()), (0.40 * (t * 0.6 + 0.6).sin(), 0.42 * (t * 0.9 + 5.2).cos()),
+    ]
+    let sharp = all(7.36 * std.f32.max(s.detail, 0.05))
+    let deep = s.strength
+    let (ox, oy) = ((s.px - 0.5 * s.w) / s.unit, (s.py - 0.5 * s.h) / s.unit)
+    for j in 0..s.gh {
+        let i: u64 = 0u64
+        while i < row.len() {
+            let (x, y) = (places(s, i), all(place(s, j)))
+            if s.near > 0.0 {
+                // The pointer pushes the colors away.
+                let (ax, ay) = (x - all(ox), y - all(oy))
+                let push = fade((ax * ax + ay * ay) * all(9.0)) * all(0.55 * s.near)
+                x = x + ax * push
+                y = y + ay * push
+            }
+            let (px1, py1) = (x * all(1.35), y * all(1.35))
+            let qx = x + noise(px1 + all(t * 0.5), py1 + all(3.0)) * all(0.75 * deep)
+            let qy = y + noise(px1 + all(7.0), py1 - all(t * 0.45)) * all(0.75 * deep)
+            let (px2, py2) = (qx * all(2.1), qy * all(2.1))
+            let rx = qx + noise(px2 - all(t * 0.6), py2 + all(11.0)) * all(0.26 * deep)
+            let ry = qy + noise(px2 + all(5.0), py2 + all(t * 0.7)) * all(0.26 * deep)
+            // Told from the nearest of the four, so that one always counts in full.
+            let far = [all(0.0); 4]
+            let nearest = all(1000.0)
+            for k in 0..4u64 {
+                let (ax, ay) = (rx - all(mid[k].0), ry - all(mid[k].1))
+                far[k] = ax * ax + ay * ay
+                nearest = std.simd.f32x8.min(nearest, far[k])
+            }
+            let (color, sum) = (Inks { r: all(0.0), g: all(0.0), b: all(0.0) }, all(0.0))
+            for k in 0..4u64 {
+                let w = fade((far[k] - nearest) * sharp)
+                color = color.plus(c[k].wide().times(w))
+                sum = sum + w
+            }
+            // A soft light where the ink is thick.
+            let thick = all(0.97) + all(0.13) * noise(rx * all(1.6) + all(21.0 + t * 0.3), ry * all(1.6) + all(21.0 + t * 0.3))
+            color.times(all(1.0) / sum).root().times(thick).put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// Points from the start of the box to the first whole cell of a grid of
+/// `side` points that has the box's middle at a corner, 0 or less.
+fn grid_start(n: u64, side: f32) -> f32 {
+    let half = 0.5 * n.to_f32()
+    half - (half / side).ceil() * side
+}
+
+fn swell(x: simd<f32, 8>, y: simd<f32, 8>, t: f32) -> simd<f32, 8> {
+    let (up, down) = (all(t * 0.12), all(5.0 - t * 0.10))
+    let one = wave(x * all(4.1) + y * all(2.3) - all(t * 1.3) + all(1.6) * noise(x * all(1.4) + up, y * all(1.4) + up))
+    let two = wave(y * all(4.9) - x * all(2.7) - all(t * 0.9) + all(1.2) * noise(x * all(1.1) + down, y * all(1.1) + down))
+    let (dx, dy) = (x - all(0.35), y + all(0.25))
+    let ring = wave(root(dx * dx + dy * dy) * all(9.0) - all(t * 1.7))
+    (one * all(0.45) + two * all(0.35) + ring * all(0.20)) * all(0.5) + all(0.5)
+}
+
+/// The mean of the first two of three colors by `one` and of that and the
+/// third by `two`, as `hue` gives it, for one place.
+fn one_hue(c: [Ink; 4], one: f32, two: f32) -> Ink { c[1].mix(c[2], unit_of(one)).mix(c[3], unit_of(two)).root() }
+
+/// A field of dots that waves run through, and that swell around the pointer.
+fn pond(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let ground = ink(look.colors[0])
+    let c = lights(look)
+    let side = std.f32.max(22.0 * std.f32.max(s.detail, 0.2) * std.f32.max(s.scale, 0.05) / s.step, 3.0)
+    let size = (s.w * s.h).sqrt()
+    let reach = 0.5 * side
+    // A cell is drawn eight points at a time and may run into the next one,
+    // which then draws over it: `row` has room for a cell on either side.
+    let cell = side.ceil().to_u64() + 1u64
+    let margin = cell + 8u64
+    while row.len() < s.gw + 2u64 * margin + 8u64 { row.push(255u32) }
+    let first = grid_start(s.gw, side) + reach
+    let cols = ((s.gw.to_f32() + reach - first) / side).ceil().to_u64()
+    room_for(mut field, cols + 8u64)
+    let hues = Vec.with_capacity<Ink>(cols)
+    for _ in 0..cols { hues.push(ground) }
+    let cy = grid_start(s.gh, side) + reach
+    while cy < s.gh.to_f32() + reach {
+        // How high the water is under each dot of this row.
+        let ay = cy * s.step
+        let k: u64 = 0u64
+        while k < cols {
+            let ax = steps((first + k.to_f32() * side) * s.step, side * s.step)
+            let v = above(swell((ax - all(0.5 * s.w)) * all(1.0 / size), all((ay - 0.5 * s.h) / size), s.t), 0.0)
+            let h = v * root(v) * all(s.strength)
+            if s.near > 0.0 {
+                let (dx, dy) = ((ax - all(s.px)) * all(1.0 / 150.0), all((ay - s.py) / 150.0))
+                h = h + all(s.near * 0.9) * fade((dx * dx + dy * dy) * all(2.2))
+            }
+            store(h, mut field, k)
+            k = k + 8u64
+        }
+        for k in 0..cols { hues[k] = one_hue(c, field[k] * 1.7 - 0.2, field[k] * 1.7 - 0.85) }
+        let (y0, y1) = (std.f32.max((cy - reach).round(), 0.0).to_u64(), std.f32.clamp((cy + reach).round(), 0.0, s.gh.to_f32()).to_u64())
+        for j in y0..y1 {
+            let base = ground.times(1.0 + 0.25 * (0.5 - (j.to_f32() + 0.5) / s.gh.to_f32()))
+            let gy = j.to_f32() + 0.5 - cy
+            for k in 0..cols {
+                let up = unit_of(field[k])
+                // The dot of a crest rises, and stays in its cell.
+                let (r, dy) = (side * (0.055 + 0.29 * up), gy + side * 0.14 * up)
+                let shade = 0.30 + 0.70 * unit_of(field[k] * 1.4)
+                let (halo, dot) = (base.mix(hues[k], up * 0.30 * shade).wide(), base.mix(hues[k], shade).wide())
+                let cx = first + k.to_f32() * side
+                let from = (cx - reach).round()
+                let at = (from + margin.to_f32()).to_u64()
+                let i: u64 = 0u64
+                while i < cell {
+                    let dx = steps(from + i.to_f32() + 0.5 - cx, 1.0)
+                    // The light around a dot ends where the next cell begins.
+                    let far = above(all(1.0) - (dx * dx + all(gy * gy)) * all(1.0 / (reach * reach)), 0.0)
+                    let cover = unit(all(r + 0.5) - root(dx * dx + all(dy * dy)))
+                    base.wide().mix(halo, far * far).mix(dot, cover).put(mut row, at + i)
+                    i = i + 8u64
+                }
+            }
+            let _ = std.slice.copy_from(mut px[j * s.gw..j * s.gw + s.gw], row[margin..margin + s.gw])
+        }
+        cy = cy + side
+    }
+}
+
+/// Where the light of a skylight comes from, and how it leans.
+fn source(s: Shot) -> (f32, f32, f32) {
+    let lean = (s.px / s.w - 0.5) * s.near
+    (s.w * (0.5 + 0.12 * (s.t * 0.11).sin() + 0.16 * lean), -0.42 * s.h, lean * 0.25)
+}
+
+/// Shafts of light that fall from above and lean to the pointer.
+fn skylight(s: Shot, look: Look, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t
+    let c = lights(look)
+    let dark = ink(look.colors[0]).wide()
+    let (sx, sy, lean) = source(s)
+    for j in 0..s.gh {
+        let y = (j.to_f32() + 0.5) * s.step - sy
+        let i: u64 = 0u64
+        while i < row.len() {
+            let x = steps((i.to_f32() + 0.5) * s.step - sx, s.step)
+            let far = root(x * x + all(y * y)) * all(1.0 / s.unit)
+            // The angle from straight down, closely.
+            let q = x * all(1.0 / y)
+            let angle = q / (all(1.0) + all(0.28) * q * q) - all(lean)
+            let shaft = unit(all(0.34) + all(0.52) * noise(angle * all(5.0) + all(t * 0.05), all(t * 0.10))
+                + all(0.30) * noise(angle * all(15.0) - all(t * 0.09), all(t * 0.16 + 5.0))
+                + all(0.12) * noise(angle * all(43.0) + all(t * 0.12), all(t * 0.21 + 11.0)))
+            let light = shaft * shaft * fade(angle * angle * all(2.6) + far * all(1.05)) * all(4.41 * s.strength)
+            let haze = fade(far * all(1.9)) * all(0.33 * s.strength)
+            let at = far * all(0.9) + absolute(angle) * all(0.25)
+            dark.lit(hue(c[3], c[2], c[1], at - all(0.15), at - all(0.75)).times(light + haze)).put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// A nebula. The stars before it are nodes of their own.
+fn drift(s: Shot, look: Look, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t
+    let c = lights(look)
+    let space = ink(look.colors[0]).wide()
+    let (lx, ly) = ((s.px - 0.5 * s.w) / s.unit * s.near * 0.018, (s.py - 0.5 * s.h) / s.unit * s.near * 0.018)
+    for j in 0..s.gh {
+        let y = all(place(s, j) * 1.3 + t * 0.006 + ly)
+        let i: u64 = 0u64
+        while i < row.len() {
+            let x = places(s, i) * all(1.3) + all(t * 0.015 + lx)
+            let (wx, wy) = (cloud(x + all(4.0), y + all(4.0)), cloud(x * all(1.1) - all(8.0), y * all(1.1) - all(8.0)))
+            let gas = cloud(x * all(1.2) + wx * all(1.1) + all(t * 0.012), y * all(1.2) + wy * all(1.1) + all(t * 0.012))
+            let lanes = ease(0.02, 0.30, absolute(wy + all(0.05)))
+            let light = ease(-0.38, 0.62, gas + all(0.06)) * (all(0.45) + all(0.55) * lanes) * all(1.9 * s.strength)
+            space.lit(c[1].wide().mix(c[2].wide(), ease(-0.05, 0.60, wx)).times(light)).put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+@inline(always)
+fn surface(x: simd<f32, 8>, y: simd<f32, 8>, t: f32) -> simd<f32, 8> {
+    let (ax, ay) = (x + all(0.30) * wave(y * all(2.3) + all(t * 0.8)), y + all(0.30) * cowave(x * all(1.9) - all(t * 0.7)))
+    let (bx, by) = (ax + all(0.17) * wave(ay * all(4.1) + all(1.3 - t * 0.9)), ay + all(0.17) * cowave(ax * all(3.7) + all(t * 0.6 + 0.7)))
+    let (cx, cy) = (bx + all(0.09) * wave(by * all(7.7) + all(t * 0.7)), by + all(0.09) * cowave(bx * all(8.3) - all(t * 0.5)))
+    (wave(cx * all(2.7) + cy * all(1.1)) + cowave(cy * all(3.1) - cx * all(0.7) + all(t * 0.3))) * all(0.5)
+}
+
+/// The light of a room of soft lamps from the direction `up`, 0 to 1.
+@inline(always)
+fn lamps(up: simd<f32, 8>) -> simd<f32, 8> {
+    let window = ease(0.10, 0.26, up) * (all(1.0) - ease(0.52, 0.66, up))
+    let strip = ease(-0.05, 0.0, all(0.0) - absolute(up + all(0.42)))
+    all(0.10) + all(0.80) * window + all(0.55) * (ease(0.55, 1.05, up) + strip) + all(0.42) * ease(0.20, 0.75, all(0.0) - up)
+}
+
+/// Liquid metal that mirrors a room, and dents under the pointer.
+fn mercury(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.55
+    let c = lights(look)
+    let wide = row.len() + 8u64
+    room_for(mut field, wide * (s.gh + 1u64))
+    for j in 0..s.gh + 1u64 {
+        let y = all(place(s, j) * 1.45)
+        let i: u64 = 0u64
+        while i < wide {
+            store(surface(places(s, i) * all(1.45), y, t), mut field, j * wide + i)
+            i = i + 8u64
+        }
+    }
+    let steep = all(0.40 / (s.step * 1.45 / s.unit))
+    let split = all(0.0128 * s.detail)
+    let (ox, oy) = ((s.px - 0.5 * s.w) / s.unit, (s.py - 0.5 * s.h) / s.unit)
+    for j in 0..s.gh {
+        let i: u64 = 0u64
+        while i < row.len() {
+            let h = load(field, j * wide + i)
+            let (sx, sy) = ((h - load(field, j * wide + i + 1u64)) * steep, (h - load(field, (j + 1u64) * wide + i)) * steep)
+            if s.near > 0.0 {
+                let (ax, ay) = ((places(s, i) - all(ox)) * all(1.45), all((place(s, j) - oy) * 1.45))
+                let dent = fade((ax * ax + ay * ay) * all(7.0)) * all(s.near * 3.5)
+                sx = sx - ax * dent
+                sy = sy - ay * dent
+            }
+            sx = sx * all(s.strength)
+            sy = sy * all(s.strength)
+            let nz = all(1.0) / root(sx * sx + sy * sy + all(1.0))
+            // What the metal mirrors toward the eye, from below to above.
+            let up = all(0.0) - (sy * all(1.6) + sx * all(0.7)) * nz * nz
+            let turned = all(1.0) - nz
+            let rim = turned * turned * turned * all(0.5)
+            Inks { r: ramp(c, lamps(up - split) + rim).r, g: ramp(c, lamps(up) + rim).g, b: ramp(c, lamps(up + split) + rim).b }.root().put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// The heights along a row in cell `at` of the hills, `fy` of the way down it
+/// and `skip` points before it, and how steep the lines' levels are there.
+@inline(always)
+fn cell_of(field: [f32], at: u64, wide: u64, fy: f32, skip: f32, many: f32) -> (simd<f32, 8>, f32) {
+    let (a, b, d, e) = (field[at], field[at + 1u64], field[at + wide], field[at + wide + 1u64])
+    let (from, to) = (a + (d - a) * fy, b + (e - b) * fy)
+    // The slope at the middle of the cell, so that a line is as thick on both sides of it.
+    let (sx, sy) = ((b - a + e - d) * 0.125, (d - a + e - b) * 0.125)
+    let by = (to - from) * 0.25
+    (steps(from - skip * by, by), std.f32.max((sx * sx + sy * sy).sqrt() * many, 0.0001))
+}
+
+/// The lines of a map of hills that slowly change and rise under the pointer.
+fn terrain(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.045
+    let c = lights(look)
+    let ground = ink(look.colors[0]).wide()
+    // The hills are worked out at every fourth point and straight between.
+    let (cw, ch) = (row.len() / 4u64 + 1u64, s.gh / 4u64 + 2u64)
+    let wide = cw + 8u64
+    room_for(mut field, wide * ch)
+    let by = 4.0 * s.step / s.unit
+    let (left, top) = ((0.5 * s.step - 0.5 * s.w) / s.unit, (0.5 * s.step - 0.5 * s.h) / s.unit)
+    for j in 0..ch {
+        let y = top + j.to_f32() * by
+        let i: u64 = 0u64
+        while i < cw {
+            let x = steps(left + i.to_f32() * by, by)
+            let (qx, qy) = (x * all(1.35) + all(t * 0.6), all(y * 1.35 - t * 0.4))
+            let h = noise(qx, qy + all(t)) * all(0.62)
+                + noise((qx * all(0.7648) - qy * all(0.6442)) * all(2.1) + all(9.0 - t * 0.8), (qx * all(0.6442) + qy * all(0.7648)) * all(2.1) + all(9.0 - t * 0.8)) * all(0.26)
+                + noise(all(31.0) - (qx * all(0.3233) + qy * all(0.9463)) * all(4.3), (qx * all(0.9463) - qy * all(0.3233)) * all(4.3) + all(31.0)) * all(0.06)
+            h = h * all(s.strength)
+            if s.near > 0.0 {
+                let (ax, ay) = (x - all((s.px - 0.5 * s.w) / s.unit), all(y - (s.py - 0.5 * s.h) / s.unit))
+                h = h + all(0.42 * s.near) * fade((ax * ax + ay * ay) * all(11.0))
+            }
+            store(h, mut field, j * wide + i)
+            i = i + 8u64
+        }
+    }
+    let many = 11.0 * std.f32.max(s.detail, 0.1)
+    for j in 0..s.gh {
+        let (cj, fy) = (j / 4u64 * wide, (j % 4u64).to_f32() * 0.25)
+        let k: u64 = 0u64
+        while k < cw - 1u64 {
+            let (one, steep1) = cell_of(field, cj + k, wide, fy, 0.0, many)
+            let (two, steep2) = cell_of(field, cj + k + 1u64, wide, fy, 4.0, many)
+            let first = steps(0.0, 1.0) < all(3.5)
+            let (h, steep) = (pick(first, one, two), pick(first, all(steep1), all(steep2)))
+            let level = h * all(many)
+            let nearest = floor(level + all(0.5))
+            let away = absolute(level - nearest) * all(1.0) / steep
+            let height = unit(h * all(0.75) + all(0.5))
+            let light = hue(c[1], c[2], c[3], height * all(2.0) - all(0.35), height * all(2.0) - all(1.05))
+            let color = ground.lit(light.times(all(0.03) + all(0.16) * height * height * height))
+            if any(away < all(6.0)) {
+                // Every fifth line is thicker, as on a map. Lines that would run into each other fade.
+                let fifth = nearest * all(0.2) - floor(nearest * all(0.2) + all(0.5))
+                let main = pick(absolute(fifth) < all(0.05), all(1.0), all(0.0))
+                let room = ease(-0.6, -0.2, all(0.0) - steep)
+                let shade = light.root()
+                let glow = fade(away * all(0.55)) * main * room * all(0.16) * height
+                let cover = unit(all(1.0) + all(0.4) * main - away) * room * (all(0.42) + all(0.53) * main) * (all(0.35) + all(0.65) * height)
+                color = color.lit(shade.times(glow)).mix(shade, cover)
+            }
+            color.put(mut row, k * 4u64)
+            k = k + 2u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// How far from a thread its light is drawn, in screen pixels.
+const REACH: f32 = 12.0
+const THREADS: u64 = 26u64
+
+/// Threads of light that swing together, and that the pointer plucks.
+fn strings(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.5
+    let c = lights(look)
+    let ground = ink(look.colors[0])
+    let thick = std.f32.max(s.detail, 0.1)
+    let (ox, oy) = ((s.px - 0.5 * s.w) / s.unit, (s.py - 0.5 * s.h) / s.unit)
+    // For each thread, along the picture: where it is, how much it leans and
+    // how bright it is. After those the light of eight columns.
+    let n = row.len()
+    let tall = (s.gh + 7u64) / 8u64 * 8u64 + 8u64
+    let planes = THREADS * 3u64 * n
+    room_for(mut field, planes + 3u64 * tall)
+    for k in 0..THREADS {
+        let part = k.to_f32() / 25.0
+        let phase = part * 2.6
+        let i: u64 = 0u64
+        while i < n {
+            let x = places(s, i)
+            let (a, b, d) = (x * all(2.3) + all(t * 0.9 + phase), x * all(4.1) + all(phase * 1.7 - t * 0.7), x * all(1.1) + all(phase * 0.6 - t * 0.5))
+            let open = all(0.34) + all(0.20) * wave(x * all(1.3) + all(t * 0.4))
+            let y = (wave(a) * all(0.17) + wave(b) * all(0.075) + wave(d) * all(0.12)) * all(s.strength) + all(part - 0.5) * open
+            let slant = (cowave(a) * all(0.391) + cowave(b) * all(0.3075) + cowave(d) * all(0.132)) * all(s.strength)
+            if s.near > 0.0 {
+                let (far, off) = ((x - all(ox)) * all(3.2), (all(oy) - y) * all(3.0))
+                y = y + (all(oy) - y) * fade(far * far + off * off) * all(0.55 * s.near)
+            }
+            let at = steps((i.to_f32() + 0.5) * s.step / s.w, s.step / s.w)
+            let ends = ease(0.0, 0.18, at) * ease(0.0, 0.18, all(1.0) - at) * all(1.15)
+            let from = (k * 3u64 * n + i)
+            store(y * all(s.unit) + all(0.5 * s.h), mut field, from)
+            // Across the thread, and not straight down.
+            store(all(1.0) / root(all(1.0) + slant * slant), mut field, from + n)
+            store((all(0.825) + all(0.475) * wave(x * all(3.0) + all(part * 9.0 - t * 1.6))) * ends, mut field, from + 2u64 * n)
+            i = i + 8u64
+        }
+    }
+    let threads = Vec.with_capacity<Ink>(THREADS)
+    for k in 0..THREADS {
+        let h = one_hue(c, k.to_f32() * 0.08, k.to_f32() * 0.08 - 1.0)
+        let g = h.root()
+        threads.push(Ink { r: h.r * g.r, g: h.g * g.g, b: h.b * g.b })
+    }
+    let last = all(0.27 * thick / (REACH * REACH * 0.22 + 2.4 * thick))
+    let column = Vec.with_capacity<u32>(tall)
+    for _ in 0..tall { column.push(255u32) }
+    for i in 0..s.gw {
+        for v in planes..planes + 3u64 * tall { field[v] = 0.0 }
+        for k in 0..THREADS {
+            let from = k * 3u64 * n + i
+            let (line, narrow, beat) = (field[from], field[from + n], field[from + 2u64 * n])
+            if beat <= 0.0 { continue }
+            let half = REACH / narrow
+            let j = std.f32.clamp((line - half) / s.step, 0.0, s.gh.to_f32()).to_u64()
+            let to = std.f32.clamp((line + half) / s.step + 1.0, 0.0, s.gh.to_f32()).to_u64()
+            let light = threads[k].times(beat).wide()
+            while j < to {
+                let away = absolute(steps((j.to_f32() + 0.5) * s.step - line, s.step)) * all(narrow)
+                let core = unit((all(0.55 * thick) - away) * all(1.0 / s.step) + all(0.5))
+                let much = core * all(1.5) + above(all(0.27 * thick) / (away * away * all(0.22) + all(2.4 * thick)) - last, 0.0)
+                store(load(field, planes + j) + light.r * much, mut field, planes + j)
+                store(load(field, planes + tall + j) + light.g * much, mut field, planes + tall + j)
+                store(load(field, planes + 2u64 * tall + j) + light.b * much, mut field, planes + 2u64 * tall + j)
+                j = j + 8u64
+            }
+        }
+        let j: u64 = 0u64
+        while j < s.gh {
+            let down = steps((j.to_f32() + 0.5) / s.gh.to_f32(), 1.0 / s.gh.to_f32())
+            let base = ground.wide().times(all(1.15) - all(0.3) * down)
+            base.lit(Inks { r: load(field, planes + j), g: load(field, planes + tall + j), b: load(field, planes + 2u64 * tall + j) }).put(mut column, j)
+            j = j + 8u64
+        }
+        for j in 0..s.gh { px[j * s.gw + i] = column[j] }
+    }
+}
+
+/// Hills of sand one behind the other, each lit along its ridge.
+fn dune(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.20
+    let c = lights(look)
+    // The ridge of each hill in each column, and where the wind's waves are there.
+    let n = row.len()
+    room_for(mut field, n * 10u64)
+    let hills = Vec.with_capacity<(Ink, Ink)>(5u64)
+    for k in 0..5u64 {
+        let part = k.to_f32() * 0.25
+        let i: u64 = 0u64
+        while i < n {
+            let x = places(s, i) * all(1.5 - 0.5 * part) + all(part * 5.3)
+            let ridge = wave(x * all(1.9) + all(t * (0.5 + part) + part * 4.0)) * all(0.105) + wave(x * all(3.3) + all(part * 9.0 - t * (0.4 + 0.5 * part))) * all(0.040)
+            store(all(-0.17 + part * 0.44) - ridge * all(s.strength), mut field, 2u64 * k * n + i)
+            store(x * all(5.1) - all(t * 1.1), mut field, (2u64 * k + 1u64) * n + i)
+            i = i + 8u64
+        }
+        hills.push((c[1].mix(c[2], 0.25 + 0.75 * part).root(), c[2].mix(c[3], 0.55 - 0.35 * part).root().times(1.0 - 0.30 * part)))
+    }
+    let long = 1.0 / std.f32.max(s.detail, 0.05)
+    let sun_color = ink(look.colors[3]).wide()
+    for j in 0..s.gh {
+        let y = place(s, j)
+        let sky = c[0].mix(c[1], (j.to_f32() + 0.5) / s.gh.to_f32() * 0.9 + 0.10).root().wide()
+        let i: u64 = 0u64
+        while i < n {
+            // From the nearest hill back, until nothing shows through.
+            let (color, left) = (Inks { r: all(0.0), g: all(0.0), b: all(0.0) }, all(1.0))
+            let k: u64 = 5u64
+            let open = true
+            while k > 0u64 && open {
+                k = k - 1u64
+                let inside = all(y) - load(field, 2u64 * k * n + i)
+                let edge = unit(inside * all(s.unit / s.step) + all(0.5))
+                if !any(edge > all(0.0)) { continue }
+                // Light falls off under the ridge, and wind leaves a second soft ridge below.
+                let falls = fade(above(inside, 0.0) * all((7.5 - 0.75 * k.to_f32()) * long))
+                let soft = all(0.5) + all(0.5) * wave(load(field, (2u64 * k + 1u64) * n + i) + inside * all(13.0))
+                let shade = hills[k].0.wide().times(all(0.42) + all(0.26) * soft * falls)
+                color = color.plus(shade.lit(hills[k].1.wide().times(falls)).times(edge * left))
+                left = left * (all(1.0) - edge)
+                open = any(left > all(0.0))
+            }
+            if open {
+                let (dx, dy) = (places(s, i) - all(0.32), all(y + 0.34))
+                color = color.plus(sky.lit(sun_color.times(fade((dx * dx + dy * dy) * all(9.0)) * all(0.55))).times(left))
+            }
+            if s.grain > 0.0 {
+                // The grain is film's, strongest in the middle tones.
+                let (a, b) = chances(steps(i.to_f32(), 1.0), all(j.to_f32()))
+                let bright = color.r * all(0.3) + color.g * all(0.59) + color.b * all(0.11)
+                let speck = (a + b - all(1.0)) * all(s.grain) * (all(0.12) + bright * (all(1.0) - bright))
+                color = color.plus(Inks { r: speck, g: speck, b: speck })
+            }
+            color.put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// A net of light: 1 on the borders between the cells of some floating
+/// points, and less within them.
+@inline(always)
+fn net(x: simd<f32, 8>, y: simd<f32, 8>, t: f32) -> simd<f32, 8> {
+    let (cx, cy) = (floor(x), floor(y))
+    let (qx, qy) = (x - cx, y - cy)
+    let (nearest, second) = (all(64.0), all(64.0))
+    for j in 0..3u64 {
+        for i in 0..3u64 {
+            let (bx, by) = (all(i.to_f32() - 1.0), all(j.to_f32() - 1.0))
+            let (a, b) = chances(cx + bx, cy + by)
+            let dx = bx + all(0.5) - qx + all(0.38) * wave(a * all(TURN) + all(t * 0.9))
+            let dy = by + all(0.5) - qy + all(0.38) * wave(b * all(TURN) + all(t * 1.1))
+            let away = dx * dx + dy * dy
+            second = std.simd.f32x8.min(second, std.simd.f32x8.max(away, nearest))
+            nearest = std.simd.f32x8.min(nearest, away)
+        }
+    }
+    // Knots, far from every point, are the brightest.
+    let near = root(nearest)
+    fade((root(second) - near) * all(5.5)) * (all(0.45) + all(0.75) * near)
+}
+
+/// Sunlight on the floor of shallow water, where the pointer makes rings.
+fn lagoon(s: Shot, look: Look, mut row: Vec<u32>, mut px: [u32]) {
+    let t = s.t * 0.9
+    let c = lights(look)
+    let sunny = ink(look.colors[3])
+    // To the power of twice the detail, in whole steps of a half.
+    let sharp = std.f32.clamp((4.0 * s.detail).round(), 1.0, 16.0).to_u64()
+    for j in 0..s.gh {
+        let ay = (j.to_f32() + 0.5) * s.step
+        let slant = 1.0 - ay / s.h
+        let sun = sunny.times((0.65 + 0.75 * slant) * 1.3 * s.strength).wide()
+        let i: u64 = 0u64
+        while i < row.len() {
+            let (x, y) = (places(s, i) * all(4.4), all(place(s, j) * 4.4))
+            let ring = all(0.0)
+            if s.near > 0.0 {
+                let (dx, dy) = (steps((i.to_f32() + 0.5) * s.step - s.px, s.step), all(ay - s.py))
+                let away = root(dx * dx + dy * dy)
+                ring = wave(away * all(0.085) - all(s.t * 5.0)) * fade(away * all(1.0 / 110.0)) * ease(0.0, 45.0, away) * all(s.near)
+                let push = ring * all(0.16) / above(away, 1.0)
+                x = x + dx * push
+                y = y + dy * push
+            }
+            // Waves bend the net, so that no line of it is straight.
+            let bend = all(0.20) * noise(x * all(0.9) + all(t * 0.2), y * all(0.9) + all(t * 0.2))
+            let (wx, wy) = (x + all(0.24) * wave(y * all(1.9) + all(t * 0.7)) + bend, y + all(0.24) * cowave(x * all(1.7) - all(t * 0.6)) + bend)
+            let one = net(wx, wy, t)
+            let two = net((wx * all(0.6967) - wy * all(0.7174)) * all(1.45) + all(7.0), (wx * all(0.7174) + wy * all(0.6967)) * all(1.45) + all(7.0), t * 1.15)
+            let light = unit(one * all(0.80) + two * all(0.45) + one * two * all(0.5))
+            let half = root(light)
+            let g = half
+            for _ in 1..sharp { g = g * half }
+            // Water parts the colors a little at the border of the light.
+            let bright = Inks { r: g * (all(0.88) + all(0.12) * light), g, b: g * (all(1.10) - all(0.10) * light) }
+            let depth = all(0.5) + all(0.5) * noise(wx * all(0.25) + all(t * 0.03), wy * all(0.25) + all(t * 0.03))
+            let base = ramp(c, all(0.06 + 0.24 * slant) + all(0.30) * depth + all(0.16) * ease(0.0, 1.0, light)).root()
+            let foam = above(ring, 0.0) * all(0.12 * s.strength)
+            base.lit(Inks { r: bright.r * sun.r + foam, g: bright.g * sun.g + foam, b: bright.b * sun.b + foam }).put(mut row, i)
+            i = i + 8u64
+        }
+        keep(row, j, s, mut px)
+    }
+}
+
+/// Small tiles that light up as clouds pass under them, and at the pointer.
+fn mosaic(s: Shot, look: Look, mut field: Vec<f32>, mut row: Vec<u32>, mut px: [u32]) {
+    let ground = ink(look.colors[0])
+    let c = lights(look)
+    let n = std.f32.max((26.0 * std.f32.max(s.detail, 0.2) * std.f32.max(s.scale, 0.05) / s.step).round(), 4.0).to_u64()
+    let side = n.to_f32()
+    let (left, top) = (grid_start(s.gw, side).floor(), grid_start(s.gh, side).floor())
+    let cols = ((s.gw.to_f32() - left) / side).ceil().to_u64()
+    // How much of each point of a cell the tile has, and how much of its
+    // bright edge; then how much light each tile of a row has.
+    let wide = (n + 7u64) / 8u64 * 8u64
+    let from = 2u64 * n * wide
+    room_for(mut field, from + 2u64 * cols + 16u64)
+    let (half, round) = (0.5 * side - 1.25 / s.step, side * 0.14)
+    for j in 0..n {
+        let y = j.to_f32() + 0.5 - 0.5 * side
+        for i in 0..wide {
+            let x = i.to_f32() + 0.5 - 0.5 * side
+            let (qx, qy) = (std.f32.abs(x) - half + round, std.f32.abs(y) - half + round)
+            let (ox, oy) = (std.f32.max(qx, 0.0), std.f32.max(qy, 0.0))
+            let edge = (ox * ox + oy * oy).sqrt() + std.f32.min(std.f32.max(qx, qy), 0.0) - round
+            field[j * 2u64 * wide + i] = unit_of(0.5 - edge)
+            field[(j * 2u64 + 1u64) * wide + i] = ease_of(-1.6, -0.2, edge * s.step) * unit_of(0.35 - y / side) * 0.55
+        }
+    }
+    // A tile is drawn eight points at a time and may run into the next one, which then draws over it.
+    while row.len() < cols * n + wide { row.push(255u32) }
+    let size = (s.w * s.h).sqrt()
+    let hues = Vec.with_capacity<(Ink, Inks, Inks)>(cols)
+    let y0 = top
+    while y0 < s.gh.to_f32() {
+        let ay = (y0 + 0.5 * side) * s.step
+        let k: u64 = 0u64
+        while k < cols {
+            let ax = steps((left + (k.to_f32() + 0.5) * side) * s.step, side * s.step)
+            let (x, y) = ((ax - all(0.5 * s.w)) * all(1.0 / size), all((ay - 0.5 * s.h) / size))
+            let (a, b) = chances(steps(k.to_f32(), 1.0), all(((y0 - top) / side).round()))
+            let clouds = cloud(x * all(2.2) + all(s.t * 0.055), y * all(2.2) - all(s.t * 0.035)) + all(0.5) * noise(x * all(4.5) - all(s.t * 0.09), y * all(4.5) - all(s.t * 0.09))
+            // Each tile goes on and off a little before or after its neighbours.
+            let own = all(0.5) + all(0.5) * wave(all(s.t) * (all(0.35) + all(0.5) * a) + b * all(TURN))
+            let h = ease(-0.32, 0.85, clouds + (own - all(0.5)) * all(0.55)) * all(s.strength)
+            if s.near > 0.0 {
+                let (dx, dy) = ((ax - all(s.px)) * all(1.0 / 130.0), all((ay - s.py) / 130.0))
+                h = h + all(s.near) * fade((dx * dx + dy * dy) * all(2.0)) * (all(0.45) + all(0.4) * own)
+            }
+            store(unit(h), mut field, from + k)
+            k = k + 8u64
+        }
+        hues.clear()
+        for k in 0..cols {
+            let h = field[from + k]
+            let color = one_hue(c, h * 1.8 - 0.15, h * 1.8 - 0.85)
+            hues.push((color, color.times(0.12 + h).wide(), ground.plus(color.light().times(h * h * 0.2)).wide()))
+        }
+        for j in 0..n {
+            let y = y0 + j.to_f32()
+            if y < 0.0 || y >= s.gh.to_f32() { continue }
+            // Glass: lighter at the top, with a thin bright edge.
+            let glass = 1.0 - 0.32 * (j.to_f32() + 0.5) / side
+            for k in 0..cols {
+                let (color, rim, gap) = hues[k]
+                let face = ground.mix(color.times(glass), 0.09 + 0.91 * field[from + k]).wide()
+                let i: u64 = 0u64
+                while i < wide {
+                    gap.mix(face.plus(rim.times(load(field, (j * 2u64 + 1u64) * wide + i))), load(field, j * 2u64 * wide + i)).put(mut row, k * n + i)
+                    i = i + 8u64
+                }
+            }
+            let (at, skip) = (y.to_u64() * s.gw, (-left).to_u64())
+            let _ = std.slice.copy_from(mut px[at..at + s.gw], row[skip..skip + s.gw])
+        }
+        y0 = y0 + side
+    }
+}
+
+// ------------------------------------------------------------------ stars
+
+/// Two numbers from 0 to 1 for star `k`; `of` tells them from others of its.
+@overflow(wrap)
+fn lots(k: u64, of: u32) -> (f32, f32) {
+    let v = k.to_u32() * 0x9E3779B1u32 + of * 0x85EBCA77u32
+    v = (v ^ (v >> 15u32)) * 0x2C1B3C6Du32
+    v = (v ^ (v >> 12u32)) * 0x297A2D39u32
+    v = v ^ (v >> 15u32)
+    ((v & 65535u32).to_f32() / 65536.0, (v >> 16u32).to_f32() / 65536.0)
+}
+
+/// Put the stars, or the dust, where they are now. A dot is a line without
+/// length, which lies between pixels too, so a slow one does not jump.
+fn Backdrop.place_stars(b: Backdrop, mut t: ovel.core.Tree, s: Shot) {
+    if b.stars.len() == 0u64 { return }
+    let color = if b.kind == BOREALIS { 0xD9EBFF00u32 } else { b.look.colors[3] & 0xFFFFFF00u32 }
+    let (sx, sy, lean) = source(s)
+    let (lx, ly) = ((s.px - 0.5 * s.w) * s.near * 0.06, (s.py - 0.5 * s.h) * s.near * 0.06)
+    let radius = std.f32.max(t.radius[b.node.to_u64()], 0.0)
+    for k in 0..b.stars.len() {
+        let id = b.stars[k]
+        let (cx, cy) = lots(k, 3u32)
+        let (a, c) = lots(k, 91u32)
+        let (light, size) = (0.0f32, 1.0f32)
+        let (x, y) = (cx * s.w, cy * s.h)
+        if b.kind == BOREALIS {
+            let twinkle = 0.65 + 0.35 * sine(s.t * 0.9 * (1.0 + 2.0 * a) + c * TURN)
+            light = twinkle * (0.25 + 0.75 * a * a) * (1.0 - 0.6 * cy)
+            size = 1.1 + 0.9 * a
+        } else if b.kind == SKYLIGHT {
+            x = wrapped(x - sine(s.t * 0.31 + a * TURN) * 22.0 - s.t * 3.0, s.w)
+            y = wrapped(y - s.t * (5.0 + 3.0 * c), s.h)
+            let (dx, dy) = (x - sx, y - sy)
+            let angle = dx / dy - lean
+            let life = 0.5 + 0.5 * sine(s.t * (0.6 + a) + c * TURN)
+            light = life * std.f32.min(0.10 + 1.1 * fall(angle * angle * 2.6 + (dx * dx + dy * dy).sqrt() / s.unit * 1.05) * s.strength, 1.0)
+            size = 1.4 + 1.2 * c
+        } else {
+            // Three depths: what is nearer is larger, rarer and faster.
+            let near = if k % 8u64 == 0u64 { 1.0f32 } else if k % 8u64 < 3u64 { 0.6f32 } else { 0.36f32 }
+            x = wrapped(x - (s.t * 0.02 * s.unit + lx) * near, s.w)
+            y = wrapped(y - (s.t * 0.008 * s.unit + ly) * near, s.h)
+            let big = c * c * c * c
+            light = (0.35 + 0.65 * big) * (0.8 + 0.2 * sine(s.t * (0.7 + a * 2.0) + c * TURN)) * (0.55 + 0.45 * near)
+            size = (1.1 + 1.6 * big) * (0.7 + 0.8 * near)
+        }
+        // `detail` is how many there are. None lies on the backdrop's edge or in its round corners.
+        let (ux, uy) = (0.5 * x, 0.5 * y)
+        let (ex, ey) = (std.f32.min(ux, b.w - ux) - size, std.f32.min(uy, b.h - uy) - size)
+        let shown = k.to_f32() < b.stars.len().to_f32() * s.detail && ex > 0.0 && ey > 0.0 && !(ex < radius && ey < radius && (radius - ex) * (radius - ex) + (radius - ey) * (radius - ey) > radius * radius)
+        if !shown {
+            t.set_bg(id, 0u32)
+            continue
+        }
+        t.set_line(id, b.x + ux, b.y + uy, b.x + ux, b.y + uy, 0.5 * size)
+        t.set_bg(id, color | (unit_of(light) * 255.0 + 0.5).to_u32())
+    }
+}
+
+/// `v` in a box `size` long that begins again where it ends.
+fn wrapped(v: f32, size: f32) -> f32 { v - (v / size).floor() * size }
+
+fn sine(v: f32) -> f32 { v.sin() }
+
+fn fall(v: f32) -> f32 { (-v).exp() }

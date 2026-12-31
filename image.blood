@@ -201,6 +201,42 @@ fn mix_clear(a: u32, b: u32, c: u32, d: u32, fx: u32, fy: u32) -> u32 {
     r << 24u32 | g << 16u32 | l << 8u32 | (all + 32768u32) >> 16u32
 }
 
+/// Row `y` of an opaque image at the places `across`: its four channels
+/// times 256, 16 bits each. With `mix_rows` it gives what `color_at` gives.
+@overflow(wrap)
+pub fn Image.stretch(p: Image, y: u32, across: [u32], mut out: Vec<u64>) {
+    let w = p.w.to_u64()
+    let from = p.pixels[y.to_u64() * w..y.to_u64() * w + w]
+    let last = w - 1u64
+    out.truncate(std.num.min(out.len(), across.len()))
+    while out.len() < across.len() { out.push(0u64) }
+    for k in 0..across.len() {
+        let x = (across[k] >> 8u32).to_u64()
+        let f = (across[k] & 255u32).to_u64()
+        out[k] = lanes(from[x]) * (256u64 - f) + lanes(from[std.num.min(x + 1u64, last)]) * f
+    }
+}
+
+/// Two rows from `Image.stretch`, the lower one weighted by `fy` of 256.
+@overflow(wrap)
+pub fn mix_rows(top: [u64], low: [u64], fy: u32, mut out: [u32]) {
+    let (a, b) = (256u64 - fy.to_u64(), fy.to_u64())
+    let n = out.len()
+    let (top, low) = (top[0u64..n], low[0u64..n])
+    for k in 0..n {
+        let odd = (((top[k] & 281470681808895u64) * a + (low[k] & 281470681808895u64) * b + 140737488388096u64) >> 16u32) & 1095216660735u64
+        let even = ((((top[k] >> 16u32) & 281470681808895u64) * a + ((low[k] >> 16u32) & 281470681808895u64) * b + 140737488388096u64) >> 16u32) & 1095216660735u64
+        let v = odd | (even << 8u32)
+        out[k] = ((v | (v >> 16u32)) & 4294967295u64).to_u32()
+    }
+}
+
+/// The four channels of a color in 16 bits each: 1 and 3 in the low halves
+/// of two halves, 2 and 4 in the high ones.
+@inline(always)
+@overflow(wrap)
+fn lanes(c: u32) -> u64 { pair(c) | (pair(c >> 8u32) << 16u32) }
+
 /// Channels 1 and 3 of a color, each in a half of a number of its own.
 @inline(always)
 @overflow(wrap)

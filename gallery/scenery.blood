@@ -1,0 +1,47 @@
+/// The gallery's ninth page: moving backgrounds.
+namespace ovel_gallery
+
+const TILE_W: f32 = 147.0
+const TILE_H: f32 = 112.0
+
+pub struct Scenery {
+    list: Vec<ovel.backdrop.Backdrop>
+}
+
+pub fn build_scenery(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Scenery {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit in motion", 16.0, top + 8.0, theme.accent, theme.warn)
+    let p = Scenery { list: Vec.new<ovel.backdrop.Backdrop>() }
+    for kind in 0u8..ovel.backdrop.KINDS {
+        let (col, row) = ((kind % 4u8).to_f32(), (kind / 4u8).to_f32())
+        let (x, y) = (16.0 + col * (TILE_W + 7.0), top + 26.0 + row * (TILE_H + 9.0))
+        let b = ovel.backdrop.backdrop(mut t, NONE, layer, kind, x, y, TILE_W, TILE_H)
+        t.set_radius(b.node, 8.0)
+        let name = ovel.widgets.label(mut t, NONE, layer, theme, ovel.backdrop.name(kind), x + 8.0, y + TILE_H - 17.0).node_id
+        t.set_fg(name, 0xFFFFFFFFu32)
+        p.list.push(b)
+    }
+    p
+}
+
+/// Show them in the middle of their motion, without a window.
+pub fn Scenery.pose(mut p: Scenery, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    for i in 0..p.list.len() {
+        p.list[i].time = 12.0
+        let _ = p.list[i].tick(mut t, mut images, 0.0)
+    }
+}
+
+pub fn Scenery.on_move(mut p: Scenery, t: ovel.core.Tree, x: f32, y: f32) {
+    for i in 0..p.list.len() { p.list[i].on_move(t, x, y) }
+}
+
+pub fn Scenery.on_leave(mut p: Scenery) {
+    for i in 0..p.list.len() { p.list[i].on_leave() }
+}
+
+pub fn Scenery.tick(mut p: Scenery, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..p.list.len() { if p.list[i].tick(mut t, mut images, dt_s) { moves = true } }
+    moves
+}

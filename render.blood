@@ -2246,6 +2246,8 @@ pub struct FrameBuffer {
     at: u64
     /// Scratch for `draw_image`: where each column falls on the image.
     across: Vec<u32>
+    /// Two rows of a stretched image, wide as it is drawn.
+    wide: (Vec<u64>, Vec<u64>)
 }
 
 /// Four corners between which a posed card is opaque, going round, and the
@@ -2308,6 +2310,7 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         hidden: Vec.new<(i32, i32)>()
         at: 0u64
         across: Vec.new<u32>()
+        wide: (Vec.new<u64>(), Vec.new<u64>())
     }
 }
 
@@ -2663,6 +2666,11 @@ pub fn FrameBuffer.draw_image(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, i
     // Neighbours a whole pixel apart: the rows are copies of the image's.
     let first = fb.across[0u64]
     let straight = (first & 255u32) == 0u32 && fb.across[n - 1u64] == first + (n.to_u32() - 1u32) * 256u32
+    // An opaque image drawn larger: each of its rows is stretched once, and
+    // the rows between two are mixed from those.
+    let solid = alpha == 255u32 && images.list[slot].opaque
+    let grows = solid && !straight && c.h.to_u32() + cut_y > images.list[slot].h
+    let (above, below) = (std.u32.MAX, std.u32.MAX)
     let py = v.y0
     while py < v.y1 {
         let to = py.to_u64() * stride + v.x0.to_u64()
@@ -2678,7 +2686,20 @@ pub fn FrameBuffer.draw_image(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, i
                 let at = to + k
                 if ac > 0u32 { fb.pixels[at] = if ac >= 255u32 { src } else { blend_rgba(fb.pixels[at], src, ac) } }
             }
-        } else if straight && (down & 255u32) == 0u32 && alpha == 255u32 && images.list[slot].opaque {
+        } else if grows {
+            let row = down >> 8u32
+            let next = std.num.min(row + 1u32, images.list[slot].h - 1u32)
+            if above != row {
+                if below == row { std.mem.swap(mut fb.wide.0, mut fb.wide.1) } else { images.list[slot].stretch(row, fb.across, mut fb.wide.0) }
+                above = row
+                below = std.u32.MAX
+            }
+            if below != next {
+                images.list[slot].stretch(next, fb.across, mut fb.wide.1)
+                below = next
+            }
+            ovel.image.mix_rows(fb.wide.0, fb.wide.1, down & 255u32, mut fb.pixels[to..to + n])
+        } else if straight && (down & 255u32) == 0u32 && solid {
             let from = (down >> 8u32).to_u64() * images.list[slot].w.to_u64() + (first >> 8u32).to_u64()
             let _ = std.slice.copy_from(mut fb.pixels[to..to + n], images.list[slot].pixels[from..from + n])
         } else {

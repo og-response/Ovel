@@ -1,4 +1,4 @@
-/// The kit on eight pages: a gallery of its components, for a look at them in a
+/// The kit on nine pages: a gallery of its components, for a look at them in a
 /// font and at a zoom. `main` draws them on the CPU into images, in the
 /// built-in bitmap font and in Inter at zoom 2, or opens them in a window.
 namespace ovel_gallery
@@ -129,16 +129,19 @@ pub struct Page {
     instances: u64
 }
 
-/// Draw page `page` of 8, or 9 for the seventh in the light theme, at `zoom` with `ui` and `mono` fonts.
+/// Draw page `page` of 9, or 10 for the seventh in the light theme, at `zoom` with `ui` and `mono` fonts.
 pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.font.Font) -> Page needs { std.sys.Clock } {
-    let theme = if page == 9u32 { ovel.visual.Theme.daylight() } else { ovel.visual.Theme.indigo() }
+    let theme = if page == 10u32 { ovel.visual.Theme.daylight() } else { ovel.visual.Theme.indigo() }
     let w = (PAGE_W * zoom).to_u32()
     let h = (PAGE_H * zoom).to_u32()
     let t = ovel.core.Tree.with_capacity(1024u64)
     t.set_zoom(zoom)
     t.set_fonts(move ui, move mono)
     let dl = ovel.render.DrawList.with_capacity(1024u64)
-    if page == 8u32 {
+    if page == 9u32 {
+        let p = build_scenery(mut t, theme, 0u16, 0.0)
+        p.pose(mut t, mut dl.images)
+    } else if page == 8u32 {
         let p = build_alive(mut t, theme, 0u16, 0.0)
         p.pose(mut t)
     } else if page >= 7u32 {
@@ -169,7 +172,7 @@ pub fn render(page: u32, zoom: f32, move ui: ovel.font.Font, move mono: ovel.fon
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
     // Patch one label (the title, node 1) and encode again.
-    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Ovel kit that moves for a reason", "Ovel kit at a glance"][page.to_u64() - 1u64]
+    let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Ovel kit that moves for a reason", "Ovel kit in motion", "Ovel kit at a glance"][page.to_u64() - 1u64]
     t.set_text(1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
@@ -224,7 +227,7 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 }
 
 /// `blood run ovel_gallery.main -- DIR`: write `gallery-bitmap.ppm`,
-/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-8` to `dir`, the seventh in the light theme too, (default `.`).
+/// `gallery-inter.ppm` and the same of `gallery-2` to `gallery-9` to `dir`, the seventh in the light theme too, (default `.`).
 /// With `--window`, open the pages in a window instead. Both read fonts from
 /// `fonts/`. Font files after that argument draw what those fonts lack:
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
@@ -280,7 +283,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
     let m = render(6u32, 2.0, move ui6, move mono6)
     report("sixth page, Inter", m)
     std.sys.Fs.write("${dir}/gallery-6-inter.ppm", ppm(m.fb))?
-    for (page, name) in [(7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-7-light")] {
+    for (page, name) in [(7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-7-light")] {
         let n = render(page, 1.0, ovel.font.Font.bitmap(), ovel.font.Font.bitmap())
         report("${name}, bitmap", n)
         std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(n.fb))?
@@ -293,7 +296,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
     let b = render(1u32, 2.0, move ui, move mono)
     report("Inter 13 px, zoom 2", b)
     std.sys.Fs.write("${dir}/gallery-inter.ppm", ppm(b.fb))?
-    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-8 to ${dir}")
+    std.sys.Stdio.eprintln("wrote gallery-bitmap.ppm, gallery-inter.ppm and the same of gallery-2 to gallery-9 to ${dir}")
 }
 
 /// Move what moves on the first page. True while something does.

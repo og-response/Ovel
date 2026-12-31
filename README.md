@@ -47,6 +47,7 @@ It combines:
 - **Launch (`launch.blood`)**: things that grow under the hand. `launch_bar` is a row of icons that swell near the pointer, with the name of the one under it; `island` a pill that opens at a press to show more; `opening_card` a card that grows into a page from where it stands. While they move only poses change, so no icon and no text is drawn again.
 - **Work (`work.blood`)**: how something goes that takes a while. `work_button` closes to a circle with a turning arc and opens again with a check mark or a cross; `hold_button` has to be held, or pressed twice with the keyboard, for what cannot be taken back; `busy_card` has a light that runs round its edge.
 - **Reel (`reel.blood`)**: things that go by. `wheel_picker` is a drum with options that a drag, a throw, the wheel or the keys turn; `endless_row` items that go past without an end and stand under the pointer; `before_after` two pictures with a line between them (`cover` lays it over them once they are there); `confetti` falls over a page and lets clicks through. Everything in these three files says in `tick` whether it still moves, and most have `finish` for a user who wants less motion.
+- **Moving backgrounds (`backdrop.blood`)**: `backdrop` puts one of twelve behind anything: `SATIN`, `BOREALIS`, `BLOOM`, `POND`, `SKYLIGHT`, `DRIFT`, `MERCURY`, `TERRAIN`, `STRINGS`, `DUNE`, `LAGOON` or `MOSAIC`. A `Look` holds its colors, scale, strength, speed and detail, and nine of them answer to the pointer. Each is worked out on the CPU, eight points at a time, into a picture that one image node shows; the soft ones at few points and stretched. `tick` makes a new picture at most `fps` times a second (30), and none out of view.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each component, and it pins this repository by commit.
 
@@ -71,7 +72,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws eight pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws nine pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder
@@ -204,6 +205,23 @@ These came later: medians of five rounds, with Organza at commit `80090b4`, and 
 | a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
 
 Ovel is slower where each frame changes everything (confetti: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
+
+A new picture of a moving background, 640x400 pixels: medians of three rounds. Ovel works on one thread, lavapipe on all four. With a video card Organza leaves this work to it, and Ovel does not: 30 pictures a second take 2 to 7% of one core.
+
+| A moving background | Ovel, the picture, µs | Ovel, drawing it, µs | Ovel, both, µs | Organza, Vulkan in software, µs |
+|---|---:|---:|---:|---:|
+| satin | 200 | 576 | **776** | 3,844 |
+| borealis | 94 | 591 | **685** | 12,959 |
+| bloom | 69 | 503 | **572** | 5,408 |
+| pond | 623 | 289 | **912** | 3,813 |
+| skylight | 182 | 602 | **784** | 4,892 |
+| drift | 113 | 546 | **659** | 12,804 |
+| mercury | 829 | 721 | **1,550** | 3,319 |
+| terrain | 1,757 | 357 | **2,114** | 3,345 |
+| strings | 1,818 | 365 | **2,183** | 15,470 |
+| dune | 354 | 911 | **1,265** | 3,405 |
+| lagoon | 1,500 | 794 | **2,294** | 7,122 |
+| mosaic | 481 | 366 | **847** | 3,911 |
 
 Drawing is not in the table above, and is no measure of a video card: this container has none. Ovel draws what changed on the CPU, and Organza goes through Vulkan in software (lavapipe) and waits for it. At 1280x800 pixels, median µs:
 

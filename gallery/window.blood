@@ -12,6 +12,7 @@ struct App {
     reading: Reading
     board: Board
     alive: Alive
+    scenery: Scenery
     /// The scroll view that holds the page and fills the window.
     view: ovel.widgets.WidgetHandle
     ring: ovel.controls.FocusRing
@@ -37,9 +38,10 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let reading = build_reading(mut window.host.tree, theme, view.layer_id, 5.0 * PAGE_H)
     let board = build_board(mut window.host.tree, theme, view.layer_id, 6.0 * PAGE_H)
     let alive = build_alive(mut window.host.tree, theme, view.layer_id, 7.0 * PAGE_H)
+    let scenery = build_scenery(mut window.host.tree, theme, view.layer_id, 8.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
     alive.build_over(mut window.host.tree, theme, 0u16, w, h)
-    let app = App { window, page, lively, deep, desk, source, reading, board, alive, view, ring, last_ns: 0u64 }
+    let app = App { window, page, lively, deep, desk, source, reading, board, alive, scenery, view, ring, last_ns: 0u64 }
     app.frame()
     loop {
         for e in app.window.poll(true) {
@@ -66,6 +68,7 @@ priv fn App.tick(mut a: App) {
     if a.desk.tick(mut a.window.host.tree, dt) { moves = true }
     if a.source.tick(mut a.window.host.tree, dt) { moves = true }
     if a.alive.tick(mut a.window.host.tree, dt) { moves = true }
+    if a.scenery.tick(mut a.window.host.tree, mut a.window.host.draw_list.images, dt) { moves = true }
     a.last_ns = if moves { now } else { 0u64 }
     a.window.host.ticking = moves
 }
@@ -99,6 +102,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.deep.on_move(a.window.host.tree, x, y)
             a.desk.on_move(mut a.window.host.tree, on)
             a.alive.on_move(a.window.host.tree, on, x, y)
+            a.scenery.on_move(a.window.host.tree, x, y)
             a.window.host.cursor = a.cursor()
         }
         .PointerLeave => {
@@ -110,6 +114,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.deep.on_move(a.window.host.tree, -1.0, -1.0)
             a.desk.on_move(mut a.window.host.tree, NONE)
             a.alive.on_move(a.window.host.tree, NONE, -1.0, -1.0)
+            a.scenery.on_leave()
         }
         // What a drag did so far stays: a slider's value, a selection.
         .PointerLost => {
@@ -184,7 +189,7 @@ priv fn App.scroll(mut a: App, dx: f32, dy: f32) {
     let (w, h) = a.window.host.size()
     let (x, y) = a.scrolled()
     let to_x = std.num.max(0.0, std.num.min(x + dx, PAGE_W - w))
-    let to_y = std.num.max(0.0, std.num.min(y + dy, 8.0 * PAGE_H - h))
+    let to_y = std.num.max(0.0, std.num.min(y + dy, 9.0 * PAGE_H - h))
     if to_x != x || to_y != y { a.window.host.tree.scroll_layer(a.view.layer_id, to_x - x, to_y - y) }
 }
 
