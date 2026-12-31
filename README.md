@@ -173,7 +173,7 @@ blood run ovel_compare.main --release
 
 On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC headers only from a known system root, so when Visual Studio is not in a standard place, set `VCToolsInstallDir` to its `VC\Tools\MSVC\<version>\` folder first.
 
-Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel.
+Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel. The program also prints both Ovel window variants with 13 px **Inter** in place of the 5×7 font.
 
 Median µs per frame, with heap allocations over the 200 frames in brackets. One release build on one Windows PC; two more runs stayed within about 10%, except cold, which is a single sample and moves by up to 50%.
 

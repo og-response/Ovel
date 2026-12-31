@@ -9,6 +9,7 @@
 /// window's frame buffers, Ovel at its draw list. Each framework runs with all
 /// rows and with a window of the visible rows. "window + CPU raster" adds Ovel's
 /// software rasterizer (the damaged area only), which `pkg/ui` leaves to the GPU.
+/// The "Inter" variants draw 13 px TrueType text instead of the 5x7 bitmap font.
 namespace ovel_compare
 
 const ROWS: u64 = 1000
@@ -385,7 +386,15 @@ priv fn ovel_frame(mut hs: ovel.host.HeadlessHost, raster: bool) -> u64 {
     written
 }
 
-priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
+priv fn inter_font(ttf: Vec<u8>) -> ovel.font.Font {
+    let .Some(font) = ovel.font.Font.from_ttf(ttf.clone(), 13.0) else {
+        assert false
+        return ovel.font.Font.bitmap()
+    }
+    font
+}
+
+priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool, inter: Option<Vec<u8>>) -> Runs {
     let theme = ovel.visual.Theme.ovel_glass()
     let ns = Vec.with_capacity<u64>(FRAMES)
     // The GPU path never rasterizes, so its host gets a 1x1 framebuffer.
@@ -399,11 +408,17 @@ priv fn bench_ovel(texts: Vec<str>, windowed: bool, raster: bool) -> Runs {
 
     let a0 = std.perf.heap_allocs()
     let t0 = std.perf.now_ns()
+    match inter {
+        .Some(ttf) => hs.tree.set_fonts(inter_font(ttf), ovel.font.Font.bitmap())
+        .None => {}
+    }
     let f = build_ovel(mut hs.tree, texts, windowed)
     let out = ovel_frame(mut hs, raster)
     ns.push(std.perf.now_ns() - t0)
     let cold = summarize(mut ns, std.perf.heap_allocs() - a0, out)
     let bytes = std.perf.heap_bytes() - b0
+    // A font too tall for the rows would leave them without glyphs.
+    assert hs.draw_list.instance_count() > 600u64
 
     ns.clear()
     let a1 = std.perf.heap_allocs()
@@ -483,22 +498,31 @@ priv fn line(frame: str, variant: str, x: Sample, unit: str) -> str {
     "| $frame | $variant | ${us(x.median_ns)} | ${us(x.p95_ns)} | ${x.allocs} | ${x.emitted} $unit |\n"
 }
 
+const NAMES: [str; 7] = [
+    "Ovel, all rows", "Ovel, window", "Ovel, window, Inter", "Ovel, window + CPU raster", "Ovel, window + CPU raster, Inter"
+    "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"
+]
+const UNITS: [str; 7] = ["inst", "inst", "inst", "px", "px", "inst", "inst"]
+
 priv fn block(frame: str, pick: (Runs) -> Sample, all: [Runs]) -> str {
-    let names = ["Ovel, all rows", "Ovel, window", "Ovel, window + CPU raster", "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"]
-    let units = ["inst", "inst", "px", "inst", "inst"]
     let out = ""
     for i in 0..all.len() {
-        out.push(line(frame, names[i], pick(all[i]), units[i]))
+        out.push(line(frame, NAMES[i], pick(all[i]), UNITS[i]))
     }
     out
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let texts = row_texts()
+    let ttf = std.bytes.Bytes.new()
+    std.sys.Fs.read_into("fonts/Inter-Regular.ttf", mut ttf)?
+    let inter = Option.Some(ttf.into_vec())
     let all = [
-        bench_ovel(texts, false, false)
-        bench_ovel(texts, true, false)
-        bench_ovel(texts, true, true)
+        bench_ovel(texts, false, false, .None)
+        bench_ovel(texts, true, false, .None)
+        bench_ovel(texts, true, false, inter)
+        bench_ovel(texts, true, true, .None)
+        bench_ovel(texts, true, true, inter)
         bench_ui(texts, false)
         bench_ui(texts, true)
     ]
@@ -511,9 +535,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(block("grow", |r| r.grow, all))?
     std.sys.Stdio.write_out(block("append", |r| r.append, all))?
     std.sys.Stdio.write_out(block("scroll", |r| r.scroll, all))?
-    let names = ["Ovel, all rows", "Ovel, window", "Ovel, window + CPU raster", "pkg/ui, scroll (all rows)", "pkg/ui, list (window)"]
     std.sys.Stdio.write_out("\n| variant | KB allocated to build and draw the first frame |\n|---|---:|\n")?
     for i in 0..all.len() {
-        std.sys.Stdio.write_out("| ${names[i]} | ${all[i].bytes / 1024u64} |\n")?
+        std.sys.Stdio.write_out("| ${NAMES[i]} | ${all[i].bytes / 1024u64} |\n")?
     }
 }

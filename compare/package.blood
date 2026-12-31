@@ -2,6 +2,7 @@ Package {
     name: "ovel_compare"
     version: "0.1.0"
     entry: "ovel_compare.main"
+    caps: [.Fs, .Stdio]
     deps: [
         Dep { name: "ovel" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
