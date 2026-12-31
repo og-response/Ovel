@@ -191,6 +191,9 @@ pub struct DrawList {
     rest: Vec<Clip>
     /// Paints so far: a frame buffer of the same count holds the last one.
     paints: u64
+    /// The rect around each `BOX_RUN` instances where their layers put them,
+    /// or `ANYWHERE` from a change until the next `repaint`.
+    boxes: Vec<Clip>
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
     /// Per node: where its run of instances starts.
@@ -368,6 +371,7 @@ pub fn DrawList.new() -> DrawList {
         slide: .None
         rest: Vec.with_capacity<Clip>(MAX_DAMAGE)
         paints: 0u64
+        boxes: Vec.new<Clip>()
         alpha: Vec.new<f32>()
         first: Vec.new<u32>()
         fill_slot: Vec.new<bool>()
@@ -595,11 +599,42 @@ pub fn DrawList.clear_uploads(mut dl: DrawList) {
 /// So many instances between two spans are sent with them.
 const NEAR_SPAN: u32 = 8u32
 
+/// Instances in one of `DrawList.boxes`.
+const BOX_RUN: u64 = 32u64
+const FAR: i32 = 1073741824i32
+/// A box that misses no area, and one that misses them all.
+const ANYWHERE: Clip = Clip { x0: -FAR, y0: -FAR, x1: FAR, y1: FAR }
+const NOWHERE: Clip = Clip { x0: FAR, y0: FAR, x1: -FAR, y1: -FAR }
+
+/// Nothing of the box shows inside `area` when its layer is scrolled by
+/// (`dx`, `dy`).
+@inline(always)
+fn Clip.misses(c: Clip, dx: i32, dy: i32, area: Clip) -> bool {
+    c.y0 - dy >= area.y1 || c.y1 - dy <= area.y0 || c.x0 - dx >= area.x1 || c.x1 - dx <= area.x0
+}
+
+/// Measure the boxes of the instances that changed.
+fn DrawList.settle_boxes(mut dl: DrawList) {
+    let n = (dl.cmds.len() + BOX_RUN - 1u64) / BOX_RUN
+    dl.boxes.truncate(n)
+    while dl.boxes.len() < n { dl.boxes.push(ANYWHERE) }
+    for b in 0..n {
+        if dl.boxes[b] != ANYWHERE { continue }
+        let r = NOWHERE
+        for i in b * BOX_RUN..std.num.min((b + 1u64) * BOX_RUN, dl.cmds.len()) {
+            let c = dl.cmds[i]
+            if c.w > 0i32 && c.h > 0i32 { r = Clip { x0: std.num.min(r.x0, c.x), y0: std.num.min(r.y0, c.y), x1: std.num.max(r.x1, c.x + c.w), y1: std.num.max(r.y1, c.y + c.h) } }
+        }
+        dl.boxes[b] = r
+    }
+}
+
 /// Instances `[lo, hi)` changed. A span that is near the last one joins it,
 /// which keeps a run of pushes or of moved runs one span; spans may overlap,
 /// which only uploads some instances twice.
 fn DrawList.mark_upload(mut dl: DrawList, lo: u64, hi: u64) {
     if lo >= hi { return }
+    for b in lo / BOX_RUN..std.num.min((hi - 1u64) / BOX_RUN + 1u64, dl.boxes.len()) { dl.boxes[b] = ANYWHERE }
     let s = Span { lo: lo.to_u32(), hi: hi.to_u32() }
     let n = dl.uploads.len()
     if n > 0u64 {
@@ -3528,6 +3563,7 @@ pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
 /// redraw at the cost of the damaged pixels.
 pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
     let total = dl.damage_px(fb.bounds())
+    dl.settle_boxes()
     // A posed card is seen elsewhere than where its layer has it.
     let flat = dl.turned.len() == 0u64 && dl.plan.len() == 0u64
     let slides = false
@@ -3658,7 +3694,17 @@ fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
         let i = batch.first.to_u64()
         // A batch outside the area costs nothing.
         let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
+        let stop = i
         while i < end {
+            // Neither do the instances of a box outside it.
+            if i == stop {
+                let b = i / BOX_RUN
+                stop = std.num.min((b + 1u64) * BOX_RUN, end)
+                if b < dl.boxes.len() && dl.boxes[b].misses(dx, dy, clip) {
+                    i = stop
+                    continue
+                }
+            }
             let c = dl.cmds[i]
             let x = c.x - dx
             let y = c.y - dy
