@@ -31,14 +31,18 @@
 
 // The server does not say when the screen refreshes; most do 60 times a second.
 #define TICK_NS 16666667LL
-// How long a press waits for text the input method is finishing.
+// How long a press waits for text the input method is finishing, and how long
+// after that such text still counts as late.
 #define COMMIT_NS 100000000LL
+#define LATE_NS 1000000000LL
 // How long another program may take to hand over the clipboard.
 #define PASTE_NS 1000000000LL
 // Characters an input method may leave unfinished; they always fit TEXT_ROOM.
 #define MARK_MAX (TEXT_ROOM / 4)
 // Set on a character that the input method selects.
 #define PICKED 0x80000000u
+// Keys on their way to the input method that `key_back` can tell apart.
+#define ASKED 32
 
 enum {
     A_PROTOCOLS, A_DELETE, A_NAME, A_UTF8, A_USER_TIME, A_CLIPBOARD, A_TARGETS, A_PLAIN, A_INCR, A_PASTE,
@@ -48,6 +52,15 @@ static const char *const ATOMS[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_USER_TIME", "CLIPBOARD", "TARGETS",
     "text/plain;charset=utf-8", "INCR", "OVEL_PASTE", "RESOURCE_MANAGER", "MANAGER", "_XSETTINGS_SETTINGS",
 };
+
+// A key the input method has not answered for.
+typedef struct {
+    int code, down;
+    int ends;                  // it may remove the unfinished text: all of it, or one character
+    int drawn;                 // `H.drawn` when its turn came
+} Asked;
+
+enum { ENDS_ALL = 1, ENDS_ONE = 2 };
 
 typedef struct {
     Display *d;
@@ -77,7 +90,9 @@ typedef struct {
     int marking;               // the app shows some of it
     int drawn;                 // how often the method said what the text is
     int hides;                 // this method may not say that no text is left
-    int unsure, unsure_at;     // it took a key that may have removed the last, and `drawn` before
+    Asked asked[ASKED];        // so the keys it has, oldest first
+    int asked_n;
+    int64_t late;              // until then, what it finishes is of text that ended without it
     int no_text;               // no text field has the focus, so the method is off
     int focused;
     uint8_t down[32];          // a bit for each key held down
@@ -318,8 +333,9 @@ static void key_event(XKeyEvent *e) {
     if (H.ic) {
         int n = Xutf8LookupString(H.ic, e, s, sizeof small, &sym, &got);
         if (got == XBufferOverflow && (s = malloc((size_t)n))) n = Xutf8LookupString(H.ic, e, s, n, &sym, &got);
-        // What a method finishes after its text field is gone has no place to go.
-        int lost = !code && H.no_text;
+        // What a method finishes after its text field is gone, or after the app
+        // has the text already, has no place to go.
+        int lost = !code && (H.no_text || (H.late && now_ns() < H.late));
         if (s && !lost && (got == XLookupChars || got == XLookupBoth)) type_text((uint8_t *)s, n, !code && H.method);
         if (s != small) free(s);
         return;
@@ -334,11 +350,10 @@ static void key_event(XKeyEvent *e) {
 
 // ---------------------------------------------------------------- unfinished text
 
-// Queue the text the input method has not finished.
-static void send_marked(void) {
-    static uint8_t s[MARK_MAX * 4];
+// Write the unfinished text to `s` as UTF-8, and which bytes of it are
+// selected to `from` and `to`; its bytes.
+static int marked_text(uint8_t s[MARK_MAX * 4], int *from, int *to) {
     int n = 0, lo = -1, hi = -1, at = 0;
-    if (!H.mark_len && !H.marking) return;
     for (int i = 0; i < H.mark_len; i++) {
         uint32_t c = H.mark[i] & ~PICKED;
         int start = n, more = c < 0x80 ? 0 : c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
@@ -351,9 +366,20 @@ static void send_marked(void) {
         if (hi == start) hi = n;
     }
     if (H.mark_at >= H.mark_len) at = n;
-    H.marking = n > 0;
     // The part it converts now, or else its caret.
-    queue_marked(s, n, lo < 0 ? at : lo, lo < 0 ? at : hi);
+    *from = lo < 0 ? at : lo;
+    *to = lo < 0 ? at : hi;
+    return n;
+}
+
+// Queue the text the input method has not finished.
+static void send_marked(void) {
+    static uint8_t s[MARK_MAX * 4];
+    int lo, hi;
+    if (!H.mark_len && !H.marking) return;
+    int n = marked_text(s, &lo, &hi);
+    H.marking = n > 0;
+    queue_marked(s, n, lo, hi);
 }
 
 static void drop_marked(void) {
@@ -443,20 +469,37 @@ static Bool mark_caret(XIC ic, XPointer a, XPointer b) {
     return 0;
 }
 
-// The input method took a key: one that may have removed the last of its text?
-static void key_taken(XKeyEvent *e, int drawn) {
-    if (!H.hides || !H.marking || e->type != KeyPress) return;
-    KeySym k = XLookupKeysym(e, 0);
-    if (k != XK_Escape && (H.mark_len > 1 || (k != XK_BackSpace && k != XK_Delete))) return;
-    H.unsure = 1;
-    H.unsure_at = drawn;
+// The input method got a key. Note it, and whether it may remove the text.
+static void key_sent(XKeyEvent *e, int drawn) {
+    if (!H.hides) return;
+    int32_t k = key_of(e->keycode, e->state);
+    int ctrl = (e->state & ControlMask) != 0, down = e->type == KeyPress;
+    int all = k == 27 || (ctrl && k == 'z'), one = k == 8 || k == KEY_DELETE || (ctrl && k == 'h');
+    if (H.asked_n == ASKED) memmove(H.asked, H.asked + 1, (size_t)--H.asked_n * sizeof *H.asked);
+    H.asked[H.asked_n++] = (Asked){(int)e->keycode, down, !down ? 0 : all ? ENDS_ALL : one ? ENDS_ONE : 0, drawn};
 }
 
-// The input method gave a key back, so it is done with those before it. If it
-// has not said what they left of the text, they left nothing.
-static void key_back(void) {
-    if (H.unsure && H.unsure_at == H.drawn) drop_marked();
-    H.unsure = 0;
+// Whether one of the oldest `n` keys, all of which the input method used, left
+// nothing of the text: it may, and nothing new was drawn since its turn.
+static int ended(int n) {
+    for (int i = 0; i < n; i++) {
+        Asked *a = H.asked + i;
+        if (a->drawn == H.drawn && (a->ends == ENDS_ALL || (a->ends == ENDS_ONE && H.mark_len <= 1))) return 1;
+    }
+    return 0;
+}
+
+// The input method gave a key back, so it is done with those it got before,
+// and used the ones it did not give back.
+static void key_back(XKeyEvent *e) {
+    int i = 0;
+    while (i < H.asked_n && (H.asked[i].code != (int)e->keycode || H.asked[i].down != (e->type == KeyPress))) i++;
+    if (i == H.asked_n) return;
+    if (ended(i)) drop_marked();
+    H.asked_n -= i + 1;
+    memmove(H.asked, H.asked + i + 1, (size_t)H.asked_n * sizeof *H.asked);
+    // What it drew until now was not for the keys that are left.
+    for (int k = 0; k < H.asked_n; k++) H.asked[k].drawn = H.drawn;
 }
 
 static void handle(XEvent *e);
@@ -468,31 +511,36 @@ static Bool from_method(Display *d, XEvent *e, XPointer a) {
 }
 
 // Some input methods finish their text only after they answered the reset. Take
-// it before the event that ended it, so it lands where it was typed.
-static void wait_commit(void) {
+// it before the event that ended it, so it lands where it was typed. 0 when
+// none came.
+static int wait_commit(void) {
     int64_t end = now_ns() + COMMIT_NS;
     for (;;) {
         XEvent e;
         while (XCheckIfEvent(H.d, &e, from_method, NULL)) {
             int text = e.type == KeyPress;
             if (!XFilterEvent(&e, None)) handle(&e);
-            if (text) return;
+            if (text) return 1;
         }
         int64_t left = end - now_ns();
-        if (left <= 0) return;
+        if (left <= 0) return 0;
         struct pollfd f = {ConnectionNumber(H.d), POLLIN, 0};
         poll(&f, 1, (int)(left / 1000000) + 1);
     }
 }
 
-// End the unfinished text: keep what the input method gives for it, or drop it.
+// End the unfinished text: keep what the input method gives for it, or else
+// the text as it is; or drop it.
 static void end_marked(int keep) {
     if (!H.marking) return;
+    static uint8_t was[MARK_MAX * 4];
+    int lo, hi, n = ended(H.asked_n) ? 0 : marked_text(was, &lo, &hi);
     char *s = H.ic ? Xutf8ResetIC(H.ic) : NULL;
     if (s && *s) {
         if (keep) type_text((uint8_t *)s, (int)strlen(s), 1);
-    } else if (H.ic && H.method) {
-        wait_commit();
+    } else if (!H.ic || !H.method || !wait_commit()) {
+        if (keep) type_text(was, n, 1);
+        H.late = now_ns() + LATE_NS;
     }
     if (s) XFree(s);
     drop_marked();
@@ -507,6 +555,7 @@ static void method_gone(XIM im, XPointer a, XPointer b) {
     (void)b;
     H.im = NULL;
     H.ic = NULL;
+    H.asked_n = 0;
     drop_marked();
     open_method(0);
 }
@@ -755,6 +804,7 @@ static void handle(XEvent *e) {
         if (e->xfocus.mode == NotifyGrab || e->xfocus.mode == NotifyUngrab || e->xfocus.detail == NotifyPointer) break;
         H.focused = e->type == FocusIn;
         if (!H.focused) end_marked(1);
+        H.asked_n = 0;
         if (H.ic && !H.no_text) (H.focused ? XSetICFocus : XUnsetICFocus)(H.ic);
         memset(H.down, 0, sizeof H.down);
         queue_push(EV_FOCUS, e->type == FocusIn, 0, 0, 0, 0);
@@ -779,11 +829,13 @@ static void pump(void) {
         XNextEvent(H.d, &e);
         // An input method keeps the events it needs, but no keys while it is off.
         int key = e.type == KeyPress || e.type == KeyRelease, drawn = H.drawn;
+        // The next key starts a text of its own.
+        if (e.type == KeyPress && e.xkey.keycode) H.late = 0;
         if ((key && H.no_text) || !XFilterEvent(&e, None)) {
-            if (key) key_back();
+            if (key) key_back(&e.xkey);
             handle(&e);
         } else if (key) {
-            key_taken(&e.xkey, drawn);
+            key_sent(&e.xkey, drawn);
         }
     }
     uint64_t calls;
@@ -851,6 +903,7 @@ void ovel_window_caret(int32_t x, int32_t y, int32_t h) {
     if (off != H.no_text) {
         H.no_text = off;
         if (off) end_marked(0);
+        H.asked_n = 0;
         if (H.ic && H.focused) (off ? XUnsetICFocus : XSetICFocus)(H.ic);
     }
     if (!off && H.draws && H.ic) {

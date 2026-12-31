@@ -91,6 +91,13 @@ pub struct WindowHost {
     shown_cursor: ovel.host.CursorShape
     /// The last `set_text_caret`, in pixels.
     caret: Option<(i32, i32, i32)>
+    /// The node that had the focus then.
+    caret_in: u32
+    /// How many texts an input method has begun, whether the last one is
+    /// unfinished, and how many there were at the last `set_text_caret`.
+    texts: u64
+    marking: bool
+    texts_seen: u64
     last_ns: u64
     raw: Vec<i32>
     text: Vec<u8>
@@ -124,6 +131,10 @@ pub fn WindowHost.open_as(spec: ovel.host.WindowSpec, title: str, how: Opening) 
         full: true
         shown_cursor: .Default
         caret: .None
+        caret_in: ovel.core.NO_NODE
+        texts: 0u64
+        marking: false
+        texts_seen: 0u64
         last_ns: std.perf.now_ns()
         raw: Vec.filled<i32>(128u64 * EVENT_INTS, 0i32)
         text: Vec.filled<u8>(TEXT_ROOM, 0u8)
@@ -197,9 +208,12 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         std.text.push_scalar(mut s, a.to_u32())
         out.push(.Text(s))
     } else if kind == EV_IME {
+        w.marking = false
         out.push(.ImeCommit(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
     } else if kind == EV_MARKED {
         let text = std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])
+        if b > 0i32 && !w.marking { w.texts = w.texts + 1u64 }
+        w.marking = b > 0i32
         out.push(.ImeMarked { text, lo: c.to_u64(), hi: d.to_u64() })
     } else if kind == EV_SCALE {
         let scale = a.to_f32() / 1000.0
@@ -273,15 +287,21 @@ pub fn WindowHost.set_cursor(mut w: WindowHost, shape: ovel.host.CursorShape) ne
 /// height, as `TextInput.caret_at` gives them. The input method opens its
 /// list of words there. With `.None` no field has the focus: text it has not
 /// finished is dropped, and the input method leaves the keys alone, so that
-/// Space presses a button in Japanese too. Set it before each frame; the same
-/// place again costs nothing. Until the first call the input method is on.
+/// Space presses a button in Japanese too. The text is also dropped when the
+/// focus of `host.input` has moved to another field since the last call: it
+/// was the old field's. Set it before each frame; the same place again costs
+/// nothing. Until the first call the input method is on.
 pub fn WindowHost.set_text_caret(mut w: WindowHost, at: Option<(f32, f32, f32)>) needs { Native } {
     let z = w.host.tree.zoom
     let px = match at {
         .Some((x, y, h)) => (px_of(x * z), px_of(y * z), std.num.max(px_of(h * z), 1i32))
         .None => (0i32, 0i32, 0i32)
     }
-    if w.caret == .Some(px) { return }
+    // A text that began after the last call is the new field's already.
+    let old = w.marking && w.texts == w.texts_seen && w.caret_in != w.host.input.focused
+    w.caret_in = w.host.input.focused
+    w.texts_seen = w.texts
+    if old && px.2 > 0i32 { Native.caret(0i32, 0i32, 0i32) } else if w.caret == .Some(px) { return }
     w.caret = .Some(px)
     Native.caret(px.0, px.1, px.2)
 }
