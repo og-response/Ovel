@@ -237,3 +237,24 @@ fn drain(mut w: WindowHost) needs { Native } {
     let end = std.perf.now_ns() + 50000000u64
     while std.perf.now_ns() < end { let _ = w.poll(false) }
 }
+
+// A dialog comes to the front of the screen, so this one waits for OVEL_TEST_DIALOG=1.
+test "window: closing under an open file dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog() } } }
+
+fn close_under_dialog() needs { Native, std.sys.Env } {
+    if std.sys.Env.var("OVEL_TEST_DIALOG") != .Some("1") { return }
+    for wait in [0u64, 100000000u64, 800000000u64] {
+        let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Dialog", .Hidden) else { assert false; return }
+        // Linux may have no program that shows one.
+        if !w.ask_file("Open", ["pdf"]) {
+            assert std.os.linux()
+            w.close()
+            return
+        }
+        assert !w.ask_file("Open", ["pdf"])
+        let end = std.perf.now_ns() + wait
+        while std.perf.now_ns() < end { let _ = w.poll(false) }
+        w.close()
+        assert std.perf.now_ns() < end + 5000000000u64
+    }
+}
