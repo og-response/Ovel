@@ -606,6 +606,7 @@ fn gpu_alive() needs { Native, std.sys.Fs, std.sys.Env } {
 fn copy_of(s: ovel.image.Images) -> ovel.image.Images {
     let out = ovel.image.Images.new()
     for p in s.list { out.list.push(ovel.image.Image { w: p.w, h: p.h, pixels: p.pixels.clone(), opaque: p.opaque, gen: p.gen }) }
+    out.changes = s.changes
     out
 }
 
