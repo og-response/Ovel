@@ -1,5 +1,6 @@
-/// Ovel Path — filled shapes with smooth edges: polygons, strokes, stars and
-/// ring sectors. `Tree.set_path` gives one to a `KIND_PATH` node, which
+/// Ovel Path — filled shapes with smooth edges: polygons, strokes, stars,
+/// ring sectors, and any shape SVG path data draws, with its curves and
+/// arcs. `Tree.set_path` gives one to a `KIND_PATH` node, which
 /// draws it in its text color. The renderer rasterizes it once into the
 /// glyph atlas, so on a GPU a shape of any form is one instance of the
 /// glyph pipeline.
@@ -8,6 +9,8 @@ namespace ovel.path
 /// Steps a unit is cut into: a corner sits within 1/64 of a unit of where it
 /// was put, and up to 1023 units from its node's corner.
 pub const STEPS: f32 = 32.0
+/// How far from its node's corner, in units, a corner can be put.
+pub const REACH: f32 = 1023.0
 
 /// Marks the end of a contour among the points.
 const END: i32 = -32768i32
@@ -16,8 +19,10 @@ const END: i32 = -32768i32
 const CHORD: f32 = 1.5
 
 /// Closed contours, each corner in units from its node's top-left corner and
-/// packed into 4 bytes. Contours of one direction add up; keep one and
-/// `clear` it between shapes, and a warm shape allocates nothing.
+/// packed into 4 bytes. Contours of one direction add up: every shape made
+/// here goes round anticlockwise on screen and its holes clockwise, so
+/// shapes in one path add up. Keep one and `clear` it between shapes, and a
+/// warm shape allocates nothing.
 pub struct Path {
     bytes: Vec<u8>
 }
@@ -75,7 +80,8 @@ pub fn Path.stroke(mut p: Path, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, 
 
 /// A star with five points, `r` from its center to each.
 pub fn Path.star(mut p: Path, cx: f32, cy: f32, r: f32) {
-    for k in 0..10u64 {
+    for j in 0..10u64 {
+        let k = (10u64 - j) % 10u64
         let a = k.to_f32() * TURN / 10.0
         let far = if k % 2u64 == 0u64 { r } else { r * 0.45 }
         p.point(cx + std.f32.sin(a) * far, cy - std.f32.cos(a) * far)
@@ -89,12 +95,14 @@ pub fn Path.sector(mut p: Path, cx: f32, cy: f32, inner: f32, outer: f32, from: 
     let sweep = to - from
     if sweep <= 0.0 { return }
     let n = std.num.max((sweep * TURN * outer / CHORD).ceil(), 1.0).to_u64()
-    for k in 0..=n {
-        let (x, y) = on_circle(cx, cy, outer, from + sweep * k.to_f32() / n.to_f32())
+    for j in 0..=n {
+        let k = n - j
+        let (x, y) = on_circle(cx, cy, inner, to - sweep * k.to_f32() / n.to_f32())
         p.point(x, y)
     }
-    for k in 0..=n {
-        let (x, y) = on_circle(cx, cy, inner, to - sweep * k.to_f32() / n.to_f32())
+    for j in 0..=n {
+        let k = n - j
+        let (x, y) = on_circle(cx, cy, outer, from + sweep * k.to_f32() / n.to_f32())
         p.point(x, y)
     }
     p.close()
@@ -123,4 +131,933 @@ pub fn at(b: [u8], k: u64) -> Option<(f32, f32)> {
 fn coord(b: [u8], i: u64) -> i32 {
     let v = b[i].to_i32() + b[i + 1u64].to_i32() * 256i32
     if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+// ------------------------------------------------------------------ shapes of lines and curves
+
+pub const OP_MOVE: u8 = 0u8
+pub const OP_LINE: u8 = 1u8
+pub const OP_QUAD: u8 = 2u8
+pub const OP_CUBIC: u8 = 3u8
+pub const OP_CLOSE: u8 = 4u8
+
+/// A shape in its own units, a view's: subpaths of lines and curves, as SVG
+/// path data has them. `Path.shape` fits it to a node's box. Filling closes
+/// each subpath; a stroke closes only those that end with `close`.
+pub struct Shape {
+    ops: Vec<u8>
+    /// The ops' points, x then y: one for a move or a line, two for a
+    /// quadratic curve, three for a cubic one, none for a close.
+    pts: Vec<f32>
+    /// The current point and where the current subpath started.
+    at_x: f32
+    at_y: f32
+    start_x: f32
+    start_y: f32
+}
+
+pub fn Shape.new() -> Shape {
+    Shape { ops: Vec.new<u8>(), pts: Vec.new<f32>(), at_x: 0.0, at_y: 0.0, start_x: 0.0, start_y: 0.0 }
+}
+
+pub fn Shape.move_to(mut p: Shape, x: f32, y: f32) {
+    p.ops.push(OP_MOVE)
+    p.pts.push(x)
+    p.pts.push(y)
+    p.at_x = x
+    p.at_y = y
+    p.start_x = x
+    p.start_y = y
+}
+
+pub fn Shape.line_to(mut p: Shape, x: f32, y: f32) {
+    p.ops.push(OP_LINE)
+    p.pts.push(x)
+    p.pts.push(y)
+    p.at_x = x
+    p.at_y = y
+}
+
+pub fn Shape.quad_to(mut p: Shape, cx: f32, cy: f32, x: f32, y: f32) {
+    p.ops.push(OP_QUAD)
+    p.pts.push(cx)
+    p.pts.push(cy)
+    p.pts.push(x)
+    p.pts.push(y)
+    p.at_x = x
+    p.at_y = y
+}
+
+pub fn Shape.cubic_to(mut p: Shape, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+    p.ops.push(OP_CUBIC)
+    p.pts.push(c1x)
+    p.pts.push(c1y)
+    p.pts.push(c2x)
+    p.pts.push(c2y)
+    p.pts.push(x)
+    p.pts.push(y)
+    p.at_x = x
+    p.at_y = y
+}
+
+pub fn Shape.close(mut p: Shape) {
+    p.ops.push(OP_CLOSE)
+    p.at_x = p.start_x
+    p.at_y = p.start_y
+}
+
+const PI: f32 = 3.14159265
+/// Arcs turn into one cubic curve per quarter turn at most.
+const QUARTER: f32 = 1.57079633
+
+/// Which of the four arcs through two points of an ellipse `arc_to` takes:
+/// the short or the long way round, clockwise or anticlockwise on screen.
+@derive(Copy, Eq, Show)
+pub enum Arc {
+    SmallClockwise
+    SmallAnticlockwise
+    LargeClockwise
+    LargeAnticlockwise
+}
+
+/// An elliptical arc from the current point to `(x, y)`, as SVG's `A`
+/// draws it: radii `rx` and `ry`, the ellipse turned `turn` degrees, and
+/// the arc `way` names. Radii too small to reach are scaled up; a radius of
+/// 0 draws a line.
+pub fn Shape.arc_to(mut p: Shape, rx: f32, ry: f32, turn: f32, way: Arc, x: f32, y: f32) {
+    let large = way == Arc.LargeClockwise || way == Arc.LargeAnticlockwise
+    let sweep = way == Arc.SmallClockwise || way == Arc.LargeClockwise
+    p.arc(rx, ry, turn, large, sweep, x, y)
+}
+
+/// `arc_to` with SVG's two flags: the larger arc when `large`, clockwise
+/// on screen when `sweep`.
+priv fn Shape.arc(mut p: Shape, rx0: f32, ry0: f32, turn: f32, large: bool, sweep: bool, x: f32, y: f32) {
+    let (x1, y1) = (p.at_x, p.at_y)
+    if x1 == x && y1 == y { return }
+    let rx = std.f32.abs(rx0)
+    let ry = std.f32.abs(ry0)
+    if rx == 0.0 || ry == 0.0 {
+        p.line_to(x, y)
+        return
+    }
+    let phi = turn * PI / 180.0
+    let (cs, sn) = (std.f32.cos(phi), std.f32.sin(phi))
+    // The midpoint of the chord, in the ellipse's own axes. Halves come
+    // first, and the sums below are of ratios, so nothing squares past
+    // what an f32 holds.
+    let hx = 0.5 * x1 - 0.5 * x
+    let hy = 0.5 * y1 - 0.5 * y
+    let px = cs * hx + sn * hy
+    let py = -sn * hx + cs * hy
+    // Radii too short to reach both ends grow, keeping their ratio, until
+    // the ellipse just does: worked out without dividing by them.
+    let reach = (px / rx) * (px / rx) + (py / ry) * (py / ry)
+    let (ax, ay) = if reach > 1.0 { (hyp(px, py * (rx / ry)), hyp(px * (ry / rx), py)) } else { (rx, ry) }
+    // Radii past a hundred thousand times the half chord: the short arc is
+    // its chord, as far as an f32 can tell. The long one goes round.
+    if !large && std.f32.min(ax, ay) > 1.0e5 * std.f32.max(std.f32.abs(px), std.f32.abs(py)) {
+        p.line_to(x, y)
+        return
+    }
+    let u = (px / ax) * (px / ax)
+    let v = (py / ay) * (py / ay)
+    let k0 = if u + v > 0.0 && 1.0 - u - v > 0.0 { std.f32.sqrt((1.0 - u - v) / (u + v)) } else { 0.0 }
+    let k = if large == sweep { -k0 } else { k0 }
+    let cxp = k * (ax * (py / ay))
+    let cyp = -k * (ay * (px / ax))
+    let ccx = cs * cxp - sn * cyp + (0.5 * x1 + 0.5 * x)
+    let ccy = sn * cxp + cs * cyp + (0.5 * y1 + 0.5 * y)
+    // A centre past what an f32 holds: a straight line.
+    if !finite(ccx) || !finite(ccy) {
+        p.line_to(x, y)
+        return
+    }
+    let a0 = std.f32.atan2((py - cyp) / ay, (px - cxp) / ax)
+    let a1 = std.f32.atan2((-py - cyp) / ay, (-px - cxp) / ax)
+    let span = a1 - a0
+    let delta0 = if sweep && span < 0.0 { span + 2.0 * PI } else if !sweep && span > 0.0 { span - 2.0 * PI } else { span }
+    // A long arc turns at least half way round, even when its ends are so
+    // near, for its size, that an f32 sees one angle at both. One just half
+    // way may come out a hair under; it turns no further.
+    let delta = if large && std.f32.abs(delta0) < 0.5 * PI { if sweep { delta0 + 2.0 * PI } else { delta0 - 2.0 * PI } } else { delta0 }
+    let n = std.f32.max(1.0, (std.f32.abs(delta) / QUARTER - 0.001).ceil())
+    let step = delta / n
+    // A cubic curve follows a circle's arc of `step` with its handles this long.
+    let handle = 4.0 / 3.0 * std.f32.sin(0.25 * step) / std.f32.cos(0.25 * step)
+    let a = a0
+    let i: f32 = 0.0
+    while i < n {
+        let b = a + step
+        let (ca, sa, cb, sb) = (std.f32.cos(a), std.f32.sin(a), std.f32.cos(b), std.f32.sin(b))
+        // Points on the unit circle, then onto the turned ellipse.
+        let (e1x, e1y) = (ca - handle * sa, sa + handle * ca)
+        let (e2x, e2y) = (cb + handle * sb, sb - handle * cb)
+        let last = i + 1.0 >= n
+        let (ex, ey) = if last { (x, y) } else { (ccx + ax * cs * cb - ay * sn * sb, ccy + ax * sn * cb + ay * cs * sb) }
+        p.cubic_to(ccx + ax * cs * e1x - ay * sn * e1y, ccy + ax * sn * e1x + ay * cs * e1y, ccx + ax * cs * e2x - ay * sn * e2y, ccy + ax * sn * e2x + ay * cs * e2y, ex, ey)
+        a = b
+        i = i + 1.0
+    }
+}
+
+/// The length of `(a, b)`, its squares never past what an f32 holds.
+priv fn hyp(a: f32, b: f32) -> f32 {
+    let (x, y) = (std.f32.abs(a), std.f32.abs(b))
+    let m = std.f32.max(x, y)
+    if m == 0.0 { return 0.0 }
+    let n = std.f32.min(x, y) / m
+    m * std.f32.sqrt(1.0 + n * n)
+}
+
+/// A closed circle of radius `r` around `(cx, cy)`.
+pub fn Shape.circle(mut p: Shape, cx: f32, cy: f32, r: f32) {
+    p.move_to(cx + r, cy)
+    p.arc_to(r, r, 0.0, Arc.SmallClockwise, cx - r, cy)
+    p.arc_to(r, r, 0.0, Arc.SmallClockwise, cx + r, cy)
+    p.close()
+}
+
+// ------------------------------------------------------------------ SVG path data
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8
+}
+
+priv fn skip(b: [u8], i: u64) -> u64 {
+    let j = i
+    while j < b.len() && is_space(b[j]) { j = j + 1u64 }
+    j
+}
+
+/// The number at `i` after spaces and commas, and the index after it.
+priv fn number(b: [u8], from: u64) -> Option<(f32, u64)> {
+    let i = skip(b, from)
+    let neg = i < b.len() && b[i] == 45u8
+    if i < b.len() && (b[i] == 45u8 || b[i] == 43u8) { i = i + 1u64 }
+    // The first 18 digits as a whole number, and the power of ten the
+    // number is that times.
+    let m: u64 = 0u64
+    let shift: i32 = 0i32
+    let digits: u64 = 0u64
+    while i < b.len() && is_digit(b[i]) {
+        if m < 100000000000000000u64 { m = m * 10u64 + (b[i] - 48u8).to_u64() } else { shift = shift + 1i32 }
+        i = i + 1u64
+        digits = digits + 1u64
+    }
+    if i < b.len() && b[i] == 46u8 {
+        i = i + 1u64
+        while i < b.len() && is_digit(b[i]) {
+            if m < 100000000000000000u64 {
+                m = m * 10u64 + (b[i] - 48u8).to_u64()
+                shift = shift - 1i32
+            }
+            i = i + 1u64
+            digits = digits + 1u64
+        }
+    }
+    if digits == 0u64 { return .None }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        let j = i + 1u64
+        let eneg = j < b.len() && b[j] == 45u8
+        if j < b.len() && (b[j] == 45u8 || b[j] == 43u8) { j = j + 1u64 }
+        if j < b.len() && is_digit(b[j]) {
+            let e: i32 = 0i32
+            while j < b.len() && is_digit(b[j]) {
+                e = std.num.min(e * 10i32 + (b[j] - 48u8).to_i32(), 100000i32)
+                j = j + 1u64
+            }
+            shift = shift + (if eneg { -e } else { e })
+            i = j
+        }
+    }
+    let v = scaled(m, shift)
+    let r = if neg { -v } else { v }
+    // Past what an f32 holds: no number.
+    if !finite(r) { return .None }
+    .Some((r, i))
+}
+
+/// `m` times ten to the power `shift`, worked out in f64 and then rounded
+/// to an f32.
+priv fn scaled(m: u64, shift: i32) -> f32 {
+    if m == 0u64 { return 0.0 }
+    let k = std.num.min(std.num.max(shift, -400i32), 400i32)
+    let p: f64 = 1.0
+    let n: i32 = 0i32
+    while n < std.num.max(k, -k) {
+        p = p * 10.0
+        n = n + 1i32
+    }
+    let v = if k < 0i32 { m.to_f64() / p } else { m.to_f64() * p }
+    v.to_f32()
+}
+
+/// Where contour `c` of `q` starts among its points.
+priv fn Poly.start(q: Poly, c: u64) -> u64 {
+    if c == 0u64 { 0u64 } else { q.ends[c - 1u64] }
+}
+
+/// Twice the area contour `c` of `q` encloses, signed: above 0 when it
+/// turns clockwise on screen.
+priv fn Poly.area(q: Poly, c: u64) -> f32 {
+    let sum: f32 = 0.0
+    let from = q.start(c)
+    let last = q.ends[c] - 1u64
+    for a in from..q.ends[c] {
+        let b = if a == last { from } else { a + 1u64 }
+        sum = sum + q.pts[2u64 * a] * q.pts[2u64 * b + 1u64] - q.pts[2u64 * b] * q.pts[2u64 * a + 1u64]
+    }
+    sum
+}
+
+/// Whether point `(x, y)` is inside contour `c` of `q`: a ray to its right
+/// crosses the contour an odd number of times.
+priv fn Poly.holds(q: Poly, c: u64, x: f32, y: f32) -> bool {
+    let inside = false
+    let from = q.start(c)
+    let last = q.ends[c] - 1u64
+    for a in from..q.ends[c] {
+        let b = if a == last { from } else { a + 1u64 }
+        let (ax, ay) = (q.pts[2u64 * a], q.pts[2u64 * a + 1u64])
+        let (bx, by) = (q.pts[2u64 * b], q.pts[2u64 * b + 1u64])
+        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) { inside = !inside }
+    }
+    inside
+}
+
+/// For each contour of `q`, whether to turn it round. Contours that
+/// overlap or hold one another, directly or through others, make a group,
+/// and a group turns when its largest contour goes clockwise. The contours
+/// of a group keep their turns relative to one another, so the holes and
+/// overlaps the data made keep their meaning, and every largest contour
+/// goes anticlockwise.
+priv fn Poly.turns(q: Poly) -> Vec<bool> {
+    let n = q.ends.len()
+    let group = Vec.with_capacity<u64>(n)
+    for c in 0..n { group.push(c) }
+    for i in 0..n {
+        for j in i + 1u64..n {
+            if q.overlaps(i, j) {
+                let (a, b) = (group_of(mut group, i), group_of(mut group, j))
+                group[a] = b
+            }
+        }
+    }
+    // The largest contour of each group, by its first member.
+    let big = Vec.with_capacity<u64>(n)
+    for c in 0..n { big.push(c) }
+    for c in 0..n {
+        let g = group_of(mut group, c)
+        if std.f32.abs(q.area(c)) > std.f32.abs(q.area(big[g])) { big[g] = c }
+    }
+    let out = Vec.with_capacity<bool>(n)
+    for c in 0..n { out.push(q.area(big[group_of(mut group, c)]) > 0.0) }
+    out
+}
+
+/// The contour that names `c`'s group, the paths to it made shorter.
+priv fn group_of(mut group: Vec<u64>, c: u64) -> u64 {
+    let r = c
+    while group[r] != r {
+        group[r] = group[group[r]]
+        r = group[r]
+    }
+    r
+}
+
+/// Whether contours `i` and `j` of `q` overlap: a corner of one, or the
+/// middle of one of its edges, inside the other and not on its edge, or
+/// edges that cross. Contours that only touch do not.
+priv fn Poly.overlaps(q: Poly, i: u64, j: u64) -> bool {
+    let (ix0, iy0, ix1, iy1) = q.bounds(i)
+    let (jx0, jy0, jx1, jy1) = q.bounds(j)
+    if ix1 < jx0 || jx1 < ix0 || iy1 < jy0 || jy1 < iy0 { return false }
+    if q.reaches_into(j, i) || q.reaches_into(i, j) { return true }
+    let (li, lj) = (q.ends[i] - 1u64, q.ends[j] - 1u64)
+    for a in q.start(i)..q.ends[i] {
+        let b = if a == li { q.start(i) } else { a + 1u64 }
+        for c in q.start(j)..q.ends[j] {
+            let d = if c == lj { q.start(j) } else { c + 1u64 }
+            if q.cross(a, b, c, d) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a corner of contour `c`, the middle of one of its edges, or a
+/// point a hundredth of a unit inside `c` from that middle, is inside
+/// contour `o` and off its edges. The last finds a contour lying on `o`,
+/// whose corners and middles are all on `o`'s edges.
+priv fn Poly.reaches_into(q: Poly, c: u64, o: u64) -> bool {
+    let last = q.ends[c] - 1u64
+    // Inside is to the left of each edge where the area is positive.
+    let side: f32 = if q.area(c) > 0.0 { 0.01 } else { -0.01 }
+    for a in q.start(c)..q.ends[c] {
+        let b = if a == last { q.start(c) } else { a + 1u64 }
+        let (ax, ay) = (q.pts[2u64 * a], q.pts[2u64 * a + 1u64])
+        let (dx, dy) = (q.pts[2u64 * b] - ax, q.pts[2u64 * b + 1u64] - ay)
+        let (mx, my) = (ax + 0.5 * dx, ay + 0.5 * dy)
+        if q.holds(o, ax, ay) && !q.on_edge(o, ax, ay) { return true }
+        if q.holds(o, mx, my) && !q.on_edge(o, mx, my) { return true }
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        if len > 0.0 {
+            let (ix, iy) = (mx - dy * side / len, my + dx * side / len)
+            if q.holds(o, ix, iy) && !q.on_edge(o, ix, iy) { return true }
+        }
+    }
+    false
+}
+
+/// Whether point `(x, y)` lies on an edge of contour `c` of `q`, within a
+/// thousandth of a unit.
+priv fn Poly.on_edge(q: Poly, c: u64, x: f32, y: f32) -> bool {
+    let near: f32 = 0.001
+    let from = q.start(c)
+    let last = q.ends[c] - 1u64
+    for a in from..q.ends[c] {
+        let b = if a == last { from } else { a + 1u64 }
+        let (ax, ay) = (q.pts[2u64 * a], q.pts[2u64 * a + 1u64])
+        let (dx, dy) = (q.pts[2u64 * b] - ax, q.pts[2u64 * b + 1u64] - ay)
+        let len2 = dx * dx + dy * dy
+        if len2 == 0.0 { continue }
+        let cross = dx * (y - ay) - dy * (x - ax)
+        let along = dx * (x - ax) + dy * (y - ay)
+        let len = std.f32.sqrt(len2)
+        if cross * cross <= near * near * len2 && along >= -near * len && along <= len2 + near * len { return true }
+    }
+    false
+}
+
+/// The box round contour `c` of `q`: its least and greatest x and y.
+priv fn Poly.bounds(q: Poly, c: u64) -> (f32, f32, f32, f32) {
+    let from = q.start(c)
+    let (x0, y0, x1, y1) = (q.pts[2u64 * from], q.pts[2u64 * from + 1u64], q.pts[2u64 * from], q.pts[2u64 * from + 1u64])
+    for a in from..q.ends[c] {
+        x0 = std.f32.min(x0, q.pts[2u64 * a])
+        x1 = std.f32.max(x1, q.pts[2u64 * a])
+        y0 = std.f32.min(y0, q.pts[2u64 * a + 1u64])
+        y1 = std.f32.max(y1, q.pts[2u64 * a + 1u64])
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Whether the edge from point `a` to point `b` of `q` crosses the edge
+/// from `c` to `d`: each one's ends lie on both sides of the other.
+priv fn Poly.cross(q: Poly, a: u64, b: u64, c: u64, d: u64) -> bool {
+    let (s1, s2) = (q.side_of(a, c, d), q.side_of(b, c, d))
+    let (s3, s4) = (q.side_of(c, a, b), q.side_of(d, a, b))
+    ((s1 > 0.0 && s2 < 0.0) || (s1 < 0.0 && s2 > 0.0)) && ((s3 > 0.0 && s4 < 0.0) || (s3 < 0.0 && s4 > 0.0))
+}
+
+/// Which side of the line from point `s` to point `e` of `q` point `p` is
+/// on: above 0 on one, below on the other, 0 on the line.
+priv fn Poly.side_of(q: Poly, p: u64, s: u64, e: u64) -> f32 {
+    (q.pts[2u64 * e] - q.pts[2u64 * s]) * (q.pts[2u64 * p + 1u64] - q.pts[2u64 * s + 1u64]) - (q.pts[2u64 * e + 1u64] - q.pts[2u64 * s + 1u64]) * (q.pts[2u64 * p] - q.pts[2u64 * s])
+}
+
+/// Neither infinite nor NaN.
+priv fn finite(v: f32) -> bool {
+    v - v == 0.0
+}
+
+/// An arc's flag: one digit, 0 or 1, with nothing needed after it.
+priv fn flag(b: [u8], from: u64) -> Option<(bool, u64)> {
+    let i = skip(b, from)
+    if i < b.len() && (b[i] == 48u8 || b[i] == 49u8) { return .Some((b[i] == 49u8, i + 1u64)) }
+    .None
+}
+
+/// How many numbers each command takes, or 0 for Z and for what is no command.
+priv fn arity(c: u8) -> u64 {
+    let u = if c >= 97u8 { c - 32u8 } else { c }
+    if u == 77u8 || u == 76u8 || u == 84u8 { 2u64 }
+    else if u == 72u8 || u == 86u8 { 1u64 }
+    else if u == 67u8 { 6u64 }
+    else if u == 83u8 || u == 81u8 { 4u64 }
+    else if u == 65u8 { 7u64 }
+    else { 0u64 }
+}
+
+/// A path from SVG path data, the `d` attribute: M, L, H, V, C, S, Q, T, A
+/// and Z, absolute in capitals and relative in small letters, a command
+/// repeating while numbers follow it. Parsing stops at the first thing it
+/// cannot read and keeps what came before.
+pub fn parse(d: str) -> Shape {
+    parse_bytes(d)
+}
+
+/// `parse` over the bytes of path data.
+pub fn parse_bytes(b: [u8]) -> Shape {
+    let p = Shape.new()
+    let i: u64 = 0u64
+    let cmd: u8 = 0u8
+    // The last curve's second control point, for S and T.
+    let lcx: f32 = 0.0
+    let lcy: f32 = 0.0
+    let last: u8 = 0u8
+    let args: Vec<f32> = Vec.with_capacity<f32>(7u64)
+    loop {
+        i = skip(b, i)
+        if i >= b.len() { break }
+        let c = b[i]
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+            cmd = c
+            i = i + 1u64
+            // Path data starts with a move, as SVG asks; other data draws nothing.
+            if p.ops.len() == 0u64 && cmd != 77u8 && cmd != 109u8 { break }
+            if cmd == 90u8 || cmd == 122u8 {
+                p.close()
+                last = 90u8
+                continue
+            }
+            if arity(cmd) == 0u64 { break }
+        } else if cmd == 0u8 || cmd == 90u8 || cmd == 122u8 {
+            break
+        }
+        let rel = cmd >= 97u8
+        let u = if rel { cmd - 32u8 } else { cmd }
+        args.clear()
+        let ok = true
+        let k: u64 = 0u64
+        while k < arity(cmd) {
+            if u == 65u8 && (k == 3u64 || k == 4u64) {
+                let .Some((f, j)) = flag(b, i) else {
+                    ok = false
+                    break
+                }
+                args.push(if f { 1.0 } else { 0.0 })
+                i = j
+            } else {
+                let .Some((v, j)) = number(b, i) else {
+                    ok = false
+                    break
+                }
+                args.push(v)
+                i = j
+            }
+            k = k + 1u64
+        }
+        if !ok { break }
+        let ox: f32 = if rel { p.at_x } else { 0.0 }
+        let oy: f32 = if rel { p.at_y } else { 0.0 }
+        if u == 77u8 {
+            p.move_to(ox + args[0], oy + args[1])
+            // Pairs after a move are lines.
+            cmd = if rel { 108u8 } else { 76u8 }
+        } else if u == 76u8 {
+            p.line_to(ox + args[0], oy + args[1])
+        } else if u == 72u8 {
+            p.line_to((if rel { p.at_x } else { 0.0 }) + args[0], p.at_y)
+        } else if u == 86u8 {
+            p.line_to(p.at_x, (if rel { p.at_y } else { 0.0 }) + args[0])
+        } else if u == 67u8 {
+            p.cubic_to(ox + args[0], oy + args[1], ox + args[2], oy + args[3], ox + args[4], oy + args[5])
+            lcx = ox + args[2]
+            lcy = oy + args[3]
+        } else if u == 83u8 {
+            // The first handle mirrors the last curve's second one.
+            let (c1x, c1y) = if last == 67u8 || last == 83u8 { (2.0 * p.at_x - lcx, 2.0 * p.at_y - lcy) } else { (p.at_x, p.at_y) }
+            p.cubic_to(c1x, c1y, ox + args[0], oy + args[1], ox + args[2], oy + args[3])
+            lcx = ox + args[0]
+            lcy = oy + args[1]
+        } else if u == 81u8 {
+            p.quad_to(ox + args[0], oy + args[1], ox + args[2], oy + args[3])
+            lcx = ox + args[0]
+            lcy = oy + args[1]
+        } else if u == 84u8 {
+            let (qx, qy) = if last == 81u8 || last == 84u8 { (2.0 * p.at_x - lcx, 2.0 * p.at_y - lcy) } else { (p.at_x, p.at_y) }
+            p.quad_to(qx, qy, ox + args[0], oy + args[1])
+            lcx = qx
+            lcy = qy
+        } else if u == 65u8 {
+            p.arc(args[0], args[1], args[2], args[3] != 0.0, args[4] != 0.0, ox + args[5], oy + args[6])
+        }
+        last = u
+    }
+    p
+}
+
+// ------------------------------------------------------------------ corners
+
+/// Contours of corners: points x then y, the index one past each contour's
+/// last point, and whether it is closed.
+pub struct Poly {
+    pts: Vec<f32>
+    ends: Vec<u64>
+    closed: Vec<bool>
+}
+
+pub fn Poly.new() -> Poly {
+    Poly { pts: Vec.new<f32>(), ends: Vec.new<u64>(), closed: Vec.new<bool>() }
+}
+
+pub fn Poly.clear(mut q: Poly) {
+    q.pts.clear()
+    q.ends.clear()
+    q.closed.clear()
+}
+
+priv fn Poly.point(mut q: Poly, x: f32, y: f32) {
+    q.pts.push(x)
+    q.pts.push(y)
+}
+
+/// End the open contour, if it has a point; a contour of one point is dropped.
+priv fn Poly.end(mut q: Poly, closed: bool) {
+    let n = q.pts.len() / 2u64
+    let from = if q.ends.len() > 0u64 { q.ends[q.ends.len() - 1u64] } else { 0u64 }
+    if n <= from { return }
+    // A lone point is dropped, but a closed one stays: stroked, it is a dot.
+    if n == from + 1u64 && !closed {
+        q.pts.truncate(2u64 * from)
+        return
+    }
+    q.ends.push(n)
+    q.closed.push(closed)
+}
+
+/// Start a contour at `(x, y)` if none is open: a line or a curve drawn
+/// with no move before it starts from the current point.
+priv fn Poly.open_at(mut q: Poly, x: f32, y: f32) {
+    let from = if q.ends.len() > 0u64 { q.ends[q.ends.len() - 1u64] } else { 0u64 }
+    if q.pts.len() / 2u64 == from { q.point(x, y) }
+}
+
+/// How far, in units, the lines a curve is cut into may stray from it:
+/// about the corners' own step, 1/32 of a unit.
+const FLAT: f32 = 0.03
+
+/// Segments that keep a curve within `FLAT`: a curve whose second
+/// difference is `dd` long strays at most `k * dd / n^2` from `n` even
+/// segments, with `k` 1/4 for a quadratic curve and 3/4 for a cubic one.
+/// How far out, in units, the fit takes a corner: one further is brought
+/// in along its line from the node's corner, so an edge to it keeps its
+/// slope inside a box within a millionth.
+const FAR: f64 = 1.0e9
+
+/// Point `(x, y)`, worked out in f64 so a fit cannot overflow it, held
+/// within `FAR` of the node's corner each way along its line from that
+/// corner. An infinite part alone sets the way, and a NaN part is 0.
+priv fn far(x0: f64, y0: f64) -> (f32, f32) {
+    let x = if x0 == x0 { x0 } else { 0.0 }
+    let y = if y0 == y0 { y0 } else { 0.0 }
+    let ax = if x < 0.0 { -x } else { x }
+    let ay = if y < 0.0 { -y } else { y }
+    let m = if ax > ay { ax } else { ay }
+    if m <= FAR { return (x.to_f32(), y.to_f32()) }
+    if m - m != 0.0 {
+        let ux: f64 = if x - x == 0.0 { 0.0 } else if x > 0.0 { 1.0 } else { -1.0 }
+        let uy: f64 = if y - y == 0.0 { 0.0 } else if y > 0.0 { 1.0 } else { -1.0 }
+        return ((ux * FAR).to_f32(), (uy * FAR).to_f32())
+    }
+    ((x / m * FAR).to_f32(), (y / m * FAR).to_f32())
+}
+
+priv fn pieces(k: f32, dd: f32) -> u64 {
+    let n = (k * dd / FLAT).sqrt().ceil()
+    // A curve with corners past what an f32 holds is one line to its end.
+    if !(n >= 1.0) { return 1u64 }
+    std.f32.min(n, 100.0).to_u64()
+}
+
+priv fn dist(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    std.f32.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+}
+
+/// `p` in units: each of its own units `s` units, moved by `(ox, oy)`,
+/// curves cut into lines that stay within `FLAT` of them.
+pub fn Shape.flatten(p: Shape, s: f32, ox: f32, oy: f32, mut out: Poly) {
+    out.clear()
+    let (s64, ox64, oy64) = (s.to_f64(), ox.to_f64(), oy.to_f64())
+    let j: u64 = 0u64
+    // The pen starts at the shape's origin.
+    let x = ox
+    let y = oy
+    // The open contour is only the start point a close left: another close
+    // has nothing to close.
+    let after_close = false
+    for op in p.ops {
+        if op != OP_CLOSE { after_close = false }
+        if op == OP_MOVE {
+            out.end(false)
+            let (fx, fy) = far(p.pts[j].to_f64() * s64 + ox64, p.pts[j + 1u64].to_f64() * s64 + oy64)
+            x = fx
+            y = fy
+            out.point(x, y)
+            j = j + 2u64
+        } else if op == OP_LINE {
+            out.open_at(x, y)
+            let (fx, fy) = far(p.pts[j].to_f64() * s64 + ox64, p.pts[j + 1u64].to_f64() * s64 + oy64)
+            x = fx
+            y = fy
+            out.point(x, y)
+            j = j + 2u64
+        } else if op == OP_QUAD {
+            out.open_at(x, y)
+            let (cx, cy) = far(p.pts[j].to_f64() * s64 + ox64, p.pts[j + 1u64].to_f64() * s64 + oy64)
+            let (ex, ey) = far(p.pts[j + 2u64].to_f64() * s64 + ox64, p.pts[j + 3u64].to_f64() * s64 + oy64)
+            let n = pieces(0.25, dist(0.0, 0.0, x - 2.0 * cx + ex, y - 2.0 * cy + ey))
+            for k in 1u64..n {
+                let t = k.to_f32() / n.to_f32()
+                let u = 1.0 - t
+                out.point(u * u * x + 2.0 * u * t * cx + t * t * ex, u * u * y + 2.0 * u * t * cy + t * t * ey)
+            }
+            // The curve ends exactly at its end point.
+            out.point(ex, ey)
+            x = ex
+            y = ey
+            j = j + 4u64
+        } else if op == OP_CUBIC {
+            out.open_at(x, y)
+            let (ax, ay) = far(p.pts[j].to_f64() * s64 + ox64, p.pts[j + 1u64].to_f64() * s64 + oy64)
+            let (bx, by) = far(p.pts[j + 2u64].to_f64() * s64 + ox64, p.pts[j + 3u64].to_f64() * s64 + oy64)
+            let (ex, ey) = far(p.pts[j + 4u64].to_f64() * s64 + ox64, p.pts[j + 5u64].to_f64() * s64 + oy64)
+            let dd = std.f32.max(dist(0.0, 0.0, x - 2.0 * ax + bx, y - 2.0 * ay + by), dist(0.0, 0.0, ax - 2.0 * bx + ex, ay - 2.0 * by + ey))
+            let n = pieces(0.75, dd)
+            for k in 1u64..n {
+                let t = k.to_f32() / n.to_f32()
+                let u = 1.0 - t
+                let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                out.point(w0 * x + w1 * ax + w2 * bx + w3 * ex, w0 * y + w1 * ay + w2 * by + w3 * ey)
+            }
+            out.point(ex, ey)
+            x = ex
+            y = ey
+            j = j + 6u64
+        } else if op == OP_CLOSE && !after_close {
+            let from = if out.ends.len() > 0u64 { out.ends[out.ends.len() - 1u64] } else { 0u64 }
+            let n = out.pts.len() / 2u64
+            if n > from {
+                x = out.pts[2u64 * from]
+                y = out.pts[2u64 * from + 1u64]
+            }
+            out.end(true)
+            // What follows a close starts where the subpath started.
+            out.point(x, y)
+            after_close = true
+        }
+    }
+    out.end(false)
+}
+
+/// The outline of `q`'s lines drawn `2 * r` units wide with round ends and
+/// joins: one contour round each open line, two round each closed one. A
+/// corner's outer side follows a round join and its inner side turns
+/// through the corner, so the outline crosses itself only inside the ink,
+/// and its edge is covered once. An outline runs forward on the side to
+/// the right of the line's way on screen and back on the other, so every
+/// outer contour turns the same way, the way `Path.stroke` does, whichever
+/// way the line runs, and a closed line's inner contour the other way:
+/// strokes that cross in one path add up and none cuts another. A line of
+/// one point is a dot.
+pub fn Poly.stroke(q: Poly, r: f32, mut out: Poly) {
+    out.clear()
+    if r <= 0.0 { return }
+    let step = arc_step(r)
+    let pts = Vec.new<f32>()
+    let back = Vec.new<f32>()
+    let from: u64 = 0u64
+    for c in 0..q.ends.len() {
+        let to = q.ends[c]
+        // The line's corners, with repeats dropped.
+        pts.clear()
+        for k in from..to {
+            let (x, y) = (q.pts[2u64 * k], q.pts[2u64 * k + 1u64])
+            let m = pts.len()
+            if m == 0u64 || dist(pts[m - 2u64], pts[m - 1u64], x, y) > 0.0001 {
+                pts.push(x)
+                pts.push(y)
+            }
+        }
+        let n0 = pts.len() / 2u64
+        if q.closed[c] && n0 > 1u64 && dist(pts[0], pts[1], pts[2u64 * n0 - 2u64], pts[2u64 * n0 - 1u64]) <= 0.0001 {
+            pts.truncate(2u64 * n0 - 2u64)
+        }
+        let n = pts.len() / 2u64
+        back.clear()
+        let k = n
+        while k > 0u64 {
+            k = k - 1u64
+            back.push(pts[2u64 * k])
+            back.push(pts[2u64 * k + 1u64])
+        }
+        if n == 1u64 {
+            out.point(pts[0] + r, pts[1])
+            out.arc_points(pts[0], pts[1], r, 0.0, -2.0 * PI, step)
+            out.end(true)
+        } else if q.closed[c] && n > 2u64 {
+            out.side(pts, true, r, step)
+            out.end(true)
+            out.side(back, true, r, step)
+            out.end(true)
+        } else {
+            out.side(pts, false, r, step)
+            out.side(back, false, r, step)
+            out.end(true)
+        }
+        from = to
+    }
+}
+
+/// Angle steps of a round join or cap: enough that its edge stays within
+/// `FLAT` of the circle.
+priv fn arc_step(r: f32) -> f32 {
+    if r <= FLAT { return PI / 4.0 }
+    std.f32.max(2.0 * std.f32.acos(1.0 - FLAT / r), PI / 32.0)
+}
+
+/// Points round `(cx, cy)` at `r` from angle `a0` on by `turn`, the first
+/// left out: it is the point before them.
+priv fn Poly.arc_points(mut q: Poly, cx: f32, cy: f32, r: f32, a0: f32, turn: f32, step: f32) {
+    let n = std.f32.max((std.f32.abs(turn) / step).ceil(), 1.0)
+    let k: f32 = 1.0
+    while k <= n {
+        let a = a0 + turn * k / n
+        q.point(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+        k = k + 1.0
+    }
+}
+
+/// One side of the line through `pts`, `r` to the left of its way (the
+/// side `(-dy, dx)` points to): its corners joined, and for an open line
+/// the round cap at its end, which leads to the other side.
+priv fn Poly.side(mut q: Poly, pts: Vec<f32>, closed: bool, r: f32, step: f32) {
+    let n = pts.len() / 2u64
+    let segs = if closed { n } else { n - 1u64 }
+    for i in 0..segs {
+        let a = i
+        let b = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+        let (dx, dy) = unit(pts[2u64 * b] - pts[2u64 * a], pts[2u64 * b + 1u64] - pts[2u64 * a + 1u64])
+        if i == 0u64 && !closed {
+            q.point(pts[0] - dy * r, pts[1] + dx * r)
+        } else {
+            let p = if a == 0u64 { n - 1u64 } else { a - 1u64 }
+            let (px, py) = unit(pts[2u64 * a] - pts[2u64 * p], pts[2u64 * a + 1u64] - pts[2u64 * p + 1u64])
+            q.join(pts[2u64 * a], pts[2u64 * a + 1u64], px, py, dx, dy, r, step)
+        }
+    }
+    if closed { return }
+    let (ex, ey) = (pts[2u64 * n - 2u64], pts[2u64 * n - 1u64])
+    let (dx, dy) = unit(ex - pts[2u64 * n - 4u64], ey - pts[2u64 * n - 3u64])
+    q.point(ex - dy * r, ey + dx * r)
+    q.arc_points(ex, ey, r, std.f32.atan2(dx, -dy), -PI, step)
+}
+
+/// The left side's corner at `(x, y)`, from way `(ax, ay)` to way `(bx, by)`:
+/// a round join where the side is outside the turn, else a turn through
+/// the corner itself.
+priv fn Poly.join(mut q: Poly, x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32, step: f32) {
+    q.point(x - ay * r, y + ax * r)
+    let cross = ax * by - ay * bx
+    let dot = ax * bx + ay * by
+    if cross < 0.0 || (cross == 0.0 && dot < 0.0) {
+        let a0 = std.f32.atan2(ax, -ay)
+        let turn = std.f32.atan2(bx, -by) - a0
+        let t = if turn >= 0.0 { turn - 2.0 * PI } else { turn }
+        q.arc_points(x, y, r, a0, if t < -2.0 * PI + 0.0001 { 0.0 } else { t }, step)
+    } else {
+        q.point(x, y)
+        q.point(x - by * r, y + bx * r)
+    }
+}
+
+priv fn unit(dx: f32, dy: f32) -> (f32, f32) {
+    let l = std.f32.sqrt(dx * dx + dy * dy)
+    if l > 0.0 { (dx / l, dy / l) } else { (1.0, 0.0) }
+}
+
+// ------------------------------------------------------------------ shapes in a box
+
+/// Add shape `s` to `p`, its view box `view_w` by `view_h` fitted to a box
+/// `w` by `h` units from the node's top-left corner: scaled evenly to fit
+/// and centered, as SVG does by default. A `stroke` of 0 fills it by the
+/// nonzero rule; a wider one draws its lines that wide in the view's units,
+/// with round ends and joins. The fit is done here: a node that changes
+/// size needs its path again. The contours of a fill that overlap or hold
+/// one another are turned together, if need be, so the largest of them
+/// goes round the way every shape here does: holes and overlaps keep the
+/// meaning the data gave them, and a fill and its stroke in one path add
+/// up. Where a fill's own contours turn against each other, as two that
+/// cut each other out do, a stroke in the same path cuts into it there:
+/// draw such a fill and its stroke as two path nodes. A corner reaches
+/// `REACH` units from the
+/// node's corner at most, so a box larger than that has the shape fitted,
+/// whole, to its first `REACH` units each way, and the part of a shape
+/// past that reach is cut off.
+pub fn Path.shape(mut p: Path, s: Shape, view_w: f32, view_h: f32, w0: f32, h0: f32, stroke: f32) {
+    if view_w <= 0.0 || view_h <= 0.0 || w0 <= 0.0 || h0 <= 0.0 { return }
+    let w = std.f32.min(w0, REACH)
+    let h = std.f32.min(h0, REACH)
+    let k = std.f32.min(w / view_w, h / view_h)
+    let flat = Poly.new()
+    s.flatten(k, 0.5 * (w - view_w * k), 0.5 * (h - view_h * k), mut flat)
+    let wide = Poly.new()
+    if stroke > 0.0 { flat.stroke(0.5 * stroke * k, mut wide) }
+    let q = if stroke > 0.0 { wide } else { flat }
+    let turns = if stroke > 0.0 { Vec.new<bool>() } else { q.turns() }
+    let a = Vec.new<f32>()
+    let b = Vec.new<f32>()
+    let from: u64 = 0u64
+    for c in 0..q.ends.len() {
+        let flip = c < turns.len() && turns[c]
+        let n = q.ends[c] - from
+        a.clear()
+        let far = false
+        for k in 0..n {
+            let i = if flip { q.ends[c] - 1u64 - k } else { from + k }
+            let (x, y) = (q.pts[2u64 * i], q.pts[2u64 * i + 1u64])
+            far = far || std.f32.abs(x) > REACH || std.f32.abs(y) > REACH
+            a.push(x)
+            a.push(y)
+        }
+        if far {
+            clip_side(a, mut b, false, REACH, true)
+            clip_side(b, mut a, false, -REACH, false)
+            clip_side(a, mut b, true, REACH, true)
+            clip_side(b, mut a, true, -REACH, false)
+        }
+        if a.len() > 0u64 {
+            for k in 0..a.len() / 2u64 { p.point(a[2u64 * k], a[2u64 * k + 1u64]) }
+            p.close()
+        }
+        from = q.ends[c]
+    }
+}
+
+/// The part of contour `src` on one side of a line, into `dst`: where `x`,
+/// or `y` when `on_y`, is at most `bound` when `below`, at least it
+/// otherwise. What runs past the line is replaced by a run along it, so
+/// the contour covers what it covered on the near side.
+priv fn clip_side(src: Vec<f32>, mut dst: Vec<f32>, on_y: bool, bound: f32, below: bool) {
+    dst.clear()
+    let n = src.len() / 2u64
+    let o: u64 = if on_y { 1u64 } else { 0u64 }
+    for i in 0..n {
+        let j = if i == 0u64 { n - 1u64 } else { i - 1u64 }
+        let (px, py) = (src[2u64 * j], src[2u64 * j + 1u64])
+        let (cx, cy) = (src[2u64 * i], src[2u64 * i + 1u64])
+        let pv = src[2u64 * j + o]
+        let cv = src[2u64 * i + o]
+        let pin = if below { pv <= bound } else { pv >= bound }
+        let cin = if below { cv <= bound } else { cv >= bound }
+        if cin != pin {
+            let t = (bound - pv) / (cv - pv)
+            dst.push(if on_y { px + (cx - px) * t } else { bound })
+            dst.push(if on_y { bound } else { py + (cy - py) * t })
+        }
+        if cin {
+            dst.push(cx)
+            dst.push(cy)
+        }
+    }
+}
+
+/// `shape` from SVG path data `d`, such as an icon's: what `parse` reads.
+pub fn Path.svg(mut p: Path, d: str, view_w: f32, view_h: f32, w: f32, h: f32, stroke: f32) {
+    p.shape(parse(d), view_w, view_h, w, h, stroke)
 }
