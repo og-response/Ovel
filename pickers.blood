@@ -374,7 +374,8 @@ pub fn Pager.on_key(mut g: Pager, mut t: ovel.core.Tree, focused: u32, key: u32)
 /// a framed surface, one of them highlighted. Shared so each of them keeps
 /// only what it adds.
 pub struct ListPopup {
-    /// A soft node under the frame: the popup's shadow. The node just before it.
+    /// A soft node under the frame: the popup's shadow, the node just before
+    /// it; `NO_NODE` for a list that sits in a panel of its own.
     shadow: u32
     frame: u32
     rows: Vec<u32>
@@ -402,8 +403,15 @@ pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
 
 pub fn ListPopup.set_open(mut p: ListPopup, mut t: ovel.core.Tree, on: bool) {
     p.open = on
-    t.set_visible(p.shadow, on)
+    if p.shadow != NO_NODE { t.set_visible(p.shadow, on) }
     t.set_visible(p.frame, on)
+}
+
+/// A list that sits in a panel, as the palette's does, opens over nothing
+/// and casts no shadow.
+priv fn ListPopup.drop_shadow(mut p: ListPopup, mut t: ovel.core.Tree) {
+    t.set_visible(p.shadow, false)
+    p.shadow = NO_NODE
 }
 
 pub fn ListPopup.set_hot(mut p: ListPopup, mut t: ovel.core.Tree, i: u64) {
@@ -420,7 +428,7 @@ pub fn ListPopup.show_rows(mut p: ListPopup, mut t: ovel.core.Tree, n: u64) {
     let panel = p.frame + 1u32
     let h = std.num.max(n, 1u64).to_f32() * ROW_H
     let _ = t.set_rect(p.frame, t.x[f], t.y[f], t.w[f], h + 4.0)
-    let _ = t.set_rect(p.shadow, t.x[f] - SHADOW_W, t.y[f] - SHADOW_W + SHADOW_DY, t.w[f] + 2.0 * SHADOW_W, h + 4.0 + 2.0 * SHADOW_W)
+    if p.shadow != NO_NODE { let _ = t.set_rect(p.shadow, t.x[f] - SHADOW_W, t.y[f] - SHADOW_W + SHADOW_DY, t.w[f] + 2.0 * SHADOW_W, h + 4.0 + 2.0 * SHADOW_W) }
     let _ = t.set_rect(panel, t.x[f] + 1.0, t.y[f] + 1.0, t.w[f] - 2.0, h + 2.0)
     if p.hot >= n { p.set_hot(mut t, p.rows.len()) }
 }
@@ -584,22 +592,24 @@ pub fn Menu.open_at(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32) {
             id = id + 1u32
         }
     }
-    m.popup.set_hot(mut t, m.popup.rows.len())
+    m.highlight(mut t, m.popup.rows.len())
     m.popup.set_open(mut t, true)
 }
 
-/// Open the menu at `(x, y)`, the pointer for a context menu, inside an
-/// area `w` by `h` from the origin, the window: where it would cross the
-/// right or the bottom edge it opens to the left of or above the point, and
-/// it keeps `MENU_MARGIN` from every edge.
+/// Open the menu at window point `(x, y)`, the pointer for a context menu,
+/// inside an area `w` by `h` from the origin, the window: where it would
+/// cross the right or the bottom edge it opens to the left of or above the
+/// point, and it keeps `MENU_MARGIN` from every edge. A menu in a scrolled
+/// layer still opens at the point on screen.
 pub fn Menu.open_within(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
     let f = m.popup.frame.to_u64()
+    let v = t.layer_view(t.layer_ids[f])
     let (fw, fh) = (t.w[f], t.h[f])
     let fx = if x - 1.0 + fw > w - MENU_MARGIN { x - fw } else { x - 1.0 }
     let fy = if y - 1.0 + fh > h - MENU_MARGIN { y - fh } else { y - 1.0 }
     let cx = std.f32.max(MENU_MARGIN, std.f32.min(fx, w - MENU_MARGIN - fw))
     let cy = std.f32.max(MENU_MARGIN, std.f32.min(fy, h - MENU_MARGIN - fh))
-    m.open_at(mut t, cx + 1.0, cy + 1.0)
+    m.open_at(mut t, cx + 1.0 + v.dx, cy + 1.0 + v.dy)
 }
 
 pub fn Menu.close(mut m: Menu, mut t: ovel.core.Tree) {
@@ -612,7 +622,7 @@ pub fn Menu.set_enabled(mut m: Menu, mut t: ovel.core.Tree, i: u64, on: bool) {
     if i >= m.seps.len() || m.seps[i] { return }
     m.off[i] = !on
     m.paint(mut t, i)
-    if !on && m.popup.hot == i { m.popup.set_hot(mut t, m.seps.len()) }
+    if !on && m.popup.hot == i { m.highlight(mut t, m.seps.len()) }
 }
 
 /// Mark command `i` as one that deletes or cannot be undone: its name takes
@@ -623,8 +633,18 @@ pub fn Menu.set_danger(mut m: Menu, mut t: ovel.core.Tree, i: u64, on: bool) {
     m.paint(mut t, i)
 }
 
+/// A danger command takes the plain ink while highlighted: the danger color
+/// on the accent would not read.
 priv fn Menu.paint(mut m: Menu, mut t: ovel.core.Tree, i: u64) {
-    t.set_fg(m.popup.rows[i], if m.off[i] { m.muted } else if m.bad[i] { m.danger } else { m.ink })
+    t.set_fg(m.popup.rows[i], if m.off[i] { m.muted } else if m.bad[i] && m.popup.hot != i { m.danger } else { m.ink })
+}
+
+/// Move the highlight to row `i`, or take it away with the row count.
+priv fn Menu.highlight(mut m: Menu, mut t: ovel.core.Tree, i: u64) {
+    let was = m.popup.hot
+    m.popup.set_hot(mut t, i)
+    if was < m.seps.len() && !m.seps[was] { m.paint(mut t, was) }
+    if i < m.seps.len() && !m.seps[i] { m.paint(mut t, i) }
 }
 
 /// Whether command `i` can run: not a separator and not off.
@@ -658,7 +678,7 @@ priv fn Menu.row_index(m: Menu, node: u32) -> u64 {
 pub fn Menu.hover(mut m: Menu, mut t: ovel.core.Tree, node: u32) {
     if !m.popup.open { return }
     let i = m.row_index(node)
-    if m.can_run(i) { m.popup.set_hot(mut t, i) }
+    if m.can_run(i) { m.highlight(mut t, i) }
 }
 
 /// The command a click ran, which closes the menu; a click outside closes it
@@ -698,7 +718,7 @@ pub fn Menu.on_key(mut m: Menu, mut t: ovel.core.Tree, key: u32) -> Option<u64> 
     } else {
         n
     }
-    if to < n { m.popup.set_hot(mut t, to) }
+    if to < n { m.highlight(mut t, to) }
     .None
 }
 
@@ -884,6 +904,7 @@ pub fn palette(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
         p.hints.push(hint)
         p.shown.push(0u64)
     }
+    p.popup.drop_shadow(mut t)
     p.popup.set_open(mut t, true)
     p.rank(mut t)
     p

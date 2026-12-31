@@ -215,10 +215,11 @@ test "pickers: a menu greys off commands, colors a danger, and moves by Home, En
     let _ = m.on_key(mut t, ovel.input.KEY_HOME)
     assert m.popup.hot == 0u64
     let _ = m.on_key(mut t, ovel.input.KEY_END)
-    assert m.popup.hot == 7u64
+    // Highlighted, the danger command reads in the plain ink on the accent.
+    assert m.popup.hot == 7u64 && t.fg[m.popup.rows[7].to_u64()] == theme.text
     // A letter goes to the next command that starts with it, round the end, in either case.
     let _ = m.on_key(mut t, 99u32)
-    assert m.popup.hot == 3u64
+    assert m.popup.hot == 3u64 && t.fg[m.popup.rows[7].to_u64()] == theme.danger
     let _ = m.on_key(mut t, 99u32)
     assert m.popup.hot == 4u64
     let _ = m.on_key(mut t, 67u32)
@@ -260,6 +261,12 @@ test "pickers: a context menu opens away from the edges, over a shadow that take
     assert (fb.pixel_at((t.x[f] + 30.0).to_u32(), (t.y[f] + t.h[f] + 1.0).to_u32()) >> 24u32) < 0x80u32
     m.close(mut t)
     assert !t.shown(m.popup.shadow)
+    // A menu in a scrolled layer opens at the point on screen.
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 100.0)
+    let sm = ovel.pickers.menu(mut t, view.layer_id, theme, ["One", "Two"], ["", ""], 60.0)
+    t.scroll_layer(view.layer_id, 0.0, 30.0)
+    sm.open_within(mut t, 10.0, 10.0, 200.0, 100.0)
+    assert t.y[sm.popup.frame.to_u64()] == 39.0
 }
 
 test "pickers: a combobox suggests what contains the text and takes one" {
@@ -288,6 +295,8 @@ test "pickers: the palette ranks commands as you type and returns the chosen one
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(128u64)
     let p = ovel.pickers.palette(mut t, ovel.core.NO_NODE, 0u16, theme, ["Open file", "Save all", "Toggle sidebar", "Find in files"], ["Ctrl+O", "Ctrl+S", "Ctrl+B", ""], 0.0, 0.0, 140.0, 4u64)
+    // The palette's list sits in its panel: no shadow spills out of it.
+    assert p.popup.shadow == ovel.core.NO_NODE && !t.shown(p.popup.frame - 1u32)
     assert p.count == 4u64
     assert p.on_text(mut t, p.field(), "fi")
     // Word starts score more: "Find in files" before "Open file".
@@ -499,6 +508,11 @@ test "surfaces: dragging a column's edge sets its width, and the columns to its 
     assert tb.on_drag(mut t, tb.grips[0], 0.0) && node_w(t, tb.heads[0]) == ovel.surfaces.COL_MIN
     assert !tb.on_click(mut t, tb.grips[1]) && tb.sort_col == tb.cols
     assert !tb.on_drag(mut t, tb.heads[1], 50.0)
+    // In a layer scrolled 50 to the right, the edge still follows the pointer on screen.
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 40.0)
+    let s = ovel.surfaces.table(mut t, view.node_id, view.layer_id, theme, ["A", "B"], [60.0, 40.0], ["1", "2"], 0.0, 0.0)
+    t.scroll_layer(view.layer_id, 50.0, 0.0)
+    assert s.on_drag(mut t, s.grips[0], 40.0) && node_w(t, s.heads[0]) == 90.0
     // The sort arrow stays inside its column when the column narrows.
     assert tb.on_click(mut t, tb.heads[1])
     tb.set_width(mut t, 1u64, 14.0)
