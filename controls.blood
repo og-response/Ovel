@@ -574,13 +574,12 @@ priv fn TextInput.pos_at(ti: TextInput, t: ovel.core.Tree, li: u64, x: f32) -> u
     t.fonts[t.font_of(ti.text_id.to_u64())].pos_at(ti.ed.text, lo, lo + ln.len.to_u64(), x)
 }
 
-/// Caret position of byte `pos` on line `li`, and that line's top, in content space.
+/// Where the letter at byte `pos` starts on line `li`, and that line's top, in content space.
 priv fn TextInput.cell(ti: TextInput, t: ovel.core.Tree, li: u64, pos: u64) -> (f32, f32) {
     let i = ti.text_id.to_u64()
     let f = t.font_of(i)
-    // A bitmap letter ends in an empty column for the caret. One of a TrueType
-    // font does not, so the middle of the caret is where the letters meet.
-    let back = if t.fonts[f].face is .None { 1.0f32 } else { 0.5 }
+    // A bitmap letter ends in an empty column, which the caret takes.
+    let back = if t.fonts[f].face is .None { 1.0f32 } else { 0.0 }
     let x = t.x[i] + t.fonts[f].pad - back + ti.x_of(t, pos, li)
     let y = t.y[i] + t.fonts[f].line_top(li)
     (x, y)
@@ -608,6 +607,12 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
 
     let li = ti.line_of(ti.ed.cursor)
     let (cx, cy) = ti.cell(t, li, ti.ed.cursor)
+    if !(t.fonts[fi].face is .None) {
+        // The middle of the caret is where the letters meet. At 100% a node
+        // starts at the whole pixel before its place, not at the nearest one.
+        cx = cx - 0.5
+        if t.zoom == 1.0 { cx = cx.round() }
+    }
     // As tall as a line of the text's font, which `set_fonts` may change.
     let _ = t.set_rect(ti.caret, cx, cy, 1.0, t.fonts[fi].line_h)
     t.set_visible(ti.caret, ti.focused)
