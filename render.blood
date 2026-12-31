@@ -2933,8 +2933,9 @@ fn mix_of(c: u32) -> Mix {
     Mix { r: ((c >> 24u32) & 255u32).to_f32() * k, g: ((c >> 16u32) & 255u32).to_f32() * k, b: ((c >> 8u32) & 255u32).to_f32() * k, a }
 }
 
-/// Where a pixel of a card that shrinks takes its four samples, from its middle.
-const FINE: [(f32, f32); 4] = [(-0.125, -0.375), (0.375, -0.125), (0.125, 0.375), (-0.375, 0.125)]
+/// Where a pixel of a card that shrinks takes its four samples, in eighths
+/// of a pixel from its middle.
+const FINE: [(i32, i32); 4] = [(-1i32, -3i32), (3i32, -1i32), (1i32, 3i32), (-3i32, 1i32)]
 
 /// Lay layer `from`, which holds posed node `e` flat, on layer `into`
 /// (`NO_PLANE`: the frame) as the eye sees it, inside `v`. `ps_turned` in
@@ -2950,8 +2951,12 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
     let (vr, vg, vb) = (((e.veil >> 24u32) & 255u32).to_f32() / 255.0, ((e.veil >> 16u32) & 255u32).to_f32() / 255.0, ((e.veil >> 8u32) & 255u32).to_f32() / 255.0)
     let veil = (e.veil & 255u32).to_f32() / 255.0
     let taps: u64 = if e.fine { 4u64 } else { 1u64 }
-    let (left, top) = (source.x0.to_f32() - 0.5, source.y0.to_f32() - 0.5)
-    let (right, low) = (source.x1.to_f32() - 0.5, source.y1.to_f32() - 0.5)
+    // How fast it falls away from the eye.
+    let fall = std.f32.abs(m.wx) + std.f32.abs(m.wy)
+    // Where a sample is past the edge by a pixel, as `hx` and `hy` have it.
+    let (least_x, least_y) = (4096i32 * source.x0, 4096i32 * source.y0)
+    let (most_x, most_y) = (4096i32 * (source.x1 + 1i32), 4096i32 * (source.y1 + 1i32))
+    let (last_x, last_y) = (source.x1 - 1i32, source.y1 - 1i32)
     for py in v.y0..v.y1 {
         fb.hidden.clear()
         // Nothing is hidden in a group, which keeps its own alpha.
@@ -2964,35 +2969,96 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
             }
         }
         let next = v.x0
+        // Up to here nothing is hidden.
+        let open_to = v.x0
         while next < v.x1 {
             let px = next
             next = px + 1i32
-            let past = px
-            for i in 0..fb.hidden.len() {
-                let (lo, hi) = fb.hidden[i]
-                if px >= lo && px < hi { past = std.num.max(past, hi) }
-            }
-            if past > px {
-                next = past
-                continue
+            if px >= open_to {
+                let past = px
+                open_to = v.x1
+                for i in 0..fb.hidden.len() {
+                    let (lo, hi) = fb.hidden[i]
+                    if px < lo { open_to = std.num.min(open_to, lo) } else if px < hi { past = std.num.max(past, hi) }
+                }
+                if past > px {
+                    next = past
+                    open_to = past
+                    continue
+                }
             }
             let (r, g, b, a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            // The pixel's middle in the flat layer, and how that moves with it:
+            // the samples of one pixel are near enough for a straight line.
+            let x = px.to_f32() + 0.5 - e.cx
+            let y = py.to_f32() + 0.5 - e.cy
+            let w = m.wx * x + m.wy * y + m.wt
+            if w <= 0.0 { continue }
+            let per = 1.0 / w
+            let (fu, fv) = ((m.xx * x + m.xy * y + m.xt) * per, (m.yx * x + m.yy * y + m.yt) * per)
+            let (ux, uy) = ((m.xx - fu * m.wx) * per, (m.xy - fu * m.wy) * per)
+            let (vx, vy) = ((m.yx - fv * m.wx) * per, (m.yy - fv * m.wy) * per)
+            // Sums over opaque samples in whole numbers, 65536 a sample.
+            let (red_blue, green, solid_taps) = (0u64, 0u32, 0u32)
+            // In 4096ths of a pixel, one pixel on so that it is above 0, and
+            // how far an eighth of a pixel on the screen moves it.
+            let (gx, gy) = (((fu + e.cx + 0.5) * 4096.0).to_i32(), ((fv + e.cy + 0.5) * 4096.0).to_i32())
+            let (gux, guy) = ((ux * 512.0).to_i32(), (uy * 512.0).to_i32())
+            let (gvx, gvy) = ((vx * 512.0).to_i32(), (vy * 512.0).to_i32())
+            // Seen nearly from its edge, it bends too much for a straight line.
+            let bent = e.fine && fall * per * (std.f32.abs(ux) + std.f32.abs(uy) + std.f32.abs(vx) + std.f32.abs(vy)) > 0.03
             for k in 0..taps {
-                let (ox, oy) = if e.fine { FINE[k] } else { (0.0f32, 0.0f32) }
-                let x = px.to_f32() + 0.5 + ox - e.cx
-                let y = py.to_f32() + 0.5 + oy - e.cy
-                let w = m.wx * x + m.wy * y + m.wt
-                if w <= 0.0 { continue }
-                let sx = (m.xx * x + m.xy * y + m.xt) / w + e.cx - 0.5
-                let sy = (m.yx * x + m.yy * y + m.yt) / w + e.cy - 0.5
+                let (hx, hy) = (gx, gy)
+                if bent {
+                    let (ox, oy) = (FINE[k].0.to_f32(), FINE[k].1.to_f32())
+                    let near = 512.0 / (1.0 + 0.125 * per * (m.wx * ox + m.wy * oy))
+                    hx = gx.wrapping_add(((ux * ox + uy * oy) * near).to_i32())
+                    hy = gy.wrapping_add(((vx * ox + vy * oy) * near).to_i32())
+                } else if e.fine {
+                    let (ox, oy) = FINE[k]
+                    hx = hx.wrapping_add(gux.wrapping_mul(ox)).wrapping_add(guy.wrapping_mul(oy))
+                    hy = hy.wrapping_add(gvx.wrapping_mul(ox)).wrapping_add(gvy.wrapping_mul(oy))
+                }
                 // The next pixel past the edge is empty, and the edge fades to it.
-                if sx <= left - 0.5 || sy <= top - 0.5 || sx >= right + 0.5 || sy >= low + 0.5 { continue }
-                let (x0, y0) = (sx.floor(), sy.floor())
-                let s = fb.sample(base, source, x0.to_i32(), y0.to_i32(), sx - x0, sy - y0)
+                if hx <= least_x || hy <= least_y || hx >= most_x || hy >= most_y { continue }
+                let (cu, cv) = (hx.cast_unsigned(), hy.cast_unsigned())
+                let (tx, ty) = ((cu >> 12u32).to_i32().wrapping_sub(1i32), (cv >> 12u32).to_i32().wrapping_sub(1i32))
+                let (qx, qy) = ((cu >> 4u32) & 255u32, (cv >> 4u32) & 255u32)
+                if tx >= source.x0 && ty >= source.y0 && tx < last_x && ty < last_y {
+                    let i = base.wrapping_add(ty.to_u64().wrapping_mul(stride)).wrapping_add(tx.to_u64())
+                    let j = i.wrapping_add(stride)
+                    let (p, q, o, n) = (fb.layers[i], fb.layers[i.wrapping_add(1u64)], fb.layers[j], fb.layers[j.wrapping_add(1u64)])
+                    if (p & q & o & n & 255u32) == 255u32 {
+                        solid_taps = solid_taps.wrapping_add(1u32)
+                        if p == o && q == n {
+                            // Most of a card is alike from row to row.
+                            let wq = qx << 8u32
+                            let wp = 65536u32.wrapping_sub(wq)
+                            red_blue = red_blue.wrapping_add(split_red(p).wrapping_mul(wp.to_u64())).wrapping_add(split_red(q).wrapping_mul(wq.to_u64()))
+                            green = green.wrapping_add(((p >> 16u32) & 255u32).wrapping_mul(wp)).wrapping_add(((q >> 16u32) & 255u32).wrapping_mul(wq))
+                            continue
+                        }
+                        let wn = qx.wrapping_mul(qy)
+                        let (wo, wq) = ((qy << 8u32).wrapping_sub(wn), (qx << 8u32).wrapping_sub(wn))
+                        let wp = 65536u32.wrapping_sub(wn).wrapping_sub(wo).wrapping_sub(wq)
+                        red_blue = red_blue.wrapping_add(split_red(p).wrapping_mul(wp.to_u64())).wrapping_add(split_red(q).wrapping_mul(wq.to_u64())).wrapping_add(split_red(o).wrapping_mul(wo.to_u64())).wrapping_add(split_red(n).wrapping_mul(wn.to_u64()))
+                        green = green.wrapping_add(((p >> 16u32) & 255u32).wrapping_mul(wp)).wrapping_add(((q >> 16u32) & 255u32).wrapping_mul(wq)).wrapping_add(((o >> 16u32) & 255u32).wrapping_mul(wo)).wrapping_add(((n >> 16u32) & 255u32).wrapping_mul(wn))
+                        continue
+                    }
+                    // Nothing there.
+                    if (p | q | o | n) == 0u32 { continue }
+                }
+                let s = fb.sample(base, source, tx, ty, qx.to_f32() / 256.0, qy.to_f32() / 256.0)
                 r = r + s.r
                 g = g + s.g
                 b = b + s.b
                 a = a + s.a
+            }
+            if solid_taps > 0u32 {
+                r = r + (red_blue >> 32u64).to_f32() / 65536.0
+                g = g + green.to_f32() / 65536.0
+                b = b + (red_blue & 0xFFFFFFFFu64).to_f32() / 65536.0
+                a = a + 255.0 * solid_taps.to_f32()
             }
             if a <= 0.0 { continue }
             if e.fine {
@@ -3002,11 +3068,8 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
                 a = 0.25 * a
             }
             if e.light > 0.0 {
-                let x = px.to_f32() + 0.5 - e.cx
-                let y = py.to_f32() + 0.5 - e.cy
-                let w = m.wx * x + m.wy * y + m.wt
-                let dx = (m.xx * x + m.xy * y + m.xt) / w - e.light_x
-                let dy = (m.yx * x + m.yy * y + m.yt) / w - e.light_y
+                let dx = fu - e.light_x
+                let dy = fv - e.light_y
                 let near = std.f32.max(1.0 - (dx * dx + dy * dy) * e.light_r, 0.0)
                 // A shadow is thin, so the light passes through it.
                 let solid = a / 255.0
@@ -3022,7 +3085,9 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
             }
             let idx = py.to_u64() * stride + px.to_u64()
             let out = Mix { r: r * share, g: g * share, b: b * share, a: a * share }
-            if into == NO_PLANE {
+            if into == NO_PLANE && out.a >= 254.99 {
+                fb.pixels[idx] = (byte(out.r) << 24u32) | (byte(out.g) << 16u32) | (byte(out.b) << 8u32) | 255u32
+            } else if into == NO_PLANE {
                 fb.pixels[idx] = lay_on(fb.pixels[idx], out)
             } else {
                 let d = fb.layers[into * size + idx]
@@ -3034,6 +3099,11 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
             }
         }
     }
+}
+
+/// The red and the blue of a color, 32 bits apart, to work on both at once.
+fn split_red(c: u32) -> u64 {
+    ((c >> 24u32).to_u64() << 32u64) | ((c >> 8u32) & 255u32).to_u64()
 }
 
 fn byte(v: f32) -> u32 {
