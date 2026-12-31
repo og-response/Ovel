@@ -29,7 +29,7 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
     let deep = build_deep(mut window.host.tree, theme, view.layer_id, 2.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
     let app = App { window, page, lively, deep, view, ring, last_ns: 0u64 }
-    let _ = app.window.frame()
+    app.frame()
     loop {
         for e in app.window.poll(true) {
             if e is .CloseRequest {
@@ -39,7 +39,7 @@ pub fn run_window(move ui: ovel.font.Font, move mono: ovel.font.Font) -> bool ne
             app.on_event(e)
         }
         app.tick()
-        let _ = app.window.frame()
+        app.frame()
     }
 }
 
@@ -51,6 +51,16 @@ priv fn App.tick(mut a: App) {
     if a.deep.tick(mut a.window.host.tree, dt) { moves = true }
     a.last_ns = if moves { now } else { 0u64 }
     a.window.host.ticking = moves
+}
+
+/// Tell the input method where the text goes, and draw. The one-time code
+/// is no place for it: its characters are plain keys.
+priv fn App.frame(mut a: App) needs { ovel_window.Native } {
+    let caret = a.page.name.caret_at(a.window.host.tree)
+    if caret is .None { caret = a.page.notes.caret_at(a.window.host.tree) }
+    if caret is .None { caret = a.lively.picker.field.caret_at(a.window.host.tree) }
+    a.window.set_text_caret(caret)
+    let _ = a.window.frame()
 }
 
 priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native } {
@@ -97,6 +107,12 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
         .KeyDown { key, mods, .. } => { a.key(key, mods) }
         .Text(s) => { a.type_text(s) }
         .ImeCommit(s) => { a.type_text(s) }
+        .ImeMarked { text, lo, hi } => {
+            let focused = a.window.host.input.focused
+            let _ = a.page.name.set_marked(mut a.window.host.tree, focused, text, lo, hi)
+                || a.page.notes.set_marked(mut a.window.host.tree, focused, text, lo, hi)
+                || a.lively.picker.field.set_marked(mut a.window.host.tree, focused, text, lo, hi)
+        }
         .Resize { width, height } => {
             let _ = a.window.host.tree.set_rect(a.view.node_id, 0.0, 0.0, width, height)
             a.scroll(0.0, 0.0)

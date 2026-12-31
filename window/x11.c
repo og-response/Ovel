@@ -16,6 +16,7 @@
 #include <X11/keysym.h>
 #include <errno.h>
 #include <langinfo.h>
+#include <limits.h>
 #include <locale.h>
 #include <poll.h>
 #include <pthread.h>
@@ -24,13 +25,24 @@
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include "events.h"
 
 // The server does not say when the screen refreshes; most do 60 times a second.
 #define TICK_NS 16666667LL
+// How long a press waits for text the input method is finishing, and how long
+// after that such text still counts as late.
+#define COMMIT_NS 100000000LL
+#define LATE_NS 1000000000LL
 // How long another program may take to hand over the clipboard.
 #define PASTE_NS 1000000000LL
+// Characters an input method may leave unfinished; they always fit TEXT_ROOM.
+#define MARK_MAX (TEXT_ROOM / 4)
+// Set on a character that the input method selects.
+#define PICKED 0x80000000u
+// Keys on their way to the input method that `key_back` can tell apart.
+#define ASKED 32
 
 enum {
     A_PROTOCOLS, A_DELETE, A_NAME, A_UTF8, A_USER_TIME, A_CLIPBOARD, A_TARGETS, A_PLAIN, A_INCR, A_PASTE,
@@ -40,6 +52,15 @@ static const char *const ATOMS[A_COUNT] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_USER_TIME", "CLIPBOARD", "TARGETS",
     "text/plain;charset=utf-8", "INCR", "OVEL_PASTE", "RESOURCE_MANAGER", "MANAGER", "_XSETTINGS_SETTINGS",
 };
+
+// A key the input method has not answered for.
+typedef struct {
+    int code, down;
+    int ends;                  // it may remove the unfinished text: all of it, or one character
+    int drawn;                 // `H.drawn` when its turn came
+} Asked;
+
+enum { ENDS_ALL = 1, ENDS_ONE = 2 };
 
 typedef struct {
     Display *d;
@@ -63,6 +84,17 @@ typedef struct {
     XIM im;
     XIC ic;
     int method;                // a real input method, not the built-in dead keys
+    int draws;                 // it leaves its unfinished text to the app, which is this:
+    uint32_t mark[MARK_MAX];
+    int mark_len, mark_at;     // its characters, and the method's caret in it
+    int marking;               // the app shows some of it
+    int drawn;                 // how often the method said what the text is
+    int hides;                 // this method may not say that no text is left
+    Asked asked[ASKED];        // so the keys it has, oldest first
+    int asked_n;
+    int64_t late;              // until then, what it finishes is of text that ended without it
+    int no_text;               // no text field has the focus, so the method is off
+    int focused;
     uint8_t down[32];          // a bit for each key held down
     int buttons, last_x, last_y;
     Time time;                 // of the last event from the user
@@ -264,7 +296,9 @@ static int32_t key_of(unsigned code, unsigned state) {
 // Queue typed text, or text an input method finished. Control codes are keys, not text.
 static void type_text(const uint8_t *s, int n, int commit) {
     if (commit) {
+        // It takes the place of the unfinished text.
         queue_commit(s, n);
+        H.marking = 0;
         return;
     }
     for (int i = 0; i < n;) {
@@ -299,7 +333,10 @@ static void key_event(XKeyEvent *e) {
     if (H.ic) {
         int n = Xutf8LookupString(H.ic, e, s, sizeof small, &sym, &got);
         if (got == XBufferOverflow && (s = malloc((size_t)n))) n = Xutf8LookupString(H.ic, e, s, n, &sym, &got);
-        if (s && (got == XLookupChars || got == XLookupBoth)) type_text((uint8_t *)s, n, !code && H.method);
+        // What a method finishes after its text field is gone, or after the app
+        // has the text already, has no place to go.
+        int lost = !code && (H.no_text || (H.late && now_ns() < H.late));
+        if (s && !lost && (got == XLookupChars || got == XLookupBoth)) type_text((uint8_t *)s, n, !code && H.method);
         if (s != small) free(s);
         return;
     }
@@ -311,6 +348,204 @@ static void key_event(XKeyEvent *e) {
     }
 }
 
+// ---------------------------------------------------------------- unfinished text
+
+// Write the unfinished text to `s` as UTF-8, and which bytes of it are
+// selected to `from` and `to`; its bytes.
+static int marked_text(uint8_t s[MARK_MAX * 4], int *from, int *to) {
+    int n = 0, lo = -1, hi = -1, at = 0;
+    for (int i = 0; i < H.mark_len; i++) {
+        uint32_t c = H.mark[i] & ~PICKED;
+        int start = n, more = c < 0x80 ? 0 : c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+        if (i == H.mark_at) at = n;
+        s[n++] = (uint8_t)(more ? (0xF00 >> (more + 1) & 0xFF) | c >> 6 * more : c);
+        while (more--) s[n++] = (uint8_t)(0x80 | (c >> 6 * more & 63));
+        if (!(H.mark[i] & PICKED)) continue;
+        // Only the first part that it selects.
+        if (lo < 0) lo = hi = start;
+        if (hi == start) hi = n;
+    }
+    if (H.mark_at >= H.mark_len) at = n;
+    // The part it converts now, or else its caret.
+    *from = lo < 0 ? at : lo;
+    *to = lo < 0 ? at : hi;
+    return n;
+}
+
+// Queue the text the input method has not finished.
+static void send_marked(void) {
+    static uint8_t s[MARK_MAX * 4];
+    int lo, hi;
+    if (!H.mark_len && !H.marking) return;
+    int n = marked_text(s, &lo, &hi);
+    H.marking = n > 0;
+    queue_marked(s, n, lo, hi);
+}
+
+static void drop_marked(void) {
+    H.mark_len = H.mark_at = 0;
+    send_marked();
+}
+
+// The input method asks how long its text may get: -1 for any length.
+static Bool mark_start(XIC ic, XPointer a, XPointer b) {
+    (void)ic;
+    (void)a;
+    (void)b;
+    H.drawn++;
+    drop_marked();
+    return -1;
+}
+
+static Bool mark_done(XIC ic, XPointer a, XPointer b) {
+    (void)ic;
+    (void)a;
+    (void)b;
+    H.drawn++;
+    drop_marked();
+    return 0;
+}
+
+static int within(int v, int most) {
+    return v < 0 ? 0 : v > most ? most : v;
+}
+
+// The input method puts text in the place of `chg_length` characters of what it had.
+static Bool mark_draw(XIC ic, XPointer a, XPointer b) {
+    (void)ic;
+    (void)a;
+    XIMPreeditDrawCallbackStruct *c = (XIMPreeditDrawCallbackStruct *)(void *)b;
+    if (!c) return 0;
+    H.drawn++;
+    XIMText *t = c->text;
+    int from = within(c->chg_first, H.mark_len), tail = from + within(c->chg_length, H.mark_len - from);
+    int n = t ? t->length : 0;
+    // Without a string it only marks anew what is there.
+    int fresh = !t || t->string.multi_byte;
+    static uint32_t s[MARK_MAX];
+    const char *p = t && !t->encoding_is_wchar ? t->string.multi_byte : NULL;
+    mbstate_t state = {0};
+    if (n > MARK_MAX - from) n = MARK_MAX - from;
+    for (int i = 0; i < n; i++) {
+        wchar_t w = 0;
+        if (!fresh) {
+            if (from + i >= H.mark_len) { n = i; break; }
+            w = (wchar_t)(H.mark[from + i] & ~PICKED);
+        } else if (t->encoding_is_wchar) {
+            w = t->string.wide_char[i];
+        } else {
+            size_t k = mbrtowc(&w, p, MB_LEN_MAX, &state);
+            if (k == 0 || k > MB_LEN_MAX) { n = i; break; }
+            p += k;
+        }
+        s[i] = (uint32_t)w | (t->feedback && t->feedback[i] & (XIMReverse | XIMHighlight) ? PICKED : 0);
+    }
+    if (!fresh) tail = from + n;
+    int rest = within(H.mark_len - tail, MARK_MAX - from - n);
+    memmove(H.mark + from + n, H.mark + tail, (size_t)rest * sizeof *s);
+    memcpy(H.mark + from, s, (size_t)n * sizeof *s);
+    H.mark_len = from + n + rest;
+    H.mark_at = within(c->caret, H.mark_len);
+    send_marked();
+    return 0;
+}
+
+static Bool mark_caret(XIC ic, XPointer a, XPointer b) {
+    (void)ic;
+    (void)a;
+    XIMPreeditCaretCallbackStruct *c = (XIMPreeditCaretCallbackStruct *)(void *)b;
+    if (!c) return 0;
+    int to = H.mark_at;
+    if (c->direction == XIMAbsolutePosition) to = c->position;
+    else if (c->direction == XIMForwardChar) to++;
+    else if (c->direction == XIMBackwardChar) to--;
+    else if (c->direction == XIMLineStart) to = 0;
+    else if (c->direction == XIMLineEnd) to = H.mark_len;
+    to = within(to, H.mark_len);
+    c->position = to;
+    if (to == H.mark_at) return 0;
+    H.mark_at = to;
+    send_marked();
+    return 0;
+}
+
+// The input method got a key. Note it, and whether it may remove the text.
+static void key_sent(XKeyEvent *e, int drawn) {
+    if (!H.hides) return;
+    int32_t k = key_of(e->keycode, e->state);
+    int ctrl = (e->state & ControlMask) != 0, down = e->type == KeyPress;
+    int all = k == 27 || (ctrl && k == 'z'), one = k == 8 || k == KEY_DELETE || (ctrl && k == 'h');
+    if (H.asked_n == ASKED) memmove(H.asked, H.asked + 1, (size_t)--H.asked_n * sizeof *H.asked);
+    H.asked[H.asked_n++] = (Asked){(int)e->keycode, down, !down ? 0 : all ? ENDS_ALL : one ? ENDS_ONE : 0, drawn};
+}
+
+// Whether one of the oldest `n` keys, all of which the input method used, left
+// nothing of the text: it may, and nothing new was drawn since its turn.
+static int ended(int n) {
+    for (int i = 0; i < n; i++) {
+        Asked *a = H.asked + i;
+        if (a->drawn == H.drawn && (a->ends == ENDS_ALL || (a->ends == ENDS_ONE && H.mark_len <= 1))) return 1;
+    }
+    return 0;
+}
+
+// The input method gave a key back, so it is done with those it got before,
+// and used the ones it did not give back.
+static void key_back(XKeyEvent *e) {
+    int i = 0;
+    while (i < H.asked_n && (H.asked[i].code != (int)e->keycode || H.asked[i].down != (e->type == KeyPress))) i++;
+    if (i == H.asked_n) return;
+    if (ended(i)) drop_marked();
+    H.asked_n -= i + 1;
+    memmove(H.asked, H.asked + i + 1, (size_t)H.asked_n * sizeof *H.asked);
+    // What it drew until now was not for the keys that are left.
+    for (int k = 0; k < H.asked_n; k++) H.asked[k].drawn = H.drawn;
+}
+
+static void handle(XEvent *e);
+
+static Bool from_method(Display *d, XEvent *e, XPointer a) {
+    (void)d;
+    (void)a;
+    return e->type == ClientMessage ? e->xclient.window != H.win : e->type == KeyPress && !e->xkey.keycode;
+}
+
+// Some input methods finish their text only after they answered the reset. Take
+// it before the event that ended it, so it lands where it was typed. 0 when
+// none came.
+static int wait_commit(void) {
+    int64_t end = now_ns() + COMMIT_NS;
+    for (;;) {
+        XEvent e;
+        while (XCheckIfEvent(H.d, &e, from_method, NULL)) {
+            int text = e.type == KeyPress;
+            if (!XFilterEvent(&e, None)) handle(&e);
+            if (text) return 1;
+        }
+        int64_t left = end - now_ns();
+        if (left <= 0) return 0;
+        struct pollfd f = {ConnectionNumber(H.d), POLLIN, 0};
+        poll(&f, 1, (int)(left / 1000000) + 1);
+    }
+}
+
+// End the unfinished text: keep what the input method gives for it, or else
+// the text as it is; or drop it.
+static void end_marked(int keep) {
+    if (!H.marking) return;
+    static uint8_t was[MARK_MAX * 4];
+    int lo, hi, n = ended(H.asked_n) ? 0 : marked_text(was, &lo, &hi);
+    char *s = H.ic ? Xutf8ResetIC(H.ic) : NULL;
+    if (s && *s) {
+        if (keep) type_text((uint8_t *)s, (int)strlen(s), 1);
+    } else if (!H.ic || !H.method || !wait_commit()) {
+        if (keep) type_text(was, n, 1);
+        H.late = now_ns() + LATE_NS;
+    }
+    if (s) XFree(s);
+    drop_marked();
+}
+
 static void open_method(int own);
 
 // The input method's program ended: go on with the built-in one.
@@ -320,15 +555,36 @@ static void method_gone(XIM im, XPointer a, XPointer b) {
     (void)b;
     H.im = NULL;
     H.ic = NULL;
+    H.asked_n = 0;
+    drop_marked();
     open_method(0);
+}
+
+// An input context in which the app draws the unfinished text, if the method can do that.
+static XIC open_drawn(void) {
+    XIMStyles *can = NULL;
+    int found = 0;
+    if (XGetIMValues(H.im, XNQueryInputStyle, &can, NULL) || !can) return NULL;
+    for (int i = 0; i < can->count_styles; i++) found |= can->supported_styles[i] == (XIMPreeditCallbacks | XIMStatusNothing);
+    XFree(can);
+    if (!found) return NULL;
+    XICCallback start = {NULL, mark_start}, done = {NULL, mark_done}, draw = {NULL, mark_draw}, caret = {NULL, mark_caret};
+    XVaNestedList l = XVaCreateNestedList(0, XNPreeditStartCallback, &start, XNPreeditDoneCallback, &done, XNPreeditDrawCallback, &draw, XNPreeditCaretCallback, &caret, NULL);
+    if (!l) return NULL;
+    XIC ic = XCreateIC(H.im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing, XNClientWindow, H.win, XNFocusWindow, H.win, XNPreeditAttributes, l, NULL);
+    XFree(l);
+    return ic;
 }
 
 // Connect to the user's input method if `own` and there is one, else to Xlib's dead keys.
 static void open_method(int own) {
     const char *name = XSetLocaleModifiers(own ? "" : "@im=none");
     H.method = own && name && strstr(name, "@im=") && !strstr(name, "@im=none") && !strstr(name, "@im=local");
+    H.hides = H.method && strstr(name, "@im=ibus");
     H.im = XOpenIM(H.d, NULL, NULL, NULL);
-    if (H.im) H.ic = XCreateIC(H.im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, H.win, XNFocusWindow, H.win, NULL);
+    H.ic = H.im && H.method ? open_drawn() : NULL;
+    H.draws = H.ic != NULL;
+    if (H.im && !H.ic) H.ic = XCreateIC(H.im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, H.win, XNFocusWindow, H.win, NULL);
     if (H.im && !H.ic) {
         XCloseIM(H.im);
         H.im = NULL;
@@ -481,6 +737,8 @@ static void button_event(XButtonEvent *e) {
     H.last_x = e->x;
     H.last_y = e->y;
     if (e->type == ButtonPress) {
+        // The press may move the caret, and the text belongs where it was.
+        end_marked(1);
         H.buttons |= 1 << b;
         queue_push(EV_DOWN, e->x, e->y, b, mods_of(e->state), (int32_t)(uint32_t)e->time);
     } else if (H.buttons & (1 << b)) {
@@ -544,7 +802,10 @@ static void handle(XEvent *e) {
     case FocusIn: case FocusOut:
         // A window manager's shortcut takes the keyboard for a moment; the focus stays.
         if (e->xfocus.mode == NotifyGrab || e->xfocus.mode == NotifyUngrab || e->xfocus.detail == NotifyPointer) break;
-        if (H.ic) (e->type == FocusIn ? XSetICFocus : XUnsetICFocus)(H.ic);
+        H.focused = e->type == FocusIn;
+        if (!H.focused) end_marked(1);
+        H.asked_n = 0;
+        if (H.ic && !H.no_text) (H.focused ? XSetICFocus : XUnsetICFocus)(H.ic);
         memset(H.down, 0, sizeof H.down);
         queue_push(EV_FOCUS, e->type == FocusIn, 0, 0, 0, 0);
         break;
@@ -566,8 +827,16 @@ static void pump(void) {
     while (XPending(H.d)) {
         XEvent e;
         XNextEvent(H.d, &e);
-        // An input method keeps the events it needs.
-        if (!XFilterEvent(&e, None)) handle(&e);
+        // An input method keeps the events it needs, but no keys while it is off.
+        int key = e.type == KeyPress || e.type == KeyRelease, drawn = H.drawn;
+        // The next key starts a text of its own.
+        if (e.type == KeyPress && e.xkey.keycode) H.late = 0;
+        if ((key && H.no_text) || !XFilterEvent(&e, None)) {
+            if (key) key_back(&e.xkey);
+            handle(&e);
+        } else if (key) {
+            key_sent(&e.xkey, drawn);
+        }
     }
     uint64_t calls;
     if (read(wake_fd, &calls, sizeof calls) == sizeof calls) queue_push(EV_WAKE, 0, 0, 0, 0, 0);
@@ -623,6 +892,27 @@ void ovel_window_cursor(int32_t shape) {
     XDefineCursor(H.d, H.win, c);
     if (H.cursor) XFreeCursor(H.d, H.cursor);
     H.cursor = c;
+    XFlush(H.d);
+}
+
+// Where the app's text caret is, for the input method's list; a height of 0
+// when no text field has the focus, which turns the input method off.
+void ovel_window_caret(int32_t x, int32_t y, int32_t h) {
+    if (!H.win) return;
+    int off = h <= 0;
+    if (off != H.no_text) {
+        H.no_text = off;
+        if (off) end_marked(0);
+        H.asked_n = 0;
+        if (H.ic && H.focused) (off ? XUnsetICFocus : XSetICFocus)(H.ic);
+    }
+    if (!off && H.draws && H.ic) {
+        // The list opens below this point.
+        XPoint at = {(short)x, (short)(y + h)};
+        XVaNestedList l = XVaCreateNestedList(0, XNSpotLocation, &at, NULL);
+        if (l) XSetICValues(H.ic, XNPreeditAttributes, l, NULL);
+        if (l) XFree(l);
+    }
     XFlush(H.d);
 }
 
@@ -854,6 +1144,19 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         for (int i = 0; s && i < a; i++) memcpy(s + i * 6, "\xE6\x97\xA5\xE6\x9C\xAC", 6);
         if (s) type_text(s, a * 6, 1);
         free(s);
+        return;
+    }
+    // The same characters, unfinished, with `b` to `c` of them selected.
+    case EV_MARKED: {
+        wchar_t s[64];
+        XIMFeedback look[64];
+        for (int i = 0; i < 64; i++) {
+            s[i] = i % 2 ? 0x672C : 0x65E5;
+            look[i] = i >= b && i < c ? XIMReverse : XIMUnderline;
+        }
+        XIMText t = {(unsigned short)(a * 2), look, True, {.wide_char = s}};
+        XIMPreeditDrawCallbackStruct d = {c, 0, H.mark_len, a ? &t : NULL};
+        mark_draw(NULL, NULL, (XPointer)&d);
         return;
     }
     case EV_SCALE:
