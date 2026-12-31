@@ -90,6 +90,14 @@ pub fn label(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
+/// A line of text whose letters go from the color `from` to `to`, as for the
+/// title of a page. `Tree.set_gradient` changes the colors.
+pub fn gradient_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32, from: u32, to: u32) -> WidgetHandle {
+    let h = label(mut t, parent, layer, theme, text, x, y)
+    t.set_gradient(h.node_id, from, to)
+    h
+}
+
 /// A one-line chip in the accent color, sized to its text.
 pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
     let (w, h) = (text_width(t, text) + 4.0, text_height(t, 1u64))

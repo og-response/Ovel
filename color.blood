@@ -1,0 +1,261 @@
+/// Ovel Color — a panel to choose a color in: an area for how strong and how
+/// bright it is, a strip for its hue, a field for its code and ready colors.
+namespace ovel.color
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+const PAD: f32 = 6.0
+const AREA_H: f32 = 64.0
+const STRIP_H: f32 = 7.0
+const KNOB: f32 = 9.0
+const RIM: f32 = 1.0
+const READY: f32 = 10.0
+
+/// A color as the panel places it: hue, saturation and brightness, 0 to 1.
+/// A grey has no hue of its own, so the panel keeps the last one.
+@derive(Copy, Eq, Show)
+pub struct Hsv {
+    h: f32
+    s: f32
+    v: f32
+}
+
+fn byte_of(v: f32) -> u32 {
+    (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+/// The opaque color there.
+pub fn Hsv.rgba(c: Hsv) -> u32 {
+    let out: u32 = 0u32
+    // Red, green and blue peak a third of the circle apart.
+    for shift in [0.0f32, 4.0f32, 2.0f32] {
+        let k = c.h * 6.0 + shift
+        k = k - (k / 6.0).floor() * 6.0
+        let pure = std.f32.clamp(std.f32.abs(k - 3.0) - 1.0, 0.0, 1.0)
+        out = (out << 8u32) | byte_of(c.v * (1.0 - c.s * (1.0 - pure)))
+    }
+    (out << 8u32) | 255u32
+}
+
+/// Where `rgba` is. What it does not say, as the hue of a grey, stays as in `c`.
+pub fn Hsv.of(c: Hsv, rgba: u32) -> Hsv {
+    let r = (rgba >> 24u32).to_f32() / 255.0
+    let g = ((rgba >> 16u32) & 255u32).to_f32() / 255.0
+    let b = ((rgba >> 8u32) & 255u32).to_f32() / 255.0
+    let most = std.f32.max(r, std.f32.max(g, b))
+    let range = most - std.f32.min(r, std.f32.min(g, b))
+    if most <= 0.0 { return Hsv { v: 0.0, ..c } }
+    if range <= 0.0 { return Hsv { s: 0.0, v: most, ..c } }
+    let sixths = if most == r { (g - b) / range } else if most == g { (b - r) / range + 2.0 } else { (r - g) / range + 4.0 }
+    let h = sixths / 6.0
+    Hsv { h: h - h.floor(), s: range / most, v: most }
+}
+
+/// `rgba` as "#rrggbb".
+pub fn hex(rgba: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let s = "#"
+    for shift in [28u32, 24u32, 20u32, 16u32, 12u32, 8u32] { s.push_byte(digits[((rgba >> shift) & 15u32).to_u64()] & 127u8) }
+    s
+}
+
+/// The opaque color "#rrggbb" or "#rgb" says, with or without the "#".
+pub fn from_hex(s: [u8]) -> Option<u32> {
+    let v: u32 = 0u32
+    let n: u64 = 0u64
+    for b in s {
+        if b == 35u8 && n == 0u64 { continue }
+        let d = if b >= 48u8 && b <= 57u8 { b - 48u8 } else if b >= 97u8 && b <= 102u8 { b - 87u8 } else if b >= 65u8 && b <= 70u8 { b - 55u8 } else { return .None }
+        if n >= 6u64 { return .None }
+        v = (v << 4u32) | d.to_u32()
+        n = n + 1u64
+    }
+    if n == 6u64 { return .Some((v << 8u32) | 255u32) }
+    if n != 3u64 { return .None }
+    let (r, g, b) = (v >> 8u32, (v >> 4u32) & 15u32, v & 15u32)
+    .Some((r * 17u32 << 24u32) | (g * 17u32 << 16u32) | (b * 17u32 << 8u32) | 255u32)
+}
+
+// ------------------------------------------------------------------ color panel
+
+const HELD_AREA: u8 = 1u8
+const HELD_HUE: u8 = 2u8
+
+/// The panel. A new hue writes the area's one gradient: the steps to black
+/// over it never change.
+pub struct ColorPanel {
+    panel: u32
+    /// White to the pure hue, left to right; it takes the focus.
+    area: u32
+    /// The last of the steps from clear to black over it.
+    shade_end: u32
+    area_knob: u32
+    area_dot: u32
+    /// Transparent, over the strip of hues; it takes the focus.
+    hue: u32
+    hue_knob: u32
+    hue_dot: u32
+    sample: u32
+    field: ovel.controls.TextInput
+    ready: Vec<u32>
+    at: Hsv
+    held: u8
+}
+
+/// How high a panel is, with a row of ready colors or without.
+pub fn panel_height(has_ready: bool) -> f32 {
+    PAD + AREA_H + 6.0 + STRIP_H + 6.0 + 13.0 + (if has_ready { 6.0 + READY } else { 0.0 }) + PAD
+}
+
+fn knob(mut t: ovel.core.Tree, parent: u32, layer: u16) -> (u32, u32) {
+    let rim = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, KNOB, KNOB, 0xFFFFFFFFu32, 0u32)
+    t.set_radius(rim, 100.0)
+    let dot = t.add_node(rim, ovel.core.KIND_BOX, layer, 0.0, 0.0, KNOB - 2.0 * RIM, KNOB - 2.0 * RIM, 0xFFFFFFFFu32, 0u32)
+    t.set_radius(dot, 100.0)
+    (rim, dot)
+}
+
+/// A panel `w` wide at (`x`, `y`) that shows the opaque color `rgba`, with a
+/// row of `ready` colors under it, if there are any.
+pub fn color_panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rgba: u32, ready: [u32]) -> ColorPanel {
+    let h = panel_height(ready.len() > 0u64)
+    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 7.0, y - 4.0, w + 14.0, h + 14.0, 0x00000060u32, theme.text)
+    t.set_soft(shadow, 9.0)
+    let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius)
+    let (ix, iw) = (x + PAD, w - 2.0 * PAD)
+    let ay = y + PAD
+    let area = t.add_node(panel, ovel.core.KIND_BOX, layer, ix, ay, iw, AREA_H, 0u32, 0u32)
+    t.set_gradient(area, 0xFFFFFFFFu32, 0xFF0000FFu32)
+    t.set_focusable(area, true)
+    // One step of black a pixel row at zoom 1; at zoom 2 a step is 1.6% of the way.
+    let rows = AREA_H.to_u64()
+    for k in 0..rows {
+        let _ = t.add_node(area, ovel.core.KIND_BOX, layer, ix, ay + k.to_f32(), iw, 1.0, byte_of(k.to_f32() / (AREA_H - 1.0)), 0u32)
+    }
+    let shade_end = t.len().to_u32() - 1u32
+    let (area_knob, area_dot) = knob(mut t, area, layer)
+    let hy = ay + AREA_H + 6.0
+    let hue = t.add_node(panel, ovel.core.KIND_BOX, layer, ix, hy, iw, STRIP_H, 0u32, 0u32)
+    t.set_focusable(hue, true)
+    for k in 0..6u64 {
+        let (a, b) = ((iw * k.to_f32() / 6.0).round(), (iw * (k + 1u64).to_f32() / 6.0).round())
+        let bar = t.add_node(hue, ovel.core.KIND_BOX, layer, ix + a, hy, b - a, STRIP_H, 0u32, 0u32)
+        t.set_gradient(bar, Hsv { h: k.to_f32() / 6.0, s: 1.0, v: 1.0 }.rgba(), Hsv { h: (k + 1u64).to_f32() / 6.0, s: 1.0, v: 1.0 }.rgba())
+    }
+    let (hue_knob, hue_dot) = knob(mut t, hue, layer)
+    let fy = hy + STRIP_H + 6.0
+    let sample = t.add_node(panel, ovel.core.KIND_BOX, layer, ix, fy, 13.0, 13.0, rgba, theme.text)
+    t.set_radius(sample, theme.radius)
+    let field = ovel.controls.text_input(mut t, panel, layer, theme, "#rrggbb", ix + 17.0, fy, iw - 17.0)
+    let p = ColorPanel { panel, area, shade_end, area_knob, area_dot, hue, hue_knob, hue_dot, sample, field, ready: Vec.with_capacity<u32>(ready.len()), at: Hsv { h: 0.0, s: 0.0, v: 0.0 }, held: 0u8 }
+    for i in 0..ready.len() {
+        let r = t.add_node(panel, ovel.core.KIND_BOX, layer, ix + i.to_f32() * (READY + 4.0), fy + 19.0, READY, READY, ready[i], theme.text)
+        t.set_radius(r, std.f32.min(theme.radius, 3.0))
+        t.set_focusable(r, true)
+        p.ready.push(r)
+    }
+    p.set(mut t, rgba)
+    p
+}
+
+/// The chosen color, opaque.
+pub fn ColorPanel.color(p: ColorPanel) -> u32 {
+    p.at.rgba()
+}
+
+/// Show `rgba`, as opaque.
+pub fn ColorPanel.set(mut p: ColorPanel, mut t: ovel.core.Tree, rgba: u32) {
+    p.go(mut t, p.at.of(rgba))
+}
+
+fn ColorPanel.go(mut p: ColorPanel, mut t: ovel.core.Tree, to: Hsv) {
+    p.at = to
+    let rgba = to.rgba()
+    let pure = Hsv { s: 1.0, v: 1.0, ..to }.rgba()
+    t.set_gradient(p.area, 0xFFFFFFFFu32, pure)
+    let a = p.area.to_u64()
+    let kx = t.x[a] + to.s * t.w[a] - 0.5 * KNOB
+    let ky = t.y[a] + (1.0 - to.v) * t.h[a] - 0.5 * KNOB
+    t.move_to(p.area_knob, kx, ky)
+    t.move_to(p.area_dot, kx + RIM, ky + RIM)
+    t.set_bg(p.area_dot, rgba)
+    let h = p.hue.to_u64()
+    let hx = t.x[h] + to.h * (t.w[h] - KNOB)
+    let hy = t.y[h] + 0.5 * (STRIP_H - KNOB)
+    t.move_to(p.hue_knob, hx, hy)
+    t.move_to(p.hue_dot, hx + RIM, hy + RIM)
+    t.set_bg(p.hue_dot, pure)
+    t.set_bg(p.sample, rgba)
+    p.field.set_content(mut t, hex(rgba))
+}
+
+/// A press at (`px`, `py`) of the window on `node`. True when it is on the
+/// area, the strip or a ready color; on the first two it goes on as a drag.
+pub fn ColorPanel.on_press(mut p: ColorPanel, mut t: ovel.core.Tree, node: u32, px: f32, py: f32) -> bool {
+    p.held = 0u8
+    if node >= p.area && node <= p.area_dot {
+        p.held = HELD_AREA
+    } else if node >= p.hue && node <= p.hue_dot {
+        p.held = HELD_HUE
+    } else {
+        for r in p.ready {
+            if r == node {
+                p.set(mut t, t.bg[r.to_u64()])
+                return true
+            }
+        }
+        return false
+    }
+    p.drag_to(mut t, px, py)
+    true
+}
+
+/// The pointer moved with the button still down.
+pub fn ColorPanel.drag_to(mut p: ColorPanel, mut t: ovel.core.Tree, px: f32, py: f32) {
+    if p.held == 0u8 { return }
+    let i = (if p.held == HELD_AREA { p.area } else { p.hue }).to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let x = px + v.dx - t.x[i]
+    let y = py + v.dy - t.y[i]
+    let to = if p.held == HELD_AREA {
+        Hsv { s: std.f32.clamp(x / t.w[i], 0.0, 1.0), v: 1.0 - std.f32.clamp(y / t.h[i], 0.0, 1.0), ..p.at }
+    } else {
+        Hsv { h: std.f32.clamp((x - 0.5 * KNOB) / (t.w[i] - KNOB), 0.0, 1.0), ..p.at }
+    }
+    p.go(mut t, to)
+}
+
+/// The arrows move the knob by a hundredth, a degree of the hue, or ten
+/// times that with Shift. In the field Enter takes the code, and one that
+/// is no color gives way to the color there is. Space or Enter takes a
+/// ready color.
+pub fn ColorPanel.on_key(mut p: ColorPanel, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused == p.field.box_id && key == ovel.input.KEY_ENTER {
+        let typed = from_hex(p.field.ed.text)
+        p.set(mut t, typed ?? p.color())
+        return .Done
+    }
+    for r in p.ready {
+        if r == focused && (key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER) {
+            p.set(mut t, t.bg[r.to_u64()])
+            return .Done
+        }
+    }
+    if focused != p.area && focused != p.hue { return p.field.on_key(mut t, focused, key, mods) }
+    let many: f32 = if (mods & ovel.input.MOD_SHIFT) != 0u8 { 10.0 } else { 1.0 }
+    let dx: f32 = if key == ovel.input.KEY_LEFT { -many } else if key == ovel.input.KEY_RIGHT { many } else { 0.0 }
+    let dy: f32 = if key == ovel.input.KEY_DOWN { -many } else if key == ovel.input.KEY_UP { many } else { 0.0 }
+    if dx == 0.0 && dy == 0.0 { return .Ignored }
+    p.go(mut t, if focused == p.area {
+        Hsv { s: std.f32.clamp(p.at.s + dx / 100.0, 0.0, 1.0), v: std.f32.clamp(p.at.v + dy / 100.0, 0.0, 1.0), ..p.at }
+    } else {
+        Hsv { h: std.f32.clamp(p.at.h + (dx + dy) / 360.0, 0.0, 1.0), ..p.at }
+    })
+    .Done
+}
+
+/// Text typed into the field.
+pub fn ColorPanel.on_text(mut p: ColorPanel, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    p.field.on_text(mut t, focused, s)
+}

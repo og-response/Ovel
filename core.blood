@@ -9,6 +9,8 @@ pub const KIND_BUTTON: u8 = 2u8
 pub const KIND_SCROLL: u8 = 3u8
 pub const KIND_GLASS: u8 = 4u8
 pub const KIND_CANVAS: u8 = 5u8
+/// A shape from `set_path`, drawn in the node's text color.
+pub const KIND_PATH: u8 = 6u8
 
 /// Node state bitflags (1 byte).
 pub const FLAG_DIRTY: u8 = 1u8
@@ -22,6 +24,9 @@ pub const FLAG_FOCUSABLE: u8 = 16u8
 pub const FLAG_GROUP: u8 = 32u8
 /// The node's text is in the tree's monospace font instead of its UI font.
 pub const FLAG_MONO: u8 = 64u8
+/// The node goes from its background color to its text color, left to right:
+/// a text letter by letter, with no fill behind it, any other node as its fill.
+pub const FLAG_GRADIENT: u8 = 128u8
 
 /// The tree's fonts: `FONT_UI` for interface text, `FONT_MONO` for code.
 pub const FONT_UI: u64 = 0u64
@@ -306,6 +311,31 @@ pub fn Tree.set_mono(mut t: Tree, id: u32, on: bool) {
     if ((f & FLAG_MONO) != 0u8) == on { return }
     t.flags[i] = if on { f | FLAG_MONO } else { f & (255u8 ^ FLAG_MONO) }
     mark_dirty(mut t, id)
+}
+
+/// Color node `id` from `from` at its left to `to` at its right: the letters
+/// of a text node, the fill of any other. A fill is square and opaque; to
+/// fade one, put it in a group.
+pub fn Tree.set_gradient(mut t: Tree, id: u32, from: u32, to: u32) {
+    let i = id.to_u64()
+    if (t.flags[i] & FLAG_GRADIENT) == 0u8 {
+        t.flags[i] = t.flags[i] | FLAG_GRADIENT
+        mark_dirty(mut t, id)
+    }
+    t.set_bg(id, from)
+    t.set_fg(id, to)
+}
+
+pub fn Tree.is_gradient(t: Tree, i: u64) -> bool {
+    (t.flags[i] & FLAG_GRADIENT) != 0u8
+}
+
+/// Give a `KIND_PATH` node its shape, if it differs from the one it has. The
+/// shape's corners are in units from the node's top-left corner, and what
+/// lies outside the node's rect is cut off. The path takes the place of the
+/// node's text, in the same arena.
+pub fn Tree.set_path(mut t: Tree, id: u32, p: ovel.path.Path) {
+    t.set_text_bytes(id, p.bytes)
 }
 
 pub fn Tree.add_layer(mut t: Tree) -> u16 {

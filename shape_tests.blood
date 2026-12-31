@@ -1,0 +1,130 @@
+// Paths and gradients: smooth shapes from the atlas, and colors that run
+// from one end of a node to the other.
+namespace ovel
+
+/// The page: a black root of `w` x `h` for what a test puts on it.
+fn black_page(w: f32, h: f32, zoom: f32) -> ovel.core.Tree {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(zoom)
+    let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, w, h, 0x000000FFu32, 0u32)
+    t
+}
+
+test "path: a mask covers what the shape covers, and nothing past the node" {
+    for zoom in [1.0f32, 1.5f32, 2.0f32] {
+        let t = black_page(40.0, 40.0, zoom)
+        let id = t.add_node(0u32, ovel.core.KIND_PATH, 0u16, 10.0, 10.0, 20.0, 20.0, 0u32, 0xFFFFFFFFu32)
+        let p = ovel.path.Path.new()
+        // A triangle that reaches past the node on the right: half of the node is lit.
+        p.point(0.0, 0.0)
+        p.point(40.0, 0.0)
+        p.point(0.0, 40.0)
+        p.close()
+        t.set_path(id, p)
+        let side = (40.0 * zoom).to_u32()
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(side, side, 0x000000FFu32)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        let lo = (10.0 * zoom).to_u32()
+        let hi = (30.0 * zoom).to_u32()
+        assert red(fb, lo, lo) == 255u32 && red(fb, lo - 1u32, lo) == 0u32 && red(fb, hi, lo) == 0u32
+        // The slanted edge runs through the far corner.
+        assert red(fb, hi - 2u32, hi - 2u32) == 255u32
+        p.clear()
+        p.point(0.0, 0.0)
+        p.point(20.0, 0.0)
+        p.point(0.0, 20.0)
+        p.close()
+        t.set_path(id, p)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert red(fb, hi - 2u32, hi - 2u32) == 0u32 && red(fb, lo + 1u32, lo + 1u32) == 255u32
+        let sum: u64 = 0u64
+        for y in lo..hi { for x in lo..hi { sum = sum + red(fb, x, y).to_u64() } }
+        let want = (200.0 * zoom * zoom * 255.0).to_u64()
+        assert sum > want * 99u64 / 100u64 && sum < want * 101u64 / 100u64
+        assert diff_from_fresh(t, fb) == 0u64
+    }
+}
+
+test "path: a shape that changes is one instance and keeps its room in the atlas" {
+    let t = black_page(60.0, 60.0, 2.0)
+    let id = t.add_node(0u32, ovel.core.KIND_PATH, 0u16, 5.0, 5.0, 50.0, 50.0, 0u32, 0xFFFFFFFFu32)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 120u32, 0x000000FFu32)
+    let p = ovel.path.Path.new()
+    let (shelf, gen) = (0u32, 0u64)
+    for k in 1..200u64 {
+        p.clear()
+        p.sector(25.0, 25.0, 15.0, 25.0, 0.0, k.to_f32() / 200.0)
+        t.set_path(id, p)
+        let (_, _) = t.commit_frame()
+        let written = dl.sync(t)
+        assert k == 1u64 || written == 1u64
+        let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+        if k == 1u64 {
+            shelf = dl.atlas.top
+            gen = dl.atlas.gen
+        }
+        assert dl.atlas.top == shelf && dl.atlas.gen == gen
+    }
+    assert dl.full_encodes == 1u64 && dl.atlas.paths.len() == 1u64
+    assert diff_from_fresh(t, fb) == 0u64
+    // The same shape again writes nothing.
+    t.set_path(id, p)
+    assert t.dirty_len() == 0u64
+}
+
+test "path: a shape fades with its parent and in a group" {
+    let t = black_page(20.0, 20.0, 1.0)
+    let card = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 20.0, 20.0, 0u32, 0u32)
+    let id = t.add_node(card, ovel.core.KIND_PATH, 0u16, 0.0, 0.0, 20.0, 20.0, 0u32, 0xFFFFFFFFu32)
+    let p = ovel.path.Path.new()
+    p.star(10.0, 10.0, 10.0)
+    t.set_path(id, p)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(20u32, 20u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 255u32 && red(fb, 1u32, 1u32) == 0u32
+    // The star is the same on both sides.
+    for y in 0..20u32 {
+        for x in 0..10u32 {
+            let (a, b) = (red(fb, x, y), red(fb, 19u32 - x, y))
+            assert std.num.max(a, b) - std.num.min(a, b) <= 8u32
+        }
+    }
+    t.set_opacity(card, 0.5)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 128u32 && diff_from_fresh(t, fb) == 0u64
+    t.set_group(card, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 128u32 && diff_from_fresh(t, fb) == 0u64
+    t.set_visible(card, false)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 10u32, 10u32) == 0u32
+}
+
+test "gradient: a box runs from one color to the other, a text goes letter by letter" {
+    let t = black_page(80.0, 30.0, 1.0)
+    let bar = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 80.0, 10.0, 0u32, 0u32)
+    t.set_gradient(bar, 0x000000FFu32, 0xFF0000FFu32)
+    let word = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 0.0, 12.0, 80.0, 11.0, 0u32, 0u32)
+    t.set_text(word, "HHHH")
+    t.set_gradient(word, 0x000000FFu32, 0xFF0000FFu32)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(80u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 0u32, 5u32) == 0u32 && red(fb, 79u32, 5u32) == 255u32 && red(fb, 40u32, 5u32) > 120u32
+    // The text's first color is no fill behind it.
+    let inks = Vec.new<u32>()
+    for c in dl.cmds { if c.kind == ovel.render.CMD_GLYPH && c.w > 0i32 { inks.push(c.color >> 24u32) } }
+    assert inks.len() == 4u64
+    for k in 1..4u64 { assert inks[k] > inks[k - 1u64] }
+    for c in dl.cmds { assert c.kind != ovel.render.CMD_RECT || c.y != 12i32 }
+    // New colors write the bar and the four letters.
+    t.set_gradient(bar, 0x0000FFFFu32, 0xFF0000FFu32)
+    t.set_gradient(word, 0x0000FFFFu32, 0xFF0000FFu32)
+    let (_, _) = t.commit_frame()
+    assert dl.sync(t) == 5u64
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+    assert diff_from_fresh(t, fb) == 0u64
+}

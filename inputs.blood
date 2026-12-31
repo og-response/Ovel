@@ -1,0 +1,309 @@
+/// Ovel Inputs — small controls with a look of their own: a rating in stars,
+/// a group of toggles, and a field for a one-time code. They follow the
+/// controls' rules: `on_click` takes the node a press ended on, `on_key` the
+/// focused node and a key, and both say whether they used it.
+namespace ovel.inputs
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+priv fn in_list(ids: Vec<u32>, node: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == node { return i }
+        i = i + 1u64
+    }
+    ids.len()
+}
+
+// ------------------------------------------------------------------ rating
+
+const STAR: f32 = 11.0
+const STAR_PITCH: f32 = 13.0
+
+/// A row of stars, of which the first `value` are filled. The stars up to
+/// the pointer show what a press would give.
+pub struct Rating {
+    /// Transparent area over the row; it takes the focus.
+    area: u32
+    stars: Vec<u32>
+    value: u64
+    /// Stars lit now: the value, or those up to the pointer.
+    lit: u64
+    on: u32
+    off: u32
+}
+
+pub fn rating(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, most: u64, value: u64) -> Rating {
+    let area = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, most.to_f32() * STAR_PITCH, STAR, 0u32, theme.text)
+    t.set_focusable(area, true)
+    let r = Rating { area, stars: Vec.with_capacity<u32>(most), value: 0u64, lit: 0u64, on: theme.warn, off: theme.border }
+    let p = ovel.path.Path.new()
+    p.star(0.5 * STAR, 0.5 * STAR + 0.5, 0.5 * STAR)
+    for i in 0..most {
+        let id = t.add_node(area, ovel.core.KIND_PATH, layer, x + 1.0 + i.to_f32() * STAR_PITCH, y, STAR, STAR, 0u32, theme.border)
+        t.set_path(id, p)
+        r.stars.push(id)
+    }
+    r.set(mut t, value)
+    r
+}
+
+fn Rating.light(mut r: Rating, mut t: ovel.core.Tree, n: u64) {
+    r.lit = n
+    for i in 0..r.stars.len() { t.set_fg(r.stars[i], if i < n { r.on } else { r.off }) }
+}
+
+pub fn Rating.set(mut r: Rating, mut t: ovel.core.Tree, value: u64) {
+    r.value = std.num.min(value, r.stars.len())
+    let n = r.value
+    r.light(mut t, n)
+}
+
+/// The pointer is on `node`: light the stars a press would fill.
+pub fn Rating.hover(mut r: Rating, mut t: ovel.core.Tree, node: u32) {
+    let i = in_list(r.stars, node)
+    // Between two stars the ones lit stay lit.
+    if node == r.area { return }
+    let n = if i < r.stars.len() { i + 1u64 } else { r.value }
+    if n != r.lit { r.light(mut t, n) }
+}
+
+/// A press on a star fills it and those before it; one on the last filled
+/// star empties them all.
+pub fn Rating.on_click(mut r: Rating, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = in_list(r.stars, node)
+    if i == r.stars.len() { return node == r.area }
+    r.set(mut t, if r.value == i + 1u64 { 0u64 } else { i + 1u64 })
+    true
+}
+
+/// The arrows step the value, Home and End go to its ends, a digit sets it.
+pub fn Rating.on_key(mut r: Rating, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != r.area { return false }
+    let most = r.stars.len()
+    let to = if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_DOWN {
+        std.num.max(r.value, 1u64) - 1u64
+    } else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_UP {
+        r.value + 1u64
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        most
+    } else if key >= 48u32 && key <= 57u32 && (key - 48u32).to_u64() <= most {
+        (key - 48u32).to_u64()
+    } else {
+        return false
+    }
+    r.set(mut t, to)
+    true
+}
+
+// ------------------------------------------------------------------ toggle group
+
+/// Choices in one track, of which any number are on, as for bold and italic.
+pub struct ToggleGroup {
+    track: u32
+    items: Vec<u32>
+    on: Vec<bool>
+    on_bg: u32
+    on_ink: u32
+    off_ink: u32
+}
+
+pub fn toggle_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], x: f32, y: f32) -> ToggleGroup {
+    let n = names.len()
+    let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 15.0, theme.surface_alt, theme.text)
+    t.set_radius(track, theme.radius)
+    let g = ToggleGroup { track, items: Vec.with_capacity<u32>(n), on: Vec.with_capacity<bool>(n), on_bg: theme.accent, on_ink: theme.text, off_ink: theme.text_muted }
+    let pen = x + 1.0
+    for i in 0..n {
+        let w = ovel.widgets.text_width(t, names[i]) + 6.0
+        let id = t.add_node(track, ovel.core.KIND_BUTTON, layer, pen, y + 1.0, w, 13.0, 0u32, theme.text_muted)
+        t.set_radius(id, theme.radius)
+        t.set_text(id, names[i])
+        g.items.push(id)
+        g.on.push(false)
+        pen = pen + w + 1.0
+    }
+    let _ = t.set_rect(track, x, y, pen - x, 15.0)
+    g
+}
+
+pub fn ToggleGroup.set(mut g: ToggleGroup, mut t: ovel.core.Tree, i: u64, on: bool) {
+    if i >= g.items.len() { return }
+    g.on[i] = on
+    t.set_bg(g.items[i], if on { g.on_bg } else { 0u32 })
+    t.set_fg(g.items[i], if on { g.on_ink } else { g.off_ink })
+}
+
+pub fn ToggleGroup.on_click(mut g: ToggleGroup, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = in_list(g.items, node)
+    if i == g.items.len() { return false }
+    let on = !g.on[i]
+    g.set(mut t, i, on)
+    true
+}
+
+/// Space and Enter turn the focused choice; Left and Right move the focus.
+pub fn ToggleGroup.on_key(mut g: ToggleGroup, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let n = g.items.len()
+    let i = in_list(g.items, st.focused)
+    if i == n { return false }
+    if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
+        let on = !g.on[i]
+        g.set(mut t, i, on)
+    } else if key == ovel.input.KEY_LEFT {
+        st.focus(g.items[(i + n - 1u64) % n])
+    } else if key == ovel.input.KEY_RIGHT {
+        st.focus(g.items[(i + 1u64) % n])
+    } else {
+        return false
+    }
+    true
+}
+
+// ------------------------------------------------------------------ code field
+
+const CELL_W: f32 = 15.0
+const CELL_H: f32 = 18.0
+const CELL_GAP: f32 = 3.0
+/// Width of what stands between two groups of cells.
+const BETWEEN: f32 = 9.0
+const EMPTY: u8 = 32u8
+
+/// A field for a one-time code, with a cell for each character of it.
+pub struct CodeField {
+    /// Transparent area over the cells; it takes the focus.
+    area: u32
+    /// Frame around the cell the next character goes to.
+    mark: u32
+    cells: Vec<u32>
+    /// Per cell: it takes digits only, else Latin letters too, as capitals.
+    digits: Vec<bool>
+    chars: Vec<u8>
+    /// The next cell; the number of cells once the last one was typed.
+    at: u64
+}
+
+/// `pattern` has a `0` for each digit and an `A` for each letter or digit;
+/// any other character stands between the cells: "000-000".
+pub fn code_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pattern: str, x: f32, y: f32) -> CodeField {
+    let area = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, CELL_H, 0u32, theme.text)
+    t.set_focusable(area, true)
+    let rim = 1.0
+    let mark = t.add_node(area, ovel.core.KIND_BOX, layer, x - rim, y - rim, CELL_W + 2.0 * rim, CELL_H + 2.0 * rim, theme.accent, theme.text)
+    t.set_radius(mark, theme.radius + rim)
+    t.set_visible(mark, false)
+    let f = CodeField { area, mark, cells: Vec.new<u32>(), digits: Vec.new<bool>(), chars: Vec.new<u8>(), at: 0u64 }
+    let pen = x
+    let places: [u8] = pattern
+    for c in places {
+        if c == 48u8 || c == 65u8 {
+            // A button node, for its centered text.
+            let id = t.add_node(area, ovel.core.KIND_BUTTON, layer, pen, y, CELL_W, CELL_H, theme.surface_alt, theme.text)
+            t.set_radius(id, theme.radius)
+            t.set_focusable(id, false)
+            t.set_text(id, " ")
+            f.cells.push(id)
+            f.digits.push(c == 48u8)
+            f.chars.push(EMPTY)
+            pen = pen + CELL_W + CELL_GAP
+        } else {
+            let id = t.add_node(area, ovel.core.KIND_BUTTON, layer, pen - 1.0, y, BETWEEN - 1.0, CELL_H, 0u32, theme.text_muted)
+            t.set_focusable(id, false)
+            t.set_text_bytes(id, [c])
+            pen = pen + BETWEEN
+        }
+    }
+    let _ = t.set_rect(area, x, y, pen - CELL_GAP - x, CELL_H)
+    f
+}
+
+/// What cell `i` keeps of a typed byte; `EMPTY` when it does not take it.
+fn CodeField.fit(f: CodeField, i: u64, b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b }
+    if f.digits[i] { return EMPTY }
+    if b >= 65u8 && b <= 90u8 { return b }
+    if b >= 97u8 && b <= 122u8 { return b - 32u8 }
+    EMPTY
+}
+
+fn CodeField.draw(f: CodeField, mut t: ovel.core.Tree) {
+    for i in 0..f.cells.len() { t.set_text_bytes(f.cells[i], [f.chars[i]]) }
+    let c = f.cells[std.num.min(f.at, f.cells.len() - 1u64)].to_u64()
+    t.move_to(f.mark, t.x[c] - 1.0, t.y[c] - 1.0)
+}
+
+/// Show the frame around the next cell while the field has the focus.
+pub fn CodeField.show_focus(f: CodeField, mut t: ovel.core.Tree, focused: u32) {
+    t.set_visible(f.mark, focused == f.area)
+}
+
+/// Typed or pasted text. Each character goes to the next cell that takes
+/// it, and what fits none, such as the dash of a pasted code, is left out.
+/// A text that fills every cell takes the place of the whole code.
+pub fn CodeField.on_text(mut f: CodeField, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != f.area { return false }
+    let n = f.cells.len()
+    let text: [u8] = s
+    let whole: u64 = 0u64
+    for b in text { if whole < n && f.fit(whole, b) != EMPTY { whole = whole + 1u64 } }
+    if whole == n { f.at = 0u64 }
+    for b in text {
+        if f.at < n {
+            let c = f.fit(f.at, b)
+            if c != EMPTY {
+                f.chars[f.at] = c
+                f.at = f.at + 1u64
+            }
+        }
+    }
+    f.draw(mut t)
+    true
+}
+
+/// The arrows, Home and End choose a cell; Backspace empties it, or the one
+/// before when it is empty. Ctrl+V or Cmd+V asks the host for the clipboard.
+pub fn CodeField.on_key(mut f: CodeField, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != f.area { return .Ignored }
+    let n = f.cells.len()
+    if (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 { return if key == 118u32 { .Paste } else { .Ignored } }
+    if key == ovel.input.KEY_LEFT {
+        f.at = std.num.max(std.num.min(f.at, n - 1u64), 1u64) - 1u64
+    } else if key == ovel.input.KEY_RIGHT {
+        f.at = std.num.min(f.at + 1u64, n - 1u64)
+    } else if key == ovel.input.KEY_HOME {
+        f.at = 0u64
+    } else if key == ovel.input.KEY_END {
+        f.at = n - 1u64
+    } else if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        let empty = f.at >= n || f.chars[f.at] == EMPTY
+        if empty && key == ovel.input.KEY_BACKSPACE && f.at > 0u64 { f.at = f.at - 1u64 }
+        if f.at < n { f.chars[f.at] = EMPTY }
+    } else {
+        return .Ignored
+    }
+    f.draw(mut t)
+    .Done
+}
+
+/// A press on a cell chooses it.
+pub fn CodeField.on_click(mut f: CodeField, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = in_list(f.cells, node)
+    if i == f.cells.len() { return node == f.area }
+    f.at = i
+    f.draw(mut t)
+    true
+}
+
+/// Every cell is filled.
+pub fn CodeField.is_whole(f: CodeField) -> bool {
+    !f.chars.contains(EMPTY)
+}
+
+/// The characters typed so far, without empty cells (allocates).
+pub fn CodeField.code(f: CodeField) -> str {
+    let s = ""
+    for b in f.chars { if b != EMPTY { s.push_byte(b & 127u8) } }
+    s
+}

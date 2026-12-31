@@ -1,0 +1,149 @@
+/// Single components: `--components` sets a chart, a color panel, a rating,
+/// a rolling number and a carousel to something else, one frame after
+/// another, and prints what a frame takes, from the change to the instance
+/// buffers. The changes are the same in the program that times Organza's.
+namespace ovel_vs_organza
+
+const NO_PARENT: u32 = ovel.core.NO_NODE
+const PARTS_TIMED: [str; 6] = ["bars and line", "color", "rating", "rolling", "carousel", "bars"]
+const PART_WARMUP: u64 = 200u64
+const PART_FRAMES: u64 = 800u64
+/// Copies of one component whose memory is taken.
+const COPIES: u64 = 200u64
+
+/// Revenue and costs of frame `n`: 8 places each.
+fn chart_values(n: u64, mut out: Vec<f32>) {
+    out.clear()
+    for s in 0..2u64 { for i in 0..8u64 { out.push(20.0 + ((n * 7u64 + i * 13u64 + s * 29u64) % 75u64).to_f32()) } }
+}
+
+fn read_font(name: str, px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/${name}", mut data) catch { _ => return .None }
+    ovel.font.Font.from_ttf(data.into_vec(), px)
+}
+
+fn part_stage() -> ovel.core.Tree needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    if read_font("Inter-Regular.ttf", 13.0) is .Some(ui) {
+        if read_font("JetBrainsMonoNL-Regular.ttf", 12.0) is .Some(mono) { t.set_fonts(move ui, move mono) }
+    }
+    let _ = t.add_node(NO_PARENT, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 640.0, 400.0, 0x0B0B0CFFu32, 0u32)
+    t
+}
+
+/// The components a frame changes, one of each.
+struct Parts {
+    chart: ovel.charts.Chart
+    bars: ovel.charts.Chart
+    color: ovel.color.ColorPanel
+    rating: ovel.inputs.Rating
+    rolling: ovel.motion.RollingNumber
+    carousel: ovel.motion.Carousel
+    values: Vec<f32>
+}
+
+/// Two series of bars, or of bars and a line.
+fn a_chart(mut t: ovel.core.Tree, second: u8) -> ovel.charts.Chart {
+    let v = Vec.new<f32>()
+    chart_values(0u64, mut v)
+    ovel.charts.chart(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"], ["Revenue", "Costs"], [ovel.charts.MARK_BARS, second], v, "", 8.0, 8.0, 388.0, 132.0)
+}
+
+fn a_color(mut t: ovel.core.Tree) -> ovel.color.ColorPanel {
+    ovel.color.color_panel(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 420.0, 8.0, 200.0, 0x3D7BE5FFu32, [])
+}
+
+fn a_rating(mut t: ovel.core.Tree) -> ovel.inputs.Rating {
+    ovel.inputs.rating(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 8.0, 160.0, 5u64, 2u64)
+}
+
+fn a_rolling(mut t: ovel.core.Tree) -> ovel.motion.RollingNumber {
+    ovel.motion.rolling_number(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "1024", 8.0, 180.0, 6u64)
+}
+
+fn a_carousel(mut t: ovel.core.Tree) -> ovel.motion.Carousel {
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.motion.carousel(mut t, 0u32, 0u16, theme, 3u64, 8.0, 200.0, 200.0, 76.0)
+    for i in 0..3u64 {
+        let b = t.add_node(c.view, ovel.core.KIND_BOX, c.layer, c.page_x(i), 200.0, 200.0, 76.0, 0x204060FFu32, 0u32)
+        let _ = ovel.widgets.label(mut t, b, c.layer, theme, "a", c.page_x(i), 200.0)
+    }
+    c
+}
+
+/// Frame `n` changes component `k`.
+fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
+    if k == 0u64 {
+        chart_values(n, mut p.values)
+        p.chart.set_values(mut t, p.values)
+    } else if k == 1u64 {
+        p.color.set(mut t, ((n.to_u32() * 0x07351Bu32) & 0xFFFFFFu32) << 8u32 | 255u32)
+    } else if k == 2u64 {
+        p.rating.set(mut t, n % 6u64)
+    } else if k == 3u64 {
+        if n % 20u64 == 0u64 { p.rolling.set(mut t, "${1024u64 + n * 37u64}", true) }
+        let _ = p.rolling.tick(mut t, 1.0 / 60.0)
+    } else if k == 5u64 {
+        chart_values(n, mut p.values)
+        p.bars.set_values(mut t, p.values)
+    } else {
+        if n % 20u64 == 0u64 {
+            let to = (p.carousel.page + 1u64) % 3u64
+            p.carousel.go_to(mut t, to)
+        }
+        let _ = p.carousel.tick(mut t, 1.0 / 60.0)
+    }
+}
+
+/// Memory the process holds for each of `COPIES` components `k`, their
+/// instances with them.
+fn part_memory(k: u64) -> u64 needs { std.sys.Fs } {
+    let t = part_stage()
+    let dl = ovel.render.DrawList.new()
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let before = std.perf.rss_bytes() ?? 0u64
+    for _ in 0..COPIES {
+        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
+    }
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    ((std.perf.rss_bytes() ?? 0u64) - before) / COPIES
+}
+
+/// `--components`, or `--components-memory K` for component `K` alone: memory
+/// that an earlier one gave back would hide what a later one takes.
+pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if has_flag("--components-memory") {
+        for k in 0..PARTS_TIMED.len() {
+            if has_flag("$k") { std.sys.Stdio.write_out("${PARTS_TIMED[k]}: ${part_memory(k)} B a copy\n")? }
+        }
+        return
+    }
+    std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame\n")?
+    for k in 0..PARTS_TIMED.len() {
+        let t = part_stage()
+        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64) }
+        let dl = ovel.render.DrawList.new()
+        let ns = Vec.with_capacity<u64>(PART_FRAMES)
+        let (written, sum, allocs) = (0u64, 0u64, 0u64)
+        for n in 0..PART_WARMUP + PART_FRAMES {
+            if n == PART_WARMUP { allocs = std.perf.heap_allocs() }
+            let t0 = std.perf.now_ns()
+            p.step(mut t, k, n)
+            let (_, _) = t.commit_frame()
+            let w = dl.sync(t)
+            let took = std.perf.now_ns() - t0
+            if n >= PART_WARMUP {
+                ns.push(took)
+                written = written + w
+                sum = sum + took
+            }
+        }
+        allocs = std.perf.heap_allocs() - allocs
+        ns.sort()
+        std.sys.Stdio.write_out("${PARTS_TIMED[k]}  ${ns[PART_FRAMES / 2u64]}  ${ns[PART_FRAMES * 95u64 / 100u64]}  ${sum / PART_FRAMES}  ${written * 10u64 / PART_FRAMES}e-1  ${allocs * 10u64 / PART_FRAMES}e-1\n")?
+    }
+}
