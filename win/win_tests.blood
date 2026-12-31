@@ -230,7 +230,7 @@ fn font_file(name: str) -> Vec<u8> needs { std.sys.Fs } {
     Vec.new<u8>()
 }
 
-test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
+test "win: TrueType text at zoom 2 matches the CPU, glyph atlas and all, at a size of its own too" { provide { std.sys.Host } { provide { Native } { gpu_ttf() } } }
 
 fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     if !std.os.windows() { return }
@@ -243,6 +243,10 @@ fn gpu_ttf() needs { Native, std.sys.Fs, std.sys.Env } {
     let code = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 10.0, 78.0, 70.0, 11.0, 0u32, 0x30A46CFFu32)
     t.set_text(code, "let x = 42;")
     t.set_mono(code, true)
+    // A heading at twice the size, from the same bytes of Inter.
+    let title = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 90.0, 70.0, 70.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xF2F2F2FFu32)
+    t.set_text(title, "Big Ag")
+    t.set_text_size(title, 2.0)
     let .Some(host) = target(320i32, 200i32, 0x000000FFu32) else { assert false; return }
     // A process has one host: a second open is refused and leaves the first alone.
     assert WinHost.offscreen(16i32, 16i32, 0u32, true) is .None

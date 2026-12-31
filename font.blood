@@ -96,14 +96,24 @@ pub fn lit(bits: u64, col: i32, row: i32) -> bool {
 /// character needs no gap after it, so `widgets.text_width` of n characters
 /// fits n.
 pub fn fit_cols(w: f32) -> u64 {
-    let room = w.to_i32() - 2i32 * PAD + (ADVANCE - GLYPH_W)
-    std.num.max(room / ADVANCE, 1i32).to_u64()
+    cols_at(w, 1i32)
 }
 
 /// Lines that fit in a box `h` px tall.
 pub fn fit_lines(h: f32) -> u64 {
-    let room = h.to_i32() - 2i32 * PAD + (LINE_H - GLYPH_H)
-    std.num.max(room / LINE_H, 0i32).to_u64()
+    lines_at(h, 1i32)
+}
+
+/// `fit_cols` for text `m` times the bitmap's size, a whole number.
+pub fn cols_at(w: f32, m: i32) -> u64 {
+    let room = w.to_i32() - 2i32 * PAD + (ADVANCE - GLYPH_W) * m
+    std.num.max(room / (ADVANCE * m), 1i32).to_u64()
+}
+
+/// `fit_lines` for text `m` times the bitmap's size, a whole number.
+pub fn lines_at(h: f32, m: i32) -> u64 {
+    let room = h.to_i32() - 2i32 * PAD + (LINE_H - GLYPH_H) * m
+    std.num.max(room / (LINE_H * m), 0i32).to_u64()
 }
 
 /// Height of a box that holds `lines` lines (at least one) with padding.
@@ -260,10 +270,7 @@ pub fn Font.set_scale(mut f: Font, density: f32) {
 /// at each size, a line would take another height in units at every scale.
 fn Font.measure(mut f: Font) {
     let .Some(face) = f.face else { return }
-    let at_base = f.base / face.upem.to_f32()
-    let ascent = (face.ascent.to_f32() * at_base).ceil()
-    let descent = (-face.descent.to_f32() * at_base).ceil()
-    let gap = (face.line_gap.to_f32() * at_base).round()
+    let (ascent, descent, gap) = base_lines(face, f.base)
     let scale = f.base * f.density / face.upem.to_f32()
     f.size = f.base * f.density
     f.scale = scale
@@ -454,20 +461,97 @@ pub fn Font.run_w(f: Font, b: [u8], lo: u64, hi: u64) -> f32 {
 
 /// Width of a one-line box that holds `text`: its ink plus the inset, in units.
 pub fn Font.box_w(f: Font, text: [u8]) -> f32 {
-    f.run_px(text, 0u64, text.len()).ceil() / f.zoom + 2.0 * f.pad
+    f.box_w_at(text, 1.0)
 }
 
 /// Height of a box that holds `lines` lines (at least one) with the inset, in units.
 pub fn Font.box_h(f: Font, lines: u64) -> f32 {
-    let n = std.num.max(lines, 1u64).to_f32()
-    2.0 * f.pad + n * f.line_h - (f.line_h - f.ink_h)
+    f.box_h_at(lines, 1.0)
 }
 
 /// Lines that fit in a box `h` units tall.
 pub fn Font.fit_lines(f: Font, h: f32) -> u64 {
-    let room = h - 2.0 * f.pad + (f.line_h - f.ink_h)
+    f.fit_lines_at(h, 1.0)
+}
+
+/// The size text `k` times this font's is drawn at: `k` in a TrueType
+/// font, the nearest whole size of at least 1 in the bitmap.
+pub fn Font.size_for(f: Font, k: f32) -> f32 {
+    if f.face is .None { std.f32.max(k.round(), 1.0) } else { k }
+}
+
+/// `box_w` for text `k` times the font's size, as `size_for` gives it. The
+/// bitmap's is exact in units, as its layout is.
+pub fn Font.box_w_at(f: Font, text: [u8], k: f32) -> f32 {
+    let m = f.size_for(k)
+    if m != 1.0 && f.face is .None {
+        let n = ovel.text.count_chars(text, 0u64, text.len()).to_f32()
+        return std.f32.max(n * ADVANCE.to_f32() - (ADVANCE - GLYPH_W).to_f32(), 0.0) * m + 2.0 * f.pad
+    }
+    (f.run_px(text, 0u64, text.len()) * m).ceil() / f.zoom + 2.0 * f.pad
+}
+
+/// A face's ascent, descent and line gap at `base` pixels to the em, each
+/// a whole number of pixels: what a font's lines are made of.
+fn base_lines(face: ovel.ttf.Face, base: f32) -> (f32, f32, f32) {
+    let at_base = base / face.upem.to_f32()
+    ((face.ascent.to_f32() * at_base).ceil(), (-face.descent.to_f32() * at_base).ceil(), (face.line_gap.to_f32() * at_base).round())
+}
+
+/// The ascent, ink box and line of text `k` times a face's size at `base`
+/// pixels to the em, in whole pixels at that size: the ascent rounded as
+/// the renderer places a baseline, the face's own descent below it rounded
+/// up, and the line rounded but never shorter than the ink. Made at the size on a 100% screen and scaled
+/// from there, as the font's own are, they stay the same in units on every
+/// screen.
+fn sized_lines(face: ovel.ttf.Face, base: f32, k: f32) -> (f32, f32, f32) {
+    let (ascent, descent, gap) = base_lines(face, base)
+    let a = (ascent * k).round()
+    let ink = a + (-face.descent.to_f32() * base / face.upem.to_f32() * k).ceil()
+    (a, ink, std.f32.max(((ascent + descent + gap) * k).round(), ink))
+}
+
+/// The ascent, ink box and line of text `k` times the font's size, in
+/// pixels: at 1 the font's own, in the bitmap whole multiples of its cell.
+pub fn Font.metrics_at(f: Font, k: f32) -> (f32, f32, f32) {
+    let m = f.size_for(k)
+    if m == 1.0 { return (f.ascent_px, f.ink_px, f.line_px) }
+    let .Some(face) = f.face else { return (f.ascent_px * m, f.ink_px * m, f.line_px * m) }
+    let (a, ink, line) = sized_lines(face, f.base, m)
+    (a * f.density, ink * f.density, line * f.density)
+}
+
+/// Room a box keeps under sized text's last line, in pixels on a 100%
+/// screen: the renderer rounds the inset, the lines and the baseline to
+/// whole pixels, and on a 125% or 150% screen those add up.
+const SIZED_ROOM: f32 = 1.0
+
+/// The ink box, with room under it, and the line of text `k` times the
+/// font's size, in units: what a box for it is made of.
+pub fn Font.heights_at(f: Font, k: f32) -> (f32, f32) {
+    let m = f.size_for(k)
+    if m == 1.0 { return (f.ink_h, f.line_h) }
+    if f.face is .None { return (GLYPH_H.to_f32() * m, LINE_H.to_f32() * m) }
+    let (_, ink, line) = f.metrics_at(m)
+    ((ink + SIZED_ROOM * f.density) / f.zoom, line / f.zoom)
+}
+
+/// `box_h` for text `k` times the font's size: the lines scale, the inset stays.
+pub fn Font.box_h_at(f: Font, lines: u64, k: f32) -> f32 {
+    let n = std.num.max(lines, 1u64).to_f32()
+    let (ink_h, line_h) = f.heights_at(k)
+    2.0 * f.pad + n * line_h - (line_h - ink_h)
+}
+
+/// `fit_lines` for text `k` times the font's size.
+pub fn Font.fit_lines_at(f: Font, h: f32, k: f32) -> u64 {
+    let (ink, line_h) = f.heights_at(k)
+    // Text smaller than the font's needs no more room than its own: a box
+    // that holds a line of the font holds a line of it.
+    let ink_h = if f.size_for(k) < 1.0 { std.f32.min(ink, f.ink_h) } else { ink }
+    let room = h - 2.0 * f.pad + (line_h - ink_h)
     if room <= 0.0 { return 0u64 }
-    (room / f.line_h + 0.001).floor().to_u64()
+    (room / line_h + 0.001).floor().to_u64()
 }
 
 /// Room for text in a box `w` units wide.
