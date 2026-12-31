@@ -619,9 +619,16 @@ fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
     dl.drawn[i] = rec
 }
 
-fn cmd_kind(node_kind: u8) -> u8 {
-    if node_kind == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
-    CMD_RECT
+/// The instance kind of node `i`'s fill.
+fn cmd_kind(t: ovel.core.Tree, i: u64) -> u8 {
+    if t.kinds[i] == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
+    if t.is_gradient(i) { CMD_GRADIENT_BAR } else { CMD_RECT }
+}
+
+/// Node `i` can draw a fill. The background color of a gradient text is the
+/// color of its first letter, not a fill.
+fn has_fill(t: ovel.core.Tree, i: u64) -> bool {
+    (t.bg[i] & 255u32) != 0u32 && !(t.kinds[i] == ovel.core.KIND_TEXT && t.is_gradient(i))
 }
 
 /// Multiply a color's alpha byte by `opacity` (clamped to 0..1).
@@ -814,7 +821,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let (x, y, w, h) = px_rect(t, i)
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
-    let fill = inside && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
+    let fill = inside && has_fill(t, i) && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
     let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
     Look {
         rec: Drawn {
@@ -826,7 +833,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: ink
-            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) } else { 0u64 }
+            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) } else { 0u64 }
             tx: if text { t.x[i] } else { 0.0 }
             ty: if text { t.y[i] } else { 0.0 }
             tw: if text { t.w[i] } else { 0.0 }
@@ -851,7 +858,7 @@ fn DrawList.has_room(dl: DrawList, t: ovel.core.Tree, i: u64) -> bool {
 }
 
 fn fill_cmd(t: ovel.core.Tree, i: u64, r: Drawn, group: u32) -> DrawCmd {
-    DrawCmd { kind: cmd_kind(t.kinds[i]), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, glyph: r.shape, group }
+    DrawCmd { kind: cmd_kind(t, i), layer_id: r.layer_id, x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, color_end: r.ink, glyph: r.shape, group }
 }
 
 /// A rect's shape in `DrawCmd.glyph`: its corner radius in pixels, shifted
@@ -861,10 +868,11 @@ pub const SHAPE_RADIUS_SHIFT: u32 = 16u32
 pub const SHAPE_MAX: i32 = 255i32
 
 /// Node `i`'s shape for a fill `w` x `h` pixels: its radius, at most half
-/// the shorter side, or its soft edge, in whole pixels. Glass stays square.
+/// the shorter side, or its soft edge, in whole pixels. Glass and gradients
+/// stay square.
 fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let v = t.radius[i]
-    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
+    if v == 0.0 || t.kinds[i] == ovel.core.KIND_GLASS || t.is_gradient(i) { return 0u32 }
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
@@ -939,6 +947,8 @@ pub fn DrawList.wants_frame(dl: DrawList) -> bool {
 /// Glyph slots node `i`'s text can need, found without the atlas: on the
 /// lines its box shows, one per character that is not a space.
 fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    // A path is one mask.
+    if t.kinds[i] == ovel.core.KIND_PATH { return 1u64 }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         // Bitmap text takes nothing from the atlas: lay it out as shown.
@@ -1014,7 +1024,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         k = k + 1u64
     }
     if dl.fill_slot[i] {
-        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec, dl.tag_of(t, i)) } else { empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id) }
+        dl.cmds[k] = if lk.fill { fill_cmd(t, i, lk.rec, dl.tag_of(t, i)) } else { empty_cmd(cmd_kind(t, i), lk.rec.layer_id) }
         k = k + 1u64
     }
     let j: u64 = 0u64
@@ -1030,7 +1040,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     // A text that changed once tends to change again: its run gets spare
     // slots at the next layout, so a longer text then fits in place.
-    if glyphs > 0u64 && dl.slack[i] == 0u32 {
+    if glyphs > 0u64 && dl.slack[i] == 0u32 && t.kinds[i] != ovel.core.KIND_PATH {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         dl.due[i] = true
     }
@@ -1117,14 +1127,14 @@ fn DrawList.size_nodes(mut dl: DrawList, n: u64) {
 fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let lk = dl.look(t, i)
     let room = dl.has_room(t, i)
-    let fill = room && (t.bg[i] & 255u32) != 0u32
+    let fill = room && has_fill(t, i)
     let start = dl.fresh_cmds.len()
     let opens = (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8
     if opens { dl.fresh_cmds.push(begin_cmd(i, lk.rec.layer_id, lk.rec.comp.to_u32(), dl.outer_of(i))) }
     if lk.fill {
         dl.fresh_cmds.push(fill_cmd(t, i, lk.rec, dl.tag_of(t, i)))
     } else if fill {
-        dl.fresh_cmds.push(empty_cmd(cmd_kind(t.kinds[i]), lk.rec.layer_id))
+        dl.fresh_cmds.push(empty_cmd(cmd_kind(t, i), lk.rec.layer_id))
     }
     let cap: u32 = 0u32
     if room && t.has_text(i.to_u32()) && (t.fg[i] & 255u32) != 0u32 {
@@ -1403,12 +1413,64 @@ fn DrawList.bands_cover(dl: DrawList) -> bool {
 /// A button centers its label; other nodes start at the top-left inset.
 /// Lines that do not fit are dropped.
 fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    if t.kinds[i] == ovel.core.KIND_PATH {
+        dl.emit_path(t, i, ink)
+        return
+    }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         dl.emit_bitmap_text(t, i, ink)
     } else {
         dl.emit_ttf_text(t, i, ink, t.fonts[fid], fid)
     }
+    if t.is_gradient(i) { dl.color_letters(scale_alpha(t.bg[i], dl.alpha[i]), ink) }
+}
+
+/// Node `i`'s path as one instance over its rect: a mask from the atlas.
+fn DrawList.emit_path(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let (x, y, w, h) = px_rect(t, i)
+    if w <= 0i32 || h <= 0i32 { return }
+    // The rect is cut to whole pixels; the shape stays where the units put it.
+    let ox = t.x[i] * t.zoom - x.to_f32()
+    let oy = t.y[i] * t.zoom - y.to_f32()
+    let .Some((ax, ay)) = dl.atlas.path(i.to_u32(), t.text(i.to_u32()), t.zoom, ox, oy, w.to_u32(), h.to_u32()) else { return }
+    dl.scratch.push(DrawCmd {
+        kind: CMD_ATLAS
+        layer_id: t.layer_ids[i]
+        x, y, w, h
+        color: ink
+        color_end: ink
+        glyph: (ax << 16u32) | ay
+        group: dl.tag_of(t, i)
+    })
+}
+
+/// Color the letters just laid out from `from` at the leftmost to `to` at
+/// the rightmost, each letter in one color, by where its middle is.
+fn DrawList.color_letters(mut dl: DrawList, from: u32, to: u32) {
+    let n = dl.scratch.len()
+    if n == 0u64 { return }
+    let lo = dl.scratch[0].x
+    let hi = lo
+    for c in dl.scratch {
+        lo = std.num.min(lo, c.x)
+        hi = std.num.max(hi, c.x + c.w)
+    }
+    for k in 0..n {
+        let c = dl.scratch[k]
+        let at = ((2i32 * (c.x - lo) + c.w) * 255i32 / (2i32 * (hi - lo))).cast_unsigned()
+        let ink = lerp_rgba(from, to, at)
+        dl.scratch[k] = DrawCmd { color: ink, color_end: ink, ..c }
+    }
+}
+
+/// The color `t` of 255 of the way from `a` to `b`, alpha too.
+pub fn lerp_rgba(a: u32, b: u32, t: u32) -> u32 {
+    let mix = 0u32
+    for shift in [24u32, 16u32, 8u32, 0u32] {
+        mix = mix | (lerp_u8((a >> shift) & 255u32, (b >> shift) & 255u32, t) << shift)
+    }
+    mix
 }
 
 /// `emit_text` in a TrueType font: glyphs come from the atlas, placed at a

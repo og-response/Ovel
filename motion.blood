@@ -1,0 +1,458 @@
+/// Ovel Motion — pieces that move: a number whose digits roll, a carousel of
+/// pages, and a card that comes while the pointer rests on something. Each
+/// has a `tick` that takes the time since the last frame and says whether it
+/// still moves; at rest it writes nothing and asks for no frame.
+namespace ovel.motion
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// The way from 0 to 1 that starts fast and settles slowly.
+pub fn ease_out(p: f32) -> f32 {
+    let q = 1.0 - std.f32.clamp(p, 0.0, 1.0)
+    1.0 - q * q * q
+}
+
+// ------------------------------------------------------------------ rolling number
+
+const ROLL_S: f32 = 0.45
+const DIGITS: str = "0123456789"
+
+/// One character's place. A digit is two nodes, the one that leaves and the
+/// one that comes; any other character is the first node alone.
+@derive(Copy, Eq, Show)
+struct Cell {
+    a: u32
+    b: u32
+    /// The character shown; 0 for an empty place.
+    code: u32
+    /// Where a digit is, in digits: 3.5 is halfway from 3 to 4. It goes on past 9 and below 0.
+    at: f32
+    from: f32
+    to: f32
+}
+
+/// A number whose digits roll to their next value, like those of a counter.
+/// A frame of the roll writes at most two instances a digit that moves.
+pub struct RollingNumber {
+    view: u32
+    /// Places from the right: `cells[0]` holds the last character.
+    cells: Vec<Cell>
+    x: f32
+    y: f32
+    line: f32
+    digit_w: f32
+    /// Seconds into the roll; past `ROLL_S` it rests.
+    time: f32
+}
+
+/// A number that shows `shown` at (`x`, `y`), with room for `room`
+/// characters. The app writes the number, so its currency, its separators
+/// and its unit are part of the text.
+pub fn rolling_number(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, shown: str, x: f32, y: f32, room: u64) -> RollingNumber {
+    let f = ovel.core.FONT_UI
+    let line = t.fonts[f].box_h(1u64)
+    let digit_w: f32 = 0.0
+    for c in 48u32..58u32 { digit_w = std.f32.max(digit_w, t.fonts[f].advance(c)) }
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, digit_w * room.to_f32() + 4.0, line, 0u32, theme.text)
+    let inner = t.add_scroll_layer(view)
+    let n = RollingNumber { view, cells: Vec.with_capacity<Cell>(room), x, y, line, digit_w, time: ROLL_S }
+    for _ in 0..room {
+        let a = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, 0.0, line, 0u32, theme.text)
+        let b = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y + line, 0.0, line, 0u32, theme.text)
+        n.cells.push(Cell { a, b, code: 0u32, at: 0.0, from: 0.0, to: 0.0 })
+    }
+    n.set(mut t, shown, true)
+    n.finish(mut t)
+    n
+}
+
+fn is_digit(code: u32) -> bool {
+    code >= 48u32 && code <= 57u32
+}
+
+/// Show `shown`: its digits roll there, up when `up` and else down. Digits
+/// keep their places from the right, where the ones are. What is no digit
+/// changes at once. Characters past the room are cut off at the left.
+pub fn RollingNumber.set(mut n: RollingNumber, mut t: ovel.core.Tree, shown: str, up: bool) {
+    let text: [u8] = shown
+    let k: u64 = 0u64
+    let i = text.len()
+    let moves = false
+    while k < n.cells.len() {
+        // The character before byte `i`.
+        while i > 0u64 && !ovel.text.starts_char(text[i - 1u64]) { i = i - 1u64 }
+        let code = if i > 0u64 { ovel.text.decode_at(text, i - 1u64) } else { 0u32 }
+        let had = n.cells[k]
+        if is_digit(code) {
+            let digit = (code - 48u32).to_f32()
+            let at = if is_digit(had.code) { had.at } else if up { 0.0 } else { 10.0 }
+            let goal = if is_digit(had.code) { had.to } else { at }
+            let way = digit - goal - ((digit - goal) / 10.0).floor() * 10.0
+            if !up && way > 0.0 { way = way - 10.0 }
+            n.cells[k] = Cell { code, at, from: at, to: goal + way, ..had }
+            moves = moves || goal + way != at
+        } else if code != had.code {
+            n.cells[k] = Cell { code, at: 0.0, from: 0.0, to: 0.0, ..had }
+            t.set_text(had.b, "")
+            t.set_text_bytes(had.a, if i > 0u64 { text[(i - 1u64)..end_of(text, i)] } else { text[0u64..0u64] })
+        }
+        if i > 0u64 { i = i - 1u64 }
+        k = k + 1u64
+    }
+    n.lay_out(mut t)
+    if moves { n.time = 0.0 }
+    n.place(mut t)
+}
+
+/// Where the character that starts at byte `i - 1` ends.
+fn end_of(text: [u8], i: u64) -> u64 {
+    let e = i
+    while e < text.len() && !ovel.text.starts_char(text[e]) { e = e + 1u64 }
+    e
+}
+
+/// Give every place its left edge and width.
+fn RollingNumber.lay_out(n: RollingNumber, mut t: ovel.core.Tree) {
+    let pen = n.x
+    let k = n.cells.len()
+    let pad = 2.0 * t.fonts[ovel.core.FONT_UI].pad
+    while k > 0u64 {
+        k = k - 1u64
+        let c = n.cells[k]
+        if c.code == 0u32 { continue }
+        let w = if is_digit(c.code) { n.digit_w } else { t.fonts[ovel.core.FONT_UI].advance(c.code) }
+        for id in [c.a, c.b] {
+            let y = t.y[id.to_u64()]
+            let _ = t.set_rect(id, pen, y, w + pad, n.line)
+        }
+        pen = pen + w
+    }
+}
+
+/// Put every digit where it is on its way.
+fn RollingNumber.place(n: RollingNumber, mut t: ovel.core.Tree) {
+    for c in n.cells {
+        if is_digit(c.code) {
+            let turn = c.at - (c.at / 10.0).floor() * 10.0
+            let low = turn.floor()
+            let part = turn - low
+            let d = low.to_u64() % 10u64
+            let e = (d + 1u64) % 10u64
+            let digits: [u8] = DIGITS
+            t.set_text_bytes(c.a, digits[d..(d + 1u64)])
+            t.set_text_bytes(c.b, digits[e..(e + 1u64)])
+            t.move_to(c.a, t.x[c.a.to_u64()], n.y - part * n.line)
+            t.move_to(c.b, t.x[c.b.to_u64()], n.y + (1.0 - part) * n.line)
+        } else {
+            t.move_to(c.a, t.x[c.a.to_u64()], n.y)
+        }
+    }
+}
+
+/// Roll on by `dt_s`. False once the digits rest.
+pub fn RollingNumber.tick(mut n: RollingNumber, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if n.time >= ROLL_S { return false }
+    n.time = n.time + dt_s
+    if n.time >= ROLL_S {
+        n.finish(mut t)
+        return false
+    }
+    let p = ease_out(n.time / ROLL_S)
+    for k in 0..n.cells.len() {
+        let c = n.cells[k]
+        n.cells[k] = Cell { at: c.from + (c.to - c.from) * p, ..c }
+    }
+    n.place(mut t)
+    true
+}
+
+/// Go to the end of the roll at once, as for a user who wants less motion.
+pub fn RollingNumber.finish(mut n: RollingNumber, mut t: ovel.core.Tree) {
+    n.time = ROLL_S
+    for k in 0..n.cells.len() {
+        let c = n.cells[k]
+        let to = c.to - (c.to / 10.0).floor() * 10.0
+        n.cells[k] = Cell { at: to, from: to, to, ..c }
+    }
+    n.place(mut t)
+}
+
+// ------------------------------------------------------------------ carousel
+
+const SLIDE_S: f32 = 0.28
+/// The part of a page a drag has to turn for the next one to come.
+const ENOUGH: f32 = 0.2
+const PIP: f32 = 4.0
+const PIP_LONG: f32 = 10.0
+const PIP_GAP: f32 = 4.0
+
+/// Pages side by side, of which one shows, with a dot for each under them
+/// and an arrow at both ends. Put page `i`'s nodes in `layer` from
+/// `page_x(i)` on. A slide moves that layer and writes no page again.
+pub struct Carousel {
+    /// The window onto the pages; it takes the focus.
+    view: u32
+    layer: u16
+    pages: u64
+    page: u64
+    x: f32
+    w: f32
+    /// How far the pages are scrolled, and the slide it is on.
+    offset: f32
+    from: f32
+    time: f32
+    pips: Vec<u32>
+    back: u32
+    next: u32
+    on_ink: u32
+    off_ink: u32
+    ink: u32
+}
+
+/// `pages` pages of `w` x `h`, and 15 units under them for the dots.
+pub fn carousel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pages: u64, x: f32, y: f32, w: f32, h: f32) -> Carousel requires pages > 0u64 {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let row = y + h + 4.0
+    let dots_w = pages.to_f32() * (PIP + PIP_GAP) + PIP_LONG - PIP - PIP_GAP
+    let left = x + 0.5 * (w - dots_w)
+    let c = Carousel {
+        view
+        layer: inner
+        pages
+        page: 0u64
+        x
+        w
+        offset: 0.0
+        from: 0.0
+        time: SLIDE_S
+        pips: Vec.with_capacity<u32>(pages)
+        back: ovel.display.icon(mut t, parent, layer, ovel.icons.CHEVRON_LEFT, left - 16.0, row, theme.text)
+        next: ovel.display.icon(mut t, parent, layer, ovel.icons.CHEVRON_RIGHT, left + dots_w + 7.0, row, theme.text)
+        on_ink: theme.accent
+        off_ink: theme.text_muted
+        ink: theme.text
+    }
+    for _ in 0..pages {
+        let d = t.add_node(parent, ovel.core.KIND_BOX, layer, left, row + 0.5 * (11.0 - PIP), PIP, PIP, theme.text_muted, theme.text)
+        t.set_radius(d, 100.0)
+        c.pips.push(d)
+    }
+    c.show_page(mut t)
+    c
+}
+
+/// Where page `i` starts in the carousel's layer.
+pub fn Carousel.page_x(c: Carousel, i: u64) -> f32 {
+    c.x + i.to_f32() * c.w
+}
+
+fn Carousel.show_page(c: Carousel, mut t: ovel.core.Tree) {
+    let dots_w = c.pages.to_f32() * (PIP + PIP_GAP) + PIP_LONG - PIP - PIP_GAP
+    let pen = c.x + 0.5 * (c.w - dots_w)
+    for i in 0..c.pages {
+        let on = i == c.page
+        let w = if on { PIP_LONG } else { PIP }
+        let id = c.pips[i]
+        let _ = t.set_rect(id, pen, t.y[id.to_u64()], w, PIP)
+        t.set_bg(id, if on { c.on_ink } else { c.off_ink })
+        pen = pen + w + PIP_GAP
+    }
+    t.set_fg(c.back, if c.page == 0u64 { c.off_ink } else { c.ink })
+    t.set_fg(c.next, if c.page + 1u64 == c.pages { c.off_ink } else { c.ink })
+}
+
+fn Carousel.scroll_to(mut c: Carousel, mut t: ovel.core.Tree, offset: f32) {
+    if offset != c.offset { t.scroll_layer(c.layer, offset - c.offset, 0.0) }
+    c.offset = offset
+}
+
+/// Slide to page `i`, or to the last one.
+pub fn Carousel.go_to(mut c: Carousel, mut t: ovel.core.Tree, i: u64) {
+    c.page = std.num.min(i, c.pages - 1u64)
+    c.from = c.offset
+    c.time = if c.offset == c.page.to_f32() * c.w { SLIDE_S } else { 0.0 }
+    c.show_page(mut t)
+}
+
+/// Slide on by `dt_s`. False once the page is there.
+pub fn Carousel.tick(mut c: Carousel, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.time >= SLIDE_S { return false }
+    c.time = c.time + dt_s
+    let goal = c.page.to_f32() * c.w
+    let done = c.time >= SLIDE_S
+    c.scroll_to(mut t, if done { goal } else { c.from + (goal - c.from) * ease_out(c.time / SLIDE_S) })
+    !done
+}
+
+/// The pointer holds the pages and is `dx` right of where it took them.
+pub fn Carousel.drag(mut c: Carousel, mut t: ovel.core.Tree, dx: f32) {
+    c.time = SLIDE_S
+    let most = (c.pages - 1u64).to_f32() * c.w
+    c.scroll_to(mut t, std.f32.clamp(c.page.to_f32() * c.w - dx, 0.0, most))
+}
+
+/// The pointer let go: slide on to the page that was turned far enough.
+pub fn Carousel.drop(mut c: Carousel, mut t: ovel.core.Tree) {
+    let turned = c.offset / c.w - c.page.to_f32()
+    let to = c.page.to_f32() + (if turned > 0.0 { (turned - ENOUGH).ceil() } else { (turned + ENOUGH).floor() })
+    c.go_to(mut t, std.f32.max(to, 0.0).to_u64())
+}
+
+pub fn Carousel.on_click(mut c: Carousel, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == c.back {
+        c.go_to(mut t, std.num.max(c.page, 1u64) - 1u64)
+        return true
+    }
+    if node == c.next {
+        c.go_to(mut t, c.page + 1u64)
+        return true
+    }
+    for i in 0..c.pages {
+        if c.pips[i] == node {
+            c.go_to(mut t, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Left, Right, Home and End turn the pages while the carousel has the focus.
+pub fn Carousel.on_key(mut c: Carousel, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.view { return false }
+    let to = if key == ovel.input.KEY_LEFT {
+        std.num.max(c.page, 1u64) - 1u64
+    } else if key == ovel.input.KEY_RIGHT {
+        c.page + 1u64
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        c.pages - 1u64
+    } else {
+        return false
+    }
+    c.go_to(mut t, to)
+    true
+}
+
+// ------------------------------------------------------------------ hover card
+
+/// How long the pointer rests on the anchor until the card comes, and is
+/// away from both until it goes: the time to get from the one to the other.
+const OPEN_S: f32 = 0.5
+const CLOSE_S: f32 = 0.25
+const FADE_S: f32 = 0.12
+
+/// A card about a person or a thing, for while the pointer rests on its
+/// name. Create it after what it may cover. One card can serve many names:
+/// `set` changes what it says.
+pub struct HoverCard {
+    /// The group that fades; every node of the card comes after it.
+    root: u32
+    last: u32
+    panel: u32
+    face: u32
+    title: u32
+    body: u32
+    /// The button; a click on it is the host's to handle.
+    action: u32
+    /// The node the card is about.
+    anchor: u32
+    open: bool
+    shown: f32
+    /// Seconds left until it opens or closes; 0 when it does neither.
+    wait: f32
+}
+
+pub fn hover_card(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, initials: str, title: str, body: str, action: str, w: f32) -> HoverCard {
+    let line = ovel.widgets.text_height(t, 1u64)
+    let h = 8.0 + 24.0 + 7.0 + 15.0 + 8.0
+    let root = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, 0u32, theme.text)
+    t.set_group(root, true)
+    t.set_visible(root, false)
+    let shadow = t.add_node(root, ovel.core.KIND_BOX, layer, -8.0, -5.0, w + 16.0, h + 16.0, 0x00000070u32, theme.text)
+    t.set_soft(shadow, 10.0)
+    let edge = 1.0 / t.zoom
+    let rim = t.add_node(root, ovel.core.KIND_BOX, layer, -edge, -edge, w + 2.0 * edge, h + 2.0 * edge, theme.border, theme.text)
+    t.set_radius(rim, theme.radius + 2.0 + edge)
+    let panel = t.add_node(root, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
+    t.set_radius(panel, theme.radius + 2.0)
+    let av = ovel.display.avatar(mut t, panel, layer, theme, initials, 8.0, 8.0, 24.0, theme.accent)
+    let title_id = t.add_node(panel, ovel.core.KIND_TEXT, layer, 38.0, 9.0, w - 46.0, line, 0u32, theme.text)
+    t.set_text(title_id, title)
+    let body_id = t.add_node(panel, ovel.core.KIND_TEXT, layer, 38.0, 20.0, w - 46.0, line, 0u32, theme.text_muted)
+    t.set_text(body_id, body)
+    let act = ovel.widgets.button_tone(mut t, panel, layer, theme, action, w - 16.0, 15.0, ovel.widgets.BUTTON_SECONDARY)
+    t.move_to(act.node_id, 8.0, 39.0)
+    HoverCard { root, last: act.node_id, panel, face: av.tile, title: title_id, body: body_id, action: act.node_id, anchor: NO_NODE, open: false, shown: 0.0, wait: 0.0 }
+}
+
+/// Say something else, as for another name.
+pub fn HoverCard.set(c: HoverCard, mut t: ovel.core.Tree, initials: str, title: str, body: str) {
+    t.set_text(c.face, initials)
+    t.set_text(c.title, title)
+    t.set_text(c.body, body)
+}
+
+/// The pointer is on node `hovered` (`InputState.hovered`), and `anchor` is
+/// the node the card is about. Call it when the pointer moves.
+pub fn HoverCard.hover(mut c: HoverCard, hovered: u32, anchor: u32) {
+    let on_anchor = hovered == anchor && hovered != NO_NODE
+    let on_card = c.open && hovered >= c.root && hovered <= c.last
+    if c.open {
+        if on_card || (on_anchor && anchor == c.anchor) { c.wait = 0.0 } else if c.wait <= 0.0 { c.wait = CLOSE_S }
+    } else if !on_anchor {
+        c.wait = 0.0
+    } else if c.wait <= 0.0 || anchor != c.anchor {
+        c.anchor = anchor
+        c.wait = OPEN_S
+    }
+}
+
+/// Put the card under its anchor and let it come.
+pub fn HoverCard.show(mut c: HoverCard, mut t: ovel.core.Tree, anchor: u32) {
+    c.anchor = anchor
+    c.wait = 0.0
+    c.open = true
+    let a = anchor.to_u64()
+    let v = t.layer_view(t.layer_ids[a])
+    let r = c.root.to_u64()
+    // The card's own layer may be scrolled as well.
+    let own = t.layer_view(t.layer_ids[r])
+    let dx = t.x[a] - v.dx + own.dx - t.x[r]
+    let dy = t.y[a] - v.dy + own.dy + t.h[a] + 3.0 - t.y[r]
+    let id = c.root
+    while id <= c.last {
+        let i = id.to_u64()
+        t.move_to(id, t.x[i] + dx, t.y[i] + dy)
+        id = id + 1u32
+    }
+    t.set_opacity(c.root, c.shown)
+    t.set_visible(c.root, true)
+}
+
+/// Let the card go, as on Escape or a press elsewhere.
+pub fn HoverCard.hide(mut c: HoverCard) {
+    c.open = false
+    c.wait = 0.0
+}
+
+/// Wait and fade on by `dt_s`. False once nothing is left to do until the
+/// next `hover`, `show` or `hide`.
+pub fn HoverCard.tick(mut c: HoverCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.wait > 0.0 {
+        c.wait = c.wait - dt_s
+        if c.wait <= 0.0 {
+            if c.open { c.hide() } else { c.show(mut t, c.anchor) }
+        }
+    }
+    let goal: f32 = if c.open { 1.0 } else { 0.0 }
+    if c.shown != goal {
+        let step = dt_s / FADE_S
+        c.shown = if goal > c.shown { std.f32.min(c.shown + step, goal) } else { std.f32.max(c.shown - step, goal) }
+        t.set_opacity(c.root, c.shown)
+        if c.shown <= 0.0 { t.set_visible(c.root, false) }
+    }
+    c.wait > 0.0 || c.shown != goal
+}

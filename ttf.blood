@@ -638,11 +638,22 @@ pub struct Mask {
 /// Scratch buffers a rasterizer reuses from glyph to glyph.
 pub struct Raster {
     outline: Outline
+    cover: Cover
+}
+
+/// What the edges of one shape cover, a row after another.
+struct Cover {
+    /// Signed area each texel adds to its row; all 0 between two masks.
     acc: Vec<f32>
+    /// Per row: the texels from the first to past the last that edges touch.
+    from: Vec<u32>
+    to: Vec<u32>
+    /// A row of empty texels to copy from.
+    blank: Vec<u8>
 }
 
 pub fn Raster.new() -> Raster {
-    Raster { outline: Outline.new(), acc: Vec.new<f32>() }
+    Raster { outline: Outline.new(), cover: Cover { acc: Vec.new<f32>(), from: Vec.new<u32>(), to: Vec.new<u32>(), blank: Vec.new<u8>() } }
 }
 
 /// Rasterize glyph `gid` at `scale` pixels per font unit, shifted right by
@@ -677,35 +688,96 @@ pub fn Raster.glyph(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, mu
     r.outline.clear()
     f.outline(gid, mut r.outline)
     let stride = w + 2u64
-    r.acc.clear()
-    let k: u64 = 0u64
-    while k < stride * h {
-        r.acc.push(0.0)
-        k = k + 1u64
-    }
+    r.cover.start(stride, h)
     // Pixel space: x right from the mask's left edge, y down from its top.
     let ox = sub_x - left.to_f32()
     let oy = top.to_f32()
     let start: u64 = 0u64
     for end in r.outline.ends {
         let e = end.to_u64()
-        if e > start + 1u64 { contour(mut r.acc, stride, h, r.outline.pts, start, e, scale, ox, oy) }
+        if e > start + 1u64 { contour(mut r.cover, stride, h, r.outline.pts, start, e, scale, ox, oy) }
         start = e
     }
-    out.w = w.to_u32()
-    out.h = h.to_u32()
     out.left = left
     out.top = top
+    out.w = w.to_u32()
+    out.h = h.to_u32()
+    while out.pixels.len() < w * h { out.pixels.push(0u8) }
+    r.cover.resolve(w, h, mut out.pixels, 0u64, w)
+}
+
+/// Rasterize a path (the bytes of an `ovel.path.Path`) into the `w` x `h`
+/// texels of `px` from `at` on, whose rows are `pitch` apart: `scale` pixels
+/// to a unit, its origin at pixel (`ox`, `oy`). What falls outside is cut off.
+pub fn Raster.path(mut r: Raster, b: [u8], scale: f32, ox: f32, oy: f32, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: u64) {
+    let stride = w + 2u64
+    r.cover.start(stride, h)
+    let n = ovel.path.count(b)
+    let first: (f32, f32) = (0.0, 0.0)
+    let prev: (f32, f32) = (0.0, 0.0)
+    let open = false
+    let i: u64 = 0u64
+    while i < n {
+        if ovel.path.at(b, i) is .Some(p) {
+            let q = (p.0 * scale + ox, p.1 * scale + oy)
+            if open { line(mut r.cover, stride, h, prev.0, prev.1, q.0, q.1) } else { first = q }
+            prev = q
+            open = true
+        } else {
+            if open { line(mut r.cover, stride, h, prev.0, prev.1, first.0, first.1) }
+            open = false
+        }
+        i = i + 1u64
+    }
+    r.cover.resolve(w, h, mut px, at, pitch)
+}
+
+/// Make room for `h` rows of `stride` texels, with no edge in any.
+fn Cover.start(mut c: Cover, stride: u64, h: u64) {
+    let k = c.acc.len()
+    while k < stride * h {
+        c.acc.push(0.0)
+        k = k + 1u64
+    }
+    while c.blank.len() < stride { c.blank.push(0u8) }
+    c.from.clear()
+    c.to.clear()
+    for _ in 0..h {
+        c.from.push(stride.to_u32())
+        c.to.push(0u32)
+    }
+}
+
+/// Sum the areas along each row into coverage bytes, in the `w` x `h` texels
+/// of `px` from `at` on, and leave the areas 0. Only the texels between a
+/// row's edges are summed, so a thin line in a large box costs little more
+/// than its own length.
+fn Cover.resolve(mut c: Cover, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: u64) {
+    let stride = w + 2u64
     let row: u64 = 0u64
     while row < h {
+        let base = row * stride
+        let out = at + row * pitch
+        let lo = std.num.min(c.from[row].to_u64(), w)
+        let hi = std.num.max(std.num.min(c.to[row].to_u64(), w), lo)
+        px.copy_from_slice(out, c.blank, 0u64, lo)
+        px.copy_from_slice(out + hi, c.blank, 0u64, w - hi)
         let sum: f32 = 0.0
-        let x: u64 = 0u64
-        while x < w {
-            sum = sum + r.acc[row * stride + x]
-            let c = std.f32.min(std.f32.abs(sum), 1.0)
-            out.pixels.push((c * 255.0 + 0.5).to_u8())
+        let v: u8 = 0u8
+        let x = lo
+        while x < hi {
+            let a = c.acc[base + x]
+            // Past an edge the coverage stays what it was.
+            if a != 0.0 {
+                sum = sum + a
+                v = (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8()
+                c.acc[base + x] = 0.0
+            }
+            px[out + x] = v
             x = x + 1u64
         }
+        c.acc[base + w] = 0.0
+        c.acc[base + w + 1u64] = 0.0
         row = row + 1u64
     }
 }
@@ -717,7 +789,7 @@ fn px_of(p: Pt, scale: f32, ox: f32, oy: f32) -> (f32, f32) {
 /// Accumulate one closed contour `pts[start..end]`: lines between on-curve
 /// points, quadratic curves through off-curve ones, with the on-curve point
 /// implied midway between two off-curve points.
-fn contour(mut acc: Vec<f32>, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end: u64, scale: f32, ox: f32, oy: f32) {
+fn contour(mut cover: Cover, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end: u64, scale: f32, ox: f32, oy: f32) {
     let n = end - start
     // Start at an on-curve point, or midway between the first two points.
     let first = start
@@ -741,10 +813,10 @@ fn contour(mut acc: Vec<f32>, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end
         let (px, py) = px_of(p, scale, ox, oy)
         if p.on {
             if ctrl {
-                quad(mut acc, stride, h, cx, cy, qx, qy, px, py)
+                quad(mut cover, stride, h, cx, cy, qx, qy, px, py)
                 ctrl = false
             } else {
-                line(mut acc, stride, h, cx, cy, px, py)
+                line(mut cover, stride, h, cx, cy, px, py)
             }
             cx = px
             cy = py
@@ -752,7 +824,7 @@ fn contour(mut acc: Vec<f32>, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end
             if ctrl {
                 let mx = (qx + px) * 0.5
                 let my = (qy + py) * 0.5
-                quad(mut acc, stride, h, cx, cy, qx, qy, mx, my)
+                quad(mut cover, stride, h, cx, cy, qx, qy, mx, my)
                 cx = mx
                 cy = my
             }
@@ -763,15 +835,15 @@ fn contour(mut acc: Vec<f32>, stride: u64, h: u64, pts: Vec<Pt>, start: u64, end
         i = i + 1u64
     }
     if ctrl {
-        quad(mut acc, stride, h, cx, cy, qx, qy, sx, sy)
+        quad(mut cover, stride, h, cx, cy, qx, qy, sx, sy)
     } else if cx != sx || cy != sy {
-        line(mut acc, stride, h, cx, cy, sx, sy)
+        line(mut cover, stride, h, cx, cy, sx, sy)
     }
 }
 
 /// Flatten a quadratic curve into lines no farther than about a quarter
 /// pixel from it.
-fn quad(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
+fn quad(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) {
     let ddx = x0 - 2.0 * x1 + x2
     let ddy = y0 - 2.0 * y1 + y2
     let dd = (ddx * ddx + ddy * ddy).sqrt()
@@ -785,7 +857,7 @@ fn quad(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f
         let u = 1.0 - t
         let qx = u * u * x0 + 2.0 * u * t * x1 + t * t * x2
         let qy = u * u * y0 + 2.0 * u * t * y1 + t * t * y2
-        line(mut acc, stride, h, px, py, qx, qy)
+        line(mut cover, stride, h, px, py, qx, qy)
         px = qx
         py = qy
         k = k + 1u64
@@ -796,7 +868,7 @@ fn quad(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f
 /// row: a pixel gets the part of the row's height the line spans times the
 /// part of the pixel left of the line, and the pixel after it the rest, so a
 /// running sum along the row gives each pixel's coverage.
-fn line(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
+fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
     if y0 == y1 { return }
     let dir: f32 = if y1 > y0 { 1.0 } else { -1.0 }
     let (ax, ay, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
@@ -816,12 +888,15 @@ fn line(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f
         let lo = std.f32.min(xa, xb)
         let hi = std.f32.max(xa, xb)
         let c0 = lo.floor()
+        let k = row.to_u64()
+        cover.from[k] = std.num.min(cover.from[k], c0.to_u32())
+        cover.to[k] = std.num.max(cover.to[k], hi.to_u32() + 2u32)
         if hi - c0 <= 1.0 {
             // The piece stays in one pixel column.
             let ci = c0.to_u64()
             let area = dy * (1.0 - ((lo + hi) * 0.5 - c0))
-            acc[base + ci] = acc[base + ci] + area
-            acc[base + ci + 1u64] = acc[base + ci + 1u64] + (dy - area)
+            cover.acc[base + ci] = cover.acc[base + ci] + area
+            cover.acc[base + ci + 1u64] = cover.acc[base + ci + 1u64] + (dy - area)
         } else {
             // Split it at each column edge; each part's height is its share of the width.
             let span = hi - lo
@@ -832,8 +907,8 @@ fn line(mut acc: Vec<f32>, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f
                 let pdy = dy * (pb - pa) / span
                 let ci = c.to_u64()
                 let area = pdy * (1.0 - ((pa + pb) * 0.5 - c))
-                acc[base + ci] = acc[base + ci] + area
-                acc[base + ci + 1u64] = acc[base + ci + 1u64] + (pdy - area)
+                cover.acc[base + ci] = cover.acc[base + ci] + area
+                cover.acc[base + ci + 1u64] = cover.acc[base + ci + 1u64] + (pdy - area)
                 c = c + 1.0
             }
         }

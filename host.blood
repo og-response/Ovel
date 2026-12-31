@@ -97,6 +97,9 @@ pub struct HeadlessHost {
     damage: Vec<ovel.render.Clip>
     /// The next frame repaints everything, as after a resize.
     full: bool
+    /// The app moves something by itself, as with a control's `tick`: frames
+    /// keep coming until it sets this to false.
+    ticking: bool
 }
 
 pub fn HeadlessHost.new(spec: WindowSpec) -> HeadlessHost {
@@ -118,6 +121,7 @@ pub fn HeadlessHost.with_capacity(spec: WindowSpec, nodes: u64) -> HeadlessHost 
         cursor: .Default
         damage: Vec.with_capacity<ovel.render.Clip>(ovel.render.MAX_DAMAGE)
         full: false
+        ticking: false
     }
 }
 
@@ -152,11 +156,12 @@ pub fn HeadlessHost.size(h: HeadlessHost) -> (f32, f32) {
     (h.spec.width.to_f32() / h.tree.zoom, h.spec.height.to_f32() / h.tree.zoom)
 }
 
-/// The next `step_frame` has something to do: an animation runs, or the
+/// The next `step_frame` has something to do: an animation runs, the app
+/// is `ticking`, or the
 /// tree, a scroll or the frame's size changed since the last one, or glyphs
 /// a full atlas refused are due for another try. While it is false, a host sleeps until the next event.
 pub fn HeadlessHost.needs_frame(h: HeadlessHost) -> bool {
-    h.full || h.anims.active_count() > 0u64 || h.tree.has_changes() || h.draw_list.fonts_gen != h.tree.fonts_gen || h.draw_list.wants_frame()
+    h.full || h.ticking || h.anims.active_count() > 0u64 || h.tree.has_changes() || h.draw_list.fonts_gen != h.tree.fonts_gen || h.draw_list.wants_frame()
 }
 
 /// Step one complete frame: animations -> commit dirty tree -> encode or
@@ -197,6 +202,6 @@ pub fn HeadlessHost.step_frame(mut h: HeadlessHost, dt_s: f32) -> FramePacket {
         a11y_updates: a11y_updates
         cursor: h.cursor
         // Text a full atlas left blank comes back a few frames on.
-        needs_next_frame: active_anims > 0u64 || h.draw_list.wants_frame()
+        needs_next_frame: h.ticking || active_anims > 0u64 || h.draw_list.wants_frame()
     }
 }
