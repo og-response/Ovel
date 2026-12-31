@@ -831,6 +831,7 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
             }
         } else {
             // It lay flat until now.
+            dl.damage_inside(t, now.node)
             dl.turned.insert(k, now) ?? ()
             dl.damage_under(now.source)
             let after = dl.turned[dl.outermost(k.to_u32())].dest
@@ -847,6 +848,16 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
     }
     // Entries of another tree.
     dl.turned.truncate(t.posed.len())
+}
+
+/// Damage what the last frame shows of node `id` and all in it, each where it
+/// is: a child may reach past its parent.
+fn DrawList.damage_inside(mut dl: DrawList, t: ovel.core.Tree, id: u32) {
+    for i in id.to_u64()..dl.drawn.len() {
+        let a = i.to_u32()
+        while a != ovel.core.NO_NODE && a > id { a = t.parents[a.to_u64()] }
+        if a == id { dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i])) }
+    }
 }
 
 /// Entry `k` of the tree's posed nodes, whose outer ones are in `turned` already.
