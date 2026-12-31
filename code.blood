@@ -211,8 +211,9 @@ fn past_quote(line: [u8], from: u64, quote: u8) -> (u64, u8) {
 }
 
 /// Add the parts of `line`, which has no line break and starts inside of
-/// `open`, to `out`. Returns what it leaves open for the next line.
-fn Syntax.line(s: Syntax, line: [u8], open: u8, mut out: Vec<Part>) -> u8 {
+/// `open`, to `out`. Returns what it leaves open for the next line: give
+/// the first line of a text 0.
+pub fn Syntax.line(s: Syntax, line: [u8], open: u8, mut out: Vec<Part>) -> u8 {
     let n = line.len()
     if s.words == NO_WORDS || (n == 0u64 && open != IN_COMMENT && (open & IN_THREE) == 0u8 && open != TICK) { return CLOSED }
     if s.words == DIFF {
