@@ -667,12 +667,13 @@ pub fn Table.grip(tb: Table, node: u32) -> u64 {
 }
 
 /// A drag of a grip to window x `px`: its column's right edge follows the
-/// pointer. Whether `node` is a grip.
+/// pointer, also in a scrolled layer. Whether `node` is a grip.
 pub fn Table.on_drag(mut tb: Table, mut t: ovel.core.Tree, node: u32, px: f32) -> bool {
     let c = tb.grip(node)
     if c == tb.cols { return false }
-    let left = t.x[tb.heads[c].to_u64()]
-    tb.set_width(mut t, c, px - left)
+    let h = tb.heads[c].to_u64()
+    let v = t.layer_view(t.layer_ids[h])
+    tb.set_width(mut t, c, px + v.dx - t.x[h])
     true
 }
 
