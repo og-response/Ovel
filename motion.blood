@@ -471,12 +471,14 @@ pub struct Glide {
 }
 
 pub fn glide(v: f32, secs: f32) -> Glide requires secs > 0.0 {
-    Glide { at: v, from: v, goal: v, time: secs, secs }
+    let start = if v != v { 0.0 } else { v }
+    Glide { at: start, from: start, goal: start, time: secs, secs }
 }
 
-/// Set out for `v` from where it is now.
+/// Set out for `v` from where it is now. Not a number is left unheard: it
+/// would never be reached.
 pub fn Glide.go(mut g: Glide, v: f32) {
-    if v == g.goal { return }
+    if v != v || v == g.goal { return }
     g.from = g.at
     g.goal = v
     g.time = 0.0
@@ -484,6 +486,7 @@ pub fn Glide.go(mut g: Glide, v: f32) {
 
 /// Be at `v` at once.
 pub fn Glide.jump(mut g: Glide, v: f32) {
+    if v != v { return }
     g.at = v
     g.from = v
     g.goal = v
@@ -598,9 +601,13 @@ pub fn Touch.tick(mut c: Touch, mut t: ovel.core.Tree, dt_s: f32) -> bool {
     let moves = false
     for i in 0..c.spots.len() {
         let s = c.spots[i]
-        if s.way.rests() { continue }
         let way = s.way
-        moves = way.step(dt_s) || moves
+        // A tint that stays is put back on a fill its owner wrote anew.
+        if way.rests() {
+            if way.at <= 0.0 || t.bg[s.node.to_u64()] == s.wrote { continue }
+        } else {
+            moves = way.step(dt_s) || moves
+        }
         let now = t.bg[s.node.to_u64()]
         let rest = if now != s.wrote { now } else { s.rest }
         let fill = tinted(rest, c.ink, way.at)

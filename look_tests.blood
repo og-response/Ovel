@@ -129,3 +129,26 @@ test "look: the soft themes cast shadows and the others add no node for one" {
         assert ovel.input.hit_test(t, 14.0, 24.0) == NO_NODE
     }
 }
+
+test "look: a tint stays on a fill its owner writes under the pointer" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let n = t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 10.0, 10.0, 0x203040FFu32, theme.text)
+    let touch = ovel.motion.touch(theme)
+    touch.add(t, n)
+    touch.on_hover(t, n)
+    let _ = touch.tick(mut t, 1.0)
+    let over = t.bg[0u64]
+    assert over != 0x203040FFu32
+    t.set_bg(n, 0x804020FFu32)
+    assert !touch.tick(mut t, 0.016) && t.bg[0u64] != 0x804020FFu32
+    let tinted = t.bg[0u64]
+    let _ = t.commit_frame()
+    // Nothing more to write while it stays.
+    assert !touch.tick(mut t, 0.016) && !t.has_changes()
+    // Leaving only goes down from there to the new fill.
+    touch.on_hover(t, NO_NODE)
+    assert touch.tick(mut t, 0.02) && (t.bg[0u64] >> 24u32) <= (tinted >> 24u32)
+    let _ = touch.tick(mut t, 1.0)
+    assert t.bg[0u64] == 0x804020FFu32
+}

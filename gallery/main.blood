@@ -295,10 +295,11 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
 
 /// Move what moves on the first page. True while something does.
 pub fn Controls.tick(mut c: Controls, mut t: ovel.core.Tree, dt_s: f32) -> bool {
-    let moves = c.touch.tick(mut t, dt_s)
-    if c.dark.tick(mut t, dt_s) { moves = true }
+    let moves = c.dark.tick(mut t, dt_s)
     if c.sync.tick(mut t, dt_s) { moves = true }
     if c.tabs.tick(mut t, dt_s) { moves = true }
     if c.range.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if c.touch.tick(mut t, dt_s) { moves = true }
     moves
 }

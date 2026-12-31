@@ -200,8 +200,9 @@ pub fn Reading.on_hover(mut p: Reading, t: ovel.core.Tree, node: u32) {
 
 /// True while a tint or a mark still moves.
 pub fn Reading.tick(mut p: Reading, mut t: ovel.core.Tree, dt_s: f32) -> bool {
-    let moves = p.touch.tick(mut t, dt_s)
-    if p.outline.tick(mut t, dt_s) { moves = true }
+    let moves = p.outline.tick(mut t, dt_s)
     if p.files.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if p.touch.tick(mut t, dt_s) { moves = true }
     moves
 }

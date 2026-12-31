@@ -96,8 +96,7 @@ fn Board.show(mut p: Board, mut t: ovel.core.Tree, i: u64) {
 
 /// True while something on the page moves.
 pub fn Board.tick(mut p: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
-    let moves = p.touch.tick(mut t, dt_s)
-    if p.disk.tick(mut t, dt_s) { moves = true }
+    let moves = p.disk.tick(mut t, dt_s)
     if p.kitchen.tick(mut t, dt_s) { moves = true }
     if p.readers.tick(mut t, dt_s) { moves = true }
     if p.line.tick(mut t, dt_s) { moves = true }
@@ -106,6 +105,8 @@ pub fn Board.tick(mut p: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
     if p.lamp.tick(mut t, dt_s) { moves = true }
     if p.fan.tick(mut t, dt_s) { moves = true }
     if p.views.tick(mut t, dt_s) { moves = true }
+    // Last, so that it tints what the controls wrote in this frame.
+    if p.touch.tick(mut t, dt_s) { moves = true }
     moves
 }
 

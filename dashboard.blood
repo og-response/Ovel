@@ -12,7 +12,9 @@ const NO_NODE: u32 = ovel.core.NO_NODE
 /// How long a value takes to a new one.
 const GLIDE_S: f32 = 0.45
 
+/// Not a number stays one, for `Glide` to leave unheard.
 priv fn clamp01(v: f32) -> f32 {
+    if v != v { return v }
     std.f32.clamp(v, 0.0, 1.0)
 }
 
@@ -28,21 +30,19 @@ priv fn unlit(theme: ovel.visual.Theme) -> u32 {
 /// Write `v` tenths, or whole units, into `out` in place of what it held.
 priv fn write_number(mut out: Vec<u8>, v: i64, tenths: bool) {
     out.clear()
-    let n = v
-    if n < 0i64 {
-        out.push(45u8)
-        n = 0i64 - n
-    }
+    if v < 0i64 { out.push(45u8) }
+    // Counted below zero, where the smallest number has room too.
+    let n = if v < 0i64 { v } else { 0i64 - v }
     let whole = if tenths { n / 10i64 } else { n }
     let unit: i64 = 1i64
-    while whole / unit >= 10i64 { unit = unit * 10i64 }
+    while whole / unit <= -10i64 { unit = unit * 10i64 }
     while unit > 0i64 {
-        out.push(48u8 + (whole / unit % 10i64).to_u8())
+        out.push(48u8 + (0i64 - whole / unit % 10i64).to_u8())
         unit = unit / 10i64
     }
     if tenths {
         out.push(46u8)
-        out.push(48u8 + (n % 10i64).to_u8())
+        out.push(48u8 + (0i64 - n % 10i64).to_u8())
     }
 }
 
@@ -75,10 +75,14 @@ pub struct Ring {
     pieces: Vec<u32>
     tip: u32
     label: u32
+    track: u32
+    size: f32
     cx: f32
     cy: f32
     r: f32
     thick: f32
+    /// The tree's zoom the arc was made for.
+    zoom: f32
     at: ovel.motion.Glide
     /// How many whole pieces show.
     lit: u64
@@ -88,27 +92,19 @@ pub struct Ring {
 
 /// A ring `size` across showing `value`, 0 to 1.
 pub fn ring(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, size: f32, value: f32) -> Ring requires size > 0.0 {
-    // A line is at most 15 pixels wide.
-    let thick = std.f32.min(size * 0.095, 14.0 / t.zoom)
-    let r = 0.5 * (size - thick)
     let (cx, cy) = (x + 0.5 * size, y + 0.5 * size)
     let track = t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, unlit(theme))
-    let shape = ovel.path.Path.new()
-    shape.sector(0.5 * size, 0.5 * size, r - 0.5 * thick, r + 0.5 * thick, 0.0, 1.0)
-    t.set_path(track, shape)
     let pieces = Vec.with_capacity<u32>(PIECES)
     for k in 0..PIECES {
         let id = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, theme.text)
-        let (ax, ay) = ovel.path.on_circle(cx, cy, r, k.to_f32() / PIECES.to_f32())
-        let (bx, by) = ovel.path.on_circle(cx, cy, r, (k + 1u64).to_f32() / PIECES.to_f32())
-        t.set_line(id, ax, ay, bx, by, thick)
         pieces.push(id)
     }
     let tip = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, theme.text)
     let lh = t.fonts[ovel.core.FONT_UI].box_h(1u64)
     let label = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, cy - 0.5 * lh, size, lh, 0u32, theme.text)
     t.set_focusable(label, false)
-    let g = Ring { pieces, tip, label, cx, cy, r, thick, at: ovel.motion.glide(clamp01(value), GLIDE_S), lit: 0u64, ink: theme.accent, words: Vec.with_capacity<u8>(8u64) }
+    let g = Ring { pieces, tip, label, track, size, cx, cy, r: 0.0, thick: 0.0, zoom: 0.0, at: ovel.motion.glide(clamp01(value), GLIDE_S), lit: 0u64, ink: theme.accent, words: Vec.with_capacity<u8>(8u64) }
+    g.fit(mut t)
     g.paint(mut t)
     g
 }
@@ -123,7 +119,29 @@ pub fn Ring.value(g: Ring) -> f32 {
     g.at.goal
 }
 
+/// Make the track and the arc's pieces for the tree's zoom. A line is at most
+/// 15 pixels wide, so on a dense screen the whole ring is thinner in units.
+priv fn Ring.fit(mut g: Ring, mut t: ovel.core.Tree) {
+    g.zoom = t.zoom
+    g.thick = std.f32.min(g.size * 0.095, 14.0 / t.zoom)
+    g.r = 0.5 * (g.size - g.thick)
+    let half = 0.5 * g.size
+    let shape = ovel.path.Path.new()
+    shape.sector(half, half, g.r - 0.5 * g.thick, g.r + 0.5 * g.thick, 0.0, 1.0)
+    t.set_path(g.track, shape)
+    for k in 0..PIECES {
+        let (ax, ay) = ovel.path.on_circle(g.cx, g.cy, g.r, k.to_f32() / PIECES.to_f32())
+        let (bx, by) = ovel.path.on_circle(g.cx, g.cy, g.r, (k + 1u64).to_f32() / PIECES.to_f32())
+        t.set_line(g.pieces[k], ax, ay, bx, by, g.thick)
+    }
+}
+
+/// Call it each frame: it also follows a change of the tree's zoom or scale.
 pub fn Ring.tick(mut g: Ring, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if t.zoom != g.zoom {
+        g.fit(mut t)
+        g.paint(mut t)
+    }
     if g.at.rests() { return false }
     let moves = g.at.step(dt_s)
     g.paint(mut t)
@@ -211,6 +229,11 @@ priv fn Figures.show(f: Figures, mut t: ovel.core.Tree, words: [u8]) {
 /// A large whole number that counts its way to a new one.
 pub struct Counter {
     figures: Figures
+    /// The number it left, the one it goes to and the one on screen; `at`
+    /// goes from 0 to 1 on the way, so whole numbers stay exact.
+    from: i64
+    goal: i64
+    shown: i64
     at: ovel.motion.Glide
     words: Vec<u8>
 }
@@ -218,18 +241,22 @@ pub struct Counter {
 /// A counter that shows `value`, its left end at `x`, standing on the line
 /// `base`, `size` times as large as the tree's text.
 pub fn counter(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, base: f32, size: f32, value: i64) -> Counter requires size > 0.0 {
-    let c = Counter { figures: figures(mut t, parent, layer, theme.text, x, 0.0, base, size, 10u64), at: ovel.motion.glide(value.to_f32(), GLIDE_S), words: Vec.with_capacity<u8>(24u64) }
+    let c = Counter { figures: figures(mut t, parent, layer, theme.text, x, 0.0, base, size, 20u64), from: value, goal: value, shown: value, at: ovel.motion.glide(1.0, GLIDE_S), words: Vec.with_capacity<u8>(24u64) }
     c.paint(mut t)
     c
 }
 
 pub fn Counter.set(mut c: Counter, value: i64) {
-    c.at.go(value.to_f32())
+    if value == c.goal { return }
+    c.from = c.shown
+    c.goal = value
+    c.at.jump(0.0)
+    c.at.go(1.0)
 }
 
 /// The number it shows or is on its way to.
 pub fn Counter.value(c: Counter) -> i64 {
-    c.at.goal.to_i64()
+    c.goal
 }
 
 pub fn Counter.tick(mut c: Counter, mut t: ovel.core.Tree, dt_s: f32) -> bool {
@@ -240,7 +267,15 @@ pub fn Counter.tick(mut c: Counter, mut t: ovel.core.Tree, dt_s: f32) -> bool {
 }
 
 priv fn Counter.paint(mut c: Counter, mut t: ovel.core.Tree) {
-    write_number(mut c.words, c.at.at.round().to_i64(), false)
+    c.shown = if c.at.rests() {
+        c.goal
+    } else {
+        let from = c.from.to_f64()
+        // Kept where every f64 fits an i64.
+        let v = from + (c.goal.to_f64() - from) * c.at.at.to_f64()
+        std.f64.clamp(v, -9.0e18, 9.0e18).round().to_i64()
+    }
+    write_number(mut c.words, c.shown, false)
     c.figures.show(mut t, c.words[0u64..c.words.len()])
 }
 
@@ -291,7 +326,7 @@ pub fn dial(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     let words = ovel.widgets.text_width(t, caption)
     let note = ovel.widgets.label(mut t, area, layer, theme, caption, cx - 0.5 * words, cy + 9.0).node_id
     t.set_fg(note, theme.text_muted)
-    let v = std.f32.clamp(value, min, max)
+    let v = if value != value { min } else { std.f32.clamp(value, min, max) }
     let d = Dial { ticks, area, figures: move figs, caption: note, min, max, step: (max - min) / 40.0, at: ovel.motion.glide(v, GLIDE_S), off: unlit(theme), on: theme.accent, unit: unit.clone(), words: Vec.with_capacity<u8>(16u64) }
     d.paint(mut t)
     d
@@ -299,6 +334,7 @@ pub fn dial(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
 
 /// Show `value`, kept inside the scale: the dial glides there.
 pub fn Dial.set(mut d: Dial, value: f32) {
+    if value != value { return }
     d.at.go(std.f32.clamp(value, d.min, d.max))
 }
 
@@ -392,6 +428,8 @@ pub struct Sparkline {
     from: Vec<f32>
     goal: Vec<f32>
     now: Vec<f32>
+    /// The heights of the values given last, to tell a change.
+    next: Vec<f32>
     at: ovel.motion.Glide
     x: f32
     y: f32
@@ -415,6 +453,7 @@ pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         from: Vec.filled<f32>(points, 0.0)
         goal: Vec.filled<f32>(points, 0.0)
         now: Vec.filled<f32>(points, 0.0)
+        next: Vec.filled<f32>(points, 0.0)
         at: ovel.motion.glide(1.0, GLIDE_S)
         x, y, w, h
         ink: theme.accent
@@ -424,11 +463,18 @@ pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         c.slopes.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, fill, theme.text))
         c.feet.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, fill, theme.text))
     }
-    // Strips that lie on each other, each starting lower: the card shows
-    // through less and less.
+    // Bands one under another, each hiding more of the fill than the one
+    // above. They do not overlap: a pixel is blended once, so the GPU and
+    // the CPU round it alike.
+    let z = t.zoom
+    let through: f32 = 1.0
     for k in 0..STRIPS {
-        let top = y + h * (0.16 + 0.07 * k.to_f32())
-        let _ = t.add_node(parent, ovel.core.KIND_BOX, layer, x, top, w, y + h - top, ovel.display.with_alpha(theme.surface, 22u32), theme.text)
+        through = through * (1.0 - 22.0 / 255.0)
+        let top = ((y + h * (0.16 + 0.07 * k.to_f32())) * z).round() / z
+        let low = if k + 1u64 < STRIPS { y + h * (0.16 + 0.07 * (k + 1u64).to_f32()) } else { y + h }
+        let foot = (low * z).round() / z
+        let cover = ((1.0 - through) * 255.0 + 0.5).to_u32()
+        let _ = t.add_node(parent, ovel.core.KIND_BOX, layer, x, top, w, std.f32.max(foot - top, 0.0), ovel.display.with_alpha(theme.surface, cover), theme.text)
     }
     for _ in 0..spans { c.lines.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, theme.accent, theme.text)) }
     c.halo = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 8.0, 8.0, ovel.display.with_alpha(theme.accent, 70u32), theme.text)
@@ -436,18 +482,25 @@ pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     c.dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 4.0, 4.0, theme.accent, theme.text)
     t.set_radius(c.dot, 100.0)
     c.resample(values)
-    for i in 0..points { c.now[i] = c.goal[i] }
+    for i in 0..points {
+        c.goal[i] = c.next[i]
+        c.now[i] = c.next[i]
+    }
     c.paint(mut t)
     c
 }
 
-/// Put the heights of `values`, spread over the chart's points, into `goal`.
+/// Put the heights of `values`, spread over the chart's points, into `next`.
+/// A value that is not a number lies at the foot.
 priv fn Sparkline.resample(mut c: Sparkline, values: [f32]) {
     let n = values.len()
-    let (lo, hi) = (values[0u64], values[0u64])
+    let (lo, hi): (f32, f32) = (0.0, 0.0)
+    let any = false
     for v in values {
-        lo = std.f32.min(lo, v)
-        hi = std.f32.max(hi, v)
+        if v != v { continue }
+        lo = if any { std.f32.min(lo, v) } else { v }
+        hi = if any { std.f32.max(hi, v) } else { v }
+        any = true
     }
     let points = c.goal.len()
     for i in 0..points {
@@ -460,14 +513,22 @@ priv fn Sparkline.resample(mut c: Sparkline, values: [f32]) {
         let past = values[std.num.min(k + 2u64, n - 1u64)]
         let u = s - k.to_f32()
         let v = a + 0.5 * u * (b - before + u * (2.0 * before - 5.0 * a + 4.0 * b - past + u * (3.0 * (a - b) + past - before)))
-        c.goal[i] = if hi > lo { clamp01((v - lo) / (hi - lo)) } else { 0.5 }
+        let high = if hi > lo { clamp01((v - lo) / (hi - lo)) } else { 0.5 }
+        c.next[i] = if high != high { 0.0 } else { high }
     }
 }
 
-/// Show `values`: the line glides from the ones before.
+/// Show `values`: the line glides from the ones before. The same picture again
+/// changes nothing, so a chart fed by polling rests.
 pub fn Sparkline.set(mut c: Sparkline, values: [f32]) requires values.len() > 0u64 {
-    for i in 0..c.now.len() { c.from[i] = c.now[i] }
     c.resample(values)
+    let same = true
+    for i in 0..c.goal.len() { if c.next[i] != c.goal[i] { same = false } }
+    if same { return }
+    for i in 0..c.now.len() {
+        c.from[i] = c.now[i]
+        c.goal[i] = c.next[i]
+    }
     c.at.jump(0.0)
     c.at.go(1.0)
 }
@@ -485,9 +546,9 @@ priv fn Sparkline.paint(c: Sparkline, mut t: ovel.core.Tree) {
     let spans = c.lines.len()
     let thick = std.f32.min(1.5, 14.0 / z)
     // On whole pixels, so that the fills of two spans meet without a seam.
-    let pitch = (c.w - 4.0) / spans.to_f32()
+    let pitch = std.f32.max(c.w - 4.0, 0.0) / spans.to_f32()
     let foot = ((c.y + c.h) * z).round() / z
-    let room = c.h - 8.0
+    let room = std.f32.max(c.h - 8.0, 0.0)
     let ax = (c.x * z).round() / z
     let ay = ((c.y + 4.0 + (1.0 - c.now[0u64]) * room) * z).round() / z
     for i in 0..spans {
@@ -495,7 +556,7 @@ priv fn Sparkline.paint(c: Sparkline, mut t: ovel.core.Tree) {
         let by = ((c.y + 4.0 + (1.0 - c.now[i + 1u64]) * room) * z).round() / z
         let low = std.f32.max(ay, by)
         t.set_slope(c.slopes[i], ax, ay, bx, by, false)
-        let _ = t.set_rect(c.feet[i], ax, low, bx - ax, foot - low)
+        let _ = t.set_rect(c.feet[i], ax, low, bx - ax, std.f32.max(foot - low, 0.0))
         t.set_line(c.lines[i], ax, ay, bx, by, thick)
         ax = bx
         ay = by

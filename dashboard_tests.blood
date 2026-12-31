@@ -130,3 +130,67 @@ test "dashboard: a card lies on its shadow, and a period switch slides" {
     let old = ovel.dashboard.card(mut t, NO_NODE, 0u16, ovel.visual.Theme.crimson(), 0.0, 0.0, 10.0, 10.0)
     assert old.shadow == NO_NODE && old.body != NO_NODE
 }
+
+test "dashboard: not a number is left unheard, so nothing moves for ever" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(512u64)
+    let nan = std.f32.NAN
+    let g = ovel.dashboard.ring(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 60.0, nan)
+    let d = ovel.dashboard.dial(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 100.0, 5.0, 9.0, nan, "", "")
+    let l = ovel.dashboard.levels(mut t, NO_NODE, 0u16, theme, [ovel.icons.SUN], [0.5], 0.0, 0.0, 20.0, 100.0, 0.0)
+    assert g.value() == 0.0 && d.value() == 5.0
+    g.set(nan)
+    d.set(nan)
+    l.set(0u64, nan)
+    assert g.value() == 0.0 && d.value() == 5.0 && l.value(0u64) == 0.5
+    assert !g.tick(mut t, 0.016) && !d.tick(mut t, 0.016) && !l.tick(mut t, 0.016)
+    let line = ovel.dashboard.sparkline(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 100.0, 40.0, 8u64, [nan, 1.0, 2.0])
+    line.set([nan, 1.0, 2.0])
+    assert !line.tick(mut t, 0.016)
+}
+
+test "dashboard: the values a chart already shows do not set it going" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let line = ovel.dashboard.sparkline(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 100.0, 40.0, 8u64, [1.0, 3.0, 2.0])
+    line.set([1.0, 3.0, 2.0])
+    assert !line.tick(mut t, 0.016)
+    line.set([3.0, 1.0])
+    assert line.tick(mut t, 0.1)
+    // Again while on the way: it goes on from where it is.
+    line.set([3.0, 1.0])
+    assert !line.tick(mut t, 1.0) && line.now[0u64] == 1.0
+}
+
+test "dashboard: a chart narrower or lower than its margins does not trap" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let line = ovel.dashboard.sparkline(mut t, NO_NODE, 0u16, theme, 10.0, 10.0, 2.0, 3.0, 4u64, [1.0, 3.0])
+    line.set([3.0, 1.0])
+    assert !line.tick(mut t, 1.0)
+}
+
+test "dashboard: a counter shows whole numbers of any size exactly" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let n = ovel.dashboard.counter(mut t, NO_NODE, 0u16, theme, 0.0, 30.0, 2.0, 123456789i64)
+    assert n.words[0u64..n.words.len()] == std.bytes.of_str("123456789")
+    let least = -9223372036854775807i64 - 1i64
+    n.set(least)
+    assert n.value() == least && n.tick(mut t, 0.1) && !n.tick(mut t, 1.0)
+    assert n.words[0u64..n.words.len()] == std.bytes.of_str("-9223372036854775808")
+    assert t.text_str(n.figures.letters[19u64]) == "8"
+    n.set(9223372036854775807i64)
+    assert n.tick(mut t, 0.1) && !n.tick(mut t, 1.0)
+    assert n.words[0u64..n.words.len()] == std.bytes.of_str("9223372036854775807")
+}
+
+test "dashboard: a ring keeps its arc as thick as its track on a denser screen" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    t.set_zoom(2.0)
+    let g = ovel.dashboard.ring(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 66.0, 0.5)
+    let wide = g.thick
+    t.set_scale(2.0)
+    assert !g.tick(mut t, 0.016) && g.zoom == t.zoom && g.thick < wide && g.thick * t.zoom <= 14.01
+}
