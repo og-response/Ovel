@@ -198,7 +198,7 @@ blood run ovel_compare.main --release
 
 On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC headers only from a known system root, so when Visual Studio is not in a standard place, set `VCToolsInstallDir` to its `VC\Tools\MSVC\<version>\` folder first.
 
-Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel.
+Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel. The program also prints both Ovel window variants with 13 px **Inter** in place of the 5×7 font.
 
 Median µs per frame, with heap allocations over the 200 frames in brackets. One release build on one Windows PC; two more runs stayed within about 10%, except cold, which is a single sample and moves by up to 50%.
 
@@ -232,6 +232,52 @@ What it does not show:
 - `pkg/ui` does more per frame: the accessibility tree, hit regions, focus and control ownership, and motion. Ovel keeps these in separate modules that this frame does not run.
 - Text work differs. `OutlineText` returns fixed metrics, and `pkg/ui` emits one run per string for the GPU host to shape later. Ovel emits one instance per glyph, here in its 5×7 bitmap font. A TrueType font costs more on the first frame, which rasterizes its glyphs.
 - Nothing reaches a GPU or the screen. The CPU raster column adds Ovel's software rasterizer, which `pkg/ui` leaves to the GPU; it shows what painting pixels on the CPU costs.
+
+## Ovel vs UI libraries in Rust, C and C++ (`compare-native/`)
+
+The scene and the frame kinds of `compare/`, written once more for eight libraries: egui, iced, Masonry, GPUI and Slint in Rust, Clay and LVGL in C, Dear ImGui in C++. The programs run one after another and draw no window. After each frame kind the eight new ones check their output: the changed row shows its color, and a scroll moved the rows.
+
+```sh
+IMGUI=<folder> CLAY=<folder> LVGL=<folder> sh compare-native/run.sh
+```
+
+It runs on Linux and needs Blood, Rust, Clang, Python 3, the headers of fontconfig, and the sources of the three C and C++ libraries. The `compare-native` workflow fetches them at the measured versions, runs the script, and keeps the logs and pictures of the last frame.
+
+Median µs per frame over 200 frames, then the median of five rounds, on one GitHub runner (AMD EPYC 9V45, 4 cores), so do not mix these numbers with the tables above. **First frame** builds the window and loads the font, once a round. A second run got a runner with an Intel Xeon 6975P-C: the times were up to 57% longer, and the ratios to Ovel with Inter differed by at most 21%.
+
+Until the frame is ready for the GPU:
+
+| Library | Language | color | text | grow | append | scroll | scroll, p95 | first frame |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Ovel**, Inter | Blood | 0.58 | 0.53 | 0.92 | 0.11 | 0.13 | 3.0 | 1,307 |
+| Ovel, 5×7 font | Blood | 0.22 | 0.21 | 0.32 | 0.11 | 0.13 | 2.1 | 15.9 |
+| Clay 0.14 | C | 5.3 | 5.3 | 5.4 | 5.3 | 5.5 | 5.7 | 324 |
+| iced 0.14 | Rust | 5.2 | 8.8 | 12.3 | 5.2 | 5.9 | 118 | 482 |
+| Dear ImGui 1.93 | C++ | 6.0 | 6.0 | 6.1 | 5.9 | 5.9 | 6.1 | 743 |
+| `pkg/ui` 0.0.26 | Blood | 16.9 | 17.0 | 17.0 | 17.0 | 17.9 | 18.5 | 90.8 |
+| egui 0.38 | Rust | 21.2 | 27.8 | 32.3 | 21.5 | 22.2 | 32.0 | 2,479 |
+| Masonry 0.5 (Xilem) | Rust | 27.0 | 67.6 | 71.8 | 53.1 | 56.9 | 148 | 2,443 |
+| GPUI 0.3 | Rust | 99.0 | 111 | 127 | 97.4 | 105 | 131 | 2,800 |
+
+Until the pixels are painted on the CPU:
+
+| Library | Language | color | text | grow | append | scroll | scroll, p95 | first frame |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Ovel**, Inter | Blood | 5.8 | 8.0 | 11.2 | 0.11 | 193 | 204 | 1,603 |
+| Ovel, 5×7 font | Blood | 2.8 | 5.2 | 6.0 | 0.11 | 119 | 128 | 227 |
+| LVGL 9.6 | C | 7.0 | 10.6 | 15.2 | 0.26 | 200 | 212 | 1,290 |
+| Slint 1.19 | Rust | 43.7 | 41.1 | 54.1 | 0.14 | 380 | 399 | 6,338 |
+| iced 0.14 | Rust | 108 | 84.5 | 108 | 66.2 | 4,344 | 4,991 | 3,912 |
+
+What to know before reading them:
+
+- One row changes at a time, and that is the case Ovel is built for: it changes the node it is told to change. Clay, Dear ImGui, egui, iced and GPUI declare the visible window again each frame, so the app does not have to track what changed. The tables say nothing about a page where everything changes at once.
+- The first table does not compare equal outputs. Clay, iced and `pkg/ui` hand over strings that the renderer still has to turn into glyphs; the others hand over placed glyphs.
+- A scroll in Ovel moves a layer, and one frame in eleven brings in a row. The p95 column shows those frames.
+- Most of Ovel's first frame with Inter is loading the font: 1.5 of 1.9 ms in a run that timed it apart. iced has read the fonts of the system before its clock starts.
+- egui, GPUI, Masonry, Slint and Dear ImGui use their own virtual lists. For iced, Clay and LVGL the program picks the visible rows.
+- GPUI runs in its test platform with accessibility off. LVGL draws its built-in Montserrat at 14 px, the others Inter at 13 px.
+- Every number here fits into the 16,667 µs of a frame at 60 Hz. The gain is CPU time, not smoothness.
 
 ## Ovel vs a model of full rebuild
 
