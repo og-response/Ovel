@@ -1,0 +1,132 @@
+// The dashboard cards: a new value glides in, a frame of it costs little and
+// repaints only the piece that moves, and then it rests.
+namespace ovel.dashboard_tests
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// A frame of `t` into `fb`: the instances written and the pixels repainted,
+/// and whether all of those lie in the rect from (`x`, `y`) to (`r`, `b`).
+fn frame(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList, mut fb: ovel.render.FrameBuffer, x: i32, y: i32, r: i32, b: i32) -> (u64, u64, bool) {
+    let _ = t.commit_frame()
+    let written = dl.sync(t)
+    let inside = true
+    for c in dl.damage {
+        let c = c.intersect(fb.bounds())
+        if !c.is_empty() { inside = inside && c.x0 >= x && c.y0 >= y && c.x1 <= r && c.y1 <= b }
+    }
+    let px = ovel.render.repaint(mut dl, mut fb, 0x000000FF)
+    (written, px, inside)
+}
+
+/// Pixels of `fb` that differ from a redraw of everything.
+fn stale(t: ovel.core.Tree, fb: ovel.render.FrameBuffer) -> u64 {
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fresh = ovel.render.FrameBuffer.new(fb.width, fb.height, 0x000000FF)
+    let _ = ovel.render.repaint(mut dl, mut fresh, 0x000000FF)
+    ovel.render.diff_pixels(fb, fresh)
+}
+
+test "dashboard: a ring glides by a few instances a frame and then rests" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let g = ovel.dashboard.ring(mut t, NO_NODE, 0u16, theme, 10.0, 10.0, 60.0, 0.25)
+    assert t.text_str(g.label) == "25%" && g.lit == 18u64 && !g.tick(mut t, 0.016)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 100u32, 0x000000FF)
+    let _ = frame(mut t, mut dl, mut fb, 0i32, 0i32, 200i32, 100i32)
+    g.set(0.8)
+    assert g.value() == 0.8
+    let frames = 0u64
+    let moves = true
+    while moves {
+        moves = g.tick(mut t, 0.016)
+        let (written, px, inside) = frame(mut t, mut dl, mut fb, 9i32, 9i32, 71i32, 71i32)
+        // Pieces the arc passed, the tip and the figures.
+        assert written <= 24u64 && px <= 3900u64 && inside
+        frames = frames + 1u64
+    }
+    assert frames > 20u64 && frames < 40u64 && t.text_str(g.label) == "80%" && g.lit == 57u64
+    assert !g.tick(mut t, 0.016) && !t.has_changes() && stale(t, fb) == 0u64
+    g.set(0.0)
+    let _ = g.tick(mut t, 2.0)
+    assert g.lit == 0u64 && t.bg[g.tip.to_u64()] == 0u32 && t.text_str(g.label) == "0%"
+}
+
+test "dashboard: a dial lights its ticks up to the value and follows the hand" {
+    let theme = ovel.visual.Theme.daylight()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let d = ovel.dashboard.dial(mut t, NO_NODE, 0u16, theme, 0.0, 0.0, 100.0, 0.0, 54.0, 27.0, "\u{00b0}", "Kitchen")
+    assert t.bg[d.ticks[27u64].to_u64()] == theme.accent && t.bg[d.ticks[28u64].to_u64()] != theme.accent
+    d.set(200.0)
+    assert d.value() == 54.0 && d.tick(mut t, 0.05) && !d.tick(mut t, 1.0)
+    assert t.bg[d.ticks[54u64].to_u64()] == theme.accent && !d.tick(mut t, 0.016)
+    // Straight up is the middle of the scale, and the left is a sixth of it.
+    d.drag_to(mut t, 50.0, 5.0)
+    assert d.value() == 27.0 && !d.tick(mut t, 0.016)
+    d.drag_to(mut t, 5.0, 50.0)
+    assert std.f32.abs(d.value() - 9.0) < 0.3
+    assert d.owns(t, d.ticks[0u64]) && d.owns(t, d.area) && !d.owns(t, NO_NODE)
+    assert d.on_key(d.area, ovel.input.KEY_END) && d.value() == 54.0 && !d.on_key(d.ticks[0u64], ovel.input.KEY_END)
+}
+
+test "dashboard: the turns of a direction are within a tick" {
+    for k in -49i32..=49i32 {
+        let turns = k.to_f32() / 100.0
+        let (x, y) = ovel.path.on_circle(0.0, 0.0, 10.0, turns)
+        assert std.f32.abs(ovel.dashboard.turns_of(x, y) - turns) < 0.002
+    }
+}
+
+test "dashboard: a counter and a sparkline glide to new values and rest" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(256u64)
+    let n = ovel.dashboard.counter(mut t, NO_NODE, 0u16, theme, 0.0, 30.0, 2.0, 1240i64)
+    let line = ovel.dashboard.sparkline(mut t, NO_NODE, 0u16, theme, 10.0, 50.0, 100.0, 40.0, 12u64, [1.0, 3.0, 2.0])
+    assert !n.tick(mut t, 0.016) && !line.tick(mut t, 0.016)
+    assert line.now[0u64] == 0.0 && line.lines.len() == 11u64
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 120u32, 0x000000FF)
+    let _ = frame(mut t, mut dl, mut fb, 0i32, 0i32, 200i32, 120i32)
+    line.set([5.0, 1.0, 1.0, 4.0, 9.0])
+    let moves = true
+    while moves {
+        moves = line.tick(mut t, 0.016)
+        // Three instances a span that moves and the dot, inside the chart.
+        let (written, _, inside) = frame(mut t, mut dl, mut fb, 4i32, 44i32, 118i32, 96i32)
+        assert written <= 35u64 && inside
+    }
+    assert line.now[11u64] == 1.0 && !line.tick(mut t, 0.016) && stale(t, fb) == 0u64
+    n.set(6310i64)
+    assert n.value() == 6310i64 && n.tick(mut t, 0.1) && !n.tick(mut t, 1.0)
+    assert t.text_str(n.figures.letters[0u64]) == "6" && t.text_str(n.figures.letters[3u64]) == "0" && t.text_str(n.figures.letters[4u64]) == " "
+    let _ = frame(mut t, mut dl, mut fb, 0i32, 0i32, 200i32, 120i32)
+    assert stale(t, fb) == 0u64
+}
+
+test "dashboard: level bars follow the hand at once and glide to a set value" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let l = ovel.dashboard.levels(mut t, NO_NODE, 0u16, theme, [ovel.icons.MOON, ovel.icons.SUN], [0.0, 1.0], 0.0, 0.0, 20.0, 100.0, 10.0)
+    let (a, b) = (l.fills[0u64].to_u64(), l.fills[1u64].to_u64())
+    // An empty bar keeps a circle for its icon.
+    assert t.h[a] == 16.0 && t.h[b] == 96.0 && t.y[a] == 82.0
+    l.set(0u64, 0.5)
+    assert l.tick(mut t, 0.05) && t.h[a] > 16.0 && t.h[b] == 96.0 && !l.tick(mut t, 1.0) && t.h[a] == 56.0
+    assert l.drag_to(mut t, l.icons[1u64], 50.0) && l.value(1u64) == 0.5 && !l.tick(mut t, 0.016)
+    assert l.drag_to(mut t, l.tracks[1u64], -50.0) && l.value(1u64) == 1.0
+    assert !l.drag_to(mut t, NO_NODE, 0.0)
+    assert l.on_key(l.tracks[0u64], ovel.input.KEY_UP) && l.value(0u64) == 0.6 && !l.on_key(NO_NODE, ovel.input.KEY_UP)
+}
+
+test "dashboard: a card lies on its shadow, and a period switch slides" {
+    let theme = ovel.visual.Theme.indigo()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let c = ovel.dashboard.card(mut t, NO_NODE, 0u16, theme, 10.0, 10.0, 100.0, 50.0)
+    assert c.shadow < c.body && t.radius[c.body.to_u64()] == 8.0
+    let p = ovel.dashboard.period_switch(mut t, c.body, 0u16, theme, ["7 days", "30 days"], 14.0, 20.0, 92.0, 0u64)
+    assert p.on_click(mut t, p.segs[1u64]) && p.tick(mut t, 0.05) && !p.tick(mut t, 1.0)
+    // Without shadows there is a card all the same.
+    let old = ovel.dashboard.card(mut t, NO_NODE, 0u16, ovel.visual.Theme.crimson(), 0.0, 0.0, 10.0, 10.0)
+    assert old.shadow == NO_NODE && old.body != NO_NODE
+}
