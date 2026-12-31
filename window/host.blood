@@ -379,7 +379,9 @@ pub fn WindowHost.ask_file(w: WindowHost, title: str, kinds: [str]) -> bool need
 /// Ask the user where to save, in the system's own dialog called `title`,
 /// with `name` filled in as the file's name: a name, not a path. `kinds` are
 /// the endings to save as, such as "pdf", the first the usual one; a name
-/// with none of them gets one. With no kinds the name stays as typed. The
+/// with no ending gets one. What becomes of a name with another ending
+/// differs between systems, so the path may end in none of `kinds`: check it
+/// where that matters. With no kinds the name stays as typed. The
 /// system asks before it names a file that is there, so the app writes to
 /// the path without asking again. The answer comes later as a `SavePath`
 /// event, and none comes when the user cancels. False as for `ask_file`.

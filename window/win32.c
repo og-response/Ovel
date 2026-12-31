@@ -30,6 +30,9 @@
 #define WM_APP_MARK (WM_APP + 7)
 #define WM_APP_ASK (WM_APP + 8)
 #define TIMER_QUIT 0x5155
+// For tests: see `press_save`.
+#define WM_APP_PRESS (WM_APP + 9)
+#define TIMER_PRESS 0x5156
 // The most endings the save dialog offers one by one.
 #define SAVE_KINDS 16
 
@@ -417,6 +420,31 @@ static BOOL CALLBACK find_owned(HWND w, LPARAM lp) {
     return FALSE;
 }
 
+// For tests: as a user who types the name of a file that is there, this
+// program's own, and presses Save, until the dialog asks whether to replace
+// it. EV_WAKE says that it asks. The dialog writes nothing.
+static void press_save(HWND hwnd) {
+    IOleWindow *shown = NULL;
+    HWND box = NULL, top = NULL;
+    if (H.dialog && SUCCEEDED(IFileDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
+        if (FAILED(IOleWindow_GetWindow(shown, &box))) box = NULL;
+        IOleWindow_Release(shown);
+    }
+    if (!box || !IsWindowVisible(box)) return;
+    Owned owned = {box, &top};
+    EnumThreadWindows(GetCurrentThreadId(), find_owned, (LPARAM)&owned);
+    if (top) {
+        KillTimer(hwnd, TIMER_PRESS);
+        push(EV_WAKE, 0, 0, 0, 0, 0);
+        return;
+    }
+    WCHAR self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    IFileDialog_SetFileName(H.dialog, self);
+    PostMessageW(box, WM_COMMAND, IDOK, 0);
+}
+
 static void free_ask(Ask *ask) {
     free(ask->title);
     free(ask->kinds);
@@ -662,7 +690,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, TIMER_QUIT, 50, NULL);
         } else if (!H.asking) DestroyWindow(hwnd);
         return 0;
+    case WM_APP_PRESS:
+        SetTimer(hwnd, TIMER_PRESS, 500, NULL);
+        return 0;
     case WM_TIMER:
+        if (wp == TIMER_PRESS) {
+            press_save(hwnd);
+            return 0;
+        }
         if (wp == TIMER_QUIT) {
             KillTimer(hwnd, TIMER_QUIT);
             PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
@@ -1105,8 +1140,10 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         SendMessageW(w, WM_APP_MARK, MAKEWPARAM(MAKEWORD(a * 2, b), c), (LPARAM)s);
         break;
     }
-    // `a` answers of a save dialog.
+    // `a` answers of a save dialog; 0 to press Save in the one that is open,
+    // over a file that is there.
     case EV_SAVE:
+        if (!a) PostMessageW(w, WM_APP_PRESS, 0, 0);
         for (int i = 0; i < a; i++) push_text(L"C:\\\x65E5\x672C.pdf", 9, queue_save);
         break;
     // `a` files dropped at once.
