@@ -39,9 +39,9 @@ fn shows_frame(w: WindowHost) -> bool needs { Native } {
     px == fb.pixels
 }
 
-test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native } { whole_life() } }
+test "window: opens, draws, hears every event, resizes, scales and closes" { provide { Native, std.sys.Host } { whole_life(std.sys.Fs.exists("C:/Windows")?) } }
 
-fn whole_life() needs { Native } {
+fn whole_life(windows: bool) needs { Native } {
     let .Some(w) = WindowHost.open_as(spec(300u32, 200u32), "Ovel tests", .Hidden) else { assert false; return }
     // One window at a time.
     assert WindowHost.open_as(spec(10u32, 10u32), "Second", .Hidden) is .None
@@ -144,6 +144,52 @@ fn whole_life() needs { Native } {
         pieces = pieces + 1u64
     }
     assert pieces == 6u64 && ime.len() == 4200u64 && ime.starts_with("日本日本")
+
+    // Unfinished text: each event stands for all of it, so only the last counts.
+    let gone = ovel.host.Event.ImeMarked { text: "", lo: 0u64, hi: 0u64 }
+    Native.fake(EV_MARKED, 2i32, 0i32, 0i32)
+    Native.fake(EV_MARKED, 1i32, 0i32, 1i32)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == .ImeMarked { text: "日本", lo: 0u64, hi: 3u64 }
+    Native.fake(EV_MARKED, 2i32, 4i32, 4i32)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == .ImeMarked { text: "日本日本", lo: 12u64, hi: 12u64 }
+    // The finished text takes its place, and a press ends what is left before
+    // it moves the caret. The text stays; on Windows the input method has to
+    // give it, and this one is not from any.
+    Native.fake(EV_IME, 1i32, 0i32, 0i32)
+    Native.fake(EV_MARKED, 1i32, 2i32, 2i32)
+    Native.fake(EV_DOWN, px, py, 0i32)
+    Native.fake(EV_UP, px, py, 0i32)
+    let got = collect(mut w, 5u64)
+    assert got.len() == 5u64 && got[0u64] == .ImeCommit("日本") && got[1u64] is .ImeMarked
+    assert got[2u64] == if windows { gone } else { .ImeCommit("日本") }
+    assert pressed(got[3u64], x, y, .Left)
+    // No text field has the focus any more: the text goes with it.
+    w.set_text_caret(.Some((x, y, 16.0)))
+    Native.fake(EV_MARKED, 1i32, 2i32, 2i32)
+    let _ = collect(mut w, 1u64)
+    w.set_text_caret(.None)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == gone
+    // The app moves the focus to another field: the text was the old one's.
+    w.host.input.focus(card)
+    w.set_text_caret(.Some((x, y, 16.0)))
+    Native.fake(EV_MARKED, 1i32, 2i32, 2i32)
+    let _ = collect(mut w, 1u64)
+    w.set_text_caret(.Some((x + 8.0, y, 16.0)))
+    w.host.input.focus(root)
+    w.set_text_caret(.Some((x, y, 16.0)))
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == gone
+    // One that began after the focus moved is the new field's, and stays.
+    w.host.input.focus(card)
+    Native.fake(EV_MARKED, 1i32, 2i32, 2i32)
+    let _ = collect(mut w, 1u64)
+    w.set_text_caret(.Some((x, y, 16.0)))
+    Native.fake(EV_IME, 1i32, 0i32, 0i32)
+    let got = collect(mut w, 1u64)
+    assert got.len() == 1u64 && got[0u64] == .ImeCommit("日本")
 
     // The system's side: focus, theme, close, and a wake.
     Native.fake(EV_FOCUS, 1i32, 0i32, 0i32)

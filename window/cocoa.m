@@ -48,7 +48,10 @@ typedef struct {
     int buttons, last_x, last_y;
     int left_is_right;         // the left button went down with Control, which means the right one
     int typing;                // inside `keyDown`, which sorts out the text itself
-    NSPoint caret;             // where the last click was, for the input method's list
+    int no_text;               // no text field has the focus, so the input method is off
+    int composing;             // there was unfinished text when the key being handled went down
+    int caret_x, caret_y, caret_h;  // the app's caret, or where the last click was
+    int caret_set;             // it is the app's
     uint8_t *paste;            // the clipboard's text between its two calls
     int paste_len;
     // What `wait` asks of the pump.
@@ -71,6 +74,7 @@ static NSWindow *window;
 static OvelWindowView *view;
 static NSCursor *cursor;
 static NSMutableString *marked;    // text the input method has not finished
+static NSRange picked;             // what it selects there
 static NSMutableString *typed;     // text of the key being handled
 static CFRunLoopTimerRef timer;
 // Guards these two, so `wake` is safe at any time.
@@ -302,6 +306,33 @@ static void push_text(NSString *s, int commit) {
     }
 }
 
+// Queue the text of the key being handled.
+static void flush_typed(void) {
+    push_text(typed, H.composing);
+    [typed setString:@""];
+}
+
+// Queue the unfinished text, none for an empty string.
+static void push_marked(NSString *s, NSRange sel) {
+    NSUInteger n = s.length, lo = sel.location < n ? sel.location : n, hi = sel.length < n - lo ? lo + sel.length : n;
+    [marked setString:s];
+    picked = NSMakeRange(lo, hi - lo);
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES];
+    int from = (int)[[s substringToIndex:lo] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    int to = (int)[[s substringToIndex:hi] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (d.length < 0x20000000) queue_marked(d.bytes, (int)d.length, from, to);
+}
+
+// End the unfinished text: keep it as it is, or drop it.
+static void end_marked(int keep) {
+    if (!marked.length) return;
+    NSString *s = [marked copy];
+    [marked setString:@""];
+    [view.inputContext discardMarkedText];
+    if (keep) push_text(s, 1);
+    else push_marked(@"", NSMakeRange(0, 0));
+}
+
 // ---------------------------------------------------------------- pointer
 
 static void locate(NSEvent *e, int *x, int *y) {
@@ -332,7 +363,13 @@ static void button(NSEvent *e, int b, int down) {
     H.last_y = y;
     if (down) {
         H.buttons |= 1 << b;
-        H.caret = e.locationInWindow;
+        // The press may move the caret, and the text belongs where it was.
+        end_marked(1);
+        if (!H.caret_set) {
+            H.caret_x = x;
+            H.caret_h = to_px(20);
+            H.caret_y = y - H.caret_h / 2;
+        }
         queue_push(EV_DOWN, x, y, b, mods_of(e.modifierFlags), (int32_t)(uint32_t)(uint64_t)(e.timestamp * 1000));
         return;
     }
@@ -408,13 +445,15 @@ static void lose_pointer(void) {
 
 - (void)keyDown:(NSEvent *)e {
     int32_t mods = mods_of(e.modifierFlags);
-    BOOL composing = marked.length > 0;
+    int types = !(mods & (MOD_CTRL_BIT | MOD_META_BIT));
+    H.composing = marked.length > 0;
     [typed setString:@""];
     H.typing = 1;
-    if (composing || !(mods & (MOD_CTRL_BIT | MOD_META_BIT))) [self interpretKeyEvents:@[e]];
+    if (H.no_text) [typed setString:types && e.characters ? e.characters : @""];
+    else if (H.composing || types) [self interpretKeyEvents:@[e]];
     H.typing = 0;
     // A key the input method took is not the app's.
-    if (!composing && !marked.length) {
+    if (!H.composing && !marked.length) {
         int32_t key = key_of(e);
         unsigned code = e.keyCode & 255;
         if (key) {
@@ -422,7 +461,7 @@ static void lose_pointer(void) {
             queue_push(EV_KEY, key, mods, 1, e.isARepeat, 0);
         }
     }
-    push_text(typed, composing);
+    flush_typed();
 }
 
 - (void)keyUp:(NSEvent *)e {
@@ -436,6 +475,8 @@ static void lose_pointer(void) {
 - (void)insertText:(id)s replacementRange:(NSRange)r {
     (void)r;
     NSString *t = [s isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)s string] : s;
+    // The app puts this where the unfinished text was. Nothing at all still ends that.
+    if (marked.length && !t.length) push_marked(@"", NSMakeRange(0, 0));
     [marked setString:@""];
     // Text from no key: dictation, or the panel with the emoji.
     if (H.typing) [typed appendString:t];
@@ -443,15 +484,21 @@ static void lose_pointer(void) {
 }
 
 - (void)setMarkedText:(id)s selectedRange:(NSRange)sel replacementRange:(NSRange)r {
-    (void)sel;
     (void)r;
-    [marked setString:[s isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)s string] : s];
+    NSString *t = [s isKindOfClass:NSAttributedString.class] ? [(NSAttributedString *)s string] : s;
+    // What the same key finished comes before it.
+    flush_typed();
+    if (marked.length || t.length) push_marked(t, sel);
 }
 
-- (void)unmarkText { [marked setString:@""]; }
+// The text stays as it is, and is no longer the input method's.
+- (void)unmarkText {
+    NSString *s = [marked copy];
+    if (s.length) [self insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
+}
 - (BOOL)hasMarkedText { return marked.length > 0; }
 - (NSRange)markedRange { return marked.length ? NSMakeRange(0, marked.length) : NSMakeRange(NSNotFound, 0); }
-- (NSRange)selectedRange { return NSMakeRange(marked.length, 0); }
+- (NSRange)selectedRange { return marked.length ? picked : NSMakeRange(0, 0); }
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
 // Without this AppKit beeps at every key that types nothing.
@@ -466,7 +513,9 @@ static void lose_pointer(void) {
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)actual {
     (void)r;
     (void)actual;
-    return [window convertRectToScreen:NSMakeRect(H.caret.x, H.caret.y - 10, 1, 20)];
+    CGFloat px = 1000.0 / H.scale;
+    NSRect at = NSMakeRect(H.caret_x * px, view.bounds.size.height - (H.caret_y + H.caret_h) * px, 1, H.caret_h * px);
+    return [window convertRectToScreen:[view convertRect:at toView:nil]];
 }
 
 // The window and the app.
@@ -491,8 +540,7 @@ static void lose_pointer(void) {
 
 - (void)windowDidResignKey:(NSNotification *)n {
     (void)n;
-    [self.inputContext discardMarkedText];
-    [marked setString:@""];
+    end_marked(1);
     memset(H.down, 0, sizeof H.down);
     queue_push(EV_FOCUS, 0, 0, 0, 0, 0);
 }
@@ -578,6 +626,24 @@ void ovel_window_cursor(int32_t shape) {
         [window invalidateCursorRectsForView:view];
         // The rects count from the next event on; the pointer may rest.
         if (window.keyWindow && H.last_x >= 0 && H.last_y >= 0 && H.last_x < H.w && H.last_y < H.h) [cursor set];
+    }
+}
+
+// Where the app's text caret is, for the input method's list; a height of 0
+// when no text field has the focus, which turns the input method off.
+void ovel_window_caret(int32_t x, int32_t y, int32_t h) {
+    if (!window) return;
+    @autoreleasepool {
+        H.no_text = h <= 0;
+        if (H.no_text) {
+            end_marked(0);
+            return;
+        }
+        H.caret_x = x;
+        H.caret_y = y;
+        H.caret_h = h;
+        H.caret_set = 1;
+        [view.inputContext invalidateCharacterCoordinates];
     }
 }
 
@@ -935,14 +1001,20 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
             H.typing = 1;
             [view insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
             H.typing = 0;
-            push_text(typed, 0);
+            H.composing = 0;
+            flush_typed();
             break;
         }
         // `a` times the two characters U+65E5 U+672C.
         case EV_IME: {
             NSString *s = [@"" stringByPaddingToLength:(NSUInteger)a * 2 withString:@"\u65E5\u672C" startingAtIndex:0];
-            [view setMarkedText:@"\u65E5" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
             [view insertText:s replacementRange:NSMakeRange(NSNotFound, 0)];
+            break;
+        }
+        // The same characters, unfinished, with `b` to `c` of them selected.
+        case EV_MARKED: {
+            NSString *s = [@"" stringByPaddingToLength:(NSUInteger)a * 2 withString:@"\u65E5\u672C" startingAtIndex:0];
+            [view setMarkedText:s selectedRange:NSMakeRange((NSUInteger)b, (NSUInteger)(c - b)) replacementRange:NSMakeRange(NSNotFound, 0)];
             break;
         }
         case EV_SCALE:
