@@ -1,0 +1,10 @@
+/// Ovel — Fast, minimal-memory, visual-first GPU UI framework in Blood.
+/// Combines:
+///   A) Retained SoA core + dirty queue + layer-cached scroll (ovel.core)
+///   B) Glass/backdrop blur, gradient text, multi-window atlas, springs (ovel.visual)
+///   C) Incremental streaming Markdown, virtual list, fuzzy palette (ovel.ai)
+namespace ovel
+
+pub fn version() -> str {
+    "Ovel 0.1.0 (Blood)"
+}

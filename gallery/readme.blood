@@ -1,0 +1,492 @@
+/// The pictures of the README. `gallery/readme.sh` draws them and packs them
+/// into `docs/images`. The numbers in them are read from the tables of
+/// `docs/benchmarks.md`, so a new measurement needs a new drawing, no new code.
+namespace ovel_gallery
+
+/// Width of every picture in units; the README shows it that wide, and a unit
+/// is two pixels.
+const SHEET_W: f32 = 840.0
+const EDGE: f32 = 28.0
+
+const INKWELL: u32 = 0x0B0B0CFF
+const CARD: u32 = 0x131316FF
+const TRACK: u32 = 0x1C1C20FF
+const HAIR: u32 = 0x2A2A30FF
+const BRIGHT: u32 = 0xF4F4F6FF
+const BODY: u32 = 0xC9C9CFFF
+const DIM: u32 = 0x8E8E98FF
+const STEEL: u32 = 0x62626CFF
+const CRIMSON: u32 = 0xE5243BFF
+
+/// Size of the text under a headline, and of the small print, in units.
+const PLAIN: f32 = 14.0
+const SMALL: f32 = 12.0
+/// The pixels a font is read at; `set_text_size` makes the rest of it.
+const FONT_PX: f32 = 14.0
+
+/// The word OVEL in Inter ExtraBold as a path, 5229 x 1538. Under the SIL Open
+/// Font License, see `fonts/Inter-OFL.txt`.
+const MARK: str = "M713 1538Q511 1538 350 1446Q188 1355 94 1183Q0 1011 0 770Q0 527 94 354Q188 182 350 91Q511 0 713 0Q915 0 1076 91Q1237 182 1331 354Q1425 527 1425 770Q1425 1012 1331 1184Q1237 1356 1076 1447Q915 1538 713 1538ZM713 1224Q820 1224 898 1170Q977 1117 1020 1016Q1063 914 1063 770Q1063 625 1020 523Q977 421 898 368Q820 314 713 314Q607 314 528 368Q449 421 406 523Q362 625 362 770Q362 914 406 1016Q449 1117 528 1170Q607 1224 713 1224ZM1954 1514 1442 24H1835L2044 679Q2093 839 2142 1012Q2192 1185 2244 1372H2139Q2190 1185 2237 1012Q2284 839 2331 679L2532 24H2921L2422 1514ZM2981 1514V24H4091V330H3341V617H4034V914H3341V1208H4091V1514ZM4209 1514V24H4569V1208H5229V1514Z"
+
+/// Where a text stands: `x` is its left edge, its middle or its right one.
+enum Side { Left, Middle, Right }
+
+/// One picture: a tree, and the frame it is drawn into.
+struct Sheet {
+    t: ovel.core.Tree
+    dl: ovel.render.DrawList
+    fb: ovel.render.FrameBuffer
+}
+
+fn new_sheet(h: f32, move fonts: Fonts) -> Sheet {
+    let t = ovel.core.Tree.with_capacity(1024u64)
+    t.set_zoom(2.0)
+    fonts.wear(mut t)
+    Sheet { t, dl: ovel.render.DrawList.with_capacity(1024u64), fb: ovel.render.FrameBuffer.new((2.0 * SHEET_W).to_u32(), (2.0 * h).to_u32(), INKWELL) }
+}
+
+fn Sheet.block(mut s: Sheet, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) -> u32 {
+    let id = s.t.add_node(NONE, ovel.core.KIND_BOX, 0u16, x, y, w, h, color, BRIGHT)
+    s.t.set_radius(id, r)
+    id
+}
+
+/// A card with a thin edge.
+fn Sheet.card(mut s: Sheet, x: f32, y: f32, w: f32, h: f32) {
+    let id = s.block(x, y, w, h, 10.0, CARD)
+    s.t.set_edge(id, HAIR)
+}
+
+/// Move text `id` so that it stands at `x` with its middle at `mid`.
+fn Sheet.place(mut s: Sheet, id: u32, text: str, x: f32, mid: f32, k: f32, side: Side) {
+    let f = s.t.fonts[s.t.font_of(id.to_u64())]
+    let (w, h, pad) = (f.box_w_at(text, k), f.box_h_at(1u64, k), f.pad)
+    let left = match side { .Left => x - pad, .Middle => x - 0.5 * w, .Right => x - w + pad }
+    let _ = s.t.set_rect(id, left, mid - 0.5 * h, w, h)
+}
+
+/// One line of text, `size` units high.
+fn Sheet.say(mut s: Sheet, text: str, x: f32, mid: f32, size: f32, color: u32, side: Side = Side.Left, strong: bool = false) -> u32 {
+    let k = 2.0 * size / FONT_PX
+    let id = s.t.add_node(NONE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 1.0, 1.0, 0u32, color)
+    if strong { s.t.set_face(id, ovel.core.FONT_STRONG) }
+    s.t.set_text_size(id, k)
+    s.t.set_text(id, text)
+    s.place(id, text, x, mid, k, side)
+    id
+}
+
+/// What a text says from now on, at the same place.
+fn Sheet.renew(mut s: Sheet, id: u32, text: str, x: f32, mid: f32, size: f32, side: Side) {
+    s.t.set_text(id, text)
+    s.place(id, text, x, mid, 2.0 * size / FONT_PX, side)
+}
+
+fn Sheet.line(mut s: Sheet, ax: f32, ay: f32, bx: f32, by: f32, thick: f32, color: u32) {
+    let id = s.t.add_node(NONE, ovel.core.KIND_LINE, 0u16, 0.0, 0.0, 1.0, 1.0, color, color)
+    s.t.set_line(id, ax, ay, bx, by, thick)
+}
+
+fn Sheet.frame(mut s: Sheet) {
+    let (_, _) = s.t.commit_frame()
+    let _ = s.dl.sync(s.t)
+    let _ = ovel.render.repaint(mut s.dl, mut s.fb, INKWELL)
+}
+
+/// How much of pixel (`x`, `y`) lies in a picture whose corners are round, of 255.
+fn cover(x: u32, y: u32, w: u32, h: u32, r: f32) -> u8 {
+    let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+    let dx = std.f32.max(std.f32.max(r - px, px - (w.to_f32() - r)), 0.0)
+    let dy = std.f32.max(std.f32.max(r - py, py - (h.to_f32() - r)), 0.0)
+    if dx == 0.0 || dy == 0.0 { return 255u8 }
+    (std.f32.clamp(r + 0.5 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// The frame as red, green, blue and alpha bytes, clear outside its round corners.
+fn rgba(fb: ovel.render.FrameBuffer, r: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(fb.pixels.len() * 4u64)
+    for y in 0..fb.height {
+        for x in 0..fb.width {
+            let p = fb.pixels[(y * fb.width + x).to_u64()]
+            out.push((p >> 24u32).to_u8())
+            out.push(((p >> 16u32) & 255u32).to_u8())
+            out.push(((p >> 8u32) & 255u32).to_u8())
+            out.push(cover(x, y, fb.width, fb.height, r))
+        }
+    }
+    out
+}
+
+// ── The numbers ──────────────────────────────────────────────────────────────
+
+/// The rows of the first table of `md` whose first line starts with `head`.
+fn table(md: str, head: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let inside = false
+    for l in md.split("\n") {
+        if !inside {
+            inside = l.starts_with(head)
+            continue
+        }
+        if !l.starts_with("|") { break }
+        if l.starts_with("|---") { continue }
+        let row: Vec<str> = []
+        for c in l.split("|") { row.push(c.replace("**", "").replace("`", "").trim().clone()) }
+        out.push(move row)
+    }
+    out
+}
+
+/// The first number of a cell, such as 21524 of `21,524 KB`; -1 without one.
+fn number(cell: str) -> f32 {
+    let (whole, part, scale, seen) = (0.0f32, false, 1.0f32, false)
+    let b: [u8] = cell
+    for c in b {
+        if c >= 48u8 && c <= 57u8 {
+            seen = true
+            if part { scale = scale * 0.1 }
+            whole = if part { whole + (c - 48u8).to_f32() * scale } else { whole * 10.0 + (c - 48u8).to_f32() }
+        } else if c == 46u8 && seen && !part {
+            part = true
+        } else if seen && c != 44u8 {
+            break
+        }
+    }
+    if seen { whole } else { -1.0 }
+}
+
+/// `v` with one place after the point, or none if that is a zero.
+fn short(v: f32) -> str {
+    let k = (v * 10.0 + 0.5).to_u64()
+    if k % 10u64 == 0u64 { "${k / 10u64}" } else { "${k / 10u64}.${k % 10u64}" }
+}
+
+fn tenths(v: f32) -> str {
+    let k = (v * 10.0 + 0.5).to_u64()
+    "${k / 10u64}.${k % 10u64}"
+}
+
+fn hundredths(v: f32) -> str {
+    let k = (v * 100.0 + 0.5).to_u64()
+    "${k / 100u64}.${k / 10u64 % 10u64}${k % 10u64}"
+}
+
+/// One row of a chart: what was measured, and Ovel's and the other's number.
+struct Pair {
+    name: str
+    ours: f32
+    theirs: f32
+}
+
+fn pairs(rows: [Vec<str>], keys: [str], names: [str], ours: u64, theirs: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for i in 0..keys.len() {
+        for r in rows {
+            if r.len() > theirs && r[1u64].starts_with(keys[i]) {
+                out.push(Pair { name: names[i].clone(), ours: number(r[ours]), theirs: number(r[theirs]) })
+                break
+            }
+        }
+    }
+    out
+}
+
+// ── The pictures ─────────────────────────────────────────────────────────────
+
+const HERO_H: f32 = 380.0
+
+/// Page `page` as a picture in `s`, `w` units wide.
+fn Sheet.leaf(mut s: Sheet, page: u32, w: f32, x: f32, y: f32, pose: ovel.depth.Pose) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let zoom = 2.0 * w / PAGE_W
+    let .Some(fonts) = page_fonts(zoom / 2.0)? else { return }
+    let fb = render(page, zoom, move fonts).fb
+    let (pw, ph) = (fb.width, fb.height)
+    let h = ph.to_f32() / 2.0
+    let box = s.t.add_node(NONE, ovel.core.KIND_BOX, 0u16, x, y, w, h, 0u32, BRIGHT)
+    let id = s.t.add_node(box, ovel.core.KIND_IMAGE, 0u16, x, y, w, h, 0u32, BRIGHT)
+    s.t.set_radius(id, 8.0)
+    s.t.set_image(id, s.dl.images.add(pw, ph, fb.pixels.clone()))
+    let edge = s.t.add_node(box, ovel.core.KIND_BOX, 0u16, x, y, w, h, 0u32, BRIGHT)
+    s.t.set_radius(edge, 8.0)
+    s.t.set_edge(edge, 0x3A3A42FFu32)
+    s.t.set_pose(box, pose)
+}
+
+/// The night with some red light from the top left corner. A little noise
+/// keeps so faint a slope from showing steps.
+fn glow(w: u32, h: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(w.to_u64() * h.to_u64())
+    let seed: u32 = 1u32
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = (x.to_f32() / 1000.0, y.to_f32() / 760.0)
+            let far = 1.0 - std.f32.min(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+            let k = 0.30 * far * far
+            let color: u32 = 0u32
+            for shift in [24u32, 16, 8] {
+                let (a, b) = (((INKWELL >> shift) & 255u32).to_f32(), ((CRIMSON >> shift) & 255u32).to_f32())
+                seed = (seed ^ (seed << 13u32)) & 0xFFFFFFFFu32
+                seed = seed ^ (seed >> 17u32)
+                seed = (seed ^ (seed << 5u32)) & 0xFFFFFFFFu32
+                color = color | ((a + (b - a) * k + (seed & 255u32).to_f32() / 256.0).to_u32() << shift)
+            }
+            out.push(color | 255u32)
+        }
+    }
+    out
+}
+
+fn hero(move fonts: Fonts) -> Sheet needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let s = new_sheet(HERO_H, move fonts)
+    let back = s.t.add_node(NONE, ovel.core.KIND_IMAGE, 0u16, 0.0, 0.0, SHEET_W, HERO_H, 0u32, BRIGHT)
+    s.t.set_image(back, s.dl.images.add((2.0 * SHEET_W).to_u32(), (2.0 * HERO_H).to_u32(), glow((2.0 * SHEET_W).to_u32(), (2.0 * HERO_H).to_u32())))
+    let lean = ovel.depth.Pose { turn_x: 14.0, turn_y: -24.0, turn_z: 5.0, eye: 1100.0 }
+    s.leaf(5u32, 400.0, 420.0, 6.0, ovel.depth.Pose { dx: 60.0, dy: -86.0, z: -160.0, order: 0.0, ..lean })?
+    s.leaf(12u32, 400.0, 420.0, 66.0, ovel.depth.Pose { dx: 24.0, dy: 40.0, order: 1.0, ..lean })?
+    let mark = s.t.add_node(NONE, ovel.core.KIND_PATH, 0u16, 44.0, 92.0, 252.0, 76.0, 0u32, CRIMSON)
+    let p = ovel.path.Path.new()
+    p.svg(MARK, 5229.0, 1538.0, 252.0, 74.2, 0.0)
+    s.t.set_path(mark, p)
+    let _ = s.say("A UI framework that repaints", 44.0, 212.0, 21.0, BRIGHT, .Left, true)
+    let _ = s.say("only what changed.", 44.0, 240.0, 21.0, BRIGHT, .Left, true)
+    let _ = s.say("Written in Blood. No C in the core.", 44.0, 276.0, PLAIN, DIM)
+    let _ = s.say("No GPU needed.", 44.0, 296.0, PLAIN, DIM)
+    s
+}
+
+const RACE_H: f32 = 236.0
+/// Seconds of the picture a microsecond lasts, and frames a second.
+const SLOW: f32 = 0.4
+const RATE: f32 = 25.0
+
+/// One color of one row changes in both: the race that the frames show.
+struct Race {
+    s: Sheet
+    row: Pair
+    ours: u32
+    theirs: u32
+    ours_t: u32
+    theirs_t: u32
+    note: u32
+    done: u32
+}
+
+const LANE_W: f32 = SHEET_W - 2.0 * EDGE
+const LANE_H: f32 = 18.0
+
+fn race(move row: Pair, move fonts: Fonts) -> Race {
+    let s = new_sheet(RACE_H, move fonts)
+    let _ = s.say("Change the color of one row", EDGE, 36.0, 20.0, BRIGHT, .Left, true)
+    let note = s.say("", SHEET_W - EDGE, 36.0, PLAIN, DIM, .Right)
+    let _ = s.say("Ovel", EDGE, 80.0, 16.0, BRIGHT, .Left, true)
+    let _ = s.say("pkg/ui, Blood's own UI package", EDGE, 144.0, 16.0, BODY)
+    let _ = s.block(EDGE, 94.0, LANE_W, LANE_H, 4.0, TRACK)
+    let _ = s.block(EDGE, 158.0, LANE_W, LANE_H, 4.0, TRACK)
+    let ours = s.block(EDGE, 94.0, 0.0, LANE_H, 4.0, CRIMSON)
+    let theirs = s.block(EDGE, 158.0, 0.0, LANE_H, 4.0, STEEL)
+    let done = s.say("", EDGE + 18.0, 103.0, PLAIN, CRIMSON, .Left, true)
+    let ours_t = s.say("", SHEET_W - EDGE, 80.0, 16.0, CRIMSON, .Right, true)
+    let theirs_t = s.say("", SHEET_W - EDGE, 144.0, 16.0, BODY, .Right, true)
+    let _ = s.say("Time to prepare the frame, until the GPU has its data; drawing it comes on top. A feed of 1,000 rows, those in view as nodes.", EDGE, 206.0, SMALL, DIM)
+    Race { s, row, ours, theirs, ours_t, theirs_t, note, done }
+}
+
+/// Show the moment `us` microseconds after the start: a bar is as long as the
+/// time it took, both on one scale.
+fn Race.at(mut r: Race, us: f32) {
+    let (a, b) = (std.f32.min(us, r.row.ours), std.f32.min(us, r.row.theirs))
+    let over = us >= r.row.theirs
+    let _ = r.s.t.set_rect(r.ours, EDGE, 94.0, LANE_W * a / r.row.theirs, LANE_H)
+    let _ = r.s.t.set_rect(r.theirs, EDGE, 158.0, LANE_W * b / r.row.theirs, LANE_H)
+    r.s.renew(r.ours_t, "${tenths(a)} µs", SHEET_W - EDGE, 80.0, 16.0, .Right)
+    r.s.renew(r.theirs_t, "${tenths(b)} µs", SHEET_W - EDGE, 144.0, 16.0, .Right)
+    r.s.renew(r.note, if over { "${short(r.row.theirs / r.row.ours)}× faster" } else { "slowed down 400,000 times" }, SHEET_W - EDGE, 36.0, PLAIN, .Right)
+    r.s.renew(r.done, if us >= r.row.ours { "done" } else { "" }, EDGE + 18.0, 103.0, PLAIN, .Left)
+    r.s.t.set_fg(r.note, if over { CRIMSON } else { DIM })
+    r.s.frame()
+}
+
+const FAST_ROW: f32 = 31.0
+
+/// Six kinds of frame, Ovel's time as a share of the other's, and three facts.
+fn fast(rows: [Pair], heap: Pair, move fonts: Fonts) -> Sheet {
+    let n = rows.len().to_f32()
+    let s = new_sheet(172.0 + n * FAST_ROW, move fonts)
+    let (bar, bar_w, x3, x4, x5) = (218.0f32, 250.0f32, 494.0f32, 712.0f32, SHEET_W - EDGE)
+    let _ = s.say("Frame", EDGE, 32.0, SMALL, DIM)
+    let _ = s.say("Ovel's time as a share of pkg/ui's", bar, 32.0, SMALL, DIM)
+    let _ = s.say("Speed", x3, 32.0, SMALL, DIM)
+    let _ = s.say("Ovel", x4, 32.0, SMALL, BRIGHT, .Right, true)
+    let _ = s.say("pkg/ui", x5, 32.0, SMALL, DIM, .Right)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let y = 62.0 + i.to_f32() * FAST_ROW
+        let _ = s.say(r.name, EDGE, y, PLAIN, BODY)
+        let _ = s.block(bar, y - 3.0, bar_w, 6.0, 3.0, TRACK)
+        let _ = s.block(bar, y - 3.0, std.f32.max(bar_w * r.ours / r.theirs, 6.0), 6.0, 3.0, CRIMSON)
+        let _ = s.say("${short(r.theirs / r.ours)}× faster", x3, y, PLAIN, CRIMSON, .Left, true)
+        let _ = s.say("${short(r.ours)} µs", x4, y, PLAIN, BRIGHT, .Right, true)
+        let _ = s.say("${short(r.theirs)} µs", x5, y, PLAIN, DIM, .Right)
+    }
+    let y = 62.0 + n * FAST_ROW
+    let _ = s.block(EDGE, y - 4.0, SHEET_W - 2.0 * EDGE, 0.5, 0.0, HAIR)
+    let facts = [("${short(heap.ours)} KB", "of heap to the first frame, not ${heap.name}"), ("46 B", "a node of the tree"), ("0", "allocations on a warm frame")]
+    for i in 0..facts.len() {
+        let x = EDGE + i.to_f32() * 292.0
+        let _ = s.say(facts[i].0, x, y + 36.0, 30.0, BRIGHT, .Left, true)
+        let _ = s.say(facts[i].1, x, y + 68.0, SMALL, DIM)
+    }
+    s
+}
+
+/// A bar for each library, all on one scale, the shortest first.
+fn libraries(rows: [Pair], move fonts: Fonts) -> Sheet {
+    let n = rows.len().to_f32()
+    let s = new_sheet(110.0 + n * 30.0, move fonts)
+    let _ = s.say("One row changes its color", EDGE, 34.0, 20.0, BRIGHT, .Left, true)
+    let _ = s.say("µs until the GPU has its data, less is better", SHEET_W - EDGE, 35.0, SMALL, DIM, .Right)
+    let most: f32 = 0.0
+    for r in rows { most = std.f32.max(most, r.theirs) }
+    let (bar, bar_w) = (200.0f32, 456.0f32)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let y = 78.0 + i.to_f32() * 30.0
+        let first = r.theirs == r.ours
+        let _ = s.say(r.name, EDGE, y, PLAIN, if first { BRIGHT } else { BODY }, .Left, first)
+        let w = std.f32.max(bar_w * r.theirs / most, 4.0)
+        let _ = s.block(bar, y - 6.0, w, 12.0, 2.0, if first { CRIMSON } else { STEEL })
+        let _ = s.say(if first { hundredths(r.theirs) } else { short(r.theirs) }, bar + w + 10.0, y, PLAIN, if first { CRIMSON } else { BODY }, .Left, first)
+        if !first { let _ = s.say("${(r.theirs / r.ours + 0.5).to_u32()}×", SHEET_W - EDGE, y, PLAIN, DIM, .Right) }
+    }
+    let _ = s.say("On the right, how many times longer than Ovel.", EDGE, 84.0 + n * 30.0, SMALL, DIM)
+    s
+}
+
+/// Two bars for each scene of the other framework's own benchmark.
+fn scenes(rows: [Pair], move fonts: Fonts) -> Sheet {
+    let n = rows.len().to_f32()
+    let s = new_sheet(100.0 + n * 38.0, move fonts)
+    let _ = s.say("Organza's own six scenes", EDGE, 34.0, 20.0, BRIGHT, .Left, true)
+    let _ = s.say("µs a frame, median, less is better", SHEET_W - EDGE, 35.0, SMALL, DIM, .Right)
+    let most: f32 = 0.0
+    for r in rows { most = std.f32.max(most, r.theirs) }
+    let (bar, bar_w) = (200.0f32, 456.0f32)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let y = 82.0 + i.to_f32() * 38.0
+        let _ = s.say(r.name, EDGE, y, PLAIN, BODY)
+        let (a, b) = (std.f32.max(bar_w * r.ours / most, 4.0), bar_w * r.theirs / most)
+        let _ = s.block(bar, y - 11.0, a, 10.0, 2.0, CRIMSON)
+        let _ = s.block(bar, y + 1.0, b, 10.0, 2.0, STEEL)
+        let _ = s.say(short(r.ours), bar + a + 8.0, y - 6.0, SMALL, CRIMSON, .Left, true)
+        let _ = s.say(short(r.theirs), bar + b + 8.0, y + 6.0, SMALL, BODY)
+        let _ = s.say("${short(r.theirs / r.ours)}×", SHEET_W - EDGE, y, PLAIN, DIM, .Right)
+    }
+    let y = 78.0 + n * 38.0
+    let _ = s.block(EDGE, y - 4.0, 10.0, 8.0, 2.0, CRIMSON)
+    let _ = s.say("Ovel", EDGE + 16.0, y, SMALL, BODY)
+    let _ = s.block(EDGE + 58.0, y - 4.0, 10.0, 8.0, 2.0, STEEL)
+    let _ = s.say("Organza", EDGE + 74.0, y, SMALL, BODY)
+    s
+}
+
+/// What a change goes through: a node, its run of instances, its pixels.
+fn how(move fonts: Fonts) -> Sheet {
+    let s = new_sheet(300.0, move fonts)
+    let (w, gap) = (250.0f32, 17.0f32)
+    let texts = [("1", "The tree stays", "A change marks one node.", "The others are left alone."), ("2", "One run is rewritten", "Each node owns a run of 32-byte", "instances. Only its run is written."), ("3", "One box is painted", "The pixels around it stay", "as they are.")]
+    for i in 0..texts.len() {
+        let x = EDGE + i.to_f32() * (w + gap)
+        s.card(x, EDGE, w, 244.0)
+        let _ = s.say(texts[i].0, x + 18.0, 200.0, 16.0, CRIMSON, .Left, true)
+        let _ = s.say(texts[i].1, x + 34.0, 200.0, 16.0, BRIGHT, .Left, true)
+        let _ = s.say(texts[i].2, x + 18.0, 226.0, SMALL + 1.0, DIM)
+        let _ = s.say(texts[i].3, x + 18.0, 244.0, SMALL + 1.0, DIM)
+    }
+    // The tree: a window, three parts of it, and what is in them.
+    let x = EDGE
+    let (top, mid, low) = (52.0f32, 100.0f32, 150.0f32)
+    let parts = [x + 50.0, x + 125.0, x + 200.0]
+    let leaves = [x + 28.0, x + 72.0, x + 103.0, x + 147.0, x + 178.0, x + 222.0]
+    for k in 0..3u64 { s.line(x + 125.0, top, parts[k], mid, 1.0, if k == 1u64 { CRIMSON } else { HAIR }) }
+    for k in 0..6u64 { s.line(parts[k / 2u64], mid, leaves[k], low, 1.0, if k == 3u64 { CRIMSON } else { HAIR }) }
+    let _ = s.block(x + 107.0, top - 8.0, 36.0, 16.0, 5.0, STEEL)
+    for k in 0..3u64 { let _ = s.block(parts[k] - 15.0, mid - 7.0, 30.0, 14.0, 5.0, STEEL) }
+    for k in 0..6u64 { let _ = s.block(leaves[k] - 12.0, low - 7.0, 24.0, 14.0, 5.0, if k == 3u64 { CRIMSON } else { STEEL }) }
+    // The instances: a node's run is in one piece.
+    let x = EDGE + w + gap
+    for k in 0..112u64 {
+        let on = k >= 60u64 && k < 86u64
+        let _ = s.block(x + 20.0 + (k % 16u64).to_f32() * 13.25, 50.0 + (k / 16u64).to_f32() * 16.0, 10.5, 11.0, 2.0, if on { CRIMSON } else { 0x35353CFFu32 })
+    }
+    // The window: rows of a feed, one of them painted.
+    let x = EDGE + 2.0 * (w + gap)
+    let win = s.block(x + 20.0, 46.0, 210.0, 118.0, 6.0, INKWELL)
+    s.t.set_edge(win, 0x3A3A42FFu32)
+    for k in 0..5u64 {
+        let y = 58.0 + k.to_f32() * 20.0
+        if k == 2u64 { let _ = s.block(x + 28.0, y - 3.0, 194.0, 16.0, 4.0, CRIMSON) }
+        let ink = if k == 2u64 { 0xFFFFFFFFu32 } else { 0x4A4A53FFu32 }
+        let _ = s.block(x + 34.0, y, 10.0, 10.0, 5.0, ink)
+        let _ = s.block(x + 50.0, y + 2.5, [120.0f32, 92.0, 136.0, 104.0, 78.0][k], 5.0, 2.5, ink)
+    }
+    s
+}
+
+/// `blood run ovel_gallery.main -- --readme DIR`: write each picture as raw
+/// RGBA to `DIR/NAME.WIDTHxHEIGHT.rgba`, the race as all its frames in one file.
+fn draw_readme(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let md = std.text.from_utf8_lossy(read("docs/benchmarks.md")?)
+    let ui = table(md, "| Frame |")
+    let kinds = pairs(ui, ["color", "text", "grow", "append", "scroll", "cold"], ["Change a row's color", "Change a row's text", "Stream into a row", "Append a row", "Scroll 2 px", "Build + first frame"], 4u64, 5u64)
+    let bytes = table(md, "| Ovel, all rows | `pkg/ui`, all rows |")
+    let scene_keys = ["Spinner", "ScrollSidebar", "ScrollPage", "ScrollTable", "RefreshTable", "ScrollList"]
+    let organza = pairs(table(md, "| Scene | Ovel, median |"), scene_keys, ["A spinner", "Scroll a sidebar", "Scroll a page", "Scroll a table", "Refresh a table", "Scroll a list"], 2u64, 4u64)
+    let native = table(md, "| Library | Language | color |")
+    if kinds.len() != 6u64 || bytes.len() != 1u64 || organza.len() != 6u64 || native.len() < 2u64 {
+        std.sys.Stdio.eprintln("docs/benchmarks.md has no longer the tables these pictures are of")
+        return
+    }
+    let heap = Pair { name: bytes[0u64][4u64].clone(), ours: number(bytes[0u64][3u64]), theirs: number(bytes[0u64][4u64]) }
+    let libs: Vec<Pair> = []
+    let first = number(native[0u64][3u64])
+    for r in native {
+        if r[1u64].starts_with("Ovel, 5") { continue }
+        libs.push(Pair { name: if r[1u64].starts_with("Ovel") { "Ovel" } else { "${r[1u64]}" }, ours: first, theirs: number(r[3u64]) })
+    }
+    let still = [("hero", hero(sheet_fonts()?)?), ("fast", fast(kinds, heap, sheet_fonts()?)), ("libraries", libraries(libs, sheet_fonts()?)), ("organza", scenes(organza, sheet_fonts()?)), ("how", how(sheet_fonts()?))]
+    for i in 0..still.len() {
+        still[i].1.frame()
+        let fb = still[i].1.fb
+        std.sys.Fs.write("${dir}/${still[i].0}.${fb.width}x${fb.height}.rgba", rgba(fb, 24.0))?
+    }
+    for (page, name) in [(7u32, "glance"), (4u32, "work"), (5u32, "code"), (2u32, "charts"), (12u32, "way"), (11u32, "glass"), (10u32, "assistant"), (9u32, "backdrops")] {
+        let .Some(fonts) = page_fonts(1.0)? else { return }
+        let fb = render(page, 2.0, move fonts).fb
+        std.sys.Fs.write("${dir}/${name}.${fb.width}x${fb.height}.rgba", rgba(fb, 32.0))?
+    }
+    let r = race(move Pair { name: "color", ours: kinds[0u64].ours, theirs: kinds[0u64].theirs }, sheet_fonts()?)
+    let file = std.sys.Fs.open("${dir}/race.${r.s.fb.width}x${r.s.fb.height}.rgba", .Truncate)?
+    // The end comes first: where the picture does not move, it shows that.
+    let held = (2.6 * RATE).to_u64()
+    let wait = (0.5 * RATE).to_u64()
+    let run = (kinds[0u64].theirs * SLOW * RATE).to_u64() + 1u64
+    let whole = try {
+        for n in 0..held + wait + run {
+            r.at(if n < held { 1000.0 } else if n < held + wait { 0.0 } else { (n - held - wait).to_f32() / RATE / SLOW })
+            std.sys.Fs.write_all(file, rgba(r.s.fb, 24.0))?
+        }
+        true
+    } catch { _ => false }
+    std.sys.Fs.close(move file)?
+    if !whole { fail std.sys.io(.Invalid, dir) }
+}
+
+/// Inter for the pictures, all of it at one size: `Sheet.say` scales it.
+fn sheet_fonts() -> Fonts needs { std.sys.Fs } fails { std.sys.IoError } {
+    Fonts { ui: sheet_font("Inter-Regular")?, mono: sheet_font("JetBrainsMonoNL-Regular")?, strong: sheet_font("Inter-SemiBold")?, title: sheet_font("Inter-SemiBold")? }
+}
+
+fn sheet_font(name: str) -> ovel.font.Font needs { std.sys.Fs } fails { std.sys.IoError } {
+    ovel.font.Font.from_ttf(read("fonts/${name}.ttf")?, FONT_PX) ?? ovel.font.Font.bitmap()
+}
