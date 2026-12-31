@@ -16,6 +16,7 @@
 #include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
 
 #include "events.h"
 
@@ -29,6 +30,11 @@
 #define WM_APP_MARK (WM_APP + 7)
 #define WM_APP_ASK (WM_APP + 8)
 #define TIMER_QUIT 0x5155
+// For tests: see `press_save`.
+#define WM_APP_PRESS (WM_APP + 9)
+#define TIMER_PRESS 0x5156
+// The most endings the save dialog offers one by one.
+#define SAVE_KINDS 16
 
 typedef struct {
     HWND hwnd;
@@ -53,14 +59,15 @@ typedef struct {
     RECT caret;        // the app's caret, empty until the app says
     uint8_t *paste;    // the clipboard's text between its two calls
     int paste_len;
-    IFileOpenDialog *dialog;  // the one that is open now
+    IFileDialog *dialog;  // the one that is open now
     volatile LONG asking;     // one is open, or was asked for
     int quitting;      // the app closed the window under it
 } Host;
 
-// What `ask_file` wants, on its way to the window's thread.
+// What `ask_file` or `ask_save` wants, on its way to the window's thread.
 typedef struct {
-    WCHAR *title, *kinds;
+    WCHAR *title, *kinds, *name;  // `kinds` as "*.pdf;*.png"
+    int save;
 } Ask;
 
 static Host H;
@@ -354,25 +361,51 @@ static void drop_files(HDROP drop) {
     DragFinish(drop);
 }
 
+// One entry in the save dialog for each ending, so the user chooses what to
+// save as; the dialog gives a name without one the chosen ending.
+static void save_kinds(IFileDialog *d, WCHAR *kinds) {
+    COMDLG_FILTERSPEC spec[SAVE_KINDS];
+    UINT n = 0;
+    while (*kinds && n < SAVE_KINDS) {
+        WCHAR *end = kinds;
+        while (*end && *end != L';') end++;
+        spec[n].pszName = spec[n].pszSpec = kinds;
+        n++;
+        kinds = *end ? end + 1 : end;
+        *end = 0;
+    }
+    if (!n) return;
+    IFileDialog_SetFileTypes(d, n, spec);
+    // Past the "*.". Without this no ending is added at all.
+    IFileDialog_SetDefaultExtension(d, spec[0].pszSpec + 2);
+}
+
 // Show the system's dialog until the user is done with it. It runs a loop of
 // its own on this thread, so the window goes on hearing the system.
-static void ask_file(HWND hwnd, Ask *ask) {
+static void show_dialog(HWND hwnd, Ask *ask) {
     HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    IFileOpenDialog *d = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d))) {
-        COMDLG_FILTERSPEC spec = {ask->kinds, ask->kinds};
-        if (ask->title && *ask->title) IFileOpenDialog_SetTitle(d, ask->title);
-        if (ask->kinds && *ask->kinds) IFileOpenDialog_SetFileTypes(d, 1, &spec);
+    IFileDialog *d = NULL;
+    if (SUCCEEDED(CoCreateInstance(ask->save ? &CLSID_FileSaveDialog : &CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileDialog, (void **)&d))) {
+        if (ask->title && *ask->title) IFileDialog_SetTitle(d, ask->title);
+        if (ask->save) {
+            DWORD options = 0;
+            if (SUCCEEDED(IFileDialog_GetOptions(d, &options))) IFileDialog_SetOptions(d, options | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
+            if (ask->kinds) save_kinds(d, ask->kinds);
+            if (ask->name && *ask->name) IFileDialog_SetFileName(d, ask->name);
+        } else if (ask->kinds && *ask->kinds) {
+            COMDLG_FILTERSPEC spec = {ask->kinds, ask->kinds};
+            IFileDialog_SetFileTypes(d, 1, &spec);
+        }
         H.dialog = d;
         IShellItem *item = NULL;
-        if (SUCCEEDED(IFileOpenDialog_Show(d, hwnd)) && SUCCEEDED(IFileOpenDialog_GetResult(d, &item))) {
+        if (SUCCEEDED(IFileDialog_Show(d, hwnd)) && SUCCEEDED(IFileDialog_GetResult(d, &item))) {
             WCHAR *path = NULL;
-            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) push_text(path, lstrlenW(path), queue_file);
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) push_text(path, lstrlenW(path), ask->save ? queue_save : queue_file);
             CoTaskMemFree(path);
             IShellItem_Release(item);
         }
         H.dialog = NULL;
-        IFileOpenDialog_Release(d);
+        IFileDialog_Release(d);
     }
     if (SUCCEEDED(com)) CoUninitialize();
 }
@@ -387,9 +420,35 @@ static BOOL CALLBACK find_owned(HWND w, LPARAM lp) {
     return FALSE;
 }
 
+// For tests: as a user who types the name of a file that is there, this
+// program's own, and presses Save, until the dialog asks whether to replace
+// it. EV_WAKE says that it asks. The dialog writes nothing.
+static void press_save(HWND hwnd) {
+    IOleWindow *shown = NULL;
+    HWND box = NULL, top = NULL;
+    if (H.dialog && SUCCEEDED(IFileDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
+        if (FAILED(IOleWindow_GetWindow(shown, &box))) box = NULL;
+        IOleWindow_Release(shown);
+    }
+    if (!box || !IsWindowVisible(box)) return;
+    Owned owned = {box, &top};
+    EnumThreadWindows(GetCurrentThreadId(), find_owned, (LPARAM)&owned);
+    if (top) {
+        KillTimer(hwnd, TIMER_PRESS);
+        push(EV_WAKE, 0, 0, 0, 0, 0);
+        return;
+    }
+    WCHAR self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    IFileDialog_SetFileName(H.dialog, self);
+    PostMessageW(box, WM_COMMAND, IDOK, 0);
+}
+
 static void free_ask(Ask *ask) {
     free(ask->title);
     free(ask->kinds);
+    free(ask->name);
     free(ask);
 }
 
@@ -584,7 +643,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         drop_files((HDROP)wp);
         return 0;
     case WM_APP_ASK:
-        if (!H.quitting) ask_file(hwnd, (Ask *)lp);
+        if (!H.quitting) show_dialog(hwnd, (Ask *)lp);
         free_ask((Ask *)lp);
         InterlockedExchange(&H.asking, 0);
         if (H.quitting) DestroyWindow(hwnd);
@@ -611,15 +670,19 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (H.dialog) {
             IOleWindow *shown = NULL;
             HWND box = NULL;
-            IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
-            if (SUCCEEDED(IFileOpenDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
+            IFileDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
+            if (SUCCEEDED(IFileDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
                 if (SUCCEEDED(IOleWindow_GetWindow(shown, &box)) && box) {
                     // A message box of the dialog's own disables it, so that one goes first.
                     HWND top = NULL;
                     Owned owned = {box, &top};
                     EnumThreadWindows(GetCurrentThreadId(), find_owned, (LPARAM)&owned);
-                    if (top) PostMessageW(top, WM_CLOSE, 0, 0);
-                    else PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
+                    if (top) {
+                        // The save dialog's question whether to replace a file
+                        // can't be closed, only answered: no. Others close.
+                        PostMessageW(top, TDM_CLICK_BUTTON, IDNO, 0);
+                        PostMessageW(top, WM_CLOSE, 0, 0);
+                    } else PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
                 }
                 IOleWindow_Release(shown);
             }
@@ -627,7 +690,14 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(hwnd, TIMER_QUIT, 50, NULL);
         } else if (!H.asking) DestroyWindow(hwnd);
         return 0;
+    case WM_APP_PRESS:
+        SetTimer(hwnd, TIMER_PRESS, 500, NULL);
+        return 0;
     case WM_TIMER:
+        if (wp == TIMER_PRESS) {
+            press_save(hwnd);
+            return 0;
+        }
         if (wp == TIMER_QUIT) {
             KillTimer(hwnd, TIMER_QUIT);
             PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
@@ -878,9 +948,8 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
     H.paste_len = 0;
 }
 
-// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
-// or for any file. The path comes as an EV_FILE. 0 when one is open already.
-int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+// Have the window's thread show a dialog; `save` with `name` filled in.
+static int32_t ask_dialog(int save, const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len, const uint8_t *kinds, size_t kinds_len) {
     if (!H.hwnd || InterlockedExchange(&H.asking, 1)) return 0;
     Ask *ask = calloc(1, sizeof *ask);
     // "*." before each ending.
@@ -899,13 +968,73 @@ int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8
         }
         mask[n++] = kinds[i];
     }
+    ask->save = save;
     ask->title = wide_of(title, title_len);
     ask->kinds = wide_of(mask, n);
+    ask->name = wide_of(name, name_len);
     free(mask);
+    // What no file name may hold, so the dialog takes the suggestion as one.
+    for (WCHAR *c = ask->name; c && *c; c++) if (*c < 32 || wcschr(L"<>:\"/\\|?*", *c)) *c = L'_';
     if (PostMessageW(H.hwnd, WM_APP_ASK, 0, (LPARAM)ask)) return 1;
     free_ask(ask);
     InterlockedExchange(&H.asking, 0);
     return 0;
+}
+
+// Show the dialog that asks for a file ending in one of `kinds`, "pdf;png",
+// or for any file. The path comes as an EV_FILE. 0 when one is open already.
+int32_t ovel_window_ask_file(const uint8_t *title, size_t title_len, const uint8_t *kinds, size_t kinds_len) {
+    return ask_dialog(0, title, title_len, NULL, 0, kinds, kinds_len);
+}
+
+// The dialog that asks where to save, with `name` filled in. The system adds
+// the chosen ending and asks before an existing file. The path comes as an
+// EV_SAVE. 0 when a dialog is open already.
+int32_t ovel_window_ask_save(const uint8_t *title, size_t title_len, const uint8_t *name, size_t name_len, const uint8_t *kinds, size_t kinds_len) {
+    return ask_dialog(1, title, title_len, name, name_len, kinds, kinds_len);
+}
+
+// Have the shell do `verb` with `what`, without a box of its own for errors.
+static int32_t shell_open(const WCHAR *verb, const WCHAR *what) {
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW e = {0};
+    e.cbSize = sizeof e;
+    e.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+    e.lpVerb = verb;
+    e.lpFile = what;
+    e.nShow = SW_SHOWNORMAL;
+    int32_t ok = ShellExecuteExW(&e) ? 1 : 0;
+    if (SUCCEEDED(com)) CoUninitialize();
+    return ok;
+}
+
+// Open an address that `open_url` let through.
+int32_t ovel_window_browse(const uint8_t *url, size_t len) {
+    WCHAR *u = wide_of(url, len);
+    int32_t ok = u ? shell_open(L"open", u) : 0;
+    free(u);
+    return ok;
+}
+
+// Show a folder in Explorer. The path ends in a backslash and the verb is
+// "explore", so the shell cannot take it for a program of the same name.
+int32_t ovel_window_explore(const uint8_t *path, size_t len) {
+    WCHAR *p = len && len < 32000 ? wide_of(path, len) : NULL;
+    size_t n = p ? wcslen(p) : 0;
+    WCHAR *dir = n > 2 ? malloc((n + 2) * sizeof(WCHAR)) : NULL;
+    int32_t ok = 0;
+    if (dir) {
+        for (size_t i = 0; i < n; i++) dir[i] = p[i] == L'/' ? L'\\' : p[i];
+        if (dir[n - 1] != L'\\') dir[n++] = L'\\';
+        dir[n] = 0;
+        // With a drive, or on another computer: never relative to here.
+        int absolute = (dir[1] == L':' && dir[2] == L'\\') || (dir[0] == L'\\' && dir[1] == L'\\');
+        DWORD a = absolute ? GetFileAttributesW(dir) : INVALID_FILE_ATTRIBUTES;
+        if (a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY) ok = shell_open(L"explore", dir);
+    }
+    free(dir);
+    free(p);
+    return ok;
 }
 
 // Wake the app out of `wait`. Any thread may call it, at any time.
@@ -1011,6 +1140,12 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         SendMessageW(w, WM_APP_MARK, MAKEWPARAM(MAKEWORD(a * 2, b), c), (LPARAM)s);
         break;
     }
+    // `a` answers of a save dialog; 0 to press Save in the one that is open,
+    // over a file that is there.
+    case EV_SAVE:
+        if (!a) PostMessageW(w, WM_APP_PRESS, 0, 0);
+        for (int i = 0; i < a; i++) push_text(L"C:\\\x65E5\x672C.pdf", 9, queue_save);
+        break;
     // `a` files dropped at once.
     case EV_FILE: {
         static const WCHAR name[] = L"C:\\\x65E5\x672C.pdf";

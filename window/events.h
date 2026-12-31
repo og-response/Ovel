@@ -32,6 +32,7 @@ enum {
     // buffer, its bytes, and the bytes of it from and to which it selects.
     EV_MARKED = 18,
     EV_FILE = 19,   // where the path starts in the text buffer, its bytes
+    EV_SAVE = 20,   // a path to save to, as EV_FILE
 };
 
 enum { WAIT_EVENT = 0, WAIT_TICK = 1, WAIT_POLL = 2 };
@@ -57,7 +58,7 @@ enum {
 typedef struct {
     int32_t *ev;      // queued events, EVENT_INTS each
     int n, cap;
-    uint8_t *text;    // UTF-8 of the queued EV_IME, EV_MARKED and EV_FILE events, back to back
+    uint8_t *text;    // UTF-8 of the queued EV_IME, EV_MARKED, EV_FILE and EV_SAVE events, back to back
     int text_len, text_cap;
 } Queue;
 
@@ -119,12 +120,21 @@ static void queue_marked(const uint8_t *s, int n, int lo, int hi) {
     Q.text_len += n;
 }
 
-// Add a file the user chose. A path too long for an event is left out.
-static void queue_file(const uint8_t *s, int n) {
+// Add an event of `kind` with a path. A path too long for an event is left out.
+static void queue_path(int32_t kind, const uint8_t *s, int n) {
     if (n <= 0 || n > PATH_BYTES || !grow((void **)&Q.text, &Q.text_cap, Q.text_len + n, 1)) return;
     memcpy(Q.text + Q.text_len, s, (size_t)n);
-    queue_push(EV_FILE, Q.text_len, n, 0, 0, 0);
+    queue_push(kind, Q.text_len, n, 0, 0, 0);
     Q.text_len += n;
+}
+
+// Add a file the user chose, and a path the user chose to save to.
+static void queue_file(const uint8_t *s, int n) {
+    queue_path(EV_FILE, s, n);
+}
+
+static void queue_save(const uint8_t *s, int n) {
+    queue_path(EV_SAVE, s, n);
 }
 
 // Move queued events into `out` and their text into `text`; the i32s written.
@@ -132,7 +142,7 @@ static int32_t queue_take(int32_t *out, size_t out_len, uint8_t *text, size_t te
     int room = (int)(out_len / EVENT_INTS), n = 0, used = 0;
     while (n < Q.n && n < room) {
         int32_t *e = Q.ev + n * EVENT_INTS;
-        if (e[0] == EV_IME || e[0] == EV_MARKED || e[0] == EV_FILE) {
+        if (e[0] == EV_IME || e[0] == EV_MARKED || e[0] == EV_FILE || e[0] == EV_SAVE) {
             if ((size_t)(used + e[2]) > text_len) break;
             memcpy(text + used, Q.text + e[1], (size_t)e[2]);
             e[1] = used;

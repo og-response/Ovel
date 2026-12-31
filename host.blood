@@ -59,6 +59,11 @@ pub enum Event {
     /// dialog of `WindowHost.ask_file`; one event for each file. None comes
     /// for a path longer than 4096 bytes.
     File(str)
+    /// The path the user chose in the dialog of `WindowHost.ask_save`, to
+    /// write to. It is not a `File`, so a file dropped on the window while the
+    /// dialog is open is never taken for it and overwritten. None comes when
+    /// the user cancels, nor for a path longer than 4096 bytes.
+    SavePath(str)
     /// Another thread called `wake`.
     Wake
 }
