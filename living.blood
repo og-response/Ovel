@@ -1,0 +1,522 @@
+/// Ovel Living text — text that shows that something goes on: a light that
+/// runs over it, an answer whose words come in softly, letters that are found
+/// out one by one, and a word that turns into another. The first two are one
+/// text node whose colors change, however long the text is; the others have a
+/// node for each letter.
+///
+/// Each has a `tick` that is true while it moves, and a `finish` for a user
+/// who wants less motion.
+namespace ovel.living
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+fn part(v: f32, a: f32, b: f32) -> f32 { std.f32.clamp((v - a) / (b - a), 0.0, 1.0) }
+
+/// Slow, fast and slow again.
+fn eased(p: f32) -> f32 { p * p * (3.0 - 2.0 * p) }
+
+/// `share` of a color's alpha. Never 0, which an ink takes for the text's own color.
+fn faded(rgba: u32, share: f32) -> u32 {
+    std.num.max((rgba & 0xFFFFFF00u32) | ((rgba & 255u32).to_f32() * share + 0.5).to_u32(), 256u32)
+}
+
+// ----------------------------------------------------------------- shimmer
+
+/// Seconds the light takes to run over the text, and until it comes again;
+/// how far it reaches to each side, and how much it leans, in heights of a line.
+const RUN_S: f32 = 1.5
+const PAUSE_S: f32 = 0.7
+const REACH: f32 = 1.9
+const LEAN: f32 = 0.4
+
+/// A light that runs over the text of a node while something goes on.
+pub struct Shimmer {
+    node: u32
+    rest: u32
+    bright: u32
+    on: bool
+    time: f32
+    /// Where each letter begins in the text, and how far along the light's way its middle is.
+    ats: Vec<u32>
+    ways: Vec<f32>
+    /// The whole way, and what the light reaches.
+    long: f32
+    reach: f32
+    runs: Vec<ovel.core.Ink>
+}
+
+/// Let a light run over the text node `node`. `rest` is the color of the
+/// text without it. It is there until `set(false)`.
+pub fn shimmer(mut t: ovel.core.Tree, node: u32, rest: u32, bright: u32) -> Shimmer requires t.has_text(node) {
+    let s = Shimmer { node, rest, bright, on: true, time: 0.0, ats: Vec.new<u32>(), ways: Vec.new<f32>(), long: 0.0, reach: 1.0, runs: Vec.new<ovel.core.Ink>() }
+    s.measure(t)
+    t.set_fg(node, rest)
+    s
+}
+
+/// The node has another text or size.
+pub fn Shimmer.measure(mut s: Shimmer, t: ovel.core.Tree) {
+    let i = s.node.to_u64()
+    let f = t.font_of(i)
+    let line = t.fonts[f].line_h
+    let b = t.text(s.node)
+    let lines = Vec.new<ovel.text.WrapLine>()
+    t.fonts[f].wrap_into(b, t.fonts[f].inner_w(t.w[i]), mut lines)
+    s.ats.clear()
+    s.ways.clear()
+    s.long = 0.0
+    s.reach = line * REACH
+    for k in 0..lines.len() {
+        let (lo, hi) = (lines[k].start.to_u64(), (lines[k].start + lines[k].len).to_u64())
+        let (pen, prev, down) = (0.0f32, 0u32, k.to_f32() * line * LEAN)
+        for j in lo..hi {
+            if !ovel.text.starts_char(b[j]) { continue }
+            let c = ovel.text.decode_at(b, j)
+            pen = pen + t.fonts[f].kern_px(prev, c) / t.zoom
+            let w = t.fonts[f].advance(c)
+            s.ats.push(j.to_u32())
+            s.ways.push(pen + 0.5 * w + down)
+            pen = pen + w
+            prev = c
+        }
+        s.long = std.f32.max(s.long, pen + down)
+    }
+}
+
+/// Run over another text node from now on, and leave this one.
+pub fn Shimmer.go_to(mut s: Shimmer, mut t: ovel.core.Tree, node: u32) requires t.has_text(node) {
+    s.set(mut t, false)
+    s.node = node
+    t.set_fg(node, s.rest)
+    s.measure(t)
+    s.set(mut t, true)
+}
+
+pub fn Shimmer.set(mut s: Shimmer, mut t: ovel.core.Tree, on: bool) {
+    if s.on == on { return }
+    s.on = on
+    s.time = 0.0
+    if !on { t.set_inks(s.node, []) }
+}
+
+pub fn Shimmer.tick(mut s: Shimmer, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !s.on { return false }
+    s.time = s.time + dt_s
+    if s.time > RUN_S + PAUSE_S { s.time = 0.0 }
+    s.runs.clear()
+    let middle = s.time / RUN_S * (s.long + 2.0 * s.reach) - s.reach
+    if s.time < RUN_S {
+        let last = s.rest
+        for k in 0..s.ats.len() {
+            let near = std.f32.max(1.0 - std.f32.abs(s.ways[k] - middle) / s.reach, 0.0)
+            let color = ovel.render.lerp_rgba(s.rest, s.bright, (eased(near) * 255.0).to_u32())
+            if color == last { continue }
+            s.runs.push(ovel.core.Ink { at: s.ats[k], color })
+            last = color
+        }
+    }
+    t.set_inks(s.node, s.runs)
+    true
+}
+
+// ------------------------------------------------------------------ stream
+
+/// Seconds a word takes to come, and between two: less when many wait.
+const EACH_S: f32 = 0.45
+const NEXT_S: f32 = 0.045
+const ALL_S: f32 = 0.5
+
+/// A text that grows, as the answer of a model does: each new word comes in
+/// softly. It is one text node; its height grows with its lines.
+pub struct StreamText {
+    node: u32
+    color: u32
+    text: Vec<u8>
+    /// Words still on their way: where each begins, and when it does, in
+    /// seconds from now.
+    begins: Vec<u32>
+    starts: Vec<f32>
+    /// The text ended inside a word.
+    in_word: bool
+    lines: Vec<ovel.text.WrapLine>
+    runs: Vec<ovel.core.Ink>
+}
+
+pub fn stream_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> StreamText {
+    let node = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, ovel.widgets.text_height(t, 1u64), 0u32, theme.text)
+    t.set_text(node, "")
+    StreamText { node, color: theme.text, text: Vec.new<u8>(), begins: Vec.new<u32>(), starts: Vec.new<f32>(), in_word: false, lines: Vec.new<ovel.text.WrapLine>(), runs: Vec.new<ovel.core.Ink>() }
+}
+
+fn is_space(b: u8) -> bool { b == 32u8 || b == 10u8 || b == 9u8 }
+
+/// More of the answer came. A piece may end within a word.
+pub fn StreamText.push(mut s: StreamText, mut t: ovel.core.Tree, more: str) {
+    let first = s.begins.len()
+    for b in std.bytes.of_str(more) {
+        let space = is_space(b)
+        if !space && !s.in_word { s.begins.push(s.text.len().to_u32()) }
+        s.in_word = !space
+        s.text.push(b)
+    }
+    let n = s.begins.len() - first
+    if n > 0u64 {
+        let apart = std.f32.min(NEXT_S, ALL_S / n.to_f32())
+        let from = if first > 0u64 { std.f32.max(s.starts[first - 1u64] + apart, 0.0) } else { 0.0 }
+        for k in 0..n { s.starts.push(from + k.to_f32() * apart) }
+    }
+    t.set_text_bytes(s.node, s.text)
+    let i = s.node.to_u64()
+    let f = t.font_of(i)
+    t.fonts[f].wrap_into(s.text, t.fonts[f].inner_w(t.w[i]), mut s.lines)
+    let _ = t.set_rect(s.node, t.x[i], t.y[i], t.w[i], ovel.widgets.text_height(t, std.num.max(s.lines.len(), 1u64)))
+    s.paint(mut t)
+}
+
+/// Begin anew with nothing.
+pub fn StreamText.clear(mut s: StreamText, mut t: ovel.core.Tree) {
+    s.text.clear()
+    s.begins.clear()
+    s.starts.clear()
+    s.in_word = false
+    s.push(mut t, "")
+}
+
+pub fn StreamText.height(s: StreamText, t: ovel.core.Tree) -> f32 { t.h[s.node.to_u64()] }
+
+/// Have all of it there.
+pub fn StreamText.finish(mut s: StreamText, mut t: ovel.core.Tree) {
+    s.begins.clear()
+    s.starts.clear()
+    s.paint(mut t)
+}
+
+pub fn StreamText.tick(mut s: StreamText, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.begins.len() == 0u64 { return false }
+    let kept: u64 = 0u64
+    for k in 0..s.begins.len() {
+        let start = s.starts[k] - dt_s
+        if start + EACH_S <= 0.0 { continue }
+        s.starts[kept] = start
+        s.begins[kept] = s.begins[k]
+        kept = kept + 1u64
+    }
+    s.starts.truncate(kept)
+    s.begins.truncate(kept)
+    s.paint(mut t)
+    kept > 0u64
+}
+
+fn StreamText.paint(mut s: StreamText, mut t: ovel.core.Tree) {
+    s.runs.clear()
+    for k in 0..s.begins.len() {
+        s.runs.push(ovel.core.Ink { at: s.begins[k], color: faded(s.color, eased(part(-s.starts[k], 0.0, EACH_S))) })
+    }
+    t.set_inks(s.node, s.runs)
+}
+
+// ------------------------------------------------------------------ letters
+
+/// A letter of a line: its bytes in the text, which one it is, spaces
+/// counted, where its pen rests and how wide it is.
+@derive(Copy, Eq, Show)
+struct Place {
+    at: u64
+    end: u64
+    index: u64
+    x: f32
+    w: f32
+}
+
+/// The letters of `s` on one line from `x` on, without the spaces.
+fn lay(t: ovel.core.Tree, s: [u8], x: f32, size: f32, mut out: Vec<Place>) {
+    out.clear()
+    let (pen, prev, index) = (x, 0u32, 0u64)
+    for i in 0..s.len() {
+        if !ovel.text.starts_char(s[i]) { continue }
+        let c = ovel.text.decode_at(s, i)
+        pen = pen + t.fonts[ovel.core.FONT_UI].kern_px(prev, c) / t.zoom * size
+        let w = t.fonts[ovel.core.FONT_UI].advance(c) * size
+        let e = i + 1u64
+        while e < s.len() && !ovel.text.starts_char(s[e]) { e = e + 1u64 }
+        if c != 32u32 { out.push(Place { at: i, end: e, index, x: pen, w }) }
+        pen = pen + w
+        prev = c
+        index = index + 1u64
+    }
+}
+
+fn base_of(t: ovel.core.Tree, y: f32, size: f32) -> f32 { y + t.fonts[ovel.core.FONT_UI].ascent_px / t.zoom * size }
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let v = Vec.new<u8>()
+    for b in std.bytes.of_str(s) { v.push(b) }
+    v
+}
+
+// ------------------------------------------------------------------ decode
+
+/// Seconds a wrong letter shows, until the first right one, between two
+/// right ones, all of them at most, and how late one may be by chance.
+const STEP_S: f32 = 0.045
+const FIRST_S: f32 = 0.25
+const FOUND_S: f32 = 0.035
+const MOST_S: f32 = 0.9
+const LATE_S: f32 = 0.3
+/// Wrong letters about as wide as the right one.
+const NARROW: str = "ijlt1!|:;/"
+const SMALL: str = "aceknorsuvxz37<>+="
+const LARGE: str = "ABDEHKNRSUXZ#80"
+
+/// A line whose letters run through others until each is the right one.
+pub struct DecodeText {
+    ids: Vec<u32>
+    places: Vec<Place>
+    text: Vec<u8>
+    /// The letter was the same in the last text.
+    same: Vec<bool>
+    parent: u32
+    layer: u16
+    x: f32
+    base: f32
+    size: f32
+    color: u32
+    muted: u32
+    /// It came up from nothing.
+    fresh: bool
+    time: f32
+}
+
+/// A line at (`x`, `y`), `size` times as large as the tree's text, with nodes
+/// for `room` letters. It is empty until `set`.
+pub fn decode_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, size: f32, room: u64) -> DecodeText requires size > 0.0 {
+    let d = DecodeText { ids: Vec.with_capacity<u32>(room), places: Vec.with_capacity<Place>(room), text: Vec.new<u8>(), same: Vec.new<bool>(), parent, layer, x, base: base_of(t, y, size), size, color: theme.text, muted: theme.text_muted, fresh: true, time: 0.0 }
+    d.reserve(mut t, room)
+    d
+}
+
+fn DecodeText.reserve(mut d: DecodeText, mut t: ovel.core.Tree, n: u64) {
+    while d.ids.len() < n { d.ids.push(t.add_letter(d.parent, d.layer, "a", d.x, d.base, d.size, 0u32)) }
+}
+
+/// Show another text: the letters that stay the same do not change.
+pub fn DecodeText.set(mut d: DecodeText, mut t: ovel.core.Tree, s: str) {
+    let next = bytes_of(s)
+    let old = Vec.with_capacity<u32>(d.text.len())
+    for i in 0..d.text.len() { if ovel.text.starts_char(d.text[i]) { old.push(ovel.text.decode_at(d.text, i)) } }
+    d.fresh = old.len() == 0u64
+    d.text = next
+    lay(t, d.text, d.x, d.size, mut d.places)
+    d.same.clear()
+    for p in d.places { d.same.push(p.index < old.len() && old[p.index] == ovel.text.decode_at(d.text, p.at)) }
+    d.time = 0.0
+    d.reserve(mut t, d.places.len())
+    for k in d.places.len()..d.ids.len() { t.set_fg(d.ids[k], 0u32) }
+    d.paint(mut t)
+}
+
+fn DecodeText.apart(d: DecodeText) -> f32 { std.f32.min(FOUND_S, MOST_S / std.num.max(d.places.len(), 1u64).to_f32()) }
+
+/// When letter `k` is found.
+fn DecodeText.found(d: DecodeText, k: u64) -> f32 {
+    FIRST_S + k.to_f32() * d.apart() + LATE_S * ovel.pointer.chance(k.to_u32() + 3u32)
+}
+
+fn DecodeText.length(d: DecodeText) -> f32 { FIRST_S + d.places.len().to_f32() * d.apart() + LATE_S }
+
+pub fn DecodeText.tick(mut d: DecodeText, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if d.time >= d.length() { return false }
+    d.time = d.time + dt_s
+    d.paint(mut t)
+    d.time < d.length()
+}
+
+pub fn DecodeText.finish(mut d: DecodeText, mut t: ovel.core.Tree) {
+    d.time = d.length()
+    d.paint(mut t)
+}
+
+fn DecodeText.paint(d: DecodeText, mut t: ovel.core.Tree) {
+    let f = ovel.core.FONT_UI
+    let step = (d.time / STEP_S).to_u32()
+    for k in 0..d.places.len() {
+        let (p, id) = (d.places[k], d.ids[k])
+        if d.same[k] || d.time >= d.found(k) {
+            t.set_text_bytes(id, d.text[p.at..p.end])
+            t.set_letter(id, p.x, d.base, d.size)
+            t.set_fg(id, d.color)
+            continue
+        }
+        let wide = p.w / (t.fonts[f].line_h * d.size)
+        let from: [u8] = if wide < 0.22 { NARROW } else if wide < 0.4 { SMALL } else { LARGE }
+        let i = (ovel.pointer.chance(k.to_u32() * 131u32 + step * 17u32) * from.len().to_f32()).to_u64()
+        t.set_text_bytes(id, from[i..i + 1u64])
+        t.set_letter(id, p.x + 0.5 * (p.w - t.fonts[f].advance(from[i].to_u32()) * d.size), d.base, d.size)
+        // At first they come up from the left.
+        t.set_fg(id, faded(d.muted, if d.fresh { std.f32.clamp(d.time * 6.0 - k.to_f32() * 0.12, 0.0, 1.0) } else { 1.0 }))
+    }
+}
+
+// ------------------------------------------------------------------- morph
+
+const TURN_S: f32 = 0.7
+/// The most pairs of letters that are compared for what two texts share.
+const PAIRS: u64 = 40000u64
+
+@derive(Copy, Eq, Show)
+struct Glyph {
+    id: u32
+    /// Where it was when the turn began, and where it goes, if it stays.
+    from: f32
+    to: f32
+    w: f32
+    /// 0 stays, 1 comes, 2 goes, 3 is free.
+    way: u8
+}
+
+/// A line that turns into another: the letters that both have glide to their
+/// new places, and the others fade.
+pub struct MorphText {
+    glyphs: Vec<Glyph>
+    places: Vec<Place>
+    /// The glyph of each place.
+    slots: Vec<u64>
+    text: Vec<u8>
+    parent: u32
+    layer: u16
+    x: f32
+    base: f32
+    line: f32
+    size: f32
+    color: u32
+    time: f32
+}
+
+pub fn morph_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, s: str, x: f32, y: f32, size: f32, room: u64) -> MorphText requires size > 0.0 {
+    let m = MorphText { glyphs: Vec.with_capacity<Glyph>(2u64 * room), places: Vec.with_capacity<Place>(room), slots: Vec.with_capacity<u64>(room), text: Vec.new<u8>(), parent, layer, x, base: base_of(t, y, size), line: t.fonts[ovel.core.FONT_UI].ink_h * size, size, color: theme.text, time: TURN_S }
+    for _ in 0..room { m.more(mut t) }
+    m.set(mut t, s)
+    m.finish(mut t)
+    m
+}
+
+fn MorphText.more(mut m: MorphText, mut t: ovel.core.Tree) {
+    m.glyphs.push(Glyph { id: t.add_letter(m.parent, m.layer, "a", m.x, m.base, m.size, 0u32), from: m.x, to: m.x, w: 0.0, way: 3u8 })
+}
+
+fn codes(s: [u8], places: [Place]) -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(places.len())
+    for p in places { v.push(ovel.text.decode_at(s, p.at)) }
+    v
+}
+
+/// Which letters of `a` are in `b` too, in the same order: pairs of places.
+fn shared(a: [u8], pa: [Place], b: [u8], pb: [Place]) -> Vec<(u64, u64)> {
+    let (ca, cb) = (codes(a, pa), codes(b, pb))
+    let out = Vec.new<(u64, u64)>()
+    let (n, m) = (pa.len(), pb.len())
+    let lo: u64 = 0u64
+    while lo < n && lo < m && ca[lo] == cb[lo] {
+        out.push((lo, lo))
+        lo = lo + 1u64
+    }
+    let tail: u64 = 0u64
+    while tail < n - lo && tail < m - lo && ca[n - 1u64 - tail] == cb[m - 1u64 - tail] { tail = tail + 1u64 }
+    let (h, w) = (n - tail - lo, m - tail - lo)
+    if h * w <= PAIRS {
+        // How many the rests of both share, from each pair of places on.
+        let wide = w + 1u64
+        let most = Vec.with_capacity<u32>((h + 1u64) * wide)
+        for _ in 0..(h + 1u64) * wide { most.push(0u32) }
+        for r in 0..h {
+            let i = h - 1u64 - r
+            for q in 0..w {
+                let j = w - 1u64 - q
+                most[i * wide + j] = if ca[lo + i] == cb[lo + j] { most[(i + 1u64) * wide + j + 1u64] + 1u32 } else { std.num.max(most[(i + 1u64) * wide + j], most[i * wide + j + 1u64]) }
+            }
+        }
+        let (i, j) = (0u64, 0u64)
+        while i < h && j < w {
+            if ca[lo + i] == cb[lo + j] {
+                out.push((lo + i, lo + j))
+                i = i + 1u64
+                j = j + 1u64
+            } else if most[(i + 1u64) * wide + j] >= most[i * wide + j + 1u64] {
+                i = i + 1u64
+            } else {
+                j = j + 1u64
+            }
+        }
+    }
+    for k in 0..tail { out.push((n - tail + k, m - tail + k)) }
+    out
+}
+
+/// Turn into `s`, from what is shown now.
+pub fn MorphText.set(mut m: MorphText, mut t: ovel.core.Tree, s: str) {
+    let next = bytes_of(s)
+    let places = Vec.with_capacity<Place>(next.len())
+    lay(t, next, m.x, m.size, mut places)
+    let pairs = shared(m.text, m.places, next, places)
+    for k in 0..m.glyphs.len() {
+        let g = m.glyphs[k]
+        // What still went is gone, and what was there goes unless it is shared.
+        g.way = if g.way >= 2u8 { 3u8 } else { 2u8 }
+        g.from = t.x[g.id.to_u64()]
+        g.to = g.from
+        if g.way == 3u8 { t.set_fg(g.id, 0u32) }
+        m.glyphs[k] = g
+    }
+    let slots = Vec.with_capacity<u64>(places.len())
+    let (p, free) = (0u64, 0u64)
+    for i in 0..places.len() {
+        if p < pairs.len() && pairs[p].1 == i {
+            let k = m.slots[pairs[p].0]
+            m.glyphs[k] = Glyph { to: places[i].x, way: 0u8, ..m.glyphs[k] }
+            slots.push(k)
+            p = p + 1u64
+            continue
+        }
+        while free < m.glyphs.len() && m.glyphs[free].way != 3u8 { free = free + 1u64 }
+        if free == m.glyphs.len() { m.more(mut t) }
+        let id = m.glyphs[free].id
+        t.set_text_bytes(id, next[places[i].at..places[i].end])
+        m.glyphs[free] = Glyph { id, from: places[i].x, to: places[i].x, w: places[i].w, way: 1u8 }
+        slots.push(free)
+    }
+    m.text = next
+    m.places = places
+    m.slots = slots
+    m.time = 0.0
+    m.paint(mut t)
+}
+
+pub fn MorphText.tick(mut m: MorphText, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if m.time >= TURN_S { return false }
+    m.time = std.f32.min(m.time + dt_s, TURN_S)
+    m.paint(mut t)
+    m.time < TURN_S
+}
+
+pub fn MorphText.finish(mut m: MorphText, mut t: ovel.core.Tree) {
+    m.time = TURN_S
+    m.paint(mut t)
+}
+
+fn MorphText.paint(m: MorphText, mut t: ovel.core.Tree) {
+    let p = m.time / TURN_S
+    let glide = eased(part(p, 0.1, 0.9))
+    for g in m.glyphs {
+        if g.way == 3u8 { continue }
+        if g.way == 0u8 {
+            t.set_letter(g.id, g.from + (g.to - g.from) * glide, m.base, m.size)
+            t.set_fg(g.id, m.color)
+            continue
+        }
+        let there = if g.way == 1u8 { eased(part(p, 0.45, 1.0)) } else { 1.0 - eased(part(p, 0.0, 0.45)) }
+        // It grows and shrinks about its middle, and the line's.
+        let small = 0.2 * (1.0 - there)
+        t.set_letter(g.id, g.from + 0.5 * g.w * small, m.base - 0.3 * m.line * small, m.size * (1.0 - small))
+        t.set_fg(g.id, faded(m.color, there))
+    }
+}

@@ -1,0 +1,123 @@
+/// Ovel Raised — a button that stands out of the page like a key and goes
+/// down under the finger, on the side that is pressed.
+namespace ovel.raised
+
+/// How far its face stands out, and what of that is left when it is down.
+pub const HEIGHT: f32 = 3.5
+const LEFT: f32 = 0.75
+/// How far the face leans at its edges, in degrees.
+const LEAN: f32 = 9.0
+const RADIUS: f32 = 7.0
+/// How long a key or a click by a program holds it down, in seconds.
+const DIP: f32 = 0.11
+
+pub struct RaisedButton {
+    /// All of it: what is hit, and what takes the focus.
+    node: u32
+    face: u32
+    w: f32
+    h: f32
+    down: ovel.visual.Spring
+    across: ovel.visual.Spring
+    along: ovel.visual.Spring
+    held: bool
+    /// Seconds until a press by a key ends, or 0.
+    dip: f32
+}
+
+fn dark(c: u32, k: f32) -> u32 { ovel.render.lerp_rgba(c, 0x000000FFu32, (k * 255.0).to_u32()) }
+
+/// A button `HEIGHT` taller than its face, with its corner at (`x`, `y`).
+pub fn raised_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, x: f32, y: f32) -> RaisedButton {
+    let strong = ovel.core.FONT_STRONG
+    let tall = ovel.widgets.text_height(t, 1u64)
+    let words = ovel.widgets.face_width(t, strong, label)
+    let (w, h) = ((words + 26.0).round(), (tall + 11.0).round())
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h + HEIGHT, 0u32, theme.text)
+    t.set_focusable(node, true)
+    t.set_radius(node, RADIUS)
+    let wide = t.add_node(node, ovel.core.KIND_BOX, layer, x - 5.0, y + 5.0, w + 10.0, h + HEIGHT + 6.0, theme.shadow, theme.text)
+    t.set_soft(wide, 9.0)
+    // The contact shadow keeps it on the page.
+    let near = t.add_node(node, ovel.core.KIND_BOX, layer, x - 1.0, y + h - 5.0, w + 2.0, HEIGHT + 8.0, theme.shadow, theme.text)
+    t.set_soft(near, 3.0)
+    let side = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + HEIGHT, w, h, dark(theme.accent, 0.42), 0u32)
+    t.set_radius(side, RADIUS)
+    t.set_edge(side, 0x00000030u32)
+    let face = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, dark(theme.accent, 0.05), 0u32)
+    t.set_radius(face, RADIUS)
+    t.set_sheen(face, 110u8)
+    t.set_edge(face, 0xFFFFFF60u32)
+    let ink = ovel.widgets.label_in(mut t, face, layer, theme, strong, label, x + 0.5 * (w - words), y + 0.5 * (h - tall)).node_id
+    t.set_fg(ink, theme.accent_ink())
+    let b = RaisedButton { node, face, w, h, down: quick(), across: quick(), along: quick(), held: false, dip: 0.0 }
+    b.stand(mut t)
+    b
+}
+
+fn quick() -> ovel.visual.Spring { ovel.cards.spring(0.0, 0.21, 0.38) }
+
+/// The primary button went down on `hit` at (`x`, `y`). True when it is this
+/// one: send it the pointer until it comes up.
+pub fn RaisedButton.on_press(mut b: RaisedButton, t: ovel.core.Tree, hit: u32, x: f32, y: f32) -> bool {
+    if !ovel.cards.is_in(t, hit, b.node) { return false }
+    b.held = true
+    b.dip = 0.0
+    b.on_drag(t, x, y)
+    true
+}
+
+/// The pointer moved with its button down: off the button it comes up.
+pub fn RaisedButton.on_drag(mut b: RaisedButton, t: ovel.core.Tree, x: f32, y: f32) {
+    if !b.held { return }
+    let i = b.node.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let u = (x + v.dx - t.x[i]) / b.w
+    let w = (y + v.dy - t.y[i]) / (b.h + HEIGHT)
+    let on = u >= 0.0 && u < 1.0 && w >= 0.0 && w < 1.0
+    b.aim(on, if on { 2.0 * u - 1.0 } else { 0.0 }, if on { 2.0 * w - 1.0 } else { 0.0 })
+}
+
+/// The pointer's button came up, or something else took it.
+pub fn RaisedButton.on_release(mut b: RaisedButton) {
+    if !b.held { return }
+    b.held = false
+    b.aim(false, 0.0, 0.0)
+}
+
+/// Enter or Space on the focused button. True when it was pressed.
+pub fn RaisedButton.on_key(mut b: RaisedButton, focused: u32, key: u32) -> bool {
+    if focused != b.node || (key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE) { return false }
+    b.dip = DIP
+    b.aim(true, 0.0, 0.0)
+    true
+}
+
+fn RaisedButton.aim(mut b: RaisedButton, down: bool, across: f32, along: f32) {
+    b.down.set_target(if down { 1.0 } else { 0.0 })
+    b.across.set_target(across)
+    b.along.set_target(along)
+}
+
+/// True while it moves.
+pub fn RaisedButton.tick(mut b: RaisedButton, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if b.dip > 0.0 {
+        b.dip = b.dip - dt_s
+        if b.dip <= 0.0 { b.aim(false, 0.0, 0.0) }
+    }
+    let p = ovel.cards.step(mut b.down, dt_s, 0.002)
+    let q = ovel.cards.step(mut b.across, dt_s, 0.002)
+    let r = ovel.cards.step(mut b.along, dt_s, 0.002)
+    b.stand(mut t)
+    p || q || r || b.dip > 0.0
+}
+
+fn RaisedButton.stand(b: RaisedButton, mut t: ovel.core.Tree) {
+    t.set_pose(b.face, ovel.depth.Pose {
+        turn_x: -b.along.value * LEAN
+        turn_y: b.across.value * LEAN
+        dy: b.down.value * (HEIGHT - LEFT)
+        eye: 250.0
+        room: 1.0
+    })
+}

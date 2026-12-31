@@ -15,8 +15,13 @@ pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
+/// A pane of frosted glass: what is behind it shows through blurred.
 pub fn glass_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
-    let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, 0.0, 0.0, w, h, theme.glass_tint, theme.text)
+    let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, 0.0, 0.0, w, h, theme.glass_tint, theme.border)
+    t.set_blur(id, theme.glass_blur.to_f32())
+    t.set_radius(id, theme.radius)
+    t.set_edge(id, theme.border)
+    t.set_sheen(id, theme.sheen)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 

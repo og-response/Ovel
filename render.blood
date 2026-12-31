@@ -39,6 +39,9 @@ pub fn pipeline_of(kind: u8) -> u8 {
     if kind == CMD_GLASS_RECT { PIPE_GLASS } else if kind == CMD_GROUP_BEGIN || kind == CMD_GROUP_END { PIPE_GROUP } else { PIPE_QUAD }
 }
 
+/// A rect with a fill of one color: a box, or glass that blurs nothing.
+fn is_box(kind: u8) -> bool { kind == CMD_RECT || kind == CMD_GLASS_RECT }
+
 /// One rect instance, in painter order and in content coordinates
 /// (its layer's scroll is applied at raster time, like a GPU uniform).
 @derive(Copy, Eq, Show)
@@ -54,8 +57,9 @@ pub struct DrawCmd {
     /// Unicode code point for `CMD_GLYPH`, atlas texel for `CMD_ATLAS`,
     /// image id for `CMD_IMAGE`; for
     /// `CMD_RECT`, its shape: the corner radius in pixels shifted by
-    /// `SHAPE_RADIUS_SHIFT`, or the soft edge's width in the low bits; 0 for
-    /// other kinds.
+    /// `SHAPE_RADIUS_SHIFT`, or the soft edge's width in the low bits. For
+    /// `CMD_GLASS_RECT` the same, but the low bits say how much of 255 of a pane that
+    /// blurs shows. 0 for other kinds.
     glyph: u32 = 0u32
     /// The innermost group whose layer this instance draws into; `NO_NODE`
     /// draws straight to the frame. For a group's start and end, the group.
@@ -262,6 +266,8 @@ pub struct DrawList {
     plan: Vec<Stretch>
     /// `plan` is of older poses, or of an older layout of the buffer.
     plan_due: bool
+    /// The panes that blur what is behind them, in id order.
+    panes: Vec<Pane>
 }
 
 /// No entry of `DrawList.turned`.
@@ -368,6 +374,7 @@ pub fn DrawList.new() -> DrawList {
         pose_gen: 0u64
         plan: Vec.new<Stretch>()
         plan_due: false
+        panes: Vec.new<Pane>()
     }
 }
 
@@ -425,6 +432,7 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.opens.clear()
     dl.closes.clear()
     dl.damage.clear()
+    dl.panes.clear()
     dl.encoded = false
     // The next tree may use other fonts under the same ids: start the atlas
     // over, and check the fonts at the next layout.
@@ -454,12 +462,13 @@ fn Clip.joins(a: Clip, b: Clip) -> bool {
 /// Forget the damage, as `repaint` does; a GPU host calls it after drawing.
 pub fn DrawList.clear_damage(mut dl: DrawList) {
     dl.damage.clear()
+    dl.panes_painted()
 }
 
 /// Damage all of `bounds`, for a frame buffer that holds nothing of the last frame.
 pub fn DrawList.damage_all(mut dl: DrawList, bounds: Clip) {
     dl.damage.clear()
-    dl.add_damage(bounds)
+    dl.damage_under(bounds)
 }
 
 /// Pixels the damage covers inside `bounds`.
@@ -633,11 +642,11 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
     while l < t.layers.len() {
         let v = zoom_view(t.layer_view(l.to_u16()), t.zoom)
         if l >= dl.prev_views.len() {
-            dl.add_damage(view_pixels(v).2)
+            dl.damage_under(view_pixels(v).2)
             dl.views_moved = true
         } else if dl.prev_views[l] != v {
-            dl.add_damage(view_pixels(dl.prev_views[l]).2)
-            dl.add_damage(view_pixels(v).2)
+            dl.damage_under(view_pixels(dl.prev_views[l]).2)
+            dl.damage_under(view_pixels(v).2)
             dl.views_moved = true
         }
         dl.views.push(v)
@@ -816,16 +825,16 @@ fn DrawList.update_turned(mut dl: DrawList, t: ovel.core.Tree) {
             if was != now {
                 let before = dl.turned[dl.outermost(k.to_u32())].dest
                 dl.turned[k] = now
-                dl.add_damage(before)
+                dl.damage_under(before)
                 let after = dl.turned[dl.outermost(k.to_u32())].dest
-                dl.add_damage(after)
+                dl.damage_under(after)
             }
         } else {
             // It lay flat until now.
             dl.turned.insert(k, now) ?? ()
-            dl.add_damage(now.source)
+            dl.damage_under(now.source)
             let after = dl.turned[dl.outermost(k.to_u32())].dest
-            dl.add_damage(after)
+            dl.damage_under(after)
             // The entries after it are one further now.
             let j = k + 1u64
             while j < dl.turned.len() {
@@ -980,13 +989,13 @@ pub fn DrawList.stretches(dl: DrawList) -> u64 {
 fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
     if i >= dl.drawn.len() {
         dl.drawn.push(rec)
-        dl.add_damage(dl.seen_box(dl.views, rec))
+        dl.damage_by(i, dl.seen_box(dl.views, rec))
         return
     }
     let old = dl.drawn[i]
     if old == rec { return }
-    dl.add_damage(dl.seen_box(dl.prev_views, old))
-    dl.add_damage(dl.seen_box(dl.views, rec))
+    dl.damage_by(i, dl.seen_box(dl.prev_views, old))
+    dl.damage_by(i, dl.seen_box(dl.views, rec))
     dl.drawn[i] = rec
 }
 
@@ -1000,7 +1009,7 @@ fn cmd_kind(t: ovel.core.Tree, i: u64) -> u8 {
 /// Node `i` can draw a fill. The background color of a gradient text is the
 /// color of its first letter, not a fill.
 fn has_fill(t: ovel.core.Tree, i: u64) -> bool {
-    (t.bg[i] & 255u32) != 0u32 && !(t.kinds[i] == ovel.core.KIND_TEXT && t.is_gradient(i))
+    ((t.bg[i] & 255u32) != 0u32 || (t.has_edge(i) && (t.fg[i] & 255u32) != 0u32)) && !(t.kinds[i] == ovel.core.KIND_TEXT && t.is_gradient(i))
 }
 
 /// Multiply a color's alpha byte by `opacity` (clamped to 0..1).
@@ -1100,8 +1109,8 @@ fn DrawList.group_structure(mut dl: DrawList, t: ovel.core.Tree, track: bool) {
             let a = dl.tag_of(t, i)
             while a != ovel.core.NO_NODE {
                 if dl.faded[a.to_u64()] {
-                    dl.add_damage(dl.seen_box(dl.prev_views, dl.drawn[i]))
-                    dl.add_damage(dl.seen_box(dl.views, dl.drawn[i]))
+                    dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[i]))
+                    dl.damage_under(dl.seen_box(dl.views, dl.drawn[i]))
                     a = ovel.core.NO_NODE
                 } else {
                     a = dl.grp[a.to_u64()]
@@ -1188,15 +1197,20 @@ struct Look {
 
 fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let a = dl.alpha[i]
-    let color = scale_alpha(t.bg[i], a)
-    let ink = scale_alpha(t.fg[i], a)
+    // A pane fades as a whole, with the picture behind it: its shape holds how
+    // much of it shows, and its colors stay as they are.
+    let blurs = t.kinds[i] == ovel.core.KIND_GLASS && t.blur_of(i.to_u32()) > 0.0
+    let shown = if blurs && dl.tag_of(t, i) == ovel.core.NO_NODE { alpha_u8(a) } else { 0u32 }
+    let paint = if shown > 0u32 { 1.0f32 } else { a }
+    let color = scale_alpha(t.bg[i], paint)
+    let ink = scale_alpha(t.fg[i], paint)
     let (x, y, w, h) = px_rect(t, i)
     // A line's ends take the places of a shape and an ink it has no use for.
     let is_line = t.is_line(i)
-    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), if t.has_edge(i) { t.fg[i] } else { ink }) }
+    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h) | shown, ink) }
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
-    let fill = inside && has_fill(t, i) && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
+    let fill = inside && has_fill(t, i) && (shown > 0u32 || (color & 255u32) != 0u32 || (edge_of(shape) > 0i32 && (ink & 255u32) != 0u32)) && w > 0i32 && h > 0i32
     let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
     Look {
         rec: Drawn {
@@ -1251,12 +1265,13 @@ fn edge_of(s: u32) -> i32 { (s >> SHAPE_EDGE_SHIFT).to_i32() }
 pub const SHAPE_MAX: i32 = 255i32
 
 /// Node `i`'s shape for a fill `w` x `h` pixels: its radius, at most half
-/// the shorter side, or its soft edge, in whole pixels. Glass stays square.
+/// the shorter side, or its soft edge, in whole pixels. Glass that blurs
+/// nothing stays square.
 fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let v = t.radius[i]
     let lit = t.sheen[i].to_u32() << SHAPE_SHEEN_SHIFT
     let edged = t.has_edge(i) && !t.is_gradient(i)
-    if (v == 0.0 && lit == 0u32 && !edged) || t.kinds[i] == ovel.core.KIND_GLASS { return 0u32 }
+    if (v == 0.0 && lit == 0u32 && !edged) || (t.kinds[i] == ovel.core.KIND_GLASS && t.blur_of(i.to_u32()) == 0.0) { return 0u32 }
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
@@ -1297,12 +1312,15 @@ fn inner_cover(x: i32, y: i32, w: i32, h: i32, s: u32) -> u32 {
 }
 
 /// The fill `c` under the edge `over`, where `inner` of 255 of a pixel is
-/// inside the edge. The fill keeps its alpha.
+/// inside the edge. The edge lies over the fill, and shows where there is
+/// little or none of that too.
 fn edge_color(c: u32, over: u32, inner: u32) -> u32 {
     let k = ((over & 255u32) * (255u32 - inner) + 127u32) / 255u32
     if k == 0u32 { return c }
-    let out = c & 255u32
-    for shift in [24u32, 16u32, 8u32] { out = out | (((((c >> shift) & 255u32) * (255u32 - k) + ((over >> shift) & 255u32) * k + 127u32) / 255u32) << shift) }
+    let (of_fill, of_edge) = ((c & 255u32) * (255u32 - k), 255u32 * k)
+    let sum = of_fill + of_edge
+    let out = (sum + 127u32) / 255u32
+    for shift in [24u32, 16u32, 8u32] { out = out | (((((c >> shift) & 255u32) * of_fill + ((over >> shift) & 255u32) * of_edge + sum / 2u32) / sum) << shift) }
     out
 }
 
@@ -1334,6 +1352,7 @@ pub fn encode_tree(t: ovel.core.Tree, mut dl: DrawList) {
     dl.encode_all(t)
     let _ = dl.relayout_if_atlas_cleared(t)
     dl.make_plan(t)
+    dl.settle_panes(t)
 }
 
 /// Before a layout: start the atlas over when the fonts changed, or when a
@@ -1397,7 +1416,7 @@ fn DrawList.check_fonts(mut dl: DrawList, t: ovel.core.Tree) {
     dl.atlas_gen = dl.atlas.gen
     let k: u64 = 0u64
     while k < dl.drawn.len() {
-        dl.add_damage(dl.seen_box(dl.prev_views, dl.drawn[k]))
+        dl.damage_under(dl.seen_box(dl.prev_views, dl.drawn[k]))
         k = k + 1u64
     }
     dl.drawn.clear()
@@ -1766,6 +1785,7 @@ fn DrawList.regrow(mut dl: DrawList, t: ovel.core.Tree, old_n: u64) -> u64 {
 pub fn DrawList.sync(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     let written = dl.sync_nodes(t)
     dl.make_plan(t)
+    dl.settle_panes(t)
     written
 }
 
@@ -2297,6 +2317,10 @@ pub struct FrameBuffer {
     across: Vec<u32>
     /// Two rows of a stretched image, wide as it is drawn.
     wide: (Vec<u64>, Vec<u64>)
+    /// What is behind each pane, blurred.
+    frosts: Vec<Frost>
+    /// All of the frame is being drawn, so no kept picture counts.
+    whole: bool
 }
 
 /// Four corners between which a posed card is opaque, going round, and the
@@ -2360,6 +2384,8 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         at: 0u64
         across: Vec.new<u32>()
         wide: (Vec.new<u64>(), Vec.new<u64>())
+        frosts: Vec.new<Frost>()
+        whole: false
     }
 }
 
@@ -2612,12 +2638,11 @@ fn mix_opaque(a: u32, b: u32, t: u32) -> u32 {
 /// A rect instance with rounded corners, an edge or a soft edge, at screen
 /// (`x`, `y`). `over` is the instance drawn next: what it hides is left out.
 fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip, over: DrawCmd) {
-    let alpha = c.color & 255u32
-    if alpha == 0u32 { return }
+    let edge = edge_of(c.glyph)
+    if (c.color & 255u32) == 0u32 && edge == 0i32 { return }
     let v = fb.visible(x, y, c.w, c.h, clip)
     if v.x0 >= v.x1 || v.y0 >= v.y1 { return }
     let r = radius_of(c.glyph)
-    let edge = edge_of(c.glyph)
     let soft = (c.glyph & 255u32).to_i32()
     let hides = over.kind == CMD_RECT && over.layer_id == c.layer_id && over.group == c.group && (over.color & 255u32) == 255u32 && (over.glyph & 255u32) == 0u32
     let (ox, oy, or) = (over.x - c.x + x, over.y - c.y + y, radius_of(over.glyph))
@@ -2637,6 +2662,7 @@ fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip:
         let (hx0, hx1) = if hides && py >= oy && py < oy + over.h && ox + round < ox + over.w - round { (ox + round, ox + over.w - round) } else { (v.x0, v.x0) }
         if mx0 < mx1 {
             let even = if on_edge { edge_color(ink, c.color_end, 0u32) } else { ink }
+            let alpha = even & 255u32
             let a = if soft > 0i32 { (alpha * soft_ramp(std.num.min(row, c.h - 1i32 - row), soft) + 127u32) / 255u32 } else { alpha }
             fb.fill_span(off, mx0, std.num.min(mx1, std.num.max(hx0, mx0)), even, a)
             fb.fill_span(off, std.num.max(mx0, hx1), mx1, even, a)
@@ -2651,10 +2677,10 @@ fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip:
                 px = px + 1i32
                 continue
             }
-            let a = (alpha * shape_cover(px - x, row, c.w, c.h, c.glyph) + 127u32) / 255u32
+            let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(px - x, row, c.w, c.h, c.glyph)) }
+            let a = ((own & 255u32) * shape_cover(px - x, row, c.w, c.h, c.glyph) + 127u32) / 255u32
             if a > 0u32 {
                 let idx = off + px.to_u64()
-                let own = if edge == 0i32 { ink } else { edge_color(ink, c.color_end, inner_cover(px - x, row, c.w, c.h, c.glyph)) }
                 fb.pixels[idx] = if a >= 255u32 { own } else { blend_rgba(fb.pixels[idx], own, a) }
             }
             px = px + 1i32
@@ -2809,7 +2835,9 @@ fn layer_pixels(dl: DrawList, layer_id: u16, fb: FrameBuffer) -> (i32, i32, Clip
 /// Rasterize every instance of every batch, each through its layer's view.
 pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
     let all = fb.bounds()
+    fb.whole = true
     raster_within(dl, mut fb, all)
+    fb.whole = false
 }
 
 /// Repaint only the damaged areas: clear each, then draw every instance cut
@@ -2828,7 +2856,7 @@ pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
         }
         k = k + 1u64
     }
-    dl.damage.clear()
+    dl.clear_damage()
     total
 }
 
@@ -2939,7 +2967,9 @@ fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
                     fb.draw_letter(x, y, c, dl.atlas, clip)
                 } else if c.kind == CMD_IMAGE {
                     fb.draw_image(x, y, c, dl.images, clip)
-                } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+                } else if c.kind == CMD_GLASS_RECT && (c.glyph & FROST_SHOWN) != 0u32 {
+                    fb.draw_pane(dl, i, x, y, c, clip)
+                } else if is_box(c.kind) && c.glyph != 0u32 {
                     fb.fill_shape(x, y, c, clip, dl.next_cmd(i, end))
                 } else {
                     fb.fill_rect_clipped(x, y, c.w, c.h, c.color, clip)
@@ -2972,7 +3002,9 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
                 fb.draw_letter(c.x - dx, c.y - dy, c, dl.atlas, clip)
             } else if c.kind == CMD_IMAGE {
                 fb.draw_image(c.x - dx, c.y - dy, c, dl.images, clip)
-            } else if c.kind == CMD_RECT && c.glyph != 0u32 {
+            } else if c.kind == CMD_GLASS_RECT && (c.glyph & FROST_SHOWN) != 0u32 {
+                fb.draw_pane(dl, i, c.x - dx, c.y - dy, c, clip)
+            } else if is_box(c.kind) && c.glyph != 0u32 {
                 fb.fill_shape(c.x - dx, c.y - dy, c, clip, dl.next_cmd(i, batch.first.to_u64() + batch.count.to_u64()))
             } else {
                 fb.fill_rect_clipped(c.x - dx, c.y - dy, c.w, c.h, c.color, clip)
@@ -2994,7 +3026,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let w = v.intersect(fb.bounds())
     if w.is_empty() { return }
     let alpha = c.color & 255u32
-    if c.kind != CMD_GRADIENT_BAR && alpha == 0u32 { return }
+    if c.kind != CMD_GRADIENT_BAR && alpha == 0u32 && !(is_box(c.kind) && edge_of(c.glyph) > 0i32) { return }
     let stride = fb.width.to_u64()
     let base = plane * stride * fb.height.to_u64()
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
@@ -3003,9 +3035,9 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let letter = letter_shape(c, atlas.w)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
     // An opaque fill has the same row again and again between its corners.
-    let edge = if c.kind == CMD_RECT { edge_of(c.glyph) } else { 0i32 }
+    let edge = if is_box(c.kind) { edge_of(c.glyph) } else { 0i32 }
     let radius = std.num.max(radius_of(c.glyph), edge)
-    let same = (c.kind == CMD_GRADIENT_BAR || (c.kind == CMD_RECT && alpha == 255u32)) && (c.glyph & 65535u32) == 0u32
+    let same = (c.kind == CMD_GRADIENT_BAR || (is_box(c.kind) && alpha == 255u32)) && (c.glyph & 65535u32) == 0u32
     let slot = if c.kind == CMD_IMAGE { images.find(c.glyph) } else { Option<u64>.None }
     if c.kind == CMD_IMAGE && slot is .None { return }
     let py = w.y0
@@ -3016,7 +3048,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
             py = py + 1i32
             continue
         }
-        let lit = if c.kind == CMD_RECT { sheen_row(c.color, c.glyph, py - y, c.h) } else { c.color }
+        let lit = if is_box(c.kind) { sheen_row(c.color, c.glyph, py - y, c.h) } else { c.color }
         let px = w.x0
         while px < w.x1 {
             let idx = base + py.to_u64() * stride + px.to_u64()
@@ -3040,11 +3072,12 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                     let d = fb.layers[idx]
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
                 }
-            } else if c.kind == CMD_RECT && c.glyph != 0u32 {
-                let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
+            } else if is_box(c.kind) && c.glyph != 0u32 {
+                let own = if edge == 0i32 { lit } else { edge_color(lit, c.color_end, inner_cover(px - x, py - y, c.w, c.h, c.glyph)) }
+                let a = ((own & 255u32) * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
                 if a > 0u32 {
                     let d = fb.layers[idx]
-                    fb.layers[idx] = blend_over(d, if edge == 0i32 { lit } else { edge_color(lit, c.color_end, inner_cover(px - x, py - y, c.w, c.h, c.glyph)) }, a, d & 255u32)
+                    fb.layers[idx] = blend_over(d, own, a, d & 255u32)
                 }
             } else if c.kind == CMD_ATLAS {
                 let cov = atlas.pixels[(c.glyph & 65535u32).to_u64() * atlas.w.to_u64() + (py - y).to_u64() * atlas.w.to_u64() + (c.glyph >> 16u32).to_u64() + (px - x).to_u64()].to_u32()

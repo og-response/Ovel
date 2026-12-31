@@ -508,7 +508,7 @@ pub struct TextInput {
     placeholder: str
     ink: u32
     muted: u32
-    /// Lines the box shows: 1 for `text_input`.
+    /// Lines the box shows: 1 for `text_input`, and what `set_rows` said for `text_area`.
     rows: u64
     /// The text's lines, wrapped as the renderer wraps them.
     lines: Vec<ovel.text.WrapLine>
@@ -607,6 +607,16 @@ pub fn TextInput.place(mut ti: TextInput, mut t: ovel.core.Tree, x: f32, y: f32,
     if t.set_rect(ti.box_id, x, y, w, t.h[ti.box_id.to_u64()]) { ti.refresh(mut t) }
 }
 
+/// Bring the text along after the field's box was moved.
+pub fn TextInput.reflow(mut ti: TextInput, mut t: ovel.core.Tree) { ti.refresh(mut t) }
+
+/// Let an area show `rows` lines, from 1 on.
+pub fn TextInput.set_rows(mut ti: TextInput, mut t: ovel.core.Tree, rows: u64) requires rows > 0u64 && !ti.ed.single_line {
+    let b = ti.box_id.to_u64()
+    ti.rows = rows
+    if t.set_rect(ti.box_id, t.x[b], t.y[b], t.w[b], t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0) { ti.refresh(mut t) }
+}
+
 /// The current text (allocates; `ed.text` holds the bytes).
 pub fn TextInput.content(ti: TextInput) -> str {
     ti.ed.content()
@@ -676,7 +686,7 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     let (left, room) = (t.x[b] + FIELD_PAD, t.w[b] - 2.0 * FIELD_PAD)
     // One line grows sideways to fit its text; several wrap at the box.
     let fi = t.font_of(i)
-    let tw = if ti.rows == 1u64 {
+    let tw = if ti.ed.single_line {
         let shown = if empty { t.fonts[fi].box_w(ti.placeholder) } else { t.fonts[fi].box_w(ti.ed.text) }
         std.num.max(room, shown + t.fonts[fi].advance(32u32))
     } else {
@@ -873,8 +883,8 @@ pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, 
     let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
     if up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN {
         let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
-        if ti.rows == 1u64 || ctrl || (page && cmd) { return .Ignored }
-        let step = if page { ti.rows - 1u64 } else { 1u64 }
+        if ti.ed.single_line || ctrl || (page && cmd) { return .Ignored }
+        let step = if page { std.num.max(ti.rows, 2u64) - 1u64 } else { 1u64 }
         let last = ti.line_count() - 1u64
         let to = if up { li - std.num.min(li, step) } else { std.num.min(li + step, last) }
         // Past the first or last line the caret jumps to the text's start
@@ -914,7 +924,7 @@ pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, 
         }
     } else if key == ovel.input.KEY_HOME || key == ovel.input.KEY_END {
         ti.ed.place(if plain { line_end } else if back { 0u64 } else { ti.ed.text.len() }, shift)
-    } else if key == ovel.input.KEY_ENTER && ti.rows > 1u64 && plain {
+    } else if key == ovel.input.KEY_ENTER && !ti.ed.single_line && plain {
         ti.ed.insert("\n")
     } else {
         return .Ignored
@@ -1052,56 +1062,45 @@ pub fn Tooltip.hide(tip: Tooltip, mut t: ovel.core.Tree) {
 
 // ------------------------------------------------------------------ focus ring
 
-/// A 1 px accent frame 2 px outside the focused node, where it appears on
-/// screen. Call `follow` after focus or scroll changes; an unchanged focus
-/// writes nothing. Create it last, so it draws over the controls. Each side
-/// hides on its own, so it keeps its place in the draw list while hidden.
+/// An accent line around the focused node, where it appears on screen, round
+/// as the node is. Call `follow` after focus or scroll changes; an unchanged
+/// focus writes nothing. Create it last, so it draws over the controls. It is
+/// only paint: a press goes through it.
 @derive(Copy, Eq, Show)
 pub struct FocusRing {
-    top: u32
-    bottom: u32
-    left: u32
-    right: u32
+    outer: u32
+    /// The inner half of the line: one edge alone is half a unit wide.
+    inner: u32
 }
+
+/// From the node to the outer side of the ring, and the ring's least radius.
+const RING_GAP: f32 = 2.0
+const RING_RADIUS: f32 = 3.0
 
 pub fn focus_ring(mut t: ovel.core.Tree, theme: ovel.visual.Theme) -> FocusRing {
-    let fr = FocusRing {
-        top: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0, 1.0, theme.accent, theme.text)
-        bottom: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0, 1.0, theme.accent, theme.text)
-        left: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 0.0, theme.accent, theme.text)
-        right: t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 1.0, 0.0, theme.accent, theme.text)
+    let ids = [NO_NODE, NO_NODE]
+    for k in 0..2u64 {
+        ids[k] = t.add_node(NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
+        t.set_edge(ids[k], theme.accent)
+        t.set_paint_only(ids[k], true)
+        t.set_visible(ids[k], false)
     }
-    fr.show(mut t, false)
-    fr
-}
-
-priv fn FocusRing.show(fr: FocusRing, mut t: ovel.core.Tree, on: bool) {
-    t.set_visible(fr.top, on)
-    t.set_visible(fr.bottom, on)
-    t.set_visible(fr.left, on)
-    t.set_visible(fr.right, on)
+    FocusRing { outer: ids[0], inner: ids[1] }
 }
 
 pub fn FocusRing.follow(fr: FocusRing, mut t: ovel.core.Tree, focused: u32) {
     // Nor is there one round what cannot be seen, as a card whose page still closes.
-    if focused == NO_NODE || focused.to_u64() >= t.len() || !t.shown(focused) || t.opacity[focused.to_u64()] == 0.0 {
-        fr.show(mut t, false)
-        return
+    let on = focused != NO_NODE && focused.to_u64() < t.len() && t.shown(focused) && t.opacity[focused.to_u64()] != 0.0
+    let r = if on { screen_rect(t, focused) } else { ScreenRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, seen: false } }
+    if r.seen {
+        let round = std.f32.max(t.radius[focused.to_u64()] + RING_GAP, RING_RADIUS)
+        for (id, gap) in [(fr.outer, RING_GAP), (fr.inner, RING_GAP - 0.5)] {
+            let _ = t.set_rect(id, r.x - gap, r.y - gap, r.w + 2.0 * gap, r.h + 2.0 * gap)
+            t.set_radius(id, round + gap - RING_GAP)
+        }
     }
-    let r = screen_rect(t, focused)
-    if !r.seen {
-        fr.show(mut t, false)
-        return
-    }
-    let x = r.x - 2.0
-    let y = r.y - 2.0
-    let w = r.w + 4.0
-    let h = r.h + 4.0
-    let _ = t.set_rect(fr.top, x, y, w, 1.0)
-    let _ = t.set_rect(fr.bottom, x, y + h - 1.0, w, 1.0)
-    let _ = t.set_rect(fr.left, x, y, 1.0, h)
-    let _ = t.set_rect(fr.right, x + w - 1.0, y, 1.0, h)
-    fr.show(mut t, true)
+    t.set_visible(fr.outer, r.seen)
+    t.set_visible(fr.inner, r.seen)
 }
 
 /// Let the tabs answer the pointer through `touch`.

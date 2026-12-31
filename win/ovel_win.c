@@ -40,9 +40,10 @@ enum {
 #define WM_OCCLUSION (WM_APP + 1)
 
 // Draw program ops.
-enum { OP_DRAW = 1, OP_BEGIN = 2, OP_COMPOSITE = 3, OP_SCOPE = 4, OP_TURN = 5, OP_NEAR = 6 };
+enum { OP_DRAW = 1, OP_BEGIN = 2, OP_COMPOSITE = 3, OP_SCOPE = 4, OP_TURN = 5, OP_NEAR = 6, OP_GLASS = 7 };
 // The floats of ps_turned's constants, in an OP_TURN as their bits.
 #define TURN_FLOATS 24
+#define GLASS_INTS 13
 
 // Open flags.
 enum { OPEN_ACTIVATE = 1, OPEN_OFFSCREEN = 2, OPEN_WARP = 4 };
@@ -63,6 +64,13 @@ typedef struct {
     ID3D11ShaderResourceView *srv;
 } Image;
 
+// A pane's blurred picture, and the one between its passes. They hold
+// cap_w x cap_h points, at least as many as the pane needs.
+typedef struct {
+    Plane kept, half;
+    int cap_w, cap_h;
+} Frost;
+
 typedef struct {
     HWND hwnd;
     int activate, shown, tracking;
@@ -79,7 +87,7 @@ typedef struct {
     int full;            // the next draw redraws the whole target
     int dpi;
     ID3D11VertexShader *vs_quad, *vs_full;
-    ID3D11PixelShader *ps_quad, *ps_composite, *ps_turned;
+    ID3D11PixelShader *ps_quad, *ps_composite, *ps_turned, *ps_shrink, *ps_across, *ps_down;
     ID3D11InputLayout *layout;
     ID3D11Buffer *frame_cb, *views, *inst;
     ID3D11ShaderResourceView *views_srv;
@@ -94,6 +102,9 @@ typedef struct {
     ID3D11BlendState *blend;
     ID3D11RasterizerState *raster;
     Plane planes[MAX_PLANES];
+    Plane under;  // a copy of the frame, which a pane's blur reads
+    Frost *frosts;
+    int frost_cap;
     int32_t queue[QUEUE * EVENT_INTS];
     int queued;
     WCHAR high;  // a UTF-16 high surrogate waiting for its pair
@@ -296,42 +307,83 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void release_planes(void) {
-    for (int i = 0; i < MAX_PLANES; i++) {
-        Plane *p = &H.planes[i];
-        if (p->srv) ID3D11ShaderResourceView_Release(p->srv);
-        if (p->rtv) ID3D11RenderTargetView_Release(p->rtv);
-        if (p->tex) ID3D11Texture2D_Release(p->tex);
-        p->srv = NULL; p->rtv = NULL; p->tex = NULL;
-    }
+static void release_plane(Plane *p) {
+    RELEASE(p->srv);
+    RELEASE(p->rtv);
+    RELEASE(p->tex);
 }
 
-// A group layer the size of the target, made the first time it is used.
-static Plane *plane(int i) {
-    if (i < 0 || i >= MAX_PLANES) return NULL;
-    Plane *p = &H.planes[i];
-    if (p->tex) return p;
+static void release_planes(void) {
+    for (int i = 0; i < MAX_PLANES; i++) release_plane(&H.planes[i]);
+    release_plane(&H.under);
+}
+
+static void release_frosts(void) {
+    for (int i = 0; i < H.frost_cap; i++) {
+        release_plane(&H.frosts[i].kept);
+        release_plane(&H.frosts[i].half);
+    }
+    free(H.frosts);
+    H.frosts = NULL;
+    H.frost_cap = 0;
+}
+
+// Make `p` a texture that can be drawn into and read. 0, or -1.
+static int make_plane(Plane *p, int w, int h) {
     D3D11_TEXTURE2D_DESC d = {0};
-    d.Width = H.w; d.Height = H.h; d.MipLevels = 1; d.ArraySize = 1;
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM; d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(ID3D11Device_CreateTexture2D(H.dev, &d, NULL, &p->tex)) ||
         FAILED(ID3D11Device_CreateRenderTargetView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->rtv)) ||
         FAILED(ID3D11Device_CreateShaderResourceView(H.dev, (ID3D11Resource *)p->tex, NULL, &p->srv))) {
-        RELEASE(p->srv);
-        RELEASE(p->rtv);
-        RELEASE(p->tex);
-        return NULL;
+        release_plane(p);
+        return -1;
     }
-    return p;
+    return 0;
+}
+
+// A group layer the size of the target, made the first time it is used.
+static Plane *plane(int i) {
+    if (i < 0 || i >= MAX_PLANES) return NULL;
+    Plane *p = &H.planes[i];
+    return p->tex || make_plane(p, H.w, H.h) == 0 ? p : NULL;
+}
+
+// The points along a side of `n` pixels, as frost_side in glass.blood.
+static int frost_side(int n) {
+    return (n + 3) / 4;
+}
+
+// Room for the picture of pane `slot`, `w` x `h` pixels. 0, or -1.
+static int make_frost(int slot, int w, int h) {
+    if (slot < 0 || w <= 0 || h <= 0) return -1;
+    if (slot >= H.frost_cap) {
+        int cap = slot + 4;
+        Frost *next = realloc(H.frosts, cap * sizeof *next);
+        if (!next) return -1;
+        memset(next + H.frost_cap, 0, (cap - H.frost_cap) * sizeof *next);
+        H.frosts = next;
+        H.frost_cap = cap;
+    }
+    if (!H.under.tex && make_plane(&H.under, H.w, H.h) != 0) return -1;
+    Frost *f = &H.frosts[slot];
+    int pw = frost_side(w), ph = frost_side(h);
+    if (f->kept.tex && f->cap_w >= pw && f->cap_h >= ph) return 0;
+    release_plane(&f->kept);
+    release_plane(&f->half);
+    // A pane that grows does not need new textures at every step.
+    f->cap_w = (pw + 63) & ~63;
+    f->cap_h = (ph + 63) & ~63;
+    return make_plane(&f->kept, f->cap_w, f->cap_h) || make_plane(&f->half, f->cap_w, f->cap_h) ? -1 : 0;
 }
 
 // The length of the op at prog[i], or 0 when it is unknown or cut off.
 static size_t op_len(const int32_t *prog, size_t prog_len, size_t i) {
-    static const size_t lens[] = {0, 6, 2, 4, 5, 8 + TURN_FLOATS, 6};
+    static const size_t lens[] = {0, 6, 2, 4, 5, 8 + TURN_FLOATS, 6, GLASS_INTS};
     int32_t op = prog[i];
-    size_t n = op >= OP_DRAW && op <= OP_NEAR ? lens[op] : 0;
+    size_t n = op >= OP_DRAW && op <= OP_GLASS ? lens[op] : 0;
     return n <= prog_len - i ? n : 0;
 }
 
@@ -343,6 +395,7 @@ static int make_planes(const int32_t *prog, size_t prog_len) {
         int32_t op = prog[i];
         if (op == OP_DRAW && prog[i + 3] >= 0 && !plane(prog[i + 3])) return -1;
         if (op == OP_BEGIN && !plane(prog[i + 1])) return -1;
+        if (op == OP_GLASS && make_frost(prog[i + 2], prog[i + 5], prog[i + 6]) != 0) return -1;
         if ((op == OP_COMPOSITE || op == OP_TURN) &&
             (!plane(prog[i + 1]) || (prog[i + 2] >= 0 && !plane(prog[i + 2])))) return -1;
     }
@@ -377,6 +430,9 @@ static int make_pipeline(void) {
     if (FAILED(ID3D11Device_CreateVertexShader(H.dev, g_vs_full, sizeof g_vs_full, NULL, &H.vs_full))) return -32;
     if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_composite, sizeof g_ps_composite, NULL, &H.ps_composite))) return -33;
     if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_turned, sizeof g_ps_turned, NULL, &H.ps_turned))) return -39;
+    if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_shrink, sizeof g_ps_shrink, NULL, &H.ps_shrink))) return -40;
+    if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_across, sizeof g_ps_across, NULL, &H.ps_across))) return -41;
+    if (FAILED(ID3D11Device_CreatePixelShader(H.dev, g_ps_down, sizeof g_ps_down, NULL, &H.ps_down))) return -42;
     D3D11_INPUT_ELEMENT_DESC el[2] = {
         {"RECT", 0, DXGI_FORMAT_R32G32B32A32_SINT, 0, 0, D3D11_INPUT_PER_INSTANCE_DATA, 1},
         {"DATA", 0, DXGI_FORMAT_R32G32B32A32_UINT, 0, 16, D3D11_INPUT_PER_INSTANCE_DATA, 1},
@@ -532,6 +588,7 @@ static void release_gpu(void) {
         ID3D11DeviceContext_Flush(H.ctx);
     }
     release_planes();
+    release_frosts();
     release_images();
     RELEASE(H.atlas_srv);
     RELEASE(H.atlas);
@@ -544,6 +601,9 @@ static void release_gpu(void) {
     RELEASE(H.layout);
     RELEASE(H.ps_composite);
     RELEASE(H.ps_turned);
+    RELEASE(H.ps_shrink);
+    RELEASE(H.ps_across);
+    RELEASE(H.ps_down);
     RELEASE(H.vs_full);
     RELEASE(H.ps_quad);
     RELEASE(H.vs_quad);
@@ -889,6 +949,45 @@ static ID3D11RenderTargetView *target_of(int32_t t) {
     return p ? p->rtv : NULL;
 }
 
+// One pass of a blur: `from` through `ps` onto `w` x `h` points of `to`.
+static void blur_pass(Plane *from, Plane *to, ID3D11PixelShader *ps, int w, int h) {
+    ID3D11ShaderResourceView *nul = NULL;
+    ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &nul);
+    ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 1, &to->rtv, NULL);
+    ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &from->srv);
+    ID3D11DeviceContext_PSSetShader(H.ctx, ps, NULL, 0);
+    D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1};
+    D3D11_RECT all = {0, 0, w, h};
+    ID3D11DeviceContext_RSSetViewports(H.ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &all);
+    ID3D11DeviceContext_Draw(H.ctx, 3, 0);
+}
+
+// Blur the frame behind a pane into its picture. `g` is its OP_GLASS and
+// `seen` the part of it on the target. The caller sets the state again.
+static void blur_behind(const int32_t *g, D3D11_RECT seen) {
+    Frost *f = &H.frosts[g[2]];
+    int w = frost_side(g[5]), h = frost_side(g[6]);
+    ID3D11Resource *frame = NULL;
+    ID3D11RenderTargetView_GetResource(H.rtv, &frame);
+    D3D11_BOX box = {seen.left, seen.top, 0, seen.right, seen.bottom, 1};
+    ID3D11DeviceContext_CopySubresourceRegion(H.ctx, (ID3D11Resource *)H.under.tex, 0, seen.left, seen.top, 0, frame, 0, &box);
+    ID3D11Resource_Release(frame);
+    memset(H.turn, 0, sizeof H.turn);
+    float *source = H.turn + 12, *middle = H.turn + 20;
+    source[0] = (float)seen.left; source[1] = (float)seen.top;
+    source[2] = (float)seen.right; source[3] = (float)seen.bottom;
+    middle[0] = (float)g[3]; middle[1] = (float)g[4]; middle[2] = (float)g[11];
+    update_frame_cb(1);
+    ID3D11DeviceContext_VSSetShader(H.ctx, H.vs_full, NULL, 0);
+    blur_pass(&H.under, &f->kept, H.ps_shrink, w, h);
+    source[0] = source[1] = 0;
+    source[2] = (float)w; source[3] = (float)h;
+    update_frame_cb(1);
+    blur_pass(&f->kept, &f->half, H.ps_across, w, h);
+    blur_pass(&f->half, &f->kept, H.ps_down, w, h);
+}
+
 // Draw the frame: per damage rect (x0, y0, x1, y1 each; none, or `full`,
 // means the whole target), clear it to `clear` and run `prog`, scissored
 // to the rect. Then present, naming the rects. 0 when drawn, 1 when the
@@ -967,6 +1066,25 @@ int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects
             } else if (op == OP_NEAR) {
                 D3D11_RECT to = {prog[i + 1], prog[i + 2], prog[i + 3], prog[i + 4]};
                 if (is_empty(cut(to, r)) && prog[i + 5] > 0) len += (size_t)prog[i + 5];
+            } else if (op == OP_GLASS) {
+                const int32_t *g = prog + i;
+                D3D11_RECT all = {0, 0, H.w, H.h}, seen = {g[7], g[8], g[9], g[10]};
+                seen = cut(seen, all);
+                if (is_empty(cut(seen, r))) continue;
+                // One that is stale is damaged whole, so all behind it is drawn by now.
+                if (g[12] || full) {
+                    blur_behind(g, seen);
+                    ID3D11DeviceContext_RSSetViewports(H.ctx, 1, &vp);
+                    ID3D11DeviceContext_RSSetScissorRects(H.ctx, 1, &scope);
+                    quad_state();
+                }
+                ID3D11DeviceContext_OMSetRenderTargets(H.ctx, 1, &H.rtv, NULL);
+                bound = -1;
+                if (H.alpha != 1) update_frame_cb(1);
+                ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &H.frosts[g[2]].kept.srv);
+                ID3D11DeviceContext_DrawInstanced(H.ctx, 4, 1, 0, (UINT)g[1]);
+                ID3D11ShaderResourceView *nul = NULL;
+                ID3D11DeviceContext_PSSetShaderResources(H.ctx, 1, 1, &nul);
             } else {
                 Plane *from = plane(prog[i + 1]);
                 ID3D11RenderTargetView *into = target_of(prog[i + 2]);
