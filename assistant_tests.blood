@@ -1,0 +1,298 @@
+/// What is around an assistant, text that lives, and what is drawn around the pointer.
+namespace ovel.assistant_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn page() -> ovel.core.Tree {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let _ = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 400.0, 300.0, theme().bg, 0u32)
+    t
+}
+
+fn drawn(mut t: ovel.core.Tree, w: u32, h: u32) -> ovel.render.FrameBuffer {
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let fb = ovel.render.FrameBuffer.new(w, h, theme().bg)
+    ovel.render.rasterize(dl, mut fb)
+    fb
+}
+
+/// Pixels that are not the page's color.
+fn inked(fb: ovel.render.FrameBuffer) -> u64 {
+    let n: u64 = 0u64
+    for p in fb.pixels { if p != theme().bg { n = n + 1u64 } }
+    n
+}
+
+fn shown(t: ovel.core.Tree, id: u32) -> str { t.text_str(id) }
+
+test "pointer: an edge shows without a fill, and a click goes through paint" {
+    let t = page()
+    let b = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 20.0, 40.0, 20.0, 0u32, 0u32)
+    t.set_edge(b, 0xFFFFFFFFu32)
+    let fb = drawn(mut t, 200u32, 120u32)
+    assert fb.pixel_at(41u32, 40u32) == 0xFFFFFFFFu32 && fb.pixel_at(60u32, 60u32) == theme().bg
+    // Half an edge over half a fill, and the fill alone inside.
+    t.set_bg(b, 0xFF000080u32)
+    t.set_edge(b, 0x00FF0080u32)
+    let half = drawn(mut t, 200u32, 120u32)
+    let (rim, inside) = (half.pixel_at(60u32, 40u32), half.pixel_at(60u32, 60u32))
+    assert ((rim >> 16u32) & 255u32) > 120u32 && (rim >> 24u32) > 60u32 && (rim >> 24u32) < (inside >> 24u32)
+    // In a group it looks the same.
+    t.set_group(b, true)
+    let grouped = drawn(mut t, 200u32, 120u32)
+    for shift in [24u32, 16u32, 8u32] {
+        let (p, q) = ((rim >> shift) & 255u32, (grouped.pixel_at(60u32, 40u32) >> shift) & 255u32)
+        assert std.num.max(p, q) - std.num.min(p, q) <= 2u32
+    }
+    // A faded one takes its edge along.
+    t.set_opacity(b, 0.0)
+    assert inked(drawn(mut t, 200u32, 120u32)) == 0u64
+    assert ovel.input.hit_test(t, 30.0, 30.0) == b
+    t.set_paint_only(b, true)
+    assert ovel.input.hit_test(t, 30.0, 30.0) == 0u32
+}
+
+test "pointer: the trail follows, gets old and is gone" {
+    let t = page()
+    let r = ovel.pointer.trail(mut t, 0u16, theme())
+    assert !r.tick(mut t, 0.016)
+    for i in 0..12u64 {
+        r.on_move(20.0 + i.to_f32() * 6.0, 40.0)
+        assert r.tick(mut t, 0.01)
+    }
+    let fb = drawn(mut t, 240u32, 160u32)
+    // Thick and bright at the pointer, thin at the other end.
+    assert fb.pixel_at(166u32, 80u32) != theme().bg && fb.pixel_at(166u32, 82u32) != theme().bg
+    assert fb.pixel_at(50u32, 84u32) == theme().bg
+    assert ovel.input.hit_test(t, 80.0, 40.0) == 0u32
+    // The strokes are no more than its length asks for.
+    assert r.used > 10u64 && r.used < 30u64
+    let n: u32 = 0u32
+    while r.tick(mut t, 0.05) { n = n + 1u32 }
+    assert n > 3u32 && n < 10u32 && inked(drawn(mut t, 240u32, 160u32)) == 0u64
+    assert !r.tick(mut t, 0.05)
+}
+
+test "pointer: the ring goes round what one can press" {
+    let t = page()
+    let b = ovel.widgets.button(mut t, NO, 0u16, theme(), "Save", 40.0, 15.0).node_id
+    t.move_to(b, 100.0, 50.0)
+    let r = ovel.pointer.ring(mut t, 0u16, theme())
+    r.on_move(t, NO, 30.0, 30.0)
+    r.finish(mut t)
+    let i = r.node.to_u64()
+    assert t.x[i] == 22.5 && t.w[i] == 15.0 && ovel.input.hit_test(t, 30.0, 30.0) == 0u32
+    r.on_move(t, ovel.input.hit_test(t, 110.0, 55.0), 110.0, 55.0)
+    let n: u32 = 0u32
+    while r.tick(mut t, 0.016) { n = n + 1u32 }
+    assert n > 10u32 && n < 120u32
+    assert std.f32.abs(t.x[i] - 98.0) < 0.1 && std.f32.abs(t.w[i] - 44.0) < 0.1 && std.f32.abs(t.h[i] - 19.0) < 0.1
+    assert ovel.input.hit_test(t, 110.0, 55.0) == b
+    r.on_leave()
+    r.finish(mut t)
+    t.set_visible(b, false)
+    assert inked(drawn(mut t, 400u32, 200u32)) == 0u64
+}
+
+test "pointer: sparks fly from each click, and a fifth takes the place of the first" {
+    let t = page()
+    let s = ovel.pointer.sparks(mut t, 0u16, theme())
+    let nodes = t.len()
+    for i in 0..5u64 { s.on_press(40.0 + 50.0 * i.to_f32(), 60.0) }
+    assert s.tick(mut t, 0.15)
+    let fb = drawn(mut t, 600u32, 240u32)
+    let first: u64 = 0u64
+    for y in 60u32..180u32 { for x in 40u32..120u32 { if fb.pixel_at(x, y) != theme().bg { first = first + 1u64 } } }
+    assert first == 0u64 && inked(fb) > 200u64 && t.len() == nodes
+    s.finish(mut t)
+    assert inked(drawn(mut t, 600u32, 240u32)) == 0u64 && !s.tick(mut t, 0.1)
+}
+
+test "living: a light runs over a text without a change of the text" {
+    let t = page()
+    let id = ovel.widgets.label(mut t, NO, 0u16, theme(), "Looking for trains", 10.0, 10.0).node_id
+    let s = ovel.living.shimmer(mut t, id, 0x808080FFu32, 0xFFFFFFFFu32)
+    let nodes = t.len()
+    assert s.tick(mut t, 0.75)
+    let inks = t.inks(id)
+    assert inks.len() > 3u64 && t.len() == nodes
+    let best: u32 = 0u32
+    for k in inks { best = std.num.max(best, k.color) }
+    assert best > 0xF0F0F0FFu32
+    // Between two runs there is none.
+    let _ = s.tick(mut t, 0.8)
+    assert t.inks(id).len() == 0u64
+    s.set(mut t, false)
+    assert !s.tick(mut t, 1.0) && t.inks(id).len() == 0u64
+}
+
+test "living: words of an answer come in one after another, in one node" {
+    let t = page()
+    let s = ovel.living.stream_text(mut t, NO, 0u16, theme(), 10.0, 10.0, 90.0)
+    let nodes = t.len()
+    s.push(mut t, "The night tr")
+    s.push(mut t, "ain leaves")
+    assert shown(t, s.node) == "The night train leaves" && t.len() == nodes
+    // The word that got longer goes on as it was: four words, not five.
+    assert s.begins.len() == 4u64
+    let one = s.height(t)
+    assert s.tick(mut t, 0.1)
+    let inks = t.inks(s.node)
+    assert inks.len() == 4u64 && (inks[0].color & 255u32) > (inks[1].color & 255u32) && (inks[1].color & 255u32) > (inks[3].color & 255u32)
+    s.push(mut t, " at nine and gets there before the sun is up")
+    assert s.height(t) > one
+    let n: u32 = 0u32
+    while s.tick(mut t, 0.05) { n = n + 1u32 }
+    assert n < 40u32 && t.inks(s.node).len() == 0u64
+    s.clear(mut t)
+    assert shown(t, s.node) == "" && !s.tick(mut t, 0.1)
+}
+
+test "living: letters are found out, and those that stay do not change" {
+    let t = page()
+    let d = ovel.living.decode_text(mut t, NO, 0u16, theme(), 10.0, 10.0, 1.0, 12u64)
+    let nodes = t.len()
+    d.set(mut t, "Signal lost")
+    let _ = d.tick(mut t, 0.1)
+    let wrong: u64 = 0u64
+    for k in 0..d.places.len() { if t.text(d.ids[k])[0] != d.text[d.places[k].at] { wrong = wrong + 1u64 } }
+    assert d.places.len() == 10u64 && wrong > 6u64
+    let n: u32 = 0u32
+    while d.tick(mut t, 0.05) { n = n + 1u32 }
+    assert n > 5u32 && n < 40u32
+    d.set(mut t, "Signal found")
+    let _ = d.tick(mut t, 0.1)
+    assert shown(t, d.ids[0]) == "S" && t.fg[d.ids[0].to_u64()] == theme().text
+    d.finish(mut t)
+    let all = ""
+    for k in 0..d.places.len() { all.push(shown(t, d.ids[k])) }
+    assert all == "Signalfound" && t.len() == nodes
+}
+
+/// The letters that `a` keeps when it turns into `b`.
+fn kept(a: str, b: str) -> str {
+    let t = page()
+    let (pa, pb) = (Vec.new<ovel.living.Place>(), Vec.new<ovel.living.Place>())
+    ovel.living.lay(t, a, 0.0, 1.0, mut pa)
+    ovel.living.lay(t, b, 0.0, 1.0, mut pb)
+    let s = ""
+    for (i, _) in ovel.living.shared(a, pa, b, pb) { s.push(std.text.from_utf8_lossy(std.bytes.of_str(a)[pa[i].at..pa[i].end])) }
+    s
+}
+
+test "living: a word that turns into another keeps the letters both have" {
+    assert kept("kitten", "sitting") == "ittn"
+    assert kept("", "a") == "" && kept("same", "same") == "same"
+    assert kept("naïve é", "naïf é") == "naïé"
+    let t = page()
+    let m = ovel.living.morph_text(mut t, NO, 0u16, theme(), "Listening", 10.0, 10.0, 1.5, 10u64)
+    let nodes = t.len()
+    m.set(mut t, "Thinking")
+    assert m.tick(mut t, 0.3)
+    // Again before it is there: what still went is gone.
+    m.set(mut t, "Speaking")
+    m.finish(mut t)
+    let lit: u64 = 0u64
+    for g in m.glyphs { if (t.fg[g.id.to_u64()] & 255u32) > 0u32 { lit = lit + 1u64 } }
+    assert lit == 8u64 && !m.tick(mut t, 0.1) && t.len() <= nodes + 8u64
+    for k in 0..m.places.len() {
+        let g = m.glyphs[m.slots[k]]
+        assert std.f32.abs(t.x[g.id.to_u64()] - m.places[k].x) < 0.01
+        assert t.text(g.id)[0] == m.text[m.places[k].at]
+    }
+}
+
+test "assistant: the ball moves with the voice and rests when idle" {
+    let t = page()
+    let images = ovel.image.Images.new()
+    let b = ovel.backdrop.voice_ball(mut t, NO, 0u16, 10.0, 10.0, 60.0)
+    // One picture, and then none: it lies still.
+    assert !b.tick(mut t, mut images, 0.016)
+    let changes = images.changes
+    assert !b.tick(mut t, mut images, 0.1) && images.changes == changes
+    let at = images.find(t.image_of(b.node)) ?? 0u64
+    let px = images.list[at].pixels
+    assert px.len() == 14400u64
+    // Clear at the corner, whole in the middle, and light between.
+    assert (px[0] & 255u32) == 0u32 && (px[60u64 * 120u64 + 60u64] & 255u32) == 255u32
+    let rim = px[60u64 * 120u64 + 14u64] & 255u32
+    assert rim > 0u32 && rim < 200u32
+    b.set(.Speaking, 1.0)
+    for _ in 0..20u64 { assert b.tick(mut t, mut images, 0.04) }
+    assert images.changes > changes && b.now[0].value > 0.9
+    // Out of view no picture is made.
+    b.move_to(mut t, 10.0, -500.0)
+    let _ = b.tick(mut t, mut images, 0.04)
+    b.set(.Idle, 0.0)
+    let n: u32 = 0u32
+    while b.tick(mut t, mut images, 0.05) { n = n + 1u32 }
+    assert n > 5u32 && n < 100u32
+}
+
+test "assistant: the prompt box grows, sends and stops" {
+    let t = page()
+    let p = ovel.assistant.prompt_box(mut t, NO, 0u16, theme(), "Ask anything", 10.0, 280.0, 300.0)
+    let f = p.field.box_id
+    let low = p.height(t)
+    assert p.on_key(mut t, f, ovel.input.KEY_ENTER, 0u8) == .Done && p.on_click(mut t, p.button) == .Done
+    assert p.on_text(mut t, f, "Two lines") && !p.on_text(mut t, NO, "x")
+    let _ = p.on_key(mut t, f, ovel.input.KEY_ENTER, ovel.input.MOD_SHIFT)
+    let _ = p.on_text(mut t, f, "here")
+    assert p.words() == "Two lines\nhere" && p.height(t) > low
+    // It grows up from its lower edge.
+    let i = p.node.to_u64()
+    assert std.f32.abs(t.y[i] + t.h[i] - 280.0) < 0.01
+    let key = p.attach(mut t, ovel.icons.FILE, "a file with a very long name indeed.txt", "2 KB")
+    let other = p.attach(mut t, ovel.icons.FILE, "b", "")
+    let nodes = t.len()
+    assert key != other && t.text(p.files[0].name).len() < 30u64
+    assert p.on_click(mut t, p.files[0].close) == .Removed(key)
+    let _ = p.attach(mut t, ovel.icons.FILE, "c", "")
+    assert t.len() == nodes && shown(t, p.files[0].name) == "c"
+    assert p.on_key(mut t, f, ovel.input.KEY_ENTER, 0u8) == .Send
+    assert p.take(mut t) == "Two lines\nhere" && !p.can_send() && p.height(t) == low
+    p.set_busy(mut t, true)
+    assert p.tick(mut t, 0.016) && p.on_click(mut t, p.button) == .Stop
+    let _ = p.on_text(mut t, f, "next")
+    assert p.on_key(mut t, f, ovel.input.KEY_ENTER, 0u8) == .Done
+    p.set_busy(mut t, false)
+    let n: u32 = 0u32
+    while p.tick(mut t, 0.05) { n = n + 1u32 }
+    assert n < 100u32
+    assert p.on_key(mut t, p.button, ovel.input.KEY_SPACE, 0u8) == .Send
+}
+
+test "assistant: steps come, are done and fold up" {
+    let t = page()
+    let s = ovel.assistant.thinking_steps(mut t, NO, 0u16, theme(), "Thinking", 10.0, 10.0, 200.0)
+    let none = s.height()
+    s.push(mut t, "Looking at trains")
+    s.note(mut t, "14 connections")
+    for _ in 0..80u64 { assert s.tick(mut t, 0.016) }
+    assert s.height() > none + 15.0 && shown(t, s.clock) == "0:01"
+    let one = s.height()
+    s.push(mut t, "Checking the weather")
+    for _ in 0..40u64 { let _ = s.tick(mut t, 0.016) }
+    // The first has its check mark, and a line goes to the second.
+    assert s.height() > one && t.bg[s.steps[0].disc.to_u64()] == theme().accent && t.bg[s.steps[1].disc.to_u64()] == 0u32
+    assert t.h[s.steps[0].way.to_u64()] > 5.0
+    s.finish(mut t, "Thought for")
+    let n: u32 = 0u32
+    while s.tick(mut t, 0.05) { n = n + 1u32 }
+    assert n < 20u32 && s.height() == none && shown(t, s.title) == "Thought for"
+    // Closed, the list takes no click.
+    assert ovel.input.hit_test(t, 40.0, 40.0) == 0u32
+    assert s.on_key(mut t, s.head, ovel.input.KEY_ENTER)
+    s.settle(mut t)
+    assert s.height() > one
+    let nodes = t.len()
+    s.begin(mut t, "Thinking")
+    s.push(mut t, "Again")
+    s.push(mut t, "And again")
+    assert s.count == 2u64 && t.len() == nodes && s.height() < one
+}

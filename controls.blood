@@ -508,7 +508,7 @@ pub struct TextInput {
     placeholder: str
     ink: u32
     muted: u32
-    /// Lines the box shows: 1 for `text_input`.
+    /// Lines the box shows: 1 for `text_input`, and what `set_rows` said for `text_area`.
     rows: u64
     /// The text's lines, wrapped as the renderer wraps them.
     lines: Vec<ovel.text.WrapLine>
@@ -607,6 +607,16 @@ pub fn TextInput.place(mut ti: TextInput, mut t: ovel.core.Tree, x: f32, y: f32,
     if t.set_rect(ti.box_id, x, y, w, t.h[ti.box_id.to_u64()]) { ti.refresh(mut t) }
 }
 
+/// Bring the text along after the field's box was moved.
+pub fn TextInput.reflow(mut ti: TextInput, mut t: ovel.core.Tree) { ti.refresh(mut t) }
+
+/// Let an area show `rows` lines, from 1 on.
+pub fn TextInput.set_rows(mut ti: TextInput, mut t: ovel.core.Tree, rows: u64) requires rows > 0u64 && !ti.ed.single_line {
+    let b = ti.box_id.to_u64()
+    ti.rows = rows
+    if t.set_rect(ti.box_id, t.x[b], t.y[b], t.w[b], t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0) { ti.refresh(mut t) }
+}
+
 /// The current text (allocates; `ed.text` holds the bytes).
 pub fn TextInput.content(ti: TextInput) -> str {
     ti.ed.content()
@@ -676,7 +686,7 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     let (left, room) = (t.x[b] + FIELD_PAD, t.w[b] - 2.0 * FIELD_PAD)
     // One line grows sideways to fit its text; several wrap at the box.
     let fi = t.font_of(i)
-    let tw = if ti.rows == 1u64 {
+    let tw = if ti.ed.single_line {
         let shown = if empty { t.fonts[fi].box_w(ti.placeholder) } else { t.fonts[fi].box_w(ti.ed.text) }
         std.num.max(room, shown + t.fonts[fi].advance(32u32))
     } else {
@@ -873,8 +883,8 @@ pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, 
     let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
     if up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN {
         let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
-        if ti.rows == 1u64 || ctrl || (page && cmd) { return .Ignored }
-        let step = if page { ti.rows - 1u64 } else { 1u64 }
+        if ti.ed.single_line || ctrl || (page && cmd) { return .Ignored }
+        let step = if page { std.num.max(ti.rows, 2u64) - 1u64 } else { 1u64 }
         let last = ti.line_count() - 1u64
         let to = if up { li - std.num.min(li, step) } else { std.num.min(li + step, last) }
         // Past the first or last line the caret jumps to the text's start
@@ -914,7 +924,7 @@ pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, 
         }
     } else if key == ovel.input.KEY_HOME || key == ovel.input.KEY_END {
         ti.ed.place(if plain { line_end } else if back { 0u64 } else { ti.ed.text.len() }, shift)
-    } else if key == ovel.input.KEY_ENTER && ti.rows > 1u64 && plain {
+    } else if key == ovel.input.KEY_ENTER && !ti.ed.single_line && plain {
         ti.ed.insert("\n")
     } else {
         return .Ignored

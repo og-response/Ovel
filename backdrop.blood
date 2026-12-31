@@ -208,6 +208,8 @@ fn Backdrop.paint(mut b: Backdrop, mut t: ovel.core.Tree, mut images: ovel.image
     let zoom = t.zoom
     let (w, h) = (std.f32.max((b.w * zoom).round(), 1.0), std.f32.max((b.h * zoom).round(), 1.0))
     let apart = std.f32.max((spacing(b.kind) * 0.5 * zoom).round(), 1.0)
+    // Folds shine in lines so bright that points farther apart show as steps.
+    if b.kind == SATIN { apart = std.f32.min(apart, 5.0) }
     while w * h > MOST * apart * apart { apart = apart + 1.0 }
     let (gw, gh) = ((w / apart).ceil().to_u64(), (h / apart).ceil().to_u64())
     let step = b.w * 2.0 / gw.to_f32()

@@ -1,0 +1,630 @@
+/// Ovel Assistant — what an app needs around a model: the box one asks in,
+/// and the steps it thinks in. The ball one speaks with is
+/// `ovel.backdrop.voice_ball`, and an answer that grows `ovel.living.stream_text`.
+namespace ovel.assistant
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+fn faded(rgba: u32, share: f32) -> u32 {
+    ovel.display.with_alpha(rgba, ((rgba & 255u32).to_f32() * std.f32.clamp(share, 0.0, 1.0) + 0.5).to_u32())
+}
+
+// -------------------------------------------------------------- prompt box
+
+/// The space inside the box, between its parts, the side of its buttons, the
+/// size of what is attached, and the most lines before the text scrolls.
+const PAD: f32 = 7.0
+const GAP: f32 = 5.0
+const BUTTON: f32 = 17.0
+const CHIP_W: f32 = 104.0
+const CHIP_H: f32 = 25.0
+const TILE: f32 = 17.0
+const ROWS: u64 = 8u64
+
+/// What a click or a key did in a `PromptBox`.
+@derive(Eq, Show)
+pub enum PromptReply {
+    /// Not for the box.
+    Ignored
+    Done
+    /// Send what is in it: `take` gives the words and empties the box.
+    Send
+    /// Stop the assistant, then say `set_busy(false)`.
+    Stop
+    /// The user took away what was attached under this key.
+    Removed(u64)
+    /// What the text field asks of the clipboard.
+    Field(ovel.controls.KeyReply)
+}
+
+@derive(Copy, Eq, Show)
+struct Attached {
+    /// 0 for a free place.
+    key: u64
+    node: u32
+    tile: u32
+    icon: u32
+    name: u32
+    note: u32
+    close: u32
+}
+
+/// A button or a choice of the app's in the lower row.
+@derive(Copy, Eq, Show)
+struct Tool {
+    node: u32
+    icon: u32
+    words: u32
+}
+
+/// The box in which the user writes to an assistant: a text that grows with
+/// its lines, what is attached above it, and below it the app's own buttons
+/// and the one that sends. Enter sends, Shift-Enter begins a line. While the
+/// assistant works two lights run round the box, and the button stops it.
+pub struct PromptBox {
+    node: u32
+    field: ovel.controls.TextInput
+    /// The round button.
+    button: u32
+    arrow: u32
+    square: u32
+    files: Vec<Attached>
+    keys: u64
+    tools: Vec<Tool>
+    lights: [ovel.work.BusyCard; 2]
+    busy: bool
+    focused: bool
+    /// From the arrow at 0 to the square at 1, and from nothing to send to something.
+    turn: ovel.motion.Glide
+    ready: ovel.motion.Glide
+    layer: u16
+    x: f32
+    /// Where it ends below. It grows up from there.
+    bottom: f32
+    w: f32
+    theme: ovel.visual.Theme
+}
+
+/// The box between `x` and `x + w`, with its lower edge at `bottom`.
+pub fn prompt_box(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, bottom: f32, w: f32) -> PromptBox requires w > 2.0 * PAD + 4.0 * BUTTON {
+    let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, bottom, w, 10.0, 10.0, theme.surface).node_id
+    let field = ovel.controls.text_area(mut t, node, layer, theme, placeholder, x + PAD - 2.0, bottom, w - 2.0 * PAD + 4.0, 2u64)
+    t.set_bg(field.box_id, 0u32)
+    t.set_edge(field.box_id, 0u32)
+    field.set_rows(mut t, 1u64)
+    let button = t.add_node(node, ovel.core.KIND_BUTTON, layer, x + w - PAD - BUTTON, bottom - PAD - BUTTON, BUTTON, BUTTON, theme.surface_alt, theme.text)
+    t.set_radius(button, 0.5 * BUTTON)
+    let arrow = ovel.display.smooth_icon(mut t, button, layer, ovel.icons.ARROW_UP, x + w - PAD - BUTTON + 4.0, bottom - PAD - BUTTON + 4.0, BUTTON - 8.0, theme.text_muted)
+    let square = t.add_node(button, ovel.core.KIND_BOX, layer, x + w, bottom, 0.0, 0.0, 0u32, theme.text)
+    t.set_radius(square, 1.25)
+    let one = ovel.work.running_light(mut t, node, layer, x, bottom, w, 10.0, 10.0, 0xF6D9B4FFu32, 0xC98BA6FFu32, 0.0)
+    let two = ovel.work.running_light(mut t, node, layer, x, bottom, w, 10.0, 10.0, 0x8FA6F2FFu32, 0x3F5FC4FFu32, 0.5)
+    let p = PromptBox {
+        node, field, button, arrow, square, files: Vec.new<Attached>(), keys: 0u64, tools: Vec.new<Tool>(), lights: [one, two], busy: false, focused: false
+        turn: ovel.motion.glide(0.0, 0.2), ready: ovel.motion.glide(0.0, 0.2), layer, x, bottom, w, theme
+    }
+    p.arrange(mut t)
+    p.paint(mut t)
+    p
+}
+
+/// Add a button to the lower row, with an icon, words or both. Its node is
+/// for the app to compare a click with.
+pub fn PromptBox.tool(mut p: PromptBox, mut t: ovel.core.Tree, icon: u32, words: str) -> u32 {
+    let y = p.bottom - PAD - BUTTON
+    let x = p.x + PAD
+    for k in p.tools { x = x + t.w[k.node.to_u64()] + 3.0 }
+    let has_icon = icon != 0u32
+    let has_words = words != ""
+    let ww = if has_words { ovel.widgets.text_width(t, words) } else { 0.0 }
+    let w = if has_words { ww + 8.0 + (if has_icon { 11.0 } else { 0.0 }) } else { BUTTON }
+    let node = t.add_node(p.node, ovel.core.KIND_BUTTON, p.layer, x, y, w, BUTTON, 0u32, p.theme.text)
+    t.set_radius(node, 0.5 * BUTTON)
+    let shown = if has_icon { ovel.display.smooth_icon(mut t, node, p.layer, icon, x + (if has_words { 5.0 } else { 4.0 }), y + 4.0, 9.0, p.theme.text_muted) } else { NO_NODE }
+    let label = if has_words { ovel.widgets.label(mut t, node, p.layer, p.theme, words, x + w - 4.0 - ww, y + 0.5 * (BUTTON - ovel.widgets.text_height(t, 1u64))).node_id } else { NO_NODE }
+    if has_words { t.set_fg(label, p.theme.text_muted) }
+    p.tools.push(Tool { node, icon: shown, words: label })
+    node
+}
+
+/// The words in the box now.
+pub fn PromptBox.words(p: PromptBox) -> str { p.field.content() }
+
+/// Something is there to send.
+pub fn PromptBox.can_send(p: PromptBox) -> bool {
+    for f in p.files { if f.key != 0u64 { return true } }
+    for b in p.field.ed.text { if b != 32u8 && b != 10u8 && b != 9u8 { return true } }
+    false
+}
+
+/// The words to send. The box is empty then, without what was attached.
+pub fn PromptBox.take(mut p: PromptBox, mut t: ovel.core.Tree) -> str {
+    let s = p.field.content()
+    p.field.set_content(mut t, "")
+    for i in 0..p.files.len() { p.hide(mut t, i) }
+    p.arrange(mut t)
+    s
+}
+
+/// Put other words into the box, as one of a few questions the app proposes.
+pub fn PromptBox.set_words(mut p: PromptBox, mut t: ovel.core.Tree, s: str) {
+    p.field.set_content(mut t, s)
+    p.arrange(mut t)
+}
+
+/// Attach something, with a few words under its name such as its size.
+/// Returns its key.
+pub fn PromptBox.attach(mut p: PromptBox, mut t: ovel.core.Tree, icon: u32, name: str, note: str) -> u64 {
+    p.keys = p.keys + 1u64
+    let i: u64 = 0u64
+    while i < p.files.len() && p.files[i].key != 0u64 { i = i + 1u64 }
+    if i == p.files.len() {
+        let node = t.add_node(p.node, ovel.core.KIND_BOX, p.layer, p.x, p.bottom, CHIP_W, CHIP_H, p.theme.surface_alt, p.theme.text)
+        t.set_radius(node, 6.0)
+        t.set_edge(node, p.theme.border)
+        let tile = t.add_node(node, ovel.core.KIND_BOX, p.layer, p.x, p.bottom, TILE, TILE, p.theme.surface, p.theme.text)
+        t.set_radius(tile, 4.0)
+        let sign = ovel.display.smooth_icon(mut t, tile, p.layer, icon, p.x, p.bottom, 9.0, p.theme.text)
+        let words = ovel.widgets.label(mut t, node, p.layer, p.theme, name, p.x, p.bottom).node_id
+        let small = ovel.widgets.label(mut t, node, p.layer, p.theme, note, p.x, p.bottom).node_id
+        t.set_fg(small, p.theme.text_muted)
+        let close = ovel.display.smooth_icon(mut t, node, p.layer, ovel.icons.CLOSE, p.x, p.bottom, 8.0, p.theme.text_muted)
+        t.set_focusable(close, true)
+        p.files.push(Attached { key: 0u64, node, tile, icon: sign, name: words, note: small, close })
+    }
+    let f = p.files[i]
+    let room = CHIP_W - TILE - 21.0
+    t.set_text(f.name, ovel.widgets.ellipsized(t, name, room))
+    t.set_text(f.note, ovel.widgets.ellipsized(t, note, room))
+    ovel.display.set_smooth_icon(mut t, f.icon, icon)
+    t.set_visible(f.node, true)
+    p.files[i].key = p.keys
+    p.arrange(mut t)
+    p.keys
+}
+
+/// Take away what has this key.
+pub fn PromptBox.detach(mut p: PromptBox, mut t: ovel.core.Tree, key: u64) {
+    if key == 0u64 { return }
+    for i in 0..p.files.len() { if p.files[i].key == key { p.hide(mut t, i) } }
+    p.arrange(mut t)
+}
+
+fn PromptBox.hide(mut p: PromptBox, mut t: ovel.core.Tree, i: u64) {
+    p.files[i].key = 0u64
+    t.set_visible(p.files[i].node, false)
+}
+
+pub fn PromptBox.height(p: PromptBox, t: ovel.core.Tree) -> f32 { t.h[p.node.to_u64()] }
+
+/// Another place or width.
+pub fn PromptBox.place(mut p: PromptBox, mut t: ovel.core.Tree, x: f32, bottom: f32, w: f32) {
+    p.x = x
+    p.bottom = bottom
+    p.w = w
+    p.arrange(mut t)
+}
+
+/// Put everything where the lines of the text and what is attached leave it.
+fn PromptBox.arrange(mut p: PromptBox, mut t: ovel.core.Tree) {
+    let left = p.x + PAD
+    let row = p.bottom - PAD - BUTTON
+    p.field.place(mut t, left - 2.0, t.y[p.field.box_id.to_u64()], p.w - 2.0 * PAD + 4.0)
+    let rows = std.num.min(p.field.line_count(), ROWS)
+    if rows != p.field.rows { p.field.set_rows(mut t, rows) }
+    let fh = t.h[p.field.box_id.to_u64()]
+    let count: u64 = 0u64
+    for f in p.files { if f.key != 0u64 { count = count + 1u64 } }
+    let across = std.num.max(((p.w - 2.0 * PAD + GAP) / (CHIP_W + GAP)).to_u64(), 1u64)
+    let ups = (count + across - 1u64) / across
+    let fy = row - GAP - fh
+    let top = fy - PAD - ups.to_f32() * (CHIP_H + GAP)
+    let _ = t.set_rect(p.node, p.x, top, p.w, p.bottom - top)
+    if t.y[p.field.box_id.to_u64()] != fy {
+        t.move_to(p.field.box_id, left - 2.0, fy)
+        p.field.reflow(mut t)
+    }
+    let k: u64 = 0u64
+    for f in p.files {
+        if f.key == 0u64 { continue }
+        let (cx, cy) = (left + (k % across).to_f32() * (CHIP_W + GAP), top + PAD + (k / across).to_f32() * (CHIP_H + GAP))
+        t.move_to(f.node, cx, cy)
+        t.move_to(f.tile, cx + 4.0, cy + 4.0)
+        t.move_to(f.icon, cx + 8.0, cy + 8.0)
+        let lh = ovel.widgets.text_height(t, 1u64)
+        t.move_to(f.name, cx + TILE + 6.0, cy + 0.5 * CHIP_H - lh + 1.0)
+        t.move_to(f.note, cx + TILE + 6.0, cy + 0.5 * CHIP_H - 1.0)
+        t.move_to(f.close, cx + CHIP_W - 12.0, cy + 0.5 * CHIP_H - 4.0)
+        k = k + 1u64
+    }
+    let x = left
+    for q in p.tools {
+        let (dx, dy) = (x - t.x[q.node.to_u64()], row - t.y[q.node.to_u64()])
+        for id in [q.node, q.icon, q.words] { if id != NO_NODE { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) } }
+        x = x + t.w[q.node.to_u64()] + 3.0
+    }
+    for i in 0..2u64 { p.lights[i].fit(p.x, top, p.w, p.bottom - top, 10.0) }
+    p.ready.go(if p.can_send() || p.busy { 1.0 } else { 0.0 })
+}
+
+/// The assistant works, or has stopped.
+pub fn PromptBox.set_busy(mut p: PromptBox, mut t: ovel.core.Tree, busy: bool) {
+    if p.busy == busy { return }
+    p.busy = busy
+    for i in 0..2u64 { p.lights[i].set(busy) }
+    p.turn.go(if busy { 1.0 } else { 0.0 })
+    p.arrange(mut t)
+    p.outline(mut t)
+}
+
+/// The edge shows that the user writes here. While the lights run they have
+/// it alone.
+fn PromptBox.outline(p: PromptBox, mut t: ovel.core.Tree) {
+    t.set_edge(p.node, if p.focused && !p.busy { faded(p.theme.text, 0.34) } else { p.theme.border })
+}
+
+pub fn PromptBox.show_focus(mut p: PromptBox, mut t: ovel.core.Tree, focused: u32) {
+    p.field.show_focus(mut t, focused)
+    if p.focused == (focused == p.field.box_id) { return }
+    p.focused = !p.focused
+    p.outline(mut t)
+}
+
+pub fn PromptBox.tick(mut p: PromptBox, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = p.lights[0].tick(mut t, dt_s)
+    let b = p.lights[1].tick(mut t, dt_s)
+    let still = p.turn.rests() && p.ready.rests()
+    let c = p.turn.step(dt_s)
+    let d = p.ready.step(dt_s)
+    if !still { p.paint(mut t) }
+    a || b || c || d
+}
+
+/// Have everything where it goes.
+pub fn PromptBox.finish(mut p: PromptBox, mut t: ovel.core.Tree) {
+    let (a, b) = (p.turn.goal, p.ready.goal)
+    p.turn.jump(a)
+    p.ready.jump(b)
+    for i in 0..2u64 { p.lights[i].finish(mut t) }
+    p.paint(mut t)
+}
+
+fn PromptBox.paint(p: PromptBox, mut t: ovel.core.Tree) {
+    let (x, y) = (p.x + p.w - PAD - BUTTON, p.bottom - PAD - BUTTON)
+    let mixed = (p.ready.at * 255.0).to_u32()
+    let ink = ovel.render.lerp_rgba(p.theme.text_muted, p.theme.accent_ink(), mixed)
+    t.set_bg(p.button, ovel.render.lerp_rgba(p.theme.surface_alt, p.theme.accent, mixed))
+    t.move_to(p.button, x, y)
+    // The arrow leaves upwards while the square grows in its middle.
+    t.move_to(p.arrow, x + 4.0, y + 4.0 - 3.0 * p.turn.at)
+    t.set_fg(p.arrow, faded(ink, 1.0 - 1.6 * p.turn.at))
+    let s = 6.0 * p.turn.at
+    t.set_box(p.square, x + 0.5 * (BUTTON - s), y + 0.5 * (BUTTON - s), s, s)
+    t.set_bg(p.square, faded(ink, 1.6 * p.turn.at - 0.6))
+}
+
+pub fn PromptBox.on_text(mut p: PromptBox, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if !p.field.on_text(mut t, focused, s) { return false }
+    p.arrange(mut t)
+    true
+}
+
+fn PromptBox.press_button(p: PromptBox) -> PromptReply {
+    if p.busy { .Stop } else if p.can_send() { .Send } else { .Done }
+}
+
+pub fn PromptBox.on_click(mut p: PromptBox, mut t: ovel.core.Tree, node: u32) -> PromptReply {
+    if node == NO_NODE { return .Ignored }
+    if node == p.button || node == p.arrow || node == p.square { return p.press_button() }
+    for i in 0..p.files.len() {
+        if node != p.files[i].close || p.files[i].key == 0u64 { continue }
+        let key = p.files[i].key
+        p.detach(mut t, key)
+        return .Removed(key)
+    }
+    .Ignored
+}
+
+pub fn PromptBox.on_key(mut p: PromptBox, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> PromptReply {
+    let enter = key == ovel.input.KEY_ENTER
+    if focused == p.button && (enter || key == ovel.input.KEY_SPACE) { return p.press_button() }
+    if enter || key == ovel.input.KEY_SPACE {
+        for f in p.files { if f.close == focused && f.key != 0u64 { return p.on_click(mut t, focused) } }
+    }
+    if focused != p.field.box_id { return .Ignored }
+    if enter && (mods & ovel.input.MOD_SHIFT) == 0u8 { return if p.can_send() && !p.busy { .Send } else { .Done } }
+    let r = p.field.on_key(mut t, focused, key, mods)
+    if !r.took() { return .Ignored }
+    p.arrange(mut t)
+    .Field(r)
+}
+
+// ---------------------------------------------------------- thinking steps
+
+/// The side of a mark, the space from it to the words and between two steps,
+/// the height of the title's row, and the seconds a step takes to come, its
+/// mark to be drawn and the list to fold.
+const MARK: f32 = 9.0
+const BESIDE: f32 = 6.0
+const APART: f32 = 6.0
+const HEAD: f32 = 19.0
+const COME_S: f32 = 0.26
+const DRAWN_S: f32 = 0.32
+const FOLD_S: f32 = 0.24
+
+@derive(Copy, Eq, Show)
+struct Step {
+    words: u32
+    note: u32
+    disc: u32
+    /// The two strokes of its check mark.
+    short: u32
+    long: u32
+    /// The line down to the next one.
+    way: u32
+    y: f32
+    h: f32
+    /// Seconds since it came, and since it was done; under 0 while it is not.
+    age: f32
+    done: f32
+}
+
+/// The steps that an assistant thinks in, one after the other: the one it is
+/// at has a turning mark and a light that runs over its words. When it is
+/// done the list folds up under its title, which opens it again.
+pub struct ThinkingSteps {
+    head: u32
+    title: u32
+    clock: u32
+    arrow: u32
+    view: u32
+    layer: u16
+    spinner: u32
+    /// Those of earlier thoughts wait at the end to be used again.
+    steps: Vec<Step>
+    count: u64
+    light: ovel.living.Shimmer
+    open: bool
+    going: bool
+    /// How high the list is.
+    fold: ovel.motion.Glide
+    seconds: f32
+    x: f32
+    y: f32
+    w: f32
+    theme: ovel.visual.Theme
+}
+
+pub fn thinking_steps(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, title: str, x: f32, y: f32, w: f32) -> ThinkingSteps {
+    let head = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEAD, theme.surface, theme.text)
+    t.set_radius(head, 5.0)
+    t.set_focusable(head, true)
+    let ty = y + 0.5 * (HEAD - ovel.widgets.text_height(t, 1u64))
+    let name = ovel.widgets.label_in(mut t, head, layer, theme, ovel.core.FONT_STRONG, title, x + 4.0, ty).node_id
+    let clock = ovel.widgets.label(mut t, head, layer, theme, "00:00", x, ty).node_id
+    t.set_fg(clock, theme.text_muted)
+    t.set_text(clock, "0:00")
+    let arrow = ovel.display.smooth_icon(mut t, head, layer, ovel.icons.CHEVRON_DOWN, x + w - 14.0, y + 5.0, 9.0, theme.text_muted)
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y + HEAD, w, 0.0, 0u32, theme.text)
+    let inner = t.add_scroll_layer(view)
+    let spinner = t.add_node(view, ovel.core.KIND_PATH, inner, x + 4.0, y, MARK, MARK, 0u32, theme.text)
+    t.set_visible(spinner, false)
+    let light = ovel.living.shimmer(mut t, clock, theme.text_muted, theme.text)
+    light.set(mut t, false)
+    let s = ThinkingSteps { head, title: name, clock, arrow, view, layer: inner, spinner, steps: Vec.new<Step>(), count: 0u64, light, open: true, going: true, fold: ovel.motion.glide(0.0, FOLD_S), seconds: 0.0, x, y, w, theme }
+    s.place_clock(mut t)
+    s
+}
+
+fn ThinkingSteps.place_clock(s: ThinkingSteps, mut t: ovel.core.Tree) {
+    t.move_to(s.clock, s.x + 4.0 + t.w[s.title.to_u64()] + 1.0, t.y[s.title.to_u64()])
+}
+
+/// How high the title and the list are now.
+pub fn ThinkingSteps.height(s: ThinkingSteps) -> f32 { HEAD + s.fold.at }
+
+fn ThinkingSteps.all(s: ThinkingSteps) -> f32 {
+    let n = s.count
+    if n == 0u64 { return 0.0 }
+    s.steps[n - 1u64].y + s.steps[n - 1u64].h - s.y - HEAD
+}
+
+/// The next step begins, and the last one is done.
+pub fn ThinkingSteps.push(mut s: ThinkingSteps, mut t: ovel.core.Tree, words: str) {
+    if !s.going { return }
+    s.end_step(mut t)
+    let n = s.count
+    let y = if n == 0u64 { s.y + HEAD + 3.0 } else { s.steps[n - 1u64].y + s.steps[n - 1u64].h + APART }
+    let (left, room) = (s.x + 4.0 + MARK + BESIDE, s.w - 8.0 - MARK - BESIDE)
+    let h = ovel.widgets.text_height(t, ovel.widgets.wrapped_lines(t, words, room))
+    if n == s.steps.len() {
+        let text = t.add_node(s.view, ovel.core.KIND_TEXT, s.layer, left, y, room, h, 0u32, s.theme.text_muted)
+        let note = t.add_node(s.view, ovel.core.KIND_TEXT, s.layer, left, y, room, h, 0u32, s.theme.text_muted)
+        let disc = t.add_node(s.view, ovel.core.KIND_BOX, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
+        let short = t.add_node(s.view, ovel.core.KIND_LINE, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
+        let long = t.add_node(s.view, ovel.core.KIND_LINE, s.layer, s.x, y, 0.0, 0.0, 0u32, s.theme.text)
+        let way = t.add_node(s.view, ovel.core.KIND_BOX, s.layer, s.x + 3.5 + 0.5 * MARK, y, 1.0, 0.0, s.theme.border, s.theme.text)
+        s.steps.push(Step { words: text, note, disc, short, long, way, y, h, age: 0.0, done: -1.0 })
+    }
+    s.steps[n] = Step { y, h, age: 0.0, done: -1.0, ..s.steps[n] }
+    s.count = n + 1u64
+    let text = s.steps[n].words
+    let _ = t.set_rect(text, left, y, room, h)
+    t.set_text(text, words)
+    t.set_text(s.steps[n].note, "")
+    s.light.go_to(mut t, text)
+    t.set_visible(s.spinner, true)
+    s.join(mut t)
+    if s.open { s.fold.go(s.all()) }
+    s.paint(mut t, n)
+}
+
+/// A few words under the step it is at, such as what it found.
+pub fn ThinkingSteps.note(mut s: ThinkingSteps, mut t: ovel.core.Tree, words: str) {
+    let n = s.count
+    if n == 0u64 { return }
+    let i = s.steps[n - 1u64].words.to_u64()
+    let (x, y, w) = (t.x[i], s.steps[n - 1u64].y + t.h[i] - 1.0, t.w[i])
+    let h = ovel.widgets.text_height(t, ovel.widgets.wrapped_lines(t, words, w))
+    let id = s.steps[n - 1u64].note
+    t.set_text(id, words)
+    let _ = t.set_rect(id, x, y, w, h)
+    s.steps[n - 1u64].h = t.h[i] - 1.0 + h
+    if s.open { s.fold.go(s.all()) }
+    s.paint(mut t, n - 1u64)
+}
+
+/// The line from the step before to the last one.
+fn ThinkingSteps.join(s: ThinkingSteps, mut t: ovel.core.Tree) {
+    let n = s.count
+    if n < 2u64 { return }
+    let id = s.steps[n - 2u64].way
+    let half = 0.5 * (ovel.widgets.text_height(t, 1u64) - MARK)
+    let from = s.steps[n - 2u64].y + half + MARK + 2.0
+    let _ = t.set_rect(id, t.x[id.to_u64()], from, 1.0, std.f32.max(s.steps[n - 1u64].y + half - 2.0 - from, 0.0))
+}
+
+fn ThinkingSteps.end_step(mut s: ThinkingSteps, mut t: ovel.core.Tree) {
+    let n = s.count
+    if n == 0u64 || s.steps[n - 1u64].done >= 0.0 { return }
+    s.steps[n - 1u64].done = 0.0
+    s.light.set(mut t, false)
+}
+
+/// It has thought. The title says so from now on, and the list folds up.
+pub fn ThinkingSteps.finish(mut s: ThinkingSteps, mut t: ovel.core.Tree, title: str) {
+    if !s.going { return }
+    s.end_step(mut t)
+    s.going = false
+    t.set_visible(s.spinner, false)
+    s.name(mut t, title)
+    s.set_open(mut t, false)
+}
+
+/// Think anew, with no step yet.
+pub fn ThinkingSteps.begin(mut s: ThinkingSteps, mut t: ovel.core.Tree, title: str) {
+    s.light.set(mut t, false)
+    for q in s.steps {
+        t.set_text(q.words, "")
+        t.set_text(q.note, "")
+        for id in [q.disc, q.short, q.long] { t.set_bg(id, 0u32) }
+        let i = q.way.to_u64()
+        let _ = t.set_rect(q.way, t.x[i], t.y[i], 1.0, 0.0)
+    }
+    s.count = 0u64
+    s.seconds = 0.0
+    s.going = true
+    t.set_text(s.clock, "0:00")
+    s.name(mut t, title)
+    s.fold.jump(0.0)
+    s.open = true
+    ovel.display.set_smooth_icon(mut t, s.arrow, ovel.icons.CHEVRON_DOWN)
+    s.shut(mut t)
+}
+
+fn ThinkingSteps.name(s: ThinkingSteps, mut t: ovel.core.Tree, title: str) {
+    let i = s.title.to_u64()
+    let _ = t.set_rect(s.title, t.x[i], t.y[i], ovel.widgets.face_width(t, ovel.core.FONT_STRONG, title), t.h[i])
+    t.set_text(s.title, title)
+    s.place_clock(mut t)
+}
+
+pub fn ThinkingSteps.set_open(mut s: ThinkingSteps, mut t: ovel.core.Tree, open: bool) {
+    if s.open == open { return }
+    s.open = open
+    ovel.display.set_smooth_icon(mut t, s.arrow, if open { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
+    s.fold.go(if open { s.all() } else { 0.0 })
+}
+
+pub fn ThinkingSteps.on_click(mut s: ThinkingSteps, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == NO_NODE || (node != s.head && t.parents[node.to_u64()] != s.head) { return false }
+    s.set_open(mut t, !s.open)
+    true
+}
+
+pub fn ThinkingSteps.on_key(mut s: ThinkingSteps, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != s.head || (key != ovel.input.KEY_SPACE && key != ovel.input.KEY_ENTER) { return false }
+    s.on_click(mut t, focused)
+}
+
+/// True while it thinks, and while something still moves after that.
+pub fn ThinkingSteps.tick(mut s: ThinkingSteps, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = s.going
+    if s.going {
+        let was = s.seconds.to_u32()
+        s.seconds = s.seconds + dt_s
+        let now = s.seconds.to_u32()
+        if now != was { t.set_text(s.clock, "${now / 60u32}:${if now % 60u32 < 10u32 { "0" } else { "" }}${now % 60u32}") }
+        s.turn(mut t)
+    }
+    let _ = s.light.tick(mut t, dt_s)
+    for k in 0..s.count {
+        let (coming, drawn) = (s.steps[k].age < COME_S, s.steps[k].done >= 0.0 && s.steps[k].done < DRAWN_S)
+        if !coming && !drawn { continue }
+        if coming { s.steps[k].age = s.steps[k].age + dt_s }
+        if drawn { s.steps[k].done = s.steps[k].done + dt_s }
+        s.paint(mut t, k)
+        moves = true
+    }
+    if s.fold.step(dt_s) { moves = true }
+    s.shut(mut t)
+    moves
+}
+
+/// The list is as high as its fold.
+fn ThinkingSteps.shut(s: ThinkingSteps, mut t: ovel.core.Tree) {
+    let _ = t.set_rect(s.view, s.x, s.y + HEAD, s.w, s.fold.at)
+}
+
+/// For a user who wants less motion: everything where it goes.
+pub fn ThinkingSteps.settle(mut s: ThinkingSteps, mut t: ovel.core.Tree) {
+    let to = s.fold.goal
+    s.fold.jump(to)
+    for k in 0..s.count {
+        s.steps[k].age = COME_S
+        if s.steps[k].done >= 0.0 { s.steps[k].done = DRAWN_S }
+        s.paint(mut t, k)
+    }
+    s.turn(mut t)
+    s.shut(mut t)
+}
+
+/// The turning mark, beside the step it is at.
+fn ThinkingSteps.turn(s: ThinkingSteps, mut t: ovel.core.Tree) {
+    let n = s.count
+    if n == 0u64 || !s.open { return }
+    let at = 0.9 * s.seconds
+    at = at - at.floor()
+    let p = ovel.path.Path.new()
+    let (c, r) = (0.5 * MARK, 0.5 * MARK - 0.5)
+    p.sector(c, c, r - 1.0, r, at, at + 0.7)
+    t.set_path(s.spinner, p)
+    let d = s.steps[n - 1u64].disc.to_u64()
+    t.move_to(s.spinner, t.x[d] + 0.5 * t.w[d] - c, t.y[d] + 0.5 * t.h[d] - c)
+}
+
+fn ThinkingSteps.paint(s: ThinkingSteps, mut t: ovel.core.Tree, k: u64) {
+    let q = s.steps[k]
+    let come = ovel.motion.ease_out(q.age / COME_S)
+    let down = 4.0 * (1.0 - come)
+    let left = t.x[q.words.to_u64()]
+    t.move_to(q.words, left, q.y + down)
+    // The light has the colors of the words while it runs.
+    t.set_fg(q.words, faded(s.theme.text_muted, come))
+    t.move_to(q.note, left, q.y + down + t.h[q.words.to_u64()] - 1.0)
+    t.set_fg(q.note, faded(s.theme.text_muted, 0.75 * come))
+    let done = if q.done < 0.0 { 0.0 } else { std.f32.min(q.done / DRAWN_S, 1.0) }
+    let (x, y) = (s.x + 4.0, q.y + down + 0.5 * (ovel.widgets.text_height(t, 1u64) - MARK))
+    let side = MARK * (0.4 + 0.6 * ovel.motion.ease_out(done / 0.6))
+    t.set_box(q.disc, x + 0.5 * (MARK - side), y + 0.5 * (MARK - side), side, side)
+    t.set_radius(q.disc, 0.5 * side)
+    t.set_bg(q.disc, if done > 0.0 { s.theme.accent } else { 0u32 })
+    // The check mark: a short stroke, then a long one.
+    let drawn = ovel.motion.ease_out((done - 0.35) / 0.65)
+    let (one, two) = (std.f32.min(drawn / 0.35, 1.0), std.f32.clamp((drawn - 0.35) / 0.65, 0.0, 1.0))
+    let ink = s.theme.accent_ink()
+    t.set_bg(q.short, if done > 0.35 { ink } else { 0u32 })
+    t.set_bg(q.long, if two > 0.0 { ink } else { 0u32 })
+    t.set_line(q.short, x + 0.29 * MARK, y + 0.52 * MARK, x + (0.29 + 0.15 * one) * MARK, y + (0.52 + 0.15 * one) * MARK, 0.9)
+    t.set_line(q.long, x + 0.44 * MARK, y + 0.67 * MARK, x + (0.44 + 0.28 * two) * MARK, y + (0.67 - 0.32 * two) * MARK, 0.9)
+}

@@ -66,7 +66,7 @@ pub fn Keymap.resolve(km: Keymap, mods: u8, key: u32) -> Option<u32> {
 /// point outside a scroll view's clip never hits its scrolled-away children.
 /// Edges are half-open, so two touching nodes never both claim a pixel.
 /// A node with a hidden ancestor is hidden too. A soft node, a shadow, and
-/// a line are only paint and never hit. A posed card is hit where it is seen.
+/// a line are only paint and never hit, nor is a node from `set_paint_only`. A posed card is hit where it is seen.
 pub fn hit_test(t: ovel.core.Tree, px: f32, py: f32) -> u32 {
     hit_under(t, px, py, NO_NODE)
 }
@@ -100,7 +100,7 @@ fn order_of(t: ovel.core.Tree, card: u32) -> f32 {
 
 /// The point is on node `i`, which stands in the posed node `root`, if in any.
 fn hits(t: ovel.core.Tree, i: u64, root: u32, px: f32, py: f32) -> bool {
-    if t.radius[i] < 0.0 || (t.kinds[i] >= ovel.core.KIND_LINE && t.kinds[i] <= ovel.core.KIND_LETTER) { return false }
+    if t.radius[i] < 0.0 || (t.kinds[i] >= ovel.core.KIND_LINE && t.kinds[i] <= ovel.core.KIND_LETTER) || (t.flags[i] & ovel.core.FLAG_PAINT) != 0u8 { return false }
     if root == NO_NODE { return in_view(t.layer_view(t.layer_ids[i]), px, py) && in_rect(t, i, px, py) }
     // A card is cut where its layer is, however it stands.
     if !in_view(t.layer_view(t.layer_ids[root.to_u64()]), px, py) { return false }

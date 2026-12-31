@@ -211,8 +211,7 @@ float4 ps_quad(QuadOut i) : SV_Target {
         uint bit = shift < 32 ? (i.data.z >> shift) & 1 : (i.data.y >> (shift - 32)) & 1;
         if (bit == 0) discard;
     } else if (kind == CMD_RECT && i.data.z != 0) {
-        uint a = (bytes_of(i.data.x).a * shape_cover(local, i.rect.z, i.rect.w, i.data.z) + 127) / 255;
-        if (a == 0) discard;
+        uint a = bytes_of(i.data.x).a;
         // The light on its top, as sheen_row in render.blood.
         uint3 rgb = bytes_of(i.data.x).rgb;
         uint k = ((i.data.z >> 8) & 255) * uint(max(i.rect.w - 1 - local.y, 0)) / uint(max(i.rect.w - 1, 1));
@@ -226,8 +225,16 @@ float4 ps_quad(QuadOut i) : SV_Target {
             if (all(q >= 0) && all(q < size)) inner = shape_cover(q, size.x, size.y, uint(max(int((i.data.z >> 16) & 255) - e, 0)) << 16);
             uint4 over = bytes_of(i.data.y);
             uint m = (over.a * (255 - inner) + 127) / 255;
-            rgb = (rgb * (255 - m) + over.rgb * m + 127) / 255;
+            if (m > 0) {
+                uint of_fill = a * (255 - m);
+                uint of_edge = 255 * m;
+                uint sum = of_fill + of_edge;
+                rgb = (rgb * of_fill + over.rgb * of_edge + sum / 2) / sum;
+                a = (sum + 127) / 255;
+            }
         }
+        a = (a * shape_cover(local, i.rect.z, i.rect.w, i.data.z) + 127) / 255;
+        if (a == 0) discard;
         c = float4(float3(rgb), float(a)) / 255.0;
     } else if (kind == CMD_ATLAS) {
         int2 texel = int2(i.data.z >> 16, i.data.z & 65535) + local;
