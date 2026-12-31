@@ -1,0 +1,72 @@
+name: compare-native
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [compare-native/**, .github/workflows/compare-native.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      BLOOD_TOOLCHAIN: "local"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Clang, fontconfig, Rust and Blood
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends clang lld libfontconfig-dev
+          rustup update stable --no-self-update
+          name="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$name"
+          printf '%s  %s\n' "$BLOOD_SHA256" "$RUNNER_TEMP/$name" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=$(command -v clang)" >> "$GITHUB_ENV"
+
+      - name: Get Dear ImGui 1.93.1, Clay 0.14 and LVGL 9.6.1
+        run: |
+          get() {
+            git init -q "$RUNNER_TEMP/$1"
+            git -C "$RUNNER_TEMP/$1" fetch -q --depth 1 "https://github.com/$2.git" "$3"
+            git -C "$RUNNER_TEMP/$1" checkout -q FETCH_HEAD
+          }
+          get imgui ocornut/imgui 1ddd7ee13d12cf2663ca175141e38398fab39711
+          get clay nicbarker/clay b25a31c1a152915cd7dd6796e6592273e5a10aac
+          get lvgl lvgl/lvgl a57f5f6880774798fed780267f0c7f7ed28e4973
+
+      - name: Check the format
+        working-directory: compare-native
+        run: cargo fmt --all --check
+
+      - name: Check that GPUI draws the text
+        working-directory: compare-native
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: cargo run --release --locked -p bench-gpui --features glyphs --target-dir "$RUNNER_TEMP/glyphs"
+
+      - name: Build and measure
+        run: |
+          export IMGUI="$RUNNER_TEMP/imgui" CLAY="$RUNNER_TEMP/clay" LVGL="$RUNNER_TEMP/lvgl"
+          sh compare-native/run.sh > "$RUNNER_TEMP/table.md"
+          { lscpu | grep -E "Model name|^CPU\(s\)"; rustc --version; clang --version | head -1; blood --version; cat "$RUNNER_TEMP/table.md"; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compare-native
+          path: |
+            compare-native/out/log
+            compare-native/out/ppm
