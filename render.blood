@@ -17,6 +17,9 @@ pub const CMD_GROUP_END: u8 = 6u8
 /// One glyph of a TrueType font: a `w x h` coverage mask at atlas texel
 /// `(glyph >> 16, glyph & 0xFFFF)`, tinted with `color`.
 pub const CMD_ATLAS: u8 = 7u8
+/// A straight stroke or the fill on one side of a line: `glyph` and
+/// `color_end` hold its two ends and its width, as `line_ends` packs them.
+pub const CMD_LINE: u8 = 8u8
 
 /// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
 /// whose shader picks the fill by instance kind, so a text row on its
@@ -587,12 +590,110 @@ fn zoom_view(v: ovel.core.LayerView, z: f32) -> ovel.core.LayerView {
 /// Node `i`'s rect in pixels: its edges rounded, so neighbours still meet.
 fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
     let z = t.zoom
+    if t.kinds[i] >= ovel.core.KIND_LINE { return line_rect(t, i) }
     if z == 1.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), t.w[i].to_i32(), t.h[i].to_i32()) }
     let x0 = (t.x[i] * z).round()
     let y0 = (t.y[i] * z).round()
     let x1 = ((t.x[i] + t.w[i]) * z).round()
     let y1 = ((t.y[i] + t.h[i]) * z).round()
     (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
+}
+
+/// The whole pixels a line node may touch: a stroke with the pixel its edge
+/// fades over, a slope with its sides rounded as a box's are.
+fn line_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
+    let z = t.zoom
+    let (w, h) = (t.w[i], t.h[i])
+    if w <= 0.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), 0i32, 0i32) }
+    let pad: f32 = if t.radius[i] > 0.0 { 0.5 } else { 0.0 }
+    let x0 = if pad > 0.0 { (t.x[i] * z - pad).floor() } else { (t.x[i] * z).round() }
+    let x1 = if pad > 0.0 { ((t.x[i] + w) * z + pad).ceil() } else { ((t.x[i] + w) * z).round() }
+    let y0 = (t.y[i] * z - pad).floor()
+    let y1 = ((t.y[i] + h) * z + pad).ceil()
+    (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
+}
+
+/// Width codes of a line instance: eighths of a pixel, or one of these.
+const LINE_BELOW: u32 = 0u32
+const LINE_ABOVE: u32 = 127u32
+/// The longest side, in pixels, whose ends are kept to a sixteenth of a pixel.
+/// Those of a longer line are kept to a half.
+const LINE_FINE: i32 = 1020i32
+
+/// Line node `i`, whose instance is at pixel (`x`, `y`), `w` x `h`: its ends
+/// from one pixel left of and above that corner, 14 bits a number, and in the
+/// high bits its width (7 bits over both words) and whether it is a long one.
+fn line_ends(t: ovel.core.Tree, i: u64, x: i32, y: i32, w: i32, h: i32) -> (u32, u32) {
+    let z = t.zoom
+    let v = t.radius[i]
+    let inset = std.f32.max(0.5 * v, 0.0)
+    let long = w > LINE_FINE || h > LINE_FINE
+    let unit: f32 = if long { 2.0 } else { 16.0 }
+    let (left, right) = (t.x[i] + inset, t.x[i] + t.w[i] - inset)
+    let (top, low) = (t.y[i] + inset, t.y[i] + t.h[i] - inset)
+    let is_up = t.kinds[i] == ovel.core.KIND_LINE_UP
+    let code = if v > 0.0 { std.f32.clamp((v * z * 8.0).round(), 1.0, 126.0).to_u32() } else if v == 0.0 { LINE_BELOW } else { LINE_ABOVE }
+    let (dx, dy) = (1.0 - x.to_f32(), 1.0 - y.to_f32())
+    let ax = line_number((left * z + dx) * unit)
+    let ay = line_number(((if is_up { low } else { top }) * z + dy) * unit)
+    let bx = line_number((right * z + dx) * unit)
+    let by = line_number(((if is_up { top } else { low }) * z + dy) * unit)
+    (ax | (ay << 14u32) | ((code & 15u32) << 28u32), bx | (by << 14u32) | (((code >> 4u32) | (if long { 8u32 } else { 0u32 })) << 28u32))
+}
+
+fn line_number(v: f32) -> u32 {
+    std.f32.clamp(v.round(), 0.0, 16383.0).to_u32()
+}
+
+/// A line instance unpacked, in pixels from its rect's corner.
+@derive(Copy)
+struct LineShape {
+    ax: f32
+    ay: f32
+    dx: f32
+    dy: f32
+    len: f32
+    /// Half the width; below 0 for a slope.
+    half: f32
+    /// 1 fills below the line and -1 above it.
+    side: f32
+}
+
+fn line_shape(c: DrawCmd) -> LineShape {
+    let (a, b) = (c.glyph, c.color_end)
+    let unit: f32 = if (b >> 31u32) != 0u32 { 0.5 } else { 0.0625 }
+    let code = (a >> 28u32) | (((b >> 28u32) & 7u32) << 4u32)
+    let ax = (a & 16383u32).to_f32() * unit - 1.0
+    let ay = ((a >> 14u32) & 16383u32).to_f32() * unit - 1.0
+    let dx = (b & 16383u32).to_f32() * unit - 1.0 - ax
+    let dy = ((b >> 14u32) & 16383u32).to_f32() * unit - 1.0 - ay
+    let is_slope = code == LINE_BELOW || code == LINE_ABOVE
+    LineShape { ax, ay, dx, dy, len: std.f32.max((dx * dx + dy * dy).sqrt(), 0.001), half: if is_slope { -1.0 } else { code.to_f32() / 16.0 }, side: if code == LINE_ABOVE { -1.0 } else { 1.0 } }
+}
+
+/// Coverage 0..255 of pixel (`x`, `y`) of a line instance: how far the
+/// pixel's center is inside the edge, as the shader works it out.
+fn LineShape.cover(s: LineShape, x: i32, y: i32) -> u32 {
+    let px = x.to_f32() + 0.5 - s.ax
+    let py = y.to_f32() + 0.5 - s.ay
+    let d = if s.half < 0.0 {
+        s.side * (py * s.dx - px * s.dy) / s.len
+    } else {
+        let k = std.f32.clamp((px * s.dx + py * s.dy) / (s.len * s.len), 0.0, 1.0)
+        let (ex, ey) = (px - k * s.dx, py - k * s.dy)
+        s.half - (ex * ex + ey * ey).sqrt()
+    }
+    (std.f32.clamp(d + 0.5, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+/// The pixels of row `y` that a line instance `w` wide can cover.
+fn LineShape.row(s: LineShape, y: i32, w: i32) -> (i32, i32) {
+    let steep = std.f32.abs(s.dy)
+    if s.half < 0.0 || steep < 0.01 { return (0i32, w) }
+    let mid = s.ax + (y.to_f32() + 0.5 - s.ay) * s.dx / s.dy
+    let reach = (s.half + 0.5) * s.len / steep + 1.0
+    let whole = w.to_f32()
+    (std.f32.clamp((mid - reach).floor(), 0.0, whole).to_i32(), std.f32.clamp((mid + reach).ceil(), 0.0, whole).to_i32())
 }
 
 /// Screen box of a node record under `views`, cut to its layer's clip.
@@ -622,6 +723,7 @@ fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
 /// The instance kind of node `i`'s fill.
 fn cmd_kind(t: ovel.core.Tree, i: u64) -> u8 {
     if t.kinds[i] == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
+    if t.kinds[i] >= ovel.core.KIND_LINE { return CMD_LINE }
     if t.is_gradient(i) { CMD_GRADIENT_BAR } else { CMD_RECT }
 }
 
@@ -819,6 +921,9 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let color = scale_alpha(t.bg[i], a)
     let ink = scale_alpha(t.fg[i], a)
     let (x, y, w, h) = px_rect(t, i)
+    // A line's ends take the places of a shape and an ink it has no use for.
+    let is_line = t.kinds[i] >= ovel.core.KIND_LINE
+    let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), ink) }
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
     let fill = inside && has_fill(t, i) && (color & 255u32) != 0u32 && w > 0i32 && h > 0i32
@@ -832,14 +937,14 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             w: w
             h: h
             color: color
-            ink: ink
+            ink: end
             text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) } else { 0u64 }
             tx: if text { t.x[i] } else { 0.0 }
             ty: if text { t.y[i] } else { 0.0 }
             tw: if text { t.w[i] } else { 0.0 }
             th: if text { t.h[i] } else { 0.0 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]).to_u8() } else { 0u8 }
-            shape: shape_of(t, i, w, h)
+            shape
             group: dl.tag_of(t, i)
         }
         fill
@@ -1957,6 +2062,31 @@ pub fn FrameBuffer.fill_shape(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, c
     }
 }
 
+/// Draw line instance `c` with its rect's corner at (`x`, `y`).
+fn FrameBuffer.draw_line(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, clip: Clip) {
+    let alpha = c.color & 255u32
+    if alpha == 0u32 { return }
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    let s = line_shape(c)
+    let stride = fb.width.to_u64()
+    let py = v.y0
+    while py < v.y1 {
+        let off = py.to_u64() * stride
+        let (lo, hi) = s.row(py - y, c.w)
+        let end = std.num.min(x + hi, v.x1)
+        let px = std.num.max(x + lo, v.x0)
+        while px < end {
+            let a = (alpha * s.cover(px - x, py - y) + 127u32) / 255u32
+            if a > 0u32 {
+                let idx = off + px.to_u64()
+                fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
+            }
+            px = px + 1i32
+        }
+        py = py + 1i32
+    }
+}
+
 /// Draw atlas glyph `c` with its top-left corner at `(x, y)`: each pixel
 /// takes the ink with the mask's coverage.
 pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, atlas: ovel.atlas.Atlas, clip: Clip) {
@@ -2064,6 +2194,8 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
                         fb.draw_glyph_cell(x, y, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
                     } else if c.kind == CMD_ATLAS {
                         fb.draw_mask(x, y, c, dl.atlas, clip)
+                    } else if c.kind == CMD_LINE {
+                        fb.draw_line(x, y, c, clip)
                     } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                         fb.fill_shape(x, y, c, clip)
                     } else {
@@ -2094,6 +2226,8 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
                 fb.draw_glyph_cell(c.x - dx, c.y - dy, c.glyph, c.color, c.w / ovel.font.GLYPH_W, clip)
             } else if c.kind == CMD_ATLAS {
                 fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
+            } else if c.kind == CMD_LINE {
+                fb.draw_line(c.x - dx, c.y - dy, c, clip)
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                 fb.fill_shape(c.x - dx, c.y - dy, c, clip)
             } else {
@@ -2121,6 +2255,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let base = plane * stride * fb.height.to_u64()
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
     let cell = std.num.max(c.w / ovel.font.GLYPH_W, 1i32)
+    let line = line_shape(c)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
     let py = w.y0
     while py < w.y1 {
@@ -2133,6 +2268,12 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                 let g = lerp_u8((c.color >> 16u32) & 255u32, (c.color_end >> 16u32) & 255u32, t)
                 let b = lerp_u8((c.color >> 8u32) & 255u32, (c.color_end >> 8u32) & 255u32, t)
                 fb.layers[idx] = (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+            } else if c.kind == CMD_LINE {
+                let a = (alpha * line.cover(px - x, py - y) + 127u32) / 255u32
+                if a > 0u32 {
+                    let d = fb.layers[idx]
+                    fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)
+                }
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                 let a = (alpha * shape_cover(px - x, py - y, c.w, c.h, c.glyph) + 127u32) / 255u32
                 if a > 0u32 {

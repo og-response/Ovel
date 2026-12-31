@@ -35,6 +35,7 @@ static const uint CMD_LAYER_SHIFT = 4;
 static const uint CMD_GROUP_BEGIN = 5;
 static const uint CMD_GROUP_END = 6;
 static const uint CMD_ATLAS = 7;
+static const uint CMD_LINE = 8;
 
 QuadOut vs_quad(uint vid : SV_VertexID, Inst i) {
     uint kind = i.data.w & 255;
@@ -93,6 +94,25 @@ uint shape_cover(int2 p, int w, int h, uint s) {
     return cov;
 }
 
+// Coverage 0..255 of pixel p of a line whose ends and width are packed in a
+// and b: line_ends in render.blood says how, and LineShape.cover does the same.
+uint line_cover(int2 p, uint a, uint b) {
+    float unit = (b >> 31) != 0 ? 0.5 : 0.0625;
+    uint code = (a >> 28) | (((b >> 28) & 7) << 4);
+    float2 from = float2(a & 16383, (a >> 14) & 16383) * unit - 1;
+    float2 d = float2(b & 16383, (b >> 14) & 16383) * unit - 1 - from;
+    float len = max(sqrt(dot(d, d)), 0.001);
+    float2 q = float2(p) + 0.5 - from;
+    float inside;
+    if (code == 0 || code == 127) {
+        inside = (code == 127 ? -1 : 1) * (q.y * d.x - q.x * d.y) / len;
+    } else {
+        float2 e = q - saturate(dot(q, d) / (len * len)) * d;
+        inside = code / 16.0 - sqrt(dot(e, e));
+    }
+    return uint(saturate(inside + 0.5) * 255 + 0.5);
+}
+
 float4 ps_quad(QuadOut i) : SV_Target {
     uint kind = i.data.w & 255;
     int2 local = int2(i.pos.xy) - i.rect.xy;
@@ -122,6 +142,10 @@ float4 ps_quad(QuadOut i) : SV_Target {
         int2 texel = int2(i.data.z >> 16, i.data.z & 65535) + local;
         float cov = atlas.Load(int3(texel, 0));
         uint a = (bytes_of(i.data.x).a * uint(cov * 255.0 + 0.5) + 127) / 255;
+        if (a == 0) discard;
+        c.a = float(a) / 255.0;
+    } else if (kind == CMD_LINE) {
+        uint a = (bytes_of(i.data.x).a * line_cover(local, i.data.z, i.data.y) + 127) / 255;
         if (a == 0) discard;
         c.a = float(a) / 255.0;
     }

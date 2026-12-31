@@ -19,8 +19,6 @@ const GAP: f32 = 4.0
 const BAR_MAX: f32 = 14.0
 const BAR_ROUND: f32 = 1.5
 const STROKE: f32 = 1.25
-/// Strokes reach a little past their ends, which closes the notch at a bend.
-const BEND: f32 = 0.3
 const DOT: f32 = 5.0
 const WASH: u32 = 40u32
 const SWATCH: f32 = 5.0
@@ -127,7 +125,6 @@ pub struct Chart {
     tip_w: f32
     /// The place whose values show; `count` when none do.
     at: u64
-    path: ovel.path.Path
     word: std.bytes.Bytes
 }
 
@@ -165,7 +162,6 @@ pub fn chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         tip_rows: Vec.new<u32>()
         tip_w: 0.0
         at: n
-        path: ovel.path.Path.new()
         word: std.bytes.Bytes.new()
     }
     for v in values { c.values.push(v) }
@@ -236,10 +232,10 @@ pub fn chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
         } else {
             if marks[s] == MARK_AREA {
                 let wash = ovel.display.with_alpha(color, WASH)
-                for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_PATH, layer, c.plot_x, c.plot_y, 0.0, 0.0, 0u32, wash) }
+                for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_LINE, layer, c.plot_x, c.plot_y, 0.0, 0.0, wash, theme.text) }
                 for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_BOX, layer, c.plot_x, c.plot_y, 0.0, 0.0, wash, theme.text) }
             }
-            for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_PATH, layer, c.plot_x, c.plot_y, 0.0, 0.0, 0u32, color) }
+            for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_LINE, layer, c.plot_x, c.plot_y, 0.0, 0.0, color, theme.text) }
         }
     }
     for s in 0..series.len() {
@@ -389,30 +385,7 @@ fn Chart.draw_bars(c: Chart, mut t: ovel.core.Tree, s: u64, k: u64, bars: u64) {
     }
 }
 
-/// Add the line from place `i` to the next to the path of a node at (`x`, `y`).
-/// `near` is 0 for all of it, or the end that the node sees: 1 for the last
-/// and -1 for the first. Then only the part that can reach the node is added.
-fn Chart.add_step(mut c: Chart, s: u64, i: u64, x: f32, y: f32, near: i32) {
-    let (a, b) = (c.value(s, i), c.value(s, i + 1u64))
-    if !is_real(a) || !is_real(b) { return }
-    let (xa, ya, xb, yb) = (c.x_of(i) - x, c.y_of(a) - y, c.x_of(i + 1u64) - x, c.y_of(b) - y)
-    if near != 0i32 {
-        // The line is past the node's side once its middle is half its width away from it.
-        let (dx, dy) = (xb - xa, yb - ya)
-        let long = (dx * dx + dy * dy).sqrt()
-        let part = std.f32.min((STROKE * long / dx + 2.0) / long, 1.0)
-        if near > 0i32 {
-            xa = xb - dx * part
-            ya = yb - dy * part
-        } else {
-            xb = xa + dx * part
-            yb = ya + dy * part
-        }
-    }
-    c.path.stroke(xa, ya, xb, yb, STROKE, BEND)
-}
-
-fn Chart.draw_line(mut c: Chart, mut t: ovel.core.Tree, s: u64) {
+fn Chart.draw_line(c: Chart, mut t: ovel.core.Tree, s: u64) {
     let steps = c.count - 1u64
     let is_area = c.marks[s] == MARK_AREA
     let lines = c.first[s] + (if is_area { 2u64 * steps } else { 0u64 }).to_u32()
@@ -420,58 +393,47 @@ fn Chart.draw_line(mut c: Chart, mut t: ovel.core.Tree, s: u64) {
     for i in 0..steps {
         let (va, vb) = (c.value(s, i), c.value(s, i + 1u64))
         let id = lines + i.to_u32()
-        // Steps meet at whole units, which are whole pixels at any whole zoom.
-        let x0 = c.x_of(i).round()
-        let x1 = c.x_of(i + 1u64).round()
+        let slope = c.first[s] + i.to_u32()
+        let flat = slope + steps.to_u32()
+        let (xa, xb) = (c.x_of(i), c.x_of(i + 1u64))
         if !is_real(va) || !is_real(vb) {
-            let _ = t.set_rect(id, x0, base, 0.0, 0.0)
+            let _ = t.set_rect(id, xa, base, 0.0, 0.0)
             if is_area {
-                let _ = t.set_rect(c.first[s] + i.to_u32(), x0, base, 0.0, 0.0)
-                let _ = t.set_rect(c.first[s] + (steps + i).to_u32(), x0, base, 0.0, 0.0)
+                let _ = t.set_rect(slope, xa, base, 0.0, 0.0)
+                let _ = t.set_rect(flat, xa, base, 0.0, 0.0)
             }
             continue
         }
         let (ya, yb) = (c.y_of(va), c.y_of(vb))
-        let top = std.f32.min(ya, yb)
-        let low = std.f32.max(ya, yb)
-        if is_area { c.draw_wash(mut t, c.first[s] + i.to_u32(), c.first[s] + (steps + i).to_u32(), i, ya, yb, base) }
-        // A node holds its own step and the ends of its neighbours, so the
-        // bends are whole. The first and the last have room for their ends.
-        let x = if i == 0u64 { x0 - 2.0 } else { x0 }
-        let end = if i + 1u64 == steps { x1 + 2.0 } else { x1 }
-        let y = (top - 2.0).floor()
-        c.path.clear()
-        if i > 0u64 { c.add_step(s, i - 1u64, x, y, 1i32) }
-        c.add_step(s, i, x, y, 0i32)
-        if i + 1u64 < steps { c.add_step(s, i + 1u64, x, y, -1i32) }
-        let _ = t.set_rect(id, x, y, end - x, (low + 2.0).ceil() - y)
-        t.set_path(id, c.path)
+        if is_area { draw_wash(mut t, slope, flat, xa, ya, xb, yb, base) }
+        t.set_line(id, xa, ya, xb, yb, STROKE)
     }
 }
 
-/// The fill under step `i`: `slope` is cut along the line, and `flat` is the
-/// plain box between that and zero.
-fn Chart.draw_wash(mut c: Chart, mut t: ovel.core.Tree, slope: u32, flat: u32, i: u64, ya: f32, yb: f32, base: f32) {
-    let (xa, xb) = (c.x_of(i), c.x_of(i + 1u64))
-    let x = xa.round()
-    let w = xb.round() - x
-    let top = std.f32.min(std.f32.min(ya, yb), base).floor()
-    // Past zero on either side the slope takes in all of the fill.
-    let low = std.f32.max(ya, yb)
-    let is_above = low <= base
-    let split = if is_above { std.f32.min(low.ceil(), base) } else { low.ceil() }
-    let end = if is_above { split + 2.0 } else { base }
-    // The line goes on past both ends: the node's rect cuts it at its edges.
+/// The fill between the line from (`xa`, `ya`) to (`xb`, `yb`) and zero, at
+/// `base`: `slope` is cut along the line, and `flat` is the plain box between
+/// that and zero. On a step that crosses zero they are its two halves.
+fn draw_wash(mut t: ovel.core.Tree, slope: u32, flat: u32, xa: f32, ya: f32, xb: f32, yb: f32, base: f32) {
+    // Steps meet at whole units, which are whole pixels at any whole zoom.
+    let (x0, x1) = (xa.round(), xb.round())
     let rise = (yb - ya) / (xb - xa)
-    c.path.clear()
-    c.path.point(xa - 1.0 - x, ya - rise - top)
-    c.path.point(xb + 1.0 - x, yb + rise - top)
-    c.path.point(xb + 1.0 - x, end - top)
-    c.path.point(xa - 1.0 - x, end - top)
-    c.path.close()
-    let _ = t.set_rect(slope, x, top, w, split - top)
-    t.set_path(slope, c.path)
-    let _ = t.set_rect(flat, x, split, w, if is_above { base - split } else { 0.0 })
+    let (y0, y1) = (ya + (x0 - xa) * rise, ya + (x1 - xa) * rise)
+    if (y0 < base && y1 > base) || (y0 > base && y1 < base) {
+        let zero = x0 + (base - y0) / rise
+        t.set_slope(slope, x0, y0, zero, base, y0 > base)
+        t.set_slope(flat, zero, base, x1, y1, y1 > base)
+        return
+    }
+    let is_above = y0 > base || y1 > base
+    t.set_slope(slope, x0, y0, x1, y1, is_above)
+    // The slope ends at a whole pixel, and the box goes on from there.
+    if is_above {
+        let split = std.f32.max((std.f32.min(y0, y1) * t.zoom).floor() / t.zoom, base)
+        t.set_box(flat, x0, base, x1 - x0, split - base)
+    } else {
+        let split = std.f32.min((std.f32.max(y0, y1) * t.zoom).ceil() / t.zoom, base)
+        t.set_box(flat, x0, split, x1 - x0, base - split)
+    }
 }
 
 /// Show the values at place `i`, or none for a place past the last.

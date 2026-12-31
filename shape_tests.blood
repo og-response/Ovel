@@ -128,3 +128,58 @@ test "gradient: a box runs from one color to the other, a text goes letter by le
     let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
     assert diff_from_fresh(t, fb) == 0u64
 }
+
+test "line: it covers its length times its width, and an animated one is one instance" {
+    for zoom in [1.0f32, 1.5f32, 2.0f32] {
+        let t = black_page(60.0, 60.0, zoom)
+        let id = t.add_node(0u32, ovel.core.KIND_LINE, 0u16, 0.0, 0.0, 0.0, 0.0, 0xFFFFFFFFu32, 0u32)
+        let side = (60.0 * zoom).to_u32()
+        let dl = ovel.render.DrawList.new()
+        let fb = ovel.render.FrameBuffer.new(side, side, 0x000000FFu32)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert red(fb, 0u32, 0u32) == 0u32
+        for (ax, ay, bx, by) in [(10.0f32, 10.0f32, 50.0f32, 40.0f32), (10.0f32, 40.0f32, 50.0f32, 10.0f32), (50.3f32, 11.2f32, 9.7f32, 11.2f32), (20.4f32, 50.0f32, 20.4f32, 8.0f32), (50.0f32, 50.0f32, 48.0f32, 5.0f32)] {
+            t.set_line(id, ax, ay, bx, by, 2.0)
+            assert sync_frame(mut t, mut dl, mut fb) == 1u64
+            let sum: f32 = 0.0
+            for p in fb.pixels { sum = sum + (p >> 24u32).to_f32() / 255.0 }
+            let long = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            // The two round ends make a circle.
+            let want = (2.0 * long + 3.1416) * zoom * zoom
+            assert sum > want * 0.96 && sum < want * 1.04
+            assert red(fb, ((ax + bx) * 0.5 * zoom).to_u32(), ((ay + by) * 0.5 * zoom).to_u32()) > 200u32
+            assert diff_from_fresh(t, fb) == 0u64
+        }
+        t.set_opacity(0u32, 0.5)
+        t.set_group(0u32, true)
+        let _ = sync_frame(mut t, mut dl, mut fb)
+        assert diff_from_fresh(t, fb) == 0u64
+        assert dl.atlas.paths.len() == 0u64 && ovel.input.hit_test(t, 49.0, 30.0) == 0u32
+    }
+}
+
+test "line: a slope fills one side of it, and a long line keeps its ends" {
+    let t = black_page(1200.0, 40.0, 1.0)
+    let s = t.add_node(0u32, ovel.core.KIND_LINE, 0u16, 0.0, 0.0, 0.0, 0.0, 0xFFFFFFFFu32, 0u32)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(1200u32, 40u32, 0x000000FFu32)
+    for above in [false, true] {
+        for (ya, yb) in [(10.0f32, 30.0f32), (30.0f32, 10.0f32)] {
+            t.set_slope(s, 10.0, ya, 50.0, yb, above)
+            let _ = sync_frame(mut t, mut dl, mut fb)
+            let sum: f32 = 0.0
+            for p in fb.pixels { sum = sum + (p >> 24u32).to_f32() / 255.0 }
+            assert sum > 396.0 && sum < 404.0
+            let low = red(fb, if ya < yb { 14u32 } else { 45u32 }, 28u32)
+            let high = red(fb, if ya < yb { 45u32 } else { 14u32 }, 12u32)
+            assert if above { high == 255u32 && low == 0u32 } else { low == 255u32 && high == 0u32 }
+        }
+    }
+    t.set_line(s, 5.0, 5.0, 1195.0, 35.0, 3.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 6u32, 5u32) > 200u32 && red(fb, 600u32, 20u32) == 255u32 && red(fb, 1193u32, 34u32) > 200u32
+    assert diff_from_fresh(t, fb) == 0u64
+    t.set_box(s, 100.0, 10.0, 10.0, 10.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert red(fb, 600u32, 20u32) == 0u32 && red(fb, 105u32, 15u32) == 255u32 && diff_from_fresh(t, fb) == 0u64
+}
