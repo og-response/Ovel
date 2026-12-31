@@ -68,6 +68,10 @@ const OP_SCOPE: i32 = 4i32
 const OP_TURN: i32 = 5i32
 /// Skip the next so many numbers when this rect is not in the damage.
 const OP_NEAR: i32 = 6i32
+/// Draw the instance of a pane that blurs: its instance, its place among the
+/// panes, its rect (x, y, w, h), the part its clip leaves (x0, y0, x1, y1),
+/// how far it blurs, and whether what is behind it changed.
+const OP_GLASS: i32 = 7i32
 /// Group layers the GPU keeps open at once, as in `ovel_win.c`; each takes
 /// a frame-sized texture. A group past them draws into its outer group's
 /// layer, each child at the group's alpha, so its overlapping children show
@@ -116,6 +120,8 @@ pub struct WinHost {
     /// Per image slot, the id whose texture the GPU has, and the draw
     /// list's `images.changes` when that was last compared.
     sent: Vec<u32>
+    /// The panes of the last frame, in the order of their pictures.
+    frosted: Vec<u32>
     sent_changes: u64
 }
 
@@ -147,6 +153,7 @@ fn WinHost.made(clear: u32) -> WinHost {
         frames: 0u64
         fresh: false
         sent: Vec.new<u32>()
+        frosted: Vec.new<u32>()
         sent_changes: 0u64
     }
 }
@@ -298,6 +305,7 @@ fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
     }
     if sent != 0i32 { return h.failed() }
     h.fresh = false
+    h.match_panes()
     if !h.full && h.dl.damage.len() == 0u64 { return 1i32 }
     h.views.clear()
     for v in h.dl.views {
@@ -325,6 +333,17 @@ fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
         return 0i32
     }
     1i32
+}
+
+/// A pane that came or went moves the pictures of those after it, so all
+/// of them are made again.
+fn WinHost.match_panes(mut h: WinHost) {
+    let same = h.frosted.len() == h.dl.panes.len()
+    for k in 0..h.dl.panes.len() { same = same && h.frosted[k] == h.dl.panes[k].node }
+    if same { return }
+    h.frosted.clear()
+    for p in h.dl.panes { h.frosted.push(p.node) }
+    h.full = true
 }
 
 /// The GPU could not take this frame: send and draw everything next time.
@@ -368,7 +387,7 @@ fn WinHost.upload(mut h: WinHost, lo: u64, hi: u64) needs { Native } {
 fn WinHost.program(mut h: WinHost) {
     h.prog.clear()
     let n = h.dl.cmds.len()
-    if h.dl.grp.len() == 0u64 && h.dl.images.list.len() == 0u64 {
+    if h.dl.grp.len() == 0u64 && h.dl.images.list.len() == 0u64 && h.dl.panes.len() == 0u64 {
         for x in [OP_DRAW, 0i32, n.to_i32(), -1i32, 255i32, -1i32] { h.prog.push(x) }
         return
     }
@@ -403,6 +422,12 @@ fn WinHost.program(mut h: WinHost) {
                 } else {
                     h.close_group(c.group)
                 }
+            } else if c.kind == ovel.render.CMD_GLASS_RECT && h.dl.pane_at(k) is .Some(at) {
+                h.draw_run(start, k, plane, alpha, image)
+                start = k + 1u64
+                plane = -2i32
+                let p = h.dl.panes[at]
+                for x in [OP_GLASS, k.to_i32(), at.to_i32(), p.x, p.y, p.w, p.h, p.seen.x0, p.seen.y0, p.seen.x1, p.seen.y1, p.reach, if p.stale { 1i32 } else { 0i32 }] { h.prog.push(x) }
             } else {
                 let (to, a) = h.target(c.group)
                 let shown = if c.kind == ovel.render.CMD_IMAGE { h.texture_of(c.glyph) } else { image }

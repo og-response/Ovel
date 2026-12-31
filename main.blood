@@ -981,7 +981,7 @@ test "controls: tooltip and focus ring follow their node on screen" {
     tip.show(mut t, btn.node_id, "Run all")
     assert t.shown(tip.node) && t.y[tip.node.to_u64()] == 38.0 && t.w[tip.node.to_u64()] == 45.0
     fr.follow(mut t, btn.node_id)
-    assert t.shown(fr.top) && t.x[fr.top.to_u64()] == 8.0 && t.y[fr.top.to_u64()] == 18.0 && t.w[fr.top.to_u64()] == 44.0
+    assert t.shown(fr.outer) && t.x[fr.outer.to_u64()] == 8.0 && t.y[fr.outer.to_u64()] == 18.0 && t.w[fr.outer.to_u64()] == 44.0
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
     assert fb.pixel_at(8u32, 25u32) == theme.accent
@@ -989,10 +989,10 @@ test "controls: tooltip and focus ring follow their node on screen" {
     // The ring follows the scroll, and hides once the node leaves the view.
     t.scroll_layer(sv.layer_id, 0.0, 10.0)
     fr.follow(mut t, btn.node_id)
-    assert t.y[fr.top.to_u64()] == 8.0
+    assert t.y[fr.outer.to_u64()] == 8.0
     t.scroll_layer(sv.layer_id, 0.0, 100.0)
     fr.follow(mut t, btn.node_id)
-    assert !t.shown(fr.top) && !t.shown(fr.right)
+    assert !t.shown(fr.outer) && !t.shown(fr.inner)
     tip.hide(mut t)
     let _ = sync_frame(mut t, mut dl, mut fb)
     assert diff_from_fresh(t, fb) == 0u64
@@ -1480,10 +1480,10 @@ test "alloc: warm controls and list scrolls allocate nothing" {
 
 test "showcase: a settings panel drives every control, patching only what changed" {
     let r = ovel.showcase.run_settings()
-    assert r.nodes == 53u64 && r.controls == 13u64
-    // The click fills the box, shows the check mark and moves the focus ring: 6 nodes,
+    assert r.nodes == 51u64 && r.controls == 13u64
+    // The click fills the box, shows the check mark and moves the focus ring: 4 nodes,
     // one instance each, inside a 16x16 box.
-    assert r.toggle_dirty == 6u64 && r.toggle_written == 6u64 && r.toggle_damage_px == 256u64
+    assert r.toggle_dirty == 4u64 && r.toggle_written == 4u64 && r.toggle_damage_px == 256u64
     assert r.selected_tab == 1u64 && r.slider_permille == 750u32 && r.typed == "Ovel"
     // The list scroll stays inside the encoded band: the layer moves, no
     // instance is written, and only the list's viewport repaints.

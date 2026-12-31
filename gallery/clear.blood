@@ -1,0 +1,158 @@
+/// The gallery's eleventh page: glass over a picture, a button like a key,
+/// and a screen that opens like a blind.
+namespace ovel_gallery
+
+const PHOTO: (f32, f32, f32, f32) = (16.0, 34.0, 400.0, 350.0)
+const COVER: (f32, f32, f32, f32) = (440.0, 200.0, 176.0, 166.0)
+
+pub struct Clear {
+    /// The pane that one can drag, all that is on it, and where it was taken.
+    lens: Vec<u32>
+    held: (f32, f32)
+    button: ovel.raised.RaisedButton
+    cover: ovel.loading.LoadingScreen
+    /// How much of the made-up work is done; over 1 is a pause.
+    done: f32
+    state: ovel.living.MorphText
+    layer: u16
+}
+
+/// A round pane with an icon on it.
+fn glass_dot(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, code: u32, x: f32, y: f32) {
+    let g = ovel.widgets.glass_card(mut t, NONE, layer, theme, 24.0, 24.0).node_id
+    t.move_to(g, x, y)
+    t.set_radius(g, 12.0)
+    let _ = ovel.display.smooth_icon(mut t, g, layer, code, x + 7.0, y + 7.0, 10.0, theme.text)
+}
+
+pub fn build_clear(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: ovel.visual.Theme, layer: u16, top: f32) -> Clear {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    page_title(mut t, theme, layer, "Ovel kit in glass", top)
+    let (px, py, pw, ph) = (PHOTO.0, top + PHOTO.1, PHOTO.2, PHOTO.3)
+    let view = images.add(800u32, 700u32, develop(mountains(MORNING, 800u32, 700u32), 800u32, false))
+    let _ = picture(mut t, NONE, layer, view, px, py, pw, ph, 8.0)
+
+    let place = "Three Peaks"
+    let w = ovel.widgets.face_width(t, ovel.core.FONT_STRONG, place) + 32.0
+    let pill = ovel.widgets.glass_card(mut t, NONE, layer, theme, w, 24.0).node_id
+    t.move_to(pill, px + 14.0, py + 14.0)
+    t.set_radius(pill, 12.0)
+    let _ = ovel.display.smooth_icon(mut t, pill, layer, ovel.icons.SUN, px + 22.0, py + 21.0, 10.0, theme.accent_2)
+    let tall = ovel.widgets.text_height(t, 1u64)
+    let _ = ovel.widgets.label_in(mut t, pill, layer, theme, ovel.core.FONT_STRONG, place, px + 36.0, py + 14.0 + 0.5 * (24.0 - tall))
+    glass_dot(mut t, layer, theme, ovel.icons.HEART, px + pw - 68.0, py + 14.0)
+    glass_dot(mut t, layer, theme, ovel.icons.UPLOAD, px + pw - 38.0, py + 14.0)
+
+    // The day ahead, at the foot of the picture.
+    let (gx, gy, gw, gh) = (px + 14.0, py + ph - 126.0, pw - 28.0, 112.0f32)
+    let day = ovel.widgets.glass_card(mut t, NONE, layer, theme, gw, gh).node_id
+    t.move_to(day, gx, gy)
+    t.set_radius(day, 10.0)
+    let _ = ovel.widgets.label_in(mut t, day, layer, theme, ovel.core.FONT_TITLE, "Clear until evening", gx + 14.0, gy + 10.0)
+    note(mut t, theme, day, layer, "The path to the hut is open", gx + 13.0, gy + 29.0)
+    let hours = ["07", "09", "11", "13", "15", "17", "19", "21"]
+    let warm = [0.25f32, 0.45, 0.7, 0.95, 1.0, 0.75, 0.45, 0.3]
+    let step = (gw - 30.0) / 8.0
+    for i in 0..8u64 {
+        let x = gx + 15.0 + step * i.to_f32()
+        let h = 10.0 + 24.0 * warm[i]
+        let bar = t.add_node(day, ovel.core.KIND_BOX, layer, x, gy + 88.0 - h, step - 6.0, h, if i == 4u64 { theme.accent_2 } else { 0xFFFFFF38u32 }, theme.text)
+        t.set_radius(bar, 4.0)
+        t.set_sheen(bar, 30u8)
+        let v = ovel.widgets.text_width(t, hours[i])
+        let id = ovel.widgets.label(mut t, day, layer, theme, hours[i], x + 0.5 * (step - 6.0 - v), gy + 92.0).node_id
+        t.set_fg(id, if i == 4u64 { theme.text } else { 0xFFFFFFB0u32 })
+    }
+
+    // A pane that goes where one drags it.
+    let (lx, ly) = (px + 236.0, py + 92.0)
+    let lens = ovel.widgets.glass_card(mut t, NONE, layer, theme, 128.0, 78.0).node_id
+    t.move_to(lens, lx, ly)
+    t.set_radius(lens, 14.0)
+    t.set_bg(lens, 0x20222A48u32)
+    t.set_edge(lens, 0xFFFFFF50u32)
+    let icon = ovel.display.smooth_icon(mut t, lens, layer, ovel.icons.LOCK, lx + 12.0, ly + 12.0, 12.0, 0xFFFFFFFFu32)
+    let name = ovel.widgets.label_in(mut t, lens, layer, theme, ovel.core.FONT_STRONG, "Hut key", lx + 11.0, ly + 36.0).node_id
+    let more = ovel.widgets.label(mut t, lens, layer, theme, "Room 4, two beds", lx + 11.0, ly + 50.0).node_id
+    t.set_fg(name, 0xFFFFFFFFu32)
+    t.set_fg(more, 0xFFFFFFD0u32)
+
+    let a = ovel.dashboard.card(mut t, NONE, layer, theme, 432.0, top + 34.0, 192.0, 142.0).body
+    let _ = ovel.widgets.label_in(mut t, a, layer, theme, ovel.core.FONT_STRONG, "Ready when you are", 445.0, top + 44.0)
+    note(mut t, theme, a, layer, "It goes down where you press it", 445.0, top + 57.0)
+    let button = ovel.raised.raised_button(mut t, a, layer, theme, "Open the map", 528.0 - 0.5 * (ovel.widgets.face_width(t, ovel.core.FONT_STRONG, "Open the map") + 26.0).round(), top + 98.0)
+    let state = ovel.living.morph_text(mut t, a, layer, theme, "Nothing to wait for", 446.5, top + 154.0, 1.0, 24u64)
+
+    let b = ovel.dashboard.card(mut t, NONE, layer, theme, 432.0, top + 192.0, 192.0, 192.0).body
+    let (cx, cy, cw, ch) = (COVER.0, top + COVER.1, COVER.2, COVER.3)
+    let map = images.add(352u32, 332u32, develop(mountains(COLD, 352u32, 332u32), 352u32, false))
+    let _ = picture(mut t, b, layer, map, cx, cy, cw, ch, 0.0)
+    let cover = ovel.loading.loading_screen(mut t, b, layer, theme, "Loading the map", cx, cy, cw, ch)
+    note(mut t, theme, b, layer, "A screen that opens like a blind", 439.0, top + 369.0)
+    Clear { lens: [lens, icon, name, more].to_vec(), held: (0.0, 0.0), button, cover, done: 0.0, state, layer }
+}
+
+/// The page in the middle of things, for an image of it.
+pub fn Clear.pose(mut p: Clear, mut t: ovel.core.Tree) {
+    p.cover.set(mut t, 1.0)
+    let steps: u64 = 0u64
+    while p.cover.since < 0.62 && steps < 500u64 {
+        let _ = p.cover.tick(mut t, 0.01)
+        steps = steps + 1u64
+    }
+}
+
+fn Clear.start(mut p: Clear, mut t: ovel.core.Tree) {
+    p.done = 0.0
+    p.cover.set(mut t, 0.0)
+    p.state.set(mut t, "Fetching the tiles")
+}
+
+pub fn Clear.tick(mut p: Clear, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = p.button.tick(mut t, dt_s)
+    if p.state.tick(mut t, dt_s) { moves = true }
+    // What moves without an end does so only where it is seen.
+    if !in_window(t, p.cover.node) { return moves }
+    if p.done < 1.0 {
+        p.done = p.done + dt_s * 0.4
+        // It comes in pieces, as a download does.
+        p.cover.set(mut t, std.f32.min((p.done * 7.0).floor() / 7.0, 1.0))
+        moves = true
+    }
+    if p.cover.tick(mut t, dt_s) { moves = true }
+    if p.cover.take_opened() { p.state.set(mut t, "The map is here") }
+    moves
+}
+
+/// The button, or the pane, goes with the pointer from now on.
+pub fn Clear.on_press(mut p: Clear, t: ovel.core.Tree, hit: u32, x: f32, y: f32) -> Option<(u32, f32)> {
+    if p.button.on_press(t, hit, x, y) { return .Some((p.button.node, 0.0)) }
+    if !p.lens.contains(hit) { return .None }
+    let i = p.lens[0].to_u64()
+    p.held = (t.x[i] - x, t.y[i] - y)
+    .Some((p.lens[0], 0.0))
+}
+
+pub fn Clear.on_drag(mut p: Clear, mut t: ovel.core.Tree, node: u32, x: f32, y: f32) -> bool {
+    if node == p.button.node {
+        p.button.on_drag(t, x, y)
+        return true
+    }
+    if node != p.lens[0] { return false }
+    let i = node.to_u64()
+    let (dx, dy) = (x + p.held.0 - t.x[i], y + p.held.1 - t.y[i])
+    for id in p.lens { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) }
+    true
+}
+
+pub fn Clear.on_click(mut p: Clear, mut t: ovel.core.Tree, n: u32) -> bool {
+    if !ovel.cards.is_in(t, n, p.button.node) { return false }
+    p.start(mut t)
+    true
+}
+
+pub fn Clear.on_key(mut p: Clear, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if !p.button.on_key(focused, key) { return false }
+    p.start(mut t)
+    true
+}

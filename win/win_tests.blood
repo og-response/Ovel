@@ -699,3 +699,40 @@ fn gpu_scenery() needs { Native, std.sys.Env } {
     }
     host.close()
 }
+
+test "win: frosted glass matches the CPU, when it blurs again and when it does not" { provide { std.sys.Host } { provide { Native } { gpu_glass() } } }
+
+fn gpu_glass() needs { Native, std.sys.Env } {
+    if !std.os.windows() { return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let root = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 60.0, 0x203050FFu32, 0xFFFFFFFFu32)
+    let ball = t.add_node(root, ovel.core.KIND_BOX, 0u16, 6.0, 8.0, 30.0, 30.0, 0xF07030FFu32, 0xFFFFFFFFu32)
+    t.set_radius(ball, 15.0)
+    let _ = t.add_node(root, ovel.core.KIND_BOX, 0u16, 50.0, 4.0, 7.0, 50.0, 0x40D0A0FFu32, 0xFFFFFFFFu32)
+    let low = t.add_node(root, ovel.core.KIND_GLASS, 0u16, 14.5, 12.0, 61.0, 33.5, 0x20283080u32, 0u32)
+    t.set_blur(low, 12.0)
+    t.set_radius(low, 6.0)
+    t.set_edge(low, 0xFFFFFF50u32)
+    t.set_sheen(low, 40u8)
+    let label = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 20.0, 20.0, 40.0, 11.0, 0u32, 0xF0F0F0FFu32)
+    t.set_text(label, "Ovel")
+    let top = t.add_node(root, ovel.core.KIND_GLASS, 0u16, 60.0, 30.0, 60.0, 40.0, 0xFFFFFF40u32, 0u32)
+    t.set_blur(top, 5.0)
+    let .Some(host) = target(200i32, 120i32, 0x000000FFu32) else { assert false; return }
+    for step in 0..6u64 {
+        if step == 1u64 { t.set_text(label, "Glass") }
+        if step == 2u64 { t.move_to(ball, 24.0, 14.0) }
+        if step == 3u64 { t.set_opacity(low, 0.6) }
+        if step == 4u64 { t.move_to(low, -9.0, 20.0) }
+        if step == 5u64 { t.set_blur(low, 0.0) }
+        assert host.frame(mut t)
+        let (gpu, cpu) = (host.read(), cpu_pixels(t, 200u32, 120u32, 0x000000FFu32))
+        assert gpu.len() == cpu.len() && colors(gpu) > 30u64
+        let (bad, worst) = diff(gpu, cpu, 2u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}, ${first_off(gpu, cpu, 200u32)}") }
+        assert bad == 0u64
+        assert !host.frame(mut t)
+    }
+    host.close()
+}

@@ -38,6 +38,7 @@ struct QuadOut {
 };
 
 static const uint CMD_RECT = 0;
+static const uint CMD_GLASS = 1;
 static const uint CMD_GRADIENT = 2;
 static const uint CMD_GLYPH = 3;
 static const uint CMD_LAYER_SHIFT = 4;
@@ -187,6 +188,23 @@ uint4 image_at(uint2 p, uint w, uint h, uint cut) {
     return uint4(rgb, (all + 32768) >> 16);
 }
 
+uint3 frost_texel(int2 p) {
+    return uint3(layer.Load(int3(p, 0)).rgb * 255.0 + 0.5);
+}
+
+// What is behind pixel p of a pane of this size, blurred: mixed from the
+// four kept points around it, as draw_pane in glass.blood does.
+uint3 frost_at(int2 p, int2 size) {
+    int2 last = (size + 3) / 4 - 1;
+    int2 q = max(2 * p - 3, 0);
+    int2 a = min(q >> 3, last);
+    int2 b = min((q >> 3) + 1, last);
+    uint2 f = uint2(q & 7);
+    uint3 up = frost_texel(a) * (8 - f.y) + frost_texel(int2(a.x, b.y)) * f.y;
+    uint3 next = frost_texel(int2(b.x, a.y)) * (8 - f.y) + frost_texel(b) * f.y;
+    return (up * (8 - f.x) + next * f.x + 32) >> 6;
+}
+
 float4 ps_quad(QuadOut i) : SV_Target {
     uint kind = i.data.w & 255;
     int2 local = int2(i.pos.xy) - i.rect.xy;
@@ -210,7 +228,10 @@ float4 ps_quad(QuadOut i) : SV_Target {
         uint shift = (6 - row) * 5 + (4 - col);
         uint bit = shift < 32 ? (i.data.z >> shift) & 1 : (i.data.y >> (shift - 32)) & 1;
         if (bit == 0) discard;
-    } else if (kind == CMD_RECT && i.data.z != 0) {
+    } else if ((kind == CMD_RECT || kind == CMD_GLASS) && i.data.z != 0) {
+        // Of a pane that blurs, the low bits say how much of it shows.
+        uint shown = kind == CMD_GLASS ? i.data.z & 255 : 0;
+        uint shape = shown != 0 ? i.data.z & 0xffffff00 : i.data.z;
         uint a = bytes_of(i.data.x).a;
         // The light on its top, as sheen_row in render.blood.
         uint3 rgb = bytes_of(i.data.x).rgb;
@@ -233,7 +254,11 @@ float4 ps_quad(QuadOut i) : SV_Target {
                 a = (sum + 127) / 255;
             }
         }
-        a = (a * shape_cover(local, i.rect.z, i.rect.w, i.data.z) + 127) / 255;
+        if (shown != 0) {
+            rgb = (frost_at(local, i.rect.zw) * (255 - a) + rgb * a + 127) / 255;
+            a = shown;
+        }
+        a = (a * shape_cover(local, i.rect.z, i.rect.w, shape) + 127) / 255;
         if (a == 0) discard;
         c = float4(float3(rgb), float(a)) / 255.0;
     } else if (kind == CMD_ATLAS) {
@@ -273,6 +298,40 @@ float4 vs_full(uint vid : SV_VertexID) : SV_Position {
 
 float4 ps_composite(float4 pos : SV_Position) : SV_Target {
     return layer.Load(int3(int2(pos.xy), 0)) * group_alpha;
+}
+
+// The three passes of a pane's blur, as blur_behind in glass.blood. First a
+// point for each 4 x 4 pixels of the frame, whose copy is bound as layer: the
+// pane's corner is in middle, and the part of it that shows in source.
+float4 ps_shrink(float4 pos : SV_Position) : SV_Target {
+    int2 at = int2(middle.xy) + int2(pos.xy) * 4;
+    int2 lo = int2(source.xy), hi = int2(source.zw) - 1;
+    uint3 sum = 0;
+    [loop] for (int k = 0; k < 16; k++) sum += frost_texel(clamp(at + int2(k & 3, k >> 2), lo, hi));
+    return float4(float3((sum + 8) >> 4) / 255.0, 1);
+}
+
+// Then each point the sum of those up to middle.z away along one axis, which
+// count less the farther they are; source.zw is how many points there are.
+uint3 frost_sum(int2 p, int2 axis) {
+    int r = int(middle.z);
+    int2 last = int2(source.zw) - 1;
+    uint3 sum = 0;
+    [loop] for (int d = -r; d <= r; d++) sum += frost_texel(clamp(p + axis * d, 0, last)) * uint(r + 1 - abs(d));
+    uint all = uint((r + 1) * (r + 1));
+    return (sum + all / 2) / all;
+}
+
+float4 ps_across(float4 pos : SV_Position) : SV_Target {
+    return float4(float3(frost_sum(int2(pos.xy), int2(1, 0))) / 255.0, 1);
+}
+
+// The last pass makes the colors stronger too.
+float4 ps_down(float4 pos : SV_Position) : SV_Target {
+    int3 c = int3(frost_sum(int2(pos.xy), int2(0, 1)));
+    int l = (c.r * 54 + c.g * 183 + c.b * 19) >> 8;
+    c = clamp((c * 384 + 128 - l * 128) >> 8, 0, 255);
+    return float4(float3(c) / 255.0, 1);
 }
 
 float4 texel(int2 p) {
