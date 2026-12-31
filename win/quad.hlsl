@@ -43,6 +43,7 @@ static const uint CMD_GROUP_BEGIN = 5;
 static const uint CMD_GROUP_END = 6;
 static const uint CMD_ATLAS = 7;
 static const uint CMD_LINE = 8;
+static const uint CMD_LETTER = 9;
 
 QuadOut vs_quad(uint vid : SV_VertexID, Inst i) {
     uint kind = i.data.w & 255;
@@ -120,6 +121,24 @@ uint line_cover(int2 p, uint a, uint b) {
     return uint(saturate(inside + 0.5) * 255 + 0.5);
 }
 
+float letter_texel(int2 at, int2 size, int2 p) {
+    if (any(p < 0) || any(p >= size)) return 0;
+    return atlas.Load(int3(at + p, 0));
+}
+
+// Coverage 0..255 of pixel p of a letter whose mask, place and scale are
+// packed in a and b: pack_letter in render.blood says how.
+uint letter_cover(int2 p, uint a, uint b) {
+    int2 at = int2(a & 2047, (a >> 11) & 2047);
+    int2 size = int2(b & 255, (b >> 8) & 255);
+    float2 uv = (float2(p) + 0.5 - float2((a >> 22) & 31, a >> 27) / 16.0) * ((b >> 16) / 4096.0) - 0.5;
+    int2 q = int2(floor(uv));
+    float2 k = uv - floor(uv);
+    float up = lerp(letter_texel(at, size, q), letter_texel(at, size, q + int2(1, 0)), k.x);
+    float low = lerp(letter_texel(at, size, q + int2(0, 1)), letter_texel(at, size, q + int2(1, 1)), k.x);
+    return uint(lerp(up, low, k.y) * 255 + 0.5);
+}
+
 float4 ps_quad(QuadOut i) : SV_Target {
     uint kind = i.data.w & 255;
     int2 local = int2(i.pos.xy) - i.rect.xy;
@@ -155,6 +174,11 @@ float4 ps_quad(QuadOut i) : SV_Target {
         c.a = float(a) / 255.0;
     } else if (kind == CMD_LINE) {
         uint a = (bytes_of(i.data.x).a * line_cover(local, i.data.z, i.data.y) + 127) / 255;
+        if (a == 0) discard;
+        c.a = float(a) / 255.0;
+    }
+    if (kind == CMD_LETTER) {
+        uint a = (bytes_of(i.data.x).a * letter_cover(local, i.data.z, i.data.y) + 127) / 255;
         if (a == 0) discard;
         c.a = float(a) / 255.0;
     }

@@ -1,4 +1,4 @@
-/// The gallery's third page: cards in depth.
+/// The gallery's third page: cards in depth, and titles that move.
 namespace ovel_gallery
 
 /// What of the page reacts to input or moves.
@@ -8,6 +8,8 @@ pub struct Deep {
     pile: ovel.cards.Cards
     tilt: ovel.cards.TiltCard
     flip: ovel.cards.FlipCard
+    lens: ovel.effects.LensText
+    hello: ovel.effects.RevealText
 }
 
 /// The names and colors of the cards.
@@ -48,7 +50,7 @@ pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, t
     fill_cards(mut t, theme, mut flow, 9u64)
     flow.go_to(4u64)
     heading(mut t, theme, layer, "Card ring", 16.0, top + 190.0)
-    let ring = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.RING, 16.0, top + 204.0, 280.0, 140.0, 66.0, 88.0)
+    let ring = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.RING, 16.0, top + 204.0, 280.0, 134.0, 66.0, 88.0)
     fill_cards(mut t, theme, mut ring, 8u64)
     heading(mut t, theme, layer, "Card pile", 316.0, top + 190.0)
     let pile = ovel.cards.cards(mut t, NONE, layer, theme, ovel.cards.PILE, 316.0, top + 204.0, 140.0, 140.0, 80.0, 100.0)
@@ -72,7 +74,11 @@ pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, t
         t.set_fg(a, ink)
         t.set_fg(b, (ink & 0xFFFFFF00u32) | 170u32)
     }
-    let p = Deep { flow, ring, pile, tilt, flip }
+    heading(mut t, theme, layer, "Lens text", 16.0, top + 344.0)
+    let lens = ovel.effects.lens_text(mut t, NONE, layer, theme, "Point at me", 20.0, top + 364.0, 3.0)
+    heading(mut t, theme, layer, "Reveal text", 240.0, top + 344.0)
+    let hello = ovel.effects.reveal_text(mut t, NONE, layer, theme, "Good morning", ovel.effects.Reveal.Pop, 240.0, top + 364.0, 3.0)
+    let p = Deep { flow, ring, pile, tilt, flip, lens, hello }
     while p.tick(mut t, 0.05) {}
     p
 }
@@ -81,7 +87,10 @@ pub fn build_deep(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, t
 pub fn Deep.pose(mut p: Deep, mut t: ovel.core.Tree) {
     let v = t.layer_view(t.layer_ids[p.tilt.node.to_u64()])
     let _ = p.tilt.on_move(t, p.tilt.x - v.dx + 0.8 * p.tilt.w, p.tilt.y - v.dy + 0.2 * p.tilt.h)
+    p.lens.on_move(t, 20.0 + 0.45 * p.lens.text.w - v.dx, p.lens.text.top + 0.5 * p.lens.text.line - v.dy)
     while p.tick(mut t, 0.05) {}
+    p.hello.play()
+    let _ = p.hello.tick(mut t, 0.4)
     p.flow.drag(mut t, -14.0)
     p.ring.drag(mut t, -20.0)
     p.pile.drag(mut t, -26.0)
@@ -96,11 +105,15 @@ pub fn Deep.tick(mut p: Deep, mut t: ovel.core.Tree, dt_s: f32) -> bool {
     let c = p.pile.tick(mut t, dt_s)
     let d = p.tilt.tick(mut t, dt_s)
     let e = p.flip.tick(mut t, dt_s)
-    a || b || c || d || e
+    let f = p.lens.tick(mut t, dt_s)
+    let g = p.hello.tick(mut t, dt_s)
+    a || b || c || d || e || f || g
 }
 
 pub fn Deep.on_move(mut p: Deep, t: ovel.core.Tree, x: f32, y: f32) {
     let _ = p.tilt.on_move(t, x, y)
+    p.lens.on_move(t, x, y)
+    if p.hello.is_under(t, x, y) { p.hello.play() }
 }
 
 /// The stage that holds the pointer from this press on, if it is on one.

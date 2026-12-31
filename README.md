@@ -33,6 +33,7 @@ It combines:
 - **Motion (`motion.blood`)**: `rolling_number`, whose digits roll to the next value, `carousel`, whose slides move one scroll layer, and `hover_card`. Each has a `tick(t, dt)` that says whether it still moves; while one does, set `HeadlessHost.ticking`, so frames keep coming.
 - **Depth (`depth.blood`)**: `Tree.set_pose` turns a node and all in it out of the page: leaned about three axes, scaled, moved, nearer or further from an eye, with a spot of light and a veil of color over it. The node is drawn flat into a group's layer, and the layer is laid down as the eye sees it, so a new pose writes no instance and lays out no text. Posed neighbours are painted by their `order`, not by their place in the tree, and `hit_test` finds a card where it is seen. The flat rect of a posed node has to be in the window.
 - **Cards (`cards.blood`)**: `tilt_card`, which leans to the pointer and catches the light, `flip_card` with two sides, and `cards` in a row (`FLOW`), on a ring (`RING`) or in a pile (`PILE`), turned by a drag, a press or the arrow keys.
+- **Letters and effects (`Tree.add_letter`, `effects.blood`)**: a `KIND_LETTER` node is one letter of any size, drawn from a mask in the atlas that the shader scales, so a letter that grows or moves writes one instance and rasterizes nothing. `letters` lays out a title of them, `lens_text` lets those near the pointer grow, and `reveal_text` lets them come in one after another. A mask is at most 255 pixels a side.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
 - **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each of the 48 components, and it pins this repository by commit.
 
@@ -157,6 +158,7 @@ What it does not show:
 | a carousel that slides | **0.2** | 0.6 | **4** | 40 |
 | 7 cards in a row that turn | **1.4** | 5.8 | **8** | 49 |
 | a card that leans to the pointer | **1.0** | 3.8 | **2** | 12 |
+| a title of 9 letters under a lens | 1.9 | 2.0 | **3** | 8 |
 
 - Ovel allocates nothing in these frames; Organza makes 1 to 76 allocations a frame.
 - Memory is the growth of the process for a copy, the instances with it. The layer that a posed card is drawn into, on the GPU, is not in it.

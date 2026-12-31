@@ -20,6 +20,8 @@ pub const CMD_ATLAS: u8 = 7u8
 /// A straight stroke or the fill on one side of a line: `glyph` and
 /// `color_end` hold its two ends and its width, as `line_ends` packs them.
 pub const CMD_LINE: u8 = 8u8
+/// A letter from a scaled mask: `pack_letter` says what its fields hold.
+pub const CMD_LETTER: u8 = 9u8
 
 /// GPU pipelines. Solid rects, gradients and glyphs share one quad pipeline
 /// whose shader picks the fill by instance kind, so a text row on its
@@ -639,7 +641,8 @@ fn zoom_view(v: ovel.core.LayerView, z: f32) -> ovel.core.LayerView {
 /// Node `i`'s rect in pixels: its edges rounded, so neighbours still meet.
 fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
     let z = t.zoom
-    if t.kinds[i] >= ovel.core.KIND_LINE { return line_rect(t, i) }
+    if t.is_line(i) { return line_rect(t, i) }
+    if t.kinds[i] == ovel.core.KIND_LETTER { return letter_rect(t, i) }
     if z == 1.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), t.w[i].to_i32(), t.h[i].to_i32()) }
     let x0 = (t.x[i] * z).round()
     let y0 = (t.y[i] * z).round()
@@ -976,7 +979,7 @@ fn DrawList.note_drawn(mut dl: DrawList, i: u64, rec: Drawn) {
 /// The instance kind of node `i`'s fill.
 fn cmd_kind(t: ovel.core.Tree, i: u64) -> u8 {
     if t.kinds[i] == ovel.core.KIND_GLASS { return CMD_GLASS_RECT }
-    if t.kinds[i] >= ovel.core.KIND_LINE { return CMD_LINE }
+    if t.is_line(i) { return CMD_LINE }
     if t.is_gradient(i) { CMD_GRADIENT_BAR } else { CMD_RECT }
 }
 
@@ -1175,7 +1178,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let ink = scale_alpha(t.fg[i], a)
     let (x, y, w, h) = px_rect(t, i)
     // A line's ends take the places of a shape and an ink it has no use for.
-    let is_line = t.kinds[i] >= ovel.core.KIND_LINE
+    let is_line = t.is_line(i)
     let (shape, end) = if is_line { line_ends(t, i, x, y, w, h) } else { (shape_of(t, i, w, h), ink) }
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
@@ -1307,7 +1310,7 @@ pub fn DrawList.wants_frame(dl: DrawList) -> bool {
 /// lines its box shows, one per character that is not a space.
 fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     // A path is one mask.
-    if t.kinds[i] == ovel.core.KIND_PATH { return 1u64 }
+    if is_one_mask(t, i) { return 1u64 }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         // Bitmap text takes nothing from the atlas: lay it out as shown.
@@ -1399,7 +1402,7 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     // A text that changed once tends to change again: its run gets spare
     // slots at the next layout, so a longer text then fits in place.
-    if glyphs > 0u64 && dl.slack[i] == 0u32 && t.kinds[i] != ovel.core.KIND_PATH {
+    if glyphs > 0u64 && dl.slack[i] == 0u32 && !is_one_mask(t, i) {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         dl.due[i] = true
     }
@@ -1786,6 +1789,10 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
         dl.emit_path(t, i, ink)
         return
     }
+    if t.kinds[i] == ovel.core.KIND_LETTER {
+        dl.emit_letter(t, i, ink)
+        return
+    }
     let fid = t.font_of(i)
     if t.fonts[fid].is_bitmap() {
         dl.emit_bitmap_text(t, i, ink)
@@ -1793,6 +1800,137 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
         dl.emit_ttf_text(t, i, ink, t.fonts[fid], fid)
     }
     if t.is_gradient(i) { dl.color_letters(scale_alpha(t.bg[i], dl.alpha[i]), ink) }
+}
+
+/// Node `i`'s text is one instance: a path or a letter.
+fn is_one_mask(t: ovel.core.Tree, i: u64) -> bool {
+    t.kinds[i] == ovel.core.KIND_PATH || t.kinds[i] == ovel.core.KIND_LETTER
+}
+
+/// A letter that grows past the size it was added with is drawn from a mask
+/// this much larger, so it stays sharp.
+const LETTER_ROOM: f32 = 1.5
+
+/// The size of the mask letter node `i` is drawn from.
+fn letter_mask(t: ovel.core.Tree, i: u64) -> f32 {
+    if t.h[i] <= t.w[i] { t.w[i] } else { t.w[i] * LETTER_ROOM }
+}
+
+/// The pixels letter node `i` may touch, from its outline's box, with one
+/// more on each side for the edge.
+fn letter_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
+    let fid = t.font_of(i)
+    let code = letter_code(t, i)
+    let (px, py) = (t.x[i] * t.zoom, t.y[i] * t.zoom)
+    if t.fonts[fid].face is .None {
+        let cell = letter_cell(t, i)
+        return (px.round().to_i32(), py.round().to_i32() - ovel.font.GLYPH_H * cell, ovel.font.GLYPH_W * cell, ovel.font.GLYPH_H * cell)
+    }
+    let .Some(face) = t.fonts[fid].face else { return (0i32, 0i32, 0i32, 0i32) }
+    let (x0, y0, x1, y1) = face.bounds(t.fonts[fid].glyph(code))
+    if x1 <= x0 || t.h[i] <= 0.0 { return (px.to_i32(), py.to_i32(), 0i32, 0i32) }
+    let k = t.fonts[fid].scale * t.h[i]
+    // The mask is whole pixels of its own size, up to one more on each side.
+    let edge = 1.0 + t.h[i] / letter_mask(t, i)
+    let (left, top) = ((px + x0.to_f32() * k - edge).floor(), (py - y1.to_f32() * k - edge).floor())
+    let (right, low) = ((px + x1.to_f32() * k + edge).ceil(), (py - y0.to_f32() * k + edge).ceil())
+    (left.to_i32(), top.to_i32(), (right - left).to_i32(), (low - top).to_i32())
+}
+
+fn letter_code(t: ovel.core.Tree, i: u64) -> u32 {
+    let b = t.text(i.to_u32())
+    if b.len() == 0u64 { 32u32 } else { ovel.text.decode_at(b, 0u64) }
+}
+
+/// Pixels a dot of a letter in the bitmap font takes.
+fn letter_cell(t: ovel.core.Tree, i: u64) -> i32 {
+    std.f32.max((t.zoom * t.h[i]).round(), 0.0).to_i32()
+}
+
+/// Letter node `i` as one instance over `letter_rect`, or a part of it.
+fn DrawList.emit_letter(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
+    let (x, y, w, h) = letter_rect(t, i)
+    let code = letter_code(t, i)
+    if w <= 0i32 || h <= 0i32 || code == 32u32 { return }
+    let fid = t.font_of(i)
+    let cmd = DrawCmd { kind: CMD_GLYPH, layer_id: t.layer_ids[i], x, y, w, h, color: ink, color_end: ink, glyph: code, group: dl.tag_of(t, i) }
+    if t.fonts[fid].face is .None {
+        dl.scratch.push(cmd)
+        return
+    }
+    let size = letter_mask(t, i)
+    let slot = dl.atlas.letter(t.fonts[fid], fid.to_u32(), t.fonts[fid].glyph(code), size)
+    if slot.w == 0u32 { return }
+    let k = t.h[i] / size
+    let left = t.x[i] * t.zoom + slot.left.to_f32() * k - x.to_f32()
+    let top = t.y[i] * t.zoom - slot.top.to_f32() * k - y.to_f32()
+    let (a, b) = pack_letter(slot, left, top, 1.0 / k)
+    dl.scratch.push(DrawCmd { kind: CMD_LETTER, glyph: a, color_end: b, ..cmd })
+}
+
+/// A letter's instance: its mask's texel (11 bits each) and size (8 bits
+/// each), how far from its rect's corner the mask starts, in 1/16 pixels up
+/// to 2 (5 bits each), and the texels a pixel takes, in 1/4096 (16 bits).
+fn pack_letter(s: ovel.atlas.Slot, left: f32, top: f32, texels: f32) -> (u32, u32) {
+    let fx = std.f32.clamp((left * 16.0).round(), 0.0, 31.0).to_u32()
+    let fy = std.f32.clamp((top * 16.0).round(), 0.0, 31.0).to_u32()
+    let step = std.f32.clamp((texels * 4096.0).round(), 1.0, 65535.0).to_u32()
+    (s.x | (s.y << 11u32) | (fx << 22u32) | (fy << 27u32), std.num.min(s.w, 255u32) | (std.num.min(s.h, 255u32) << 8u32) | (step << 16u32))
+}
+
+/// A letter instance unpacked.
+@derive(Copy)
+struct LetterShape {
+    at: u64
+    w: i32
+    h: i32
+    left: f32
+    top: f32
+    step: f32
+}
+
+fn letter_shape(c: DrawCmd, atlas_w: u32) -> LetterShape {
+    LetterShape {
+        at: ((c.glyph >> 11u32) & 2047u32).to_u64() * atlas_w.to_u64() + (c.glyph & 2047u32).to_u64()
+        w: (c.color_end & 255u32).to_i32()
+        h: ((c.color_end >> 8u32) & 255u32).to_i32()
+        left: ((c.glyph >> 22u32) & 31u32).to_f32() / 16.0
+        top: (c.glyph >> 27u32).to_f32() / 16.0
+        step: (c.color_end >> 16u32).to_f32() / 4096.0
+    }
+}
+
+/// Coverage 0..255 of pixel (`x`, `y`) of a letter instance, mixed from the
+/// four texels around its middle, as the shader does it.
+fn LetterShape.cover(s: LetterShape, a: ovel.atlas.Atlas, x: i32, y: i32) -> u32 {
+    let u = (x.to_f32() + 0.5 - s.left) * s.step - 0.5
+    let v = (y.to_f32() + 0.5 - s.top) * s.step - 0.5
+    let (u0, v0) = (u.floor(), v.floor())
+    let (iu, iv) = (u0.to_i32(), v0.to_i32())
+    if iu < -1i32 || iv < -1i32 || iu >= s.w || iv >= s.h { return 0u32 }
+    let (fu, fv) = (u - u0, v - v0)
+    let up = s.texel(a, iu, iv) * (1.0 - fu) + s.texel(a, iu + 1i32, iv) * fu
+    let low = s.texel(a, iu, iv + 1i32) * (1.0 - fu) + s.texel(a, iu + 1i32, iv + 1i32) * fu
+    (up * (1.0 - fv) + low * fv + 0.5).to_u32()
+}
+
+fn LetterShape.texel(s: LetterShape, a: ovel.atlas.Atlas, x: i32, y: i32) -> f32 {
+    if x < 0i32 || y < 0i32 || x >= s.w || y >= s.h { return 0.0 }
+    a.pixels[s.at + y.to_u64() * a.w.to_u64() + x.to_u64()].to_f32()
+}
+
+/// Draw letter `c` at screen (`x`, `y`), inside `clip`.
+fn FrameBuffer.draw_letter(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, atlas: ovel.atlas.Atlas, clip: Clip) {
+    let v = fb.visible(x, y, c.w, c.h, clip)
+    let s = letter_shape(c, atlas.w)
+    for py in v.y0..v.y1 {
+        for px in v.x0..v.x1 {
+            let a = ((c.color & 255u32) * s.cover(atlas, px - x, py - y) + 127u32) / 255u32
+            if a == 0u32 { continue }
+            let idx = py.to_u64() * fb.width.to_u64() + px.to_u64()
+            fb.pixels[idx] = if a >= 255u32 { c.color } else { blend_rgba(fb.pixels[idx], c.color, a) }
+        }
+    }
 }
 
 /// Node `i`'s path as one instance over its rect: a mask from the atlas.
@@ -2509,6 +2647,8 @@ fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
                     fb.draw_mask(x, y, c, dl.atlas, clip)
                 } else if c.kind == CMD_LINE {
                     fb.draw_line(x, y, c, clip)
+                } else if c.kind == CMD_LETTER {
+                    fb.draw_letter(x, y, c, dl.atlas, clip)
                 } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                     fb.fill_shape(x, y, c, clip)
                 } else {
@@ -2538,6 +2678,8 @@ fn raster_grouped(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) 
                 fb.draw_mask(c.x - dx, c.y - dy, c, dl.atlas, clip)
             } else if c.kind == CMD_LINE {
                 fb.draw_line(c.x - dx, c.y - dy, c, clip)
+            } else if c.kind == CMD_LETTER {
+                fb.draw_letter(c.x - dx, c.y - dy, c, dl.atlas, clip)
             } else if c.kind == CMD_RECT && c.glyph != 0u32 {
                 fb.fill_shape(c.x - dx, c.y - dy, c, clip)
             } else {
@@ -2566,6 +2708,7 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let bits = if c.kind == CMD_GLYPH { ovel.font.glyph_bits(c.glyph) } else { 0u64 }
     let cell = std.num.max(c.w / ovel.font.GLYPH_W, 1i32)
     let line = line_shape(c)
+    let letter = letter_shape(c, atlas.w)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
     let py = w.y0
     while py < w.y1 {
@@ -2585,8 +2728,9 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
                     let d = fb.layers[idx]
                     fb.layers[idx] = blend_over(d, mixed, a, d & 255u32)
                 }
-            } else if c.kind == CMD_LINE {
-                let a = (alpha * line.cover(px - x, py - y) + 127u32) / 255u32
+            } else if c.kind == CMD_LINE || c.kind == CMD_LETTER {
+                let cov = if c.kind == CMD_LINE { line.cover(px - x, py - y) } else { letter.cover(atlas, px - x, py - y) }
+                let a = (alpha * cov + 127u32) / 255u32
                 if a > 0u32 {
                     let d = fb.layers[idx]
                     fb.layers[idx] = blend_over(d, c.color, a, d & 255u32)

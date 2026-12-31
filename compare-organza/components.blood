@@ -5,7 +5,7 @@
 namespace ovel_vs_organza
 
 const NO_PARENT: u32 = ovel.core.NO_NODE
-const PARTS_TIMED: [str; 8] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card"]
+const PARTS_TIMED: [str; 9] = ["bars and line", "color", "rating", "rolling", "carousel", "bars", "card flow", "tilt card", "lens text"]
 const PART_WARMUP: u64 = 200u64
 const PART_FRAMES: u64 = 800u64
 /// Copies of one component whose memory is taken.
@@ -44,6 +44,7 @@ struct Parts {
     values: Vec<f32>
     flow: ovel.cards.Cards
     tilt: ovel.cards.TiltCard
+    lens: ovel.effects.LensText
 }
 
 /// Two series of bars, or of bars and a line.
@@ -93,6 +94,10 @@ fn a_tilt(mut t: ovel.core.Tree) -> ovel.cards.TiltCard {
     c
 }
 
+fn a_lens(mut t: ovel.core.Tree) -> ovel.effects.LensText {
+    ovel.effects.lens_text(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "Point at me", 8.0, 280.0, 3.4)
+}
+
 /// Frame `n` changes component `k`.
 fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
     if k == 0u64 {
@@ -114,6 +119,9 @@ fn Parts.step(mut p: Parts, mut t: ovel.core.Tree, k: u64, n: u64) {
     } else if k == 7u64 {
         let _ = p.tilt.on_move(t, 18.0 + (n * 18u64 % 130u64).to_f32(), 185.0 + (n * 11u64 % 65u64).to_f32())
         let _ = p.tilt.tick(mut t, 1.0 / 60.0)
+    } else if k == 8u64 {
+        p.lens.on_move(t, 10.0 + (n * 7u64 % 240u64).to_f32() * 0.5, 285.0 + (n * 3u64 % 20u64).to_f32() * 0.5)
+        let _ = p.lens.tick(mut t, 1.0 / 60.0)
     } else {
         if n % 20u64 == 0u64 {
             let to = (p.carousel.page + 1u64) % 3u64
@@ -132,7 +140,7 @@ fn part_memory(k: u64) -> u64 needs { std.sys.Fs } {
     let _ = dl.sync(t)
     let before = std.perf.rss_bytes() ?? 0u64
     for _ in 0..COPIES {
-        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
+        if k == 0u64 { let _ = a_chart(mut t, ovel.charts.MARK_LINE) } else if k == 1u64 { let _ = a_color(mut t) } else if k == 2u64 { let _ = a_rating(mut t) } else if k == 3u64 { let _ = a_rolling(mut t) } else if k == 4u64 { let _ = a_carousel(mut t) } else if k == 6u64 { let _ = a_flow(mut t) } else if k == 7u64 { let _ = a_tilt(mut t) } else if k == 8u64 { let _ = a_lens(mut t) } else { let _ = a_chart(mut t, ovel.charts.MARK_BARS) }
     }
     let (_, _) = t.commit_frame()
     let _ = dl.sync(t)
@@ -152,7 +160,7 @@ pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails 
     for k in 0..PARTS_TIMED.len() {
         // Cards in depth cost a little where a page scrolls, so they have a page of their own.
         let (t, u) = (part_stage(), part_stage())
-        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u) }
+        let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u) }
         if k < 6u64 { time_part(mut p, mut t, k)? } else { time_part(mut p, mut u, k)? }
     }
 }

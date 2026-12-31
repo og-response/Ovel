@@ -9,14 +9,14 @@ const NO_NODE: u32 = ovel.core.NO_NODE
 pub const CARD_RADIUS: f32 = 8.0
 
 /// A spring that swings `bounce` past its end and takes about `response` seconds.
-fn spring(at: f32, response: f32, bounce: f32) -> ovel.visual.Spring {
+pub fn spring(at: f32, response: f32, bounce: f32) -> ovel.visual.Spring {
     let pace = 6.2831855 / response
     ovel.visual.Spring.new(at, pace * pace, 2.0 * (1.0 - bounce) * pace)
 }
 
 /// Step `s` by `dt_s` in small parts, so a late frame does not throw it off.
 /// False once it rests, on its target.
-fn step(mut s: ovel.visual.Spring, dt_s: f32, eps: f32) -> bool {
+pub fn step(mut s: ovel.visual.Spring, dt_s: f32, eps: f32) -> bool {
     if s.value == s.target && s.velocity == 0.0 { return false }
     let left = std.f32.min(dt_s, 0.1)
     while left > 0.0 {

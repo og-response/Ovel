@@ -1,0 +1,204 @@
+/// Ovel Effects — titles whose letters move: they grow under the pointer, or
+/// come in one after another. Each letter is a node of its own with one
+/// instance, and only the letters that move are written again.
+namespace ovel.effects
+
+/// How far the pointer reaches, in heights of a line; how much a letter
+/// right at it grows, and how far it rises in heights of a line.
+const REACH: f32 = 1.5
+const GROW: f32 = 0.38
+const RISE: f32 = 0.13
+
+@derive(Copy, Eq, Show)
+struct Letter {
+    id: u32
+    /// Where its pen rests, and its width.
+    x: f32
+    w: f32
+}
+
+/// The letters of one line, laid out at rest.
+pub struct Letters {
+    all: Vec<Letter>
+    x: f32
+    /// The line they stand on, the top of the line's box and its height.
+    base: f32
+    top: f32
+    line: f32
+    w: f32
+    size: f32
+    color: u32
+}
+
+/// `s` on one line with its top left corner at (`x`, `y`), `size` times as
+/// large as the tree's text. It keeps its place when the letters move, so
+/// leave some room around it.
+pub fn letters(mut t: ovel.core.Tree, parent: u32, layer: u16, s: str, x: f32, y: f32, size: f32, color: u32) -> Letters requires size > 0.0 {
+    let b: [u8] = s
+    let f = ovel.core.FONT_UI
+    let line = t.fonts[f].ink_h * size
+    let base = y + t.fonts[f].ascent_px / t.zoom * size
+    let out = Letters { all: Vec.with_capacity<Letter>(b.len()), x, base, top: y, line, w: 0.0, size, color }
+    let pen = x
+    let prev: u32 = 0u32
+    for i in 0..b.len() {
+        if !ovel.text.starts_char(b[i]) { continue }
+        let c = ovel.text.decode_at(b, i)
+        pen = pen + t.fonts[f].kern_px(prev, c) / t.zoom * size
+        let w = t.fonts[f].advance(c) * size
+        let e = i + 1u64
+        while e < b.len() && !ovel.text.starts_char(b[e]) { e = e + 1u64 }
+        if c != 32u32 { out.all.push(Letter { id: t.add_letter(parent, layer, b[i..e], pen, base, size, color), x: pen, w }) }
+        pen = pen + w
+        prev = c
+    }
+    out.w = pen - x
+    out
+}
+
+/// The point (`x`, `y`) of the screen is on the text at rest, in layer `layer`.
+fn Letters.holds(s: Letters, t: ovel.core.Tree, layer: u16, x: f32, y: f32) -> bool {
+    let v = t.layer_view(layer)
+    let (px, py) = (x + v.dx - s.x, y + v.dy - s.top)
+    px >= 0.0 && px < s.w && py >= 0.0 && py < s.line && x >= v.x0 && x < v.x1 && y >= v.y0 && y < v.y1
+}
+
+/// A title whose letters grow towards the pointer, as if it held a lens over them.
+pub struct LensText {
+    text: Letters
+    layer: u16
+    /// The color of a letter right under the lens.
+    bright: u32
+    x: ovel.visual.Spring
+    y: ovel.visual.Spring
+    power: ovel.visual.Spring
+}
+
+pub fn lens_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, s: str, x: f32, y: f32, size: f32) -> LensText {
+    let text = letters(mut t, parent, layer, s, x, y, size, theme.text)
+    LensText { text, layer, bright: theme.accent, x: ovel.cards.spring(0.0, 0.24, 0.0), y: ovel.cards.spring(0.0, 0.24, 0.0), power: ovel.cards.spring(0.0, 0.45, 0.0) }
+}
+
+/// The pointer is at (`x`, `y`) on the screen.
+pub fn LensText.on_move(mut l: LensText, t: ovel.core.Tree, x: f32, y: f32) {
+    let v = t.layer_view(l.layer)
+    let (px, py) = (x + v.dx, y + v.dy)
+    let on = l.text.holds(t, l.layer, x, y)
+    l.power.set_target(if on { 1.0 } else { 0.0 })
+    if !on { return }
+    if l.power.value < 0.01 {
+        // It comes up where the pointer is, and not from where it was last.
+        l.x.value = px
+        l.y.value = py
+    }
+    l.x.set_target(px)
+    l.y.set_target(py)
+}
+
+pub fn LensText.tick(mut l: LensText, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = ovel.cards.step(mut l.x, dt_s, 0.02)
+    let b = ovel.cards.step(mut l.y, dt_s, 0.02)
+    let c = ovel.cards.step(mut l.power, dt_s, 0.002)
+    l.place(mut t)
+    a || b || c
+}
+
+fn LensText.place(l: LensText, mut t: ovel.core.Tree) {
+    let s = l.text
+    let reach = s.line * REACH
+    let up = std.f32.clamp((s.top + 0.5 * s.line - l.y.value) / reach, -1.0, 1.0)
+    let fall = 1.0 - up * up
+    let power = fall * fall * l.power.value
+    for c in s.all {
+        let side = std.f32.clamp((c.x + 0.5 * c.w - l.x.value) / reach, -1.0, 1.0)
+        let k = 1.0 - side * side
+        let near = k * k * power
+        // The letters make room for each other: each moves by what those
+        // from the pointer to it have grown.
+        let cube = side * side * side
+        let room = side - 0.6666667 * cube + 0.2 * cube * side * side
+        let grow = GROW * near
+        // It grows about its middle, and the line's.
+        let x = c.x + GROW * reach * room * power - 0.5 * c.w * grow
+        let y = s.base - RISE * s.line * near + (s.base - s.top - 0.5 * s.line) * grow
+        t.set_letter(c.id, x, y, s.size * (1.0 + grow))
+        t.set_fg(c.id, ovel.render.lerp_rgba(s.color, l.bright, (std.f32.clamp(near, 0.0, 1.0) * 255.0).to_u32()))
+    }
+}
+
+/// How the letters of a `RevealText` come.
+@derive(Copy, Eq, Show)
+pub enum Reveal {
+    /// From below, one after another.
+    Rise,
+    /// From nothing, a little too large at first.
+    Pop,
+}
+
+/// Seconds a letter takes, and between two.
+const COME_S: f32 = 0.5
+const NEXT_S: f32 = 0.035
+
+/// A title that comes in letter by letter.
+pub struct RevealText {
+    text: Letters
+    layer: u16
+    how: Reveal
+    time: f32
+}
+
+/// It is not there until `play` and `tick`.
+pub fn reveal_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, s: str, how: Reveal, x: f32, y: f32, size: f32) -> RevealText {
+    let r = RevealText { text: letters(mut t, parent, layer, s, x, y, size, theme.text), layer, how, time: 0.0 }
+    r.place(mut t)
+    r
+}
+
+/// The pointer at (`x`, `y`) on the screen is on the title, and it is all there.
+pub fn RevealText.is_under(r: RevealText, t: ovel.core.Tree, x: f32, y: f32) -> bool {
+    r.time >= r.length() && r.text.holds(t, r.layer, x, y)
+}
+
+/// Let the letters come, again if they are there.
+pub fn RevealText.play(mut r: RevealText) {
+    r.time = 0.0
+}
+
+/// Have them all there at once.
+pub fn RevealText.finish(mut r: RevealText, mut t: ovel.core.Tree) {
+    r.time = r.length()
+    r.place(mut t)
+}
+
+fn RevealText.length(r: RevealText) -> f32 {
+    COME_S + NEXT_S * r.text.all.len().to_f32()
+}
+
+pub fn RevealText.tick(mut r: RevealText, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if r.time >= r.length() { return false }
+    r.time = r.time + dt_s
+    r.place(mut t)
+    r.time < r.length()
+}
+
+fn RevealText.place(r: RevealText, mut t: ovel.core.Tree) {
+    let s = r.text
+    let k: f32 = 0.0
+    for c in s.all {
+        let p = std.f32.clamp((r.time - k * NEXT_S) / COME_S, 0.0, 1.0)
+        let come = ovel.motion.ease_out(p)
+        let alpha = (std.f32.clamp(2.0 * come, 0.0, 1.0) * (s.color & 255u32).to_f32() + 0.5).to_u32()
+        t.set_fg(c.id, (s.color & 0xFFFFFF00u32) | alpha)
+        match r.how {
+            .Rise => { t.set_letter(c.id, c.x, s.base + 0.6 * s.line * (1.0 - come), s.size) }
+            .Pop => {
+                // An ease that goes a little too far and comes back.
+                let q = p - 1.0
+                let size = std.f32.max(1.0 + 2.9 * q * q * q + 1.9 * q * q, 0.0)
+                let y = s.base + (s.base - s.top - 0.5 * s.line) * (size - 1.0)
+                t.set_letter(c.id, c.x + 0.5 * c.w * (1.0 - size), y, s.size * size)
+            }
+        }
+        k = k + 1.0
+    }
+}

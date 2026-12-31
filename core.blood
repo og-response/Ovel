@@ -18,6 +18,10 @@ pub const KIND_PATH: u8 = 6u8
 /// second. It is only paint: `hit_test` passes through it.
 pub const KIND_LINE: u8 = 7u8
 pub const KIND_LINE_UP: u8 = 8u8
+/// One letter of any size, in the node's text color: `Tree.add_letter`. It
+/// is drawn from a mask that is scaled, so one that grows or moves costs an
+/// instance a frame. It is only paint, as a line is.
+pub const KIND_LETTER: u8 = 9u8
 
 /// Node state bitflags (1 byte).
 pub const FLAG_DIRTY: u8 = 1u8
@@ -378,6 +382,26 @@ fn Tree.set_kind(mut t: Tree, id: u32, kind: u8) {
     if t.kinds[i] == kind { return }
     t.kinds[i] = kind
     mark_dirty(mut t, id)
+}
+
+/// Add the letter at the start of `s`. `size` is how large it is next to the
+/// tree's text, when it rests: 3 is three times that. `set_letter` then moves
+/// it. Its pen starts at (`x`, `y`), and `y` is the line it stands on.
+pub fn Tree.add_letter(mut t: Tree, parent: u32, layer_id: u16, s: [u8], x: f32, y: f32, size: f32, color: u32) -> u32 requires layer_id.to_u64() < t.layers.len() && size > 0.0 {
+    let id = t.add_node(parent, KIND_LETTER, layer_id, x, y, size, size, 0u32, color)
+    t.set_text_bytes(id, s)
+    id
+}
+
+/// Put a letter's pen at (`x`, `y`) and draw it at `size`. It is sharpest at
+/// the size it was added with.
+pub fn Tree.set_letter(mut t: Tree, id: u32, x: f32, y: f32, size: f32) requires size >= 0.0 {
+    let _ = t.set_rect(id, x, y, t.w[id.to_u64()], size)
+}
+
+/// Whether node `i` is a line or a slope.
+pub fn Tree.is_line(t: Tree, i: u64) -> bool {
+    t.kinds[i] == KIND_LINE || t.kinds[i] == KIND_LINE_UP
 }
 
 /// Give a `KIND_PATH` node its shape, if it differs from the one it has. The
