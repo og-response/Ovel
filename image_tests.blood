@@ -122,3 +122,145 @@ test "image: a removed one gives its pixels back, and its id shows nothing again
         let _ = s.remove(id)
     }
 }
+
+fn fit_is(r: (i32, i32, i32, i32, u32), x: i32, y: i32, w: i32, h: i32, cut: u32) -> bool {
+    let (rx, ry, rw, rh, rc) = r
+    rx == x && ry == y && rw == w && rh == h && rc == cut
+}
+
+test "image: a contained picture takes the middle of its node, a cover cuts its sides evenly" {
+    let (fill, contain, cover) = (ovel.image.FIT_FILL, ovel.image.FIT_CONTAIN, ovel.image.FIT_COVER)
+    assert fit_is(ovel.image.fit_rect(40i32, 10i32, 4u32, 3u32, fill), 0i32, 0i32, 40i32, 10i32, 0u32)
+    assert fit_is(ovel.image.fit_rect(40i32, 10i32, 4u32, 3u32, contain), 13i32, 0i32, 13i32, 10i32, 0u32)
+    assert fit_is(ovel.image.fit_rect(20i32, 30i32, 4u32, 3u32, contain), 0i32, 7i32, 20i32, 15i32, 0u32)
+    assert fit_is(ovel.image.fit_rect(40i32, 30i32, 4u32, 3u32, contain), 0i32, 0i32, 40i32, 30i32, 0u32)
+    // Sides are rounded to the nearest pixel: 16.67 is 17.
+    assert fit_is(ovel.image.fit_rect(40i32, 10i32, 5u32, 3u32, contain), 11i32, 0i32, 17i32, 10i32, 0u32)
+    // A sliver keeps a side of one pixel.
+    assert fit_is(ovel.image.fit_rect(10i32, 10i32, 1000u32, 1u32, contain), 0i32, 4i32, 10i32, 1i32, 0u32)
+    // A cover's image is 30 high in a node 10 high: 20 pixels are cut, down.
+    assert fit_is(ovel.image.fit_rect(40i32, 10i32, 4u32, 3u32, cover), 0i32, 0i32, 40i32, 10i32, (20u32 << ovel.image.CUT_SHIFT) | ovel.image.CUT_DOWN)
+    assert fit_is(ovel.image.fit_rect(20i32, 30i32, 4u32, 3u32, cover), 0i32, 0i32, 20i32, 30i32, 20u32 << ovel.image.CUT_SHIFT)
+    assert fit_is(ovel.image.fit_rect(40i32, 30i32, 4u32, 3u32, cover), 0i32, 0i32, 40i32, 30i32, 0u32)
+    // So long a side is cut to the most the GPU can place on.
+    let (_, _, _, _, word) = ovel.image.fit_rect(1000i32, 1000i32, 16384u32, 1u32, cover)
+    let (across, down) = ovel.image.cuts(word)
+    assert across == ovel.image.MAX_CUT_SIDE - 1000u32 && down == 0u32
+    let (a2, d2) = ovel.image.cuts((20u32 << ovel.image.CUT_SHIFT) | ovel.image.CUT_DOWN | 7u32)
+    assert a2 == 0u32 && d2 == 20u32
+}
+
+test "image: a contained picture shows what is below it at its sides, a cover the middle of its picture" {
+    let (t, id) = image_page(1.0, 0.0, 0.0, 20.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    t.set_image(id, dl.images.add(2u32, 1u32, [0xFF0000FFu32, 0xFF0000FFu32]))
+    t.set_fit(id, ovel.image.FIT_CONTAIN)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(0u32, 4u32) == 0x000000FFu32 && fb.pixel_at(0u32, 5u32) == 0xFF0000FFu32
+    assert fb.pixel_at(19u32, 14u32) == 0xFF0000FFu32 && fb.pixel_at(19u32, 15u32) == 0x000000FFu32
+    // An image twice as wide as its node is high, at its size: the middle
+    // half of its columns, each as it is.
+    assert t.set_rect(id, 5.0, 5.0, 10.0, 10.0)
+    let wide = ramp(20u32, 10u32, 10u32)
+    t.set_image(id, dl.images.add(20u32, 10u32, wide.clone()))
+    t.set_fit(id, ovel.image.FIT_COVER)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for j in 0..10u32 {
+        for k in 0..10u32 { assert fb.pixel_at(5u32 + k, 5u32 + j) == wide[(j * 20u32 + k + 5u32).to_u64()] }
+    }
+    assert fb.pixel_at(4u32, 5u32) == 0x000000FFu32 && fb.pixel_at(15u32, 5u32) == 0x000000FFu32
+    let tall = ramp(10u32, 20u32, 10u32)
+    t.set_image(id, dl.images.add(10u32, 20u32, tall.clone()))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for j in 0..10u32 {
+        for k in 0..10u32 { assert fb.pixel_at(5u32 + k, 5u32 + j) == tall[((j + 5u32) * 10u32 + k).to_u64()] }
+    }
+    assert fb.pixel_at(5u32, 4u32) == 0x000000FFu32 && fb.pixel_at(5u32, 15u32) == 0x000000FFu32
+    // In a group the same pixels, cut the same way.
+    t.set_group(0u32, true)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    for j in 0..10u32 {
+        for k in 0..10u32 { assert fb.pixel_at(5u32 + k, 5u32 + j) == tall[((j + 5u32) * 10u32 + k).to_u64()] }
+    }
+}
+
+/// A frame of a page with a node of `kind` at (5, 3), 20 x 14 units, with
+/// radius `r`, or a soft edge `-r` wide when it is below 0.
+fn rounded_frame(kind: u8, r: f32, fit: u8, group: bool) -> Vec<u32> {
+    let t = black_page(40.0, 30.0, 1.0)
+    let parent = t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 30.0, 0u32, 0u32)
+    t.set_group(parent, group)
+    let bg = if kind == ovel.core.KIND_BOX { 0x3366CCFFu32 } else { 0u32 }
+    let id = t.add_node(parent, kind, 0u16, 5.0, 3.0, 20.0, 14.0, bg, 0xFFFFFFFFu32)
+    if r >= 0.0 { t.set_radius(id, r) } else { t.set_soft(id, -r) }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    if kind == ovel.core.KIND_IMAGE {
+        t.set_image(id, dl.images.add(1u32, 1u32, [0x3366CCFFu32]))
+        t.set_fit(id, fit)
+    }
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    fb.pixels
+}
+
+test "image: its radius rounds the picture as a box's radius rounds its fill, in a group too" {
+    let box = rounded_frame(ovel.core.KIND_BOX, 4.0, 0u8, false)
+    assert box[3u64 * 40u64 + 5u64] == 0x000000FFu32
+    assert rounded_frame(ovel.core.KIND_IMAGE, 4.0, ovel.image.FIT_FILL, false) == box
+    assert rounded_frame(ovel.core.KIND_IMAGE, 4.0, ovel.image.FIT_COVER, true) == box
+    // A soft edge is the node's own: the picture stays square.
+    let soft = rounded_frame(ovel.core.KIND_IMAGE, -4.0, ovel.image.FIT_FILL, false)
+    assert soft[3u64 * 40u64 + 5u64] == 0x3366CCFFu32
+    // A contained square is rounded where it is drawn, by at most half its side.
+    let t = black_page(40.0, 30.0, 1.0)
+    let id = t.add_node(0u32, ovel.core.KIND_IMAGE, 0u16, 5.0, 3.0, 20.0, 14.0, 0u32, 0xFFFFFFFFu32)
+    t.set_radius(id, 30.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    t.set_image(id, dl.images.add(1u32, 1u32, [0x3366CCFFu32]))
+    t.set_fit(id, ovel.image.FIT_CONTAIN)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let disc = black_page(40.0, 30.0, 1.0)
+    let d = disc.add_node(0u32, ovel.core.KIND_BOX, 0u16, 8.0, 3.0, 14.0, 14.0, 0x3366CCFFu32, 0u32)
+    disc.set_radius(d, 7.0)
+    let dl2 = ovel.render.DrawList.new()
+    let fb2 = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut disc, mut dl2, mut fb2)
+    assert fb.pixels == fb2.pixels
+    // A wide one 20 x 5 is rounded by half its height, not the node's.
+    t.set_image(id, dl.images.add(4u32, 1u32, Vec.filled(4u64, 0x3366CCFFu32)))
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let bar = black_page(40.0, 30.0, 1.0)
+    let b = bar.add_node(0u32, ovel.core.KIND_BOX, 0u16, 5.0, 7.0, 20.0, 5.0, 0x3366CCFFu32, 0u32)
+    bar.set_radius(b, 2.0)
+    let dl3 = ovel.render.DrawList.new()
+    let fb3 = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut bar, mut dl3, mut fb3)
+    assert fb.pixels == fb3.pixels
+}
+
+test "image: the fit stays when the node shows another image, and a fit keeps the image" {
+    let (t, id) = image_page(1.0, 0.0, 0.0, 20.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 30u32, 0x000000FFu32)
+    t.set_fit(id, ovel.image.FIT_CONTAIN)
+    assert t.fit_of(id) == ovel.image.FIT_CONTAIN && t.image_of(id) == ovel.image.NO_IMAGE
+    let a = dl.images.add(2u32, 1u32, [0xFF0000FFu32, 0xFF0000FFu32])
+    t.set_image(id, a)
+    assert t.fit_of(id) == ovel.image.FIT_CONTAIN && t.image_of(id) == a
+    t.set_fit(id, ovel.image.FIT_COVER)
+    assert t.image_of(id) == a && t.fit_of(id) == ovel.image.FIT_COVER
+    t.set_fit(id, ovel.image.FIT_FILL)
+    assert t.image_of(id) == a && t.fit_of(id) == ovel.image.FIT_FILL && t.text(id).len() == 4u64
+    assert t.fit_of(0u32) == ovel.image.FIT_FILL
+    // A text that is no image and fit names none.
+    t.set_text(id, "abcdef")
+    assert t.image_of(id) == ovel.image.NO_IMAGE && t.fit_of(id) == ovel.image.FIT_FILL
+    t.set_image(id, a)
+    // A removed image draws nothing, whatever its fit.
+    t.set_fit(id, ovel.image.FIT_CONTAIN)
+    let _ = dl.images.remove(a)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixel_at(10u32, 10u32) == 0x000000FFu32
+}
