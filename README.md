@@ -27,6 +27,7 @@ It combines:
 - **Pickers (`pickers.blood`)**: controls that choose a value: `icon_button` (plain or toggle), `segmented`, `number_field`, `steps`, `pager` (with gaps between page numbers), `select`, `menu` (with shortcuts, separators, off commands in grey and danger ones in the danger color), `combobox` (filters as you type), command `palette` (ranked by `fuzzy_score`), `calendar` and `date_picker`. `on_click` takes the node a press ended on, `on_key` the focused node and a key; both say whether they used it, and the two with a text field pass its clipboard requests on. A menu's highlight follows the pointer, Up and Down skip what cannot run, Home and End go to the ends, and a letter goes to the next command that starts with it; `Menu.open_within` opens it at the pointer for a context menu, to the left of or above the point where it would cross the window's edge. Every list that opens over the page, a menu's, a select's or a combobox's, casts a soft shadow that takes no press.
 - **Surfaces (`surfaces.blood`)**: pieces that hold content and move it: `accordion`, `dialog` (modal, Escape cancels), `drawer` (slides in a scroll layer), `toaster` (fades each toast as a group), `popover`, `split_pane`, `table` (sorts by a column, numbers as numbers; a drag of a column's right edge sets its width, at least `COL_MIN`, and the columns to its right follow), `tree_view`, `scroll_area` and `virtual_grid` (a ring of cells over 100,000 tiles). They lean on what the core does cheaply: a hidden node hides its subtree, a scroll layer moves its content in O(1), and a group fades as one layer.
 - **Paths and gradients (`path.blood`)**: `ovel.path.Path` holds the corners of a shape (`point`, `close`) or makes one: a `stroke`, a `star`, a `sector` of a ring. A `KIND_PATH` node draws it in its text color, smooth at any zoom, from a mask in the glyph atlas: one 32-byte instance. A shape that changes is drawn again over its old mask, so an animated one takes no more room. `Tree.set_gradient` runs a box's fill, or a text's letters, from one color to another, left to right; a gradient box stays square.
+- **Lines (`Tree.set_line`, `Tree.set_slope`, `Tree.set_box`)**: a `KIND_LINE` node is a straight stroke with round ends, or the fill on one side of a line. The shader and the CPU work out its coverage from the two ends, so it needs no mask: one that moves every frame costs one instance. The width is at most 15 pixels.
 - **Charts (`charts.blood`)**: `chart` draws series of bars, lines and areas over one axis that ends at round numbers, with a legend, and shows the values of a place under the pointer or by the arrow keys; `ring_chart` cuts a ring into shares with a list beside it. New values write only what looks different and allocate nothing.
 - **Color (`color.blood`)**: `color_panel`, with an area for saturation and brightness, a strip of hues, a field for the code and ready colors; `Hsv`, `hex` and `from_hex` on their own.
 - **Motion (`motion.blood`)**: `rolling_number`, whose digits roll to the next value, `carousel`, whose slides move one scroll layer, and `hover_card`. Each has a `tick(t, dt)` that says whether it still moves; while one does, set `HeadlessHost.ticking`, so frames keep coming.
@@ -147,14 +148,13 @@ What it does not show:
 | A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy |
 |---|---:|---:|---:|---:|
 | 16 bars of a chart | **1.6** | 6.3 | **21** | 66 |
-| 8 bars and a line of 8 points | 32.6 | **8.2** | **58** | 66 |
+| 8 bars and a line of 8 points | **1.7** | 6.3 | **21** | 66 |
 | the color of a color panel | **1.4** | 5.7 | **24** | 35 |
 | the stars of a rating | **0.3** | 2.6 | **8** | 18 |
 | a rolling number | **1.1** | 2.6 | **4** | 22 |
 | a carousel that slides | **0.2** | 0.6 | **4** | 40 |
 
 - Ovel allocates nothing in these frames; Organza makes 1 to 76 allocations a frame.
-- The line is slower in Ovel: it draws the masks of its seven steps on the CPU, and Organza leaves that to the GPU. The values here jump at random over the whole axis, which is the worst case.
 - Memory is the growth of the process for a copy, the instances with it.
 - The texts are in Inter in Ovel and in the system's font in Organza, which also shapes them.
 
