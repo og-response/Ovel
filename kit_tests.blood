@@ -202,12 +202,19 @@ test "pickers: a combobox suggests what contains the text and takes one" {
     assert ovel.pickers.contains_ci("Apricot", "RIC") && !ovel.pickers.contains_ci("Apple", "ricot")
     assert c.on_text(mut t, c.field(), "ap")
     assert c.popup.open && c.count == 3u64 && t.text_str(c.popup.rows[2]) == "Grape"
-    assert c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8) && c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8)
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8).took() && c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8).took()
     assert c.popup.hot == 2u64
     assert c.on_text(mut t, c.field(), "r")
     assert c.count == 1u64 && t.text_str(c.popup.rows[0]) == "Apricot" && !t.shown(c.popup.rows[1]) && c.popup.hot == 0u64
-    assert c.on_key(mut t, c.field(), ovel.input.KEY_ENTER, 0u8)
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_ENTER, 0u8).took()
     assert c.input.content() == "Apricot" && !c.popup.open
+    // Copying changes no text, so the list stays closed.
+    let ctrl = ovel.input.MOD_CTRL
+    assert c.on_key(mut t, c.field(), 97u32, ctrl) == .Done && c.on_key(mut t, c.field(), 99u32, ctrl) == .Copy("Apricot")
+    assert !c.popup.open
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_BACKSPACE, 0u8) == .Done && c.on_text(mut t, c.field(), "ap")
+    assert c.on_key(mut t, c.field(), ovel.input.KEY_DOWN, 0u8) == .Done && c.on_key(mut t, c.field(), 97u32, ctrl) == .Done
+    assert c.popup.open && c.popup.hot == 1u64
 }
 
 test "pickers: the palette ranks commands as you type and returns the chosen one" {
@@ -219,8 +226,11 @@ test "pickers: the palette ranks commands as you type and returns the chosen one
     // Word starts score more: "Find in files" before "Open file".
     assert p.count == 2u64 && p.chosen() is .Some(3u64)
     assert t.text_str(p.popup.rows[1]) == "Open file" && t.text_str(p.hints[1]) == "Ctrl+O"
-    assert p.on_key(mut t, p.field(), ovel.input.KEY_DOWN, 0u8) is .None
-    assert p.on_key(mut t, p.field(), ovel.input.KEY_ENTER, 0u8) is .Some(0u64)
+    assert p.on_key(mut t, p.field(), ovel.input.KEY_DOWN, 0u8) == .Field(.Done)
+    // Selecting and copying keep the highlight.
+    let ctrl = ovel.input.MOD_CTRL
+    assert p.on_key(mut t, p.field(), 97u32, ctrl) == .Field(.Done) && p.on_key(mut t, p.field(), 99u32, ctrl) == .Field(.Copy(p.input.content()))
+    assert p.on_key(mut t, p.field(), ovel.input.KEY_ENTER, 0u8) == .Run(0u64)
     assert p.on_click(mut t, p.hints[0]) is .Some(3u64)
 }
 
@@ -446,4 +456,444 @@ test "surfaces: parts of a pixel add up to a scroll both ways" {
     let g = ovel.surfaces.virtual_grid(mut t, ovel.core.NO_NODE, 0u16, theme, 80.0, 0.0, 120.0, 90.0, 4u64, 1000u64)
     for _k in 0u64..4u64 { let _ = g.scroll_by(mut t, 0.25) }
     assert g.scroll == 1.0
+}
+
+// ------------------------------------------------------------------ pointer, wheel, clipboard, words, composition
+
+test "input: a press knows its button and counts clicks by time, place and button" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Run", 100.0, 40.0)
+    let st = ovel.input.InputState.new()
+    assert st.pointer_down(t, 20.0, 20.0, .Left, ovel.input.MOD_SHIFT, 1000u32) == .Some(b.node_id)
+    assert st.clicks == 1u32 && st.button == .Left && st.mods == ovel.input.MOD_SHIFT
+    assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b.node_id)
+    // Soon after and near it: a double click, then a triple one.
+    let _ = st.pointer_down(t, 23.0, 18.0, .Left, 0u8, 1400u32)
+    assert st.clicks == 2u32
+    let _ = st.pointer_up(t, 23.0, 18.0, .Left)
+    let _ = st.pointer_down(t, 23.0, 18.0, .Left, 0u8, 1900u32)
+    assert st.clicks == 3u32
+    let _ = st.pointer_up(t, 23.0, 18.0, .Left)
+    // Too late, too far, another button: each starts over.
+    let _ = st.pointer_down(t, 23.0, 18.0, .Left, 0u8, 2401u32)
+    assert st.clicks == 1u32
+    let _ = st.pointer_up(t, 23.0, 18.0, .Left)
+    let _ = st.pointer_down(t, 28.0, 18.0, .Left, 0u8, 2500u32)
+    assert st.clicks == 1u32
+    let _ = st.pointer_up(t, 28.0, 18.0, .Left)
+    let _ = st.pointer_down(t, 28.0, 18.0, .Right, 0u8, 2600u32)
+    assert st.clicks == 1u32 && st.button == .Right
+    assert st.pointer_up(t, 28.0, 18.0, .Right) == .Click(b.node_id)
+    // The clock starts over between two presses.
+    let _ = st.pointer_down(t, 20.0, 20.0, .Middle, 0u8, 4294967200u32)
+    let _ = st.pointer_up(t, 20.0, 20.0, .Middle)
+    let _ = st.pointer_down(t, 20.0, 20.0, .Middle, 0u8, 100u32)
+    assert st.clicks == 2u32
+    let _ = st.pointer_up(t, 20.0, 20.0, .Middle)
+}
+
+test "input: a second button changes nothing, and a release elsewhere is no click" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let b = ovel.widgets.button(mut t, ovel.core.NO_NODE, 0u16, theme, "Run", 100.0, 40.0)
+    let st = ovel.input.InputState.new()
+    // Up without down, such as after a press that opened the window.
+    assert st.pointer_up(t, 20.0, 20.0, .Left) == .Nothing
+    let _ = st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 0u32)
+    assert st.pointer_down(t, 20.0, 20.0, .Right, 0u8, 10u32) is .None
+    // Not even the focus moves with it.
+    assert st.pointer_down(t, 20.0, 90.0, .Right, 0u8, 10u32) is .None && st.focused == b.node_id
+    assert st.button == .Left && st.pressed == b.node_id
+    assert st.pointer_up(t, 20.0, 20.0, .Right) == .Nothing
+    assert st.pointer_up(t, 20.0, 20.0, .Left) == .Click(b.node_id)
+    let _ = st.pointer_down(t, 20.0, 20.0, .Left, 0u8, 2000u32)
+    assert st.pointer_up(t, 20.0, 90.0, .Left) == .Nothing && st.pressed == ovel.core.NO_NODE
+    // The hover ends with the pointer's visit.
+    let _ = st.pointer_move(t, 20.0, 20.0)
+    assert st.pointer_leave() == .Hover { from: b.node_id, to: ovel.core.NO_NODE }
+    assert st.pointer_leave() == .Nothing && st.hovered == ovel.core.NO_NODE
+}
+
+/// Two 40 px boxes side by side, the first with a node inside it.
+fn two_boxes(mut t: ovel.core.Tree) -> (u32, u32, u32) {
+    let a = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 40.0, 0x111111FFu32, 0u32)
+    let b = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 50.0, 0.0, 40.0, 40.0, 0x222222FFu32, 0u32)
+    let inside = t.add_node(a, ovel.core.KIND_BOX, 0u16, 5.0, 5.0, 60.0, 10.0, 0x333333FFu32, 0u32)
+    (a, b, inside)
+}
+
+test "input: a drag starts after a small distance, holds the pointer, and drops or is cancelled" {
+    let t = ovel.core.Tree.with_capacity(8u64)
+    let (a, b, inside) = two_boxes(mut t)
+    let st = ovel.input.InputState.new()
+    let _ = st.pointer_move(t, 10.0, 30.0)
+    assert st.hovered == a
+    // With no button down there is nothing to hold.
+    st.capture(a, ovel.input.DRAG_START)
+    assert st.captor == ovel.core.NO_NODE
+
+    // A hand that shakes: still a click.
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 0u32)
+    st.capture(a, ovel.input.DRAG_START)
+    assert st.pointer_move(t, 12.0, 32.0) == .Nothing
+    assert st.pointer_up(t, 12.0, 32.0, .Left) == .Click(a)
+
+    // Far enough: the drag starts with the whole way so far.
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 5000u32)
+    st.capture(a, ovel.input.DRAG_START)
+    let .DragStart(d) = st.pointer_move(t, 16.0, 30.0) else {
+        assert false
+        return
+    }
+    assert d.node == a && d.button == .Left && d.x0 == 10.0 && d.y0 == 30.0 && d.dx == 6.0 && d.dy == 0.0
+    assert d.over == ovel.core.NO_NODE
+    // The hover stays, and `over` looks through the dragged node and what is inside it.
+    let .Drag(d) = st.pointer_move(t, 60.0, 10.0) else {
+        assert false
+        return
+    }
+    assert d.dx == 44.0 && d.dy == -20.0 && d.over == b && st.hovered == a
+    assert ovel.input.hit_test(t, 60.0, 10.0) == inside
+    assert st.pointer_leave() == .Nothing
+    let .Drop(d) = st.pointer_up(t, 61.0, 10.0, .Left) else {
+        assert false
+        return
+    }
+    assert d.over == b && d.dx == 1.0 && !st.dragging && st.captor == ovel.core.NO_NODE
+    // A drop is not the first half of a double click.
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 5100u32)
+    assert st.clicks == 1u32
+
+    // Escape in the middle: the release that follows neither drops nor clicks.
+    st.capture(a, ovel.input.DRAG_START)
+    assert st.cancel_drag(t) is .None
+    let _ = st.pointer_up(t, 10.0, 30.0, .Left)
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 9000u32)
+    st.capture(a, ovel.input.DRAG_START)
+    let _ = st.pointer_move(t, 30.0, 30.0)
+    let .Some(d) = st.cancel_drag(t) else {
+        assert false
+        return
+    }
+    assert d.node == a && d.x == 30.0 && d.x0 == 10.0
+    assert st.pointer_move(t, 35.0, 30.0) == .Nothing
+    assert st.pointer_up(t, 10.0, 30.0, .Left) == .Nothing
+
+    // The system takes the pointer: no drop, and any button starts anew.
+    let _ = st.pointer_down(t, 10.0, 30.0, .Left, 0u8, 12000u32)
+    st.capture(a, ovel.input.DRAG_START)
+    let _ = st.pointer_move(t, 60.0, 10.0)
+    let .Some(d) = st.pointer_lost(t) else {
+        assert false
+        return
+    }
+    assert d.node == a && d.over == b && !st.down && st.pointer_up(t, 60.0, 10.0, .Left) == .Nothing
+    assert st.pointer_down(t, 60.0, 30.0, .Right, 0u8, 12100u32) == .Some(b) && st.pointer_lost(t) is .None
+    // A press on no node is still a press.
+    assert st.pointer_down(t, 45.0, 90.0, .Left, 0u8, 20000u32) == .Some(ovel.core.NO_NODE)
+}
+
+test "input: the wheel finds the nearest scroll layer, then the one around it" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(32u64)
+    let page = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 100.0)
+    let label = ovel.widgets.label(mut t, page.node_id, page.layer_id, theme, "Notes", 10.0, 2.0)
+    let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen"
+    let area = ovel.surfaces.scroll_area(mut t, page.node_id, page.layer_id, theme, long, 10.0, 20.0, 80.0, 40.0)
+    // Over the label: the page. Over the area's text, or its scroll bar: the area.
+    let .Some(w) = ovel.input.wheel(t, 15.0, 6.0, 0.0, 10.0) else {
+        assert false
+        return
+    }
+    assert w.layer == page.layer_id && w.view == page.node_id && w.dy == 10.0
+    assert ovel.input.hit_test(t, 15.0, 6.0) == label.node_id && !area.on_wheel(mut t, w)
+    assert w.outer(t) is .None
+    let .Some(bar) = ovel.input.wheel(t, 88.0, 30.0, 0.0, 10.0) else {
+        assert false
+        return
+    }
+    assert bar.layer == area.layer
+    let .Some(w) = ovel.input.wheel(t, 30.0, 30.0, 0.0, 10.0) else {
+        assert false
+        return
+    }
+    assert w.layer == area.layer && area.on_wheel(mut t, w) && area.scroll == 10.0
+    // Part of a pixel is taken too, and does not reach the page.
+    let .Some(w) = ovel.input.wheel(t, 30.0, 30.0, 0.0, 0.25) else {
+        assert false
+        return
+    }
+    assert area.on_wheel(mut t, w) && area.scroll == 10.0
+    // At its end the area leaves the turn to the page.
+    let .Some(w) = ovel.input.wheel(t, 30.0, 30.0, 0.0, 1000.0) else {
+        assert false
+        return
+    }
+    assert area.on_wheel(mut t, w) && !area.on_wheel(mut t, w)
+    let .Some(o) = w.outer(t) else {
+        assert false
+        return
+    }
+    assert o.layer == page.layer_id && o.dy == 1000.0 && o.outer(t) is .None
+    // Nothing scrolls outside the page.
+    assert ovel.input.wheel(t, 300.0, 6.0, 0.0, 10.0) is .None
+}
+
+test "input: page and function keys have codes that a keymap binds" {
+    let km = ovel.input.Keymap.new()
+    km.bind(0u8, ovel.input.KEY_F1 + 1u32, 1u32)
+    km.bind(0u8, ovel.input.KEY_F1 + 4u32, 2u32)
+    km.bind(ovel.input.MOD_CTRL, ovel.input.KEY_PAGE_DOWN, 3u32)
+    assert km.resolve(0u8, ovel.input.KEY_F1 + 1u32) is .Some(1u32)
+    assert km.resolve(0u8, ovel.input.KEY_F1 + 4u32) is .Some(2u32)
+    assert km.resolve(ovel.input.MOD_CTRL, ovel.input.KEY_PAGE_DOWN) is .Some(3u32)
+    assert km.resolve(0u8, ovel.input.KEY_PAGE_UP) is .None && km.resolve(0u8, ovel.input.KEY_INSERT) is .None
+}
+
+test "text: words end at spaces, signs, line breaks and a change of script" {
+    let b = "don't  stop, x_1\nпривет, мир 日本語です"
+    assert ovel.text.word_at(b, 2u64) == (0u64, 5u64)
+    assert ovel.text.word_at(b, 5u64) == (5u64, 7u64)
+    assert ovel.text.word_at(b, 11u64) == (11u64, 12u64)
+    // The end of a line belongs to its last word.
+    assert ovel.text.word_at(b, 16u64) == (13u64, 16u64)
+    assert ovel.text.word_at(b, 17u64) == (17u64, 29u64)
+    // Chinese characters, then kana.
+    let n = b.len()
+    assert ovel.text.word_at(b, n) == (n - 6u64, n)
+    assert ovel.text.word_at(b, n - 9u64) == (n - 15u64, n - 6u64)
+    assert ovel.text.word_at("a\n\nb", 2u64) == (2u64, 2u64) && ovel.text.word_at("", 0u64) == (0u64, 0u64)
+    assert ovel.text.line_at(b, 20u64) == (17u64, n) && ovel.text.line_at(b, 16u64) == (0u64, 16u64)
+
+    assert ovel.text.word_after(b, 0u64) == 5u64 && ovel.text.word_after(b, 5u64) == 11u64
+    assert ovel.text.word_after(b, 16u64) == 29u64 && ovel.text.word_after(b, n) == n
+    assert ovel.text.word_before(b, 17u64) == 13u64 && ovel.text.word_before(b, 7u64) == 0u64
+    assert ovel.text.word_before(b, 0u64) == 0u64 && ovel.text.word_before("  ", 2u64) == 0u64
+}
+
+test "text: the editor returns the selection and moves, deletes and selects by word" {
+    let ed = ovel.text.TextEditor.new("one two three")
+    ed.place(13u64, false)
+    assert ed.selected() == ""
+    ed.move_word(true, false)
+    assert ed.cursor == 8u64 && ed.anchor == 8u64
+    ed.move_word(true, true)
+    assert ed.selected() == "two "
+    ed.move_word(false, true)
+    ed.move_word(false, true)
+    assert ed.selected() == "three"
+    ed.select_word(5u64)
+    assert ed.selected() == "two"
+    // With a selection a word key deletes that; without one, the word.
+    ed.delete_word(true)
+    assert ed.content() == "one  three" && ed.cursor == 4u64
+    ed.delete_word(false)
+    assert ed.content() == "one "
+    ed.delete_word(true)
+    assert ed.content() == ""
+    ed.delete_word(true)
+    ed.delete_word(false)
+    assert ed.undo() && ed.content() == "one " && ed.undo() && ed.content() == "one  three" && ed.undo() && ed.content() == "one two three"
+}
+
+/// A focused one-line field with `s` in it, on 200 x 30 px.
+fn field(mut t: ovel.core.Tree, s: str) -> ovel.controls.TextInput {
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Name", 10.0, 10.0, 180.0)
+    ti.set_content(mut t, s)
+    ti.show_focus(mut t, ti.box_id)
+    ti
+}
+
+test "controls: a text field asks the host for the clipboard" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = field(mut t, "one two")
+    let id = ti.box_id
+    let (ctrl, shift, alt, cmd) = (ovel.input.MOD_CTRL, ovel.input.MOD_SHIFT, ovel.input.MOD_ALT, ovel.input.MOD_META)
+    // Nothing selected: the key is taken, and the clipboard stays as it is.
+    assert ti.on_key(mut t, id, 99u32, ctrl) == .Done && ti.on_key(mut t, id, 120u32, ctrl) == .Done
+    ti.ed.select_word(5u64)
+    assert ti.on_key(mut t, id, 99u32, ctrl) == .Copy("two") && ti.on_key(mut t, id, 67u32, cmd) == .Copy("two")
+    assert ti.on_key(mut t, id, ovel.input.KEY_INSERT, ctrl) == .Copy("two") && ti.content() == "one two"
+    assert ti.on_key(mut t, id, 120u32, ctrl) == .Cut("two") && ti.content() == "one "
+    assert ti.undo(mut t) && ti.content() == "one two"
+    ti.ed.select_word(0u64)
+    assert ti.on_key(mut t, id, ovel.input.KEY_DELETE, shift) == .Cut("one") && ti.content() == " two"
+    // The host answers a paste through `on_text`.
+    assert ti.on_key(mut t, id, 118u32, ctrl) == .Paste && ti.on_key(mut t, id, ovel.input.KEY_INSERT, shift) == .Paste
+    assert ti.on_text(mut t, id, "a\nb") && ti.content() == "a b two"
+    // AltGr with a letter types: it must not select all, cut or paste.
+    for k in [97u32, 99u32, 118u32, 120u32, 122u32] { assert ti.on_key(mut t, id, k, ctrl | alt) == .Ignored }
+    assert ti.ed.cursor == 3u64 && ti.ed.anchor == 3u64
+    assert ti.on_key(mut t, ovel.core.NO_NODE, 118u32, ctrl) == .Ignored
+    assert ti.on_key(mut t, id, ovel.input.KEY_F1, 0u8) == .Ignored
+}
+
+test "controls: a combobox and a palette pass the clipboard request on" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(128u64)
+    let c = ovel.pickers.combobox(mut t, ovel.core.NO_NODE, 0u16, theme, "Fruit", ["Apple", "Banana"], 0.0, 0.0, 80.0, 2u64)
+    let _ = c.on_text(mut t, c.field(), "ban")
+    let ctrl = ovel.input.MOD_CTRL
+    let _ = c.on_key(mut t, c.field(), 97u32, ctrl)
+    assert c.on_key(mut t, c.field(), 120u32, ctrl) == .Cut("ban") && !c.popup.open
+    let p = ovel.pickers.palette(mut t, ovel.core.NO_NODE, 0u16, theme, ["Open", "Save"], ["", ""], 0.0, 0.0, 140.0, 2u64)
+    assert p.on_key(mut t, p.field(), 118u32, ctrl) == .Field(.Paste)
+    assert p.on_key(mut t, ovel.core.NO_NODE, 118u32, ctrl) == .Field(.Ignored)
+}
+
+test "controls: a text field moves and deletes by word, to the line's ends and the text's" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = field(mut t, "one two three")
+    let id = ti.box_id
+    let (ctrl, shift, alt, cmd) = (ovel.input.MOD_CTRL, ovel.input.MOD_SHIFT, ovel.input.MOD_ALT, ovel.input.MOD_META)
+    let (left, right) = (ovel.input.KEY_LEFT, ovel.input.KEY_RIGHT)
+    assert ti.on_key(mut t, id, left, ctrl) == .Done && ti.ed.cursor == 8u64
+    assert ti.on_key(mut t, id, left, alt | shift) == .Done && ti.ed.selected() == "two "
+    assert ti.on_key(mut t, id, right, alt) == .Done && ti.ed.cursor == 7u64 && ti.ed.anchor == 7u64
+    assert ti.on_key(mut t, id, ovel.input.KEY_BACKSPACE, alt) == .Done && ti.content() == "one  three"
+    assert ti.on_key(mut t, id, ovel.input.KEY_DELETE, ctrl) == .Done && ti.content() == "one "
+    assert ti.undo(mut t) && ti.undo(mut t) && ti.content() == "one two three"
+    ti.ed.place(4u64, false)
+    assert ti.on_key(mut t, id, right, cmd | shift) == .Done && ti.ed.selected() == "two three"
+    assert ti.on_key(mut t, id, left, cmd) == .Done && ti.ed.cursor == 0u64
+    ti.ed.place(4u64, false)
+    assert ti.on_key(mut t, id, ovel.input.KEY_BACKSPACE, cmd) == .Done && ti.content() == "two three" && ti.ed.cursor == 0u64
+    assert ti.on_key(mut t, id, left, ctrl | alt) == .Ignored
+
+    // In a text area Home and End keep to the line; with Ctrl, or Cmd and
+    // the arrows, they reach the ends of the text. Pages go by its rows.
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Notes", 0.0, 40.0, 100.0, 3u64)
+    ta.set_content(mut t, "a1\nb2\nc3\nd4\ne5\nf6")
+    let id = ta.box_id
+    ta.ed.place(7u64, false)
+    assert ta.on_key(mut t, id, ovel.input.KEY_HOME, 0u8) == .Done && ta.ed.cursor == 6u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_PAGE_DOWN, 0u8) == .Done && ta.ed.cursor == 12u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_PAGE_UP, shift) == .Done && ta.ed.cursor == 6u64 && ta.ed.anchor == 12u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_END, ctrl) == .Done && ta.ed.cursor == 17u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_HOME, ctrl) == .Done && ta.ed.cursor == 0u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_DOWN, cmd) == .Done && ta.ed.cursor == 17u64
+    assert ta.on_key(mut t, id, ovel.input.KEY_ENTER, ctrl) == .Ignored && ta.line_count() == 6u64
+}
+
+test "controls: a double click selects a word, a third press the line, and a drag goes on by them" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = field(mut t, "one two three")
+    let id = ti.box_id
+    let st = ovel.input.InputState.new()
+    // Characters are 6 px wide from x = 12. The right half of the "o" of
+    // "two" is still "two", though the nearest gap is after it.
+    let _ = st.pointer_down(t, 53.0, 15.0, .Left, 0u8, 0u32)
+    assert st.focused == id && ti.on_press(mut t, id, 53.0, 15.0, st.clicks, false) && ti.ed.cursor == 7u64
+    st.capture(id, 0.0)
+    // The hand shakes a little between the presses.
+    let .DragStart(d) = st.pointer_move(t, 53.5, 15.0) else {
+        assert false
+        return
+    }
+    ti.on_drag(mut t, d.x, d.y)
+    let _ = st.pointer_up(t, 53.5, 15.0, .Left)
+    let _ = st.pointer_down(t, 53.0, 15.0, .Left, 0u8, 200u32)
+    assert st.clicks == 2u32 && ti.on_press(mut t, id, 53.0, 15.0, st.clicks, false) && ti.ed.selected() == "two"
+    // The drag takes whole words, both ways, and keeps the first one.
+    ti.on_drag(mut t, 62.0, 15.0)
+    assert ti.ed.selected() == "two three" && ti.ed.cursor == 13u64
+    ti.on_drag(mut t, 20.0, 15.0)
+    assert ti.ed.selected() == "one two" && ti.ed.cursor == 0u64
+    ti.on_drag(mut t, 50.0, 90.0)
+    assert ti.ed.selected() == "two"
+    assert ti.on_press(mut t, id, 53.0, 15.0, 3u32, false) && ti.ed.selected() == "one two three"
+    // Past the end a double click takes the last word.
+    assert ti.on_press(mut t, id, 170.0, 15.0, 2u32, false) && ti.ed.selected() == "three"
+    // One press and a drag select characters; Shift goes on from the anchor.
+    assert ti.on_press(mut t, id, 12.0, 15.0, 1u32, false)
+    ti.on_drag(mut t, 24.0, 15.0)
+    assert ti.ed.selected() == "on"
+    assert ti.on_press(mut t, id, 30.0, 15.0, 2u32, true) && ti.ed.selected() == "one"
+    assert !ti.on_press(mut t, ovel.core.NO_NODE, 30.0, 15.0, 1u32, false)
+
+    // Lines of a text area, up to their line breaks.
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Notes", 0.0, 40.0, 100.0, 3u64)
+    ta.set_content(mut t, "ab cd\nef\ngh")
+    assert ta.on_press(mut t, ta.box_id, 10.0, 45.0, 3u32, false) && ta.ed.selected() == "ab cd"
+    ta.on_drag(mut t, 5.0, 55.0)
+    assert ta.ed.selected() == "ab cd\nef"
+}
+
+test "controls: the wheel scrolls a text area up to its ends and leaves the caret" {
+    let theme = ovel.visual.Theme.obsidian()
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ta = ovel.controls.text_area(mut t, ovel.core.NO_NODE, 0u16, theme, "Notes", 0.0, 0.0, 60.0, 3u64)
+    ta.set_content(mut t, "a\nb\nc\nd\ne\nf")
+    let l = ta.layer.to_u64()
+    let end = t.layers[l].scroll_y
+    assert end > 0.0
+    let .Some(w) = ovel.input.wheel(t, 10.0, 10.0, 0.0, -5.0) else {
+        assert false
+        return
+    }
+    assert w.layer == ta.layer && ta.on_wheel(mut t, w) && t.layers[l].scroll_y == end - 5.0 && ta.ed.cursor == 11u64
+    let .Some(w) = ovel.input.wheel(t, 10.0, 10.0, 0.0, -500.0) else {
+        assert false
+        return
+    }
+    assert ta.on_wheel(mut t, w) && t.layers[l].scroll_y == 0.0 && !ta.on_wheel(mut t, w)
+    let .Some(w) = ovel.input.wheel(t, 10.0, 10.0, 0.0, 500.0) else {
+        assert false
+        return
+    }
+    assert ta.on_wheel(mut t, w) && !ta.on_wheel(mut t, w)
+    // Typing brings the caret back into view.
+    let .Some(w) = ovel.input.wheel(t, 10.0, 10.0, 0.0, -500.0) else {
+        assert false
+        return
+    }
+    assert ta.on_wheel(mut t, w) && ta.on_text(mut t, ta.box_id, "g") && t.layers[l].scroll_y == end
+}
+
+test "controls: text that an input method has not finished shows, but is not in the content" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let ti = field(mut t, "ab")
+    let id = ti.box_id
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 30u32, 0x000000FFu32)
+    ti.ed.place(1u64, false)
+    assert !ti.set_marked(mut t, ovel.core.NO_NODE, "に", 3u64, 3u64)
+    assert ti.set_marked(mut t, id, "に", 3u64, 3u64)
+    assert t.text_str(ti.text_id) == "aにb" && ti.content() == "ab" && ti.ed.cursor == 4u64
+    assert t.shown(ti.mark_first) && !t.shown(ti.sel_first)
+    // Each call replaces the last one. The part being converted is selected,
+    // but not the user's to copy.
+    assert ti.set_marked(mut t, id, "日本", 0u64, 3u64) && t.text_str(ti.text_id) == "a日本b"
+    assert ti.ed.anchor == 1u64 && ti.ed.cursor == 4u64 && t.shown(ti.sel_first)
+    assert ti.on_key(mut t, id, 99u32, ovel.input.MOD_CTRL) == .Done && ti.ed.selected() == ""
+    let _ = kit_frame(mut t, mut dl, mut fb)
+    // Finished: one step in the history, over what was marked.
+    assert ti.on_text(mut t, id, "日本") && ti.content() == "a日本b" && ti.ed.cursor == 7u64 && !t.shown(ti.mark_first)
+    assert ti.undo(mut t) && ti.content() == "ab"
+    // Given up: nothing is left of it.
+    ti.set_content(mut t, "ab")
+    assert ti.set_marked(mut t, id, "xyz", 1u64, 1u64) && ti.set_marked(mut t, id, "", 0u64, 0u64)
+    assert ti.content() == "ab" && t.text_str(ti.text_id) == "ab" && !t.shown(ti.mark_first)
+    // It takes the place of the selection, which undo brings back.
+    ti.ed.select_all()
+    assert ti.set_marked(mut t, id, "x", 1u64, 1u64) && t.text_str(ti.text_id) == "x" && ti.content() == ""
+    assert ti.undo(mut t) && ti.content() == "ab"
+    // A click elsewhere in the text ends it and counts from the text that stays.
+    assert ti.set_marked(mut t, id, "", 0u64, 0u64)
+    ti.ed.place(0u64, false)
+    assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && ti.on_pointer(mut t, id, 190.0, 15.0, false)
+    assert ti.content() == "ab" && ti.ed.cursor == 2u64 && ti.ed.mark_len == 0u64
+    // So does losing the focus. A range past the end, or inside a character, is cut.
+    assert ti.set_marked(mut t, id, "日", 1u64, 99u64) && ti.ed.anchor == 2u64 && ti.ed.cursor == 5u64
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert t.text_str(ti.text_id) == "ab" && ti.ed.mark_len == 0u64
+
+    // Undo and redo end it too, also with nothing in the history.
+    let ti = ovel.controls.text_input(mut t, ovel.core.NO_NODE, 0u16, ovel.visual.Theme.obsidian(), "Name", 10.0, 40.0, 180.0)
+    let id = ti.box_id
+    ti.show_focus(mut t, id)
+    assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && !ti.undo(mut t) && t.text_str(ti.text_id) == "Name"
+    assert ti.on_press(mut t, id, 100.0, 45.0, 1u32, false) && ti.ed.cursor == 0u64
+    assert ti.set_marked(mut t, id, "xyz", 3u64, 3u64) && !ti.redo(mut t) && t.text_str(ti.text_id) == "Name"
 }

@@ -401,8 +401,10 @@ pub fn Tabs.on_key(mut g: Tabs, mut t: ovel.core.Tree, mut st: ovel.input.InputS
 /// empty) and a caret. `text_input` is one line that scrolls sideways to
 /// keep the caret in view; `text_area` wraps at the box width, takes Enter
 /// as a line break and scrolls down. Hosts deliver typed text as UTF-8
-/// through `on_text`, named keys with their modifiers through `on_key`, and
-/// a press inside the box through `on_pointer`.
+/// through `on_text`, named keys with their modifiers through `on_key`, a
+/// press inside the box and the moves after it through `on_press` and
+/// `on_drag`, the wheel through `on_wheel`, and the text that an input
+/// method has not finished through `set_marked`.
 pub struct TextInput {
     box_id: u32
     /// Scroll layer inside the box.
@@ -411,6 +413,10 @@ pub struct TextInput {
     sel_first: u32
     sel_mid: u32
     sel_last: u32
+    /// The same for the text that an input method has not finished.
+    mark_first: u32
+    mark_mid: u32
+    mark_last: u32
     text_id: u32
     caret: u32
     ed: ovel.text.TextEditor
@@ -424,6 +430,34 @@ pub struct TextInput {
     /// Column that Up and Down aim for, kept across shorter lines.
     goal: f32
     focused: bool
+    /// What the last press took, which a drag goes on by: 1 characters, 2
+    /// words, 3 lines; and the byte it was at.
+    unit: u32
+    unit_at: u64
+}
+
+/// What a key did in a text field, and what the host does for it then. The
+/// field has no clipboard of its own, so it works where there is none.
+@derive(Eq, Show)
+pub enum KeyReply {
+    /// Not a key of the field, or the field has no focus: offer it to others.
+    Ignored
+    Done
+    /// Put the text on the clipboard.
+    Copy(str)
+    /// The same. The field has deleted the text already; `undo` brings it
+    /// back if the clipboard did not take it.
+    Cut(str)
+    /// Give the clipboard's text to `on_text`.
+    Paste
+}
+
+/// Whether the field took the key.
+pub fn KeyReply.took(r: KeyReply) -> bool {
+    match r {
+        .Ignored => false
+        _ => true
+    }
 }
 
 /// A one-line field `w` px wide.
@@ -446,9 +480,13 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let sel_first = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
     let sel_mid = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
     let sel_last = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, sel, theme.text)
+    let mark = (theme.text_muted & 0xFFFFFF00u32) | 0x40u32
+    let mark_first = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
+    let mark_mid = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
+    let mark_last = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
     let text_id = t.add_node(box_id, ovel.core.KIND_TEXT, inner, x, y + 1.0, w, h - 1.0, 0u32, theme.text_muted)
     let caret = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y + 2.0, 1.0, lh, theme.accent, theme.text)
-    for id in [sel_first, sel_mid, sel_last, caret] { t.set_visible(id, false) }
+    for id in [sel_first, sel_mid, sel_last, mark_first, mark_mid, mark_last, caret] { t.set_visible(id, false) }
     let ed = ovel.text.TextEditor.new("")
     ed.single_line = rows == 1u64
     let ti = TextInput {
@@ -457,6 +495,9 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
         sel_first
         sel_mid
         sel_last
+        mark_first
+        mark_mid
+        mark_last
         text_id
         caret
         ed
@@ -467,6 +508,8 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
         lines: Vec.with_capacity<ovel.text.WrapLine>(rows)
         goal: 0.0
         focused: false
+        unit: 1u32
+        unit_at: 0u64
     }
     ti.refresh(mut t)
     ti
@@ -553,7 +596,9 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     // As tall as a line of the text's font, which `set_fonts` may change.
     let _ = t.set_rect(ti.caret, cx, cy, 1.0, t.fonts[fi].line_h)
     t.set_visible(ti.caret, ti.focused)
-    ti.place_selection(mut t)
+    let (lo, hi) = (std.num.min(ti.ed.cursor, ti.ed.anchor), std.num.max(ti.ed.cursor, ti.ed.anchor))
+    ti.place_range(mut t, ti.sel_first, ti.sel_mid, ti.sel_last, lo, hi)
+    ti.place_range(mut t, ti.mark_first, ti.mark_mid, ti.mark_last, ti.ed.mark_at, ti.ed.mark_at + ti.ed.mark_len)
 
     // Scroll so the caret shows, and no farther than the text reaches.
     let ly = t.layers[ti.layer.to_u64()]
@@ -569,16 +614,14 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     if nx != ly.scroll_x || ny != ly.scroll_y { t.scroll_layer(ti.layer, nx - ly.scroll_x, ny - ly.scroll_y) }
 }
 
-/// Highlight the selection while the box has focus: on one line, one
+/// Highlight the bytes `[lo, hi)` while the box has focus: on one line, one
 /// rect; across lines, the rest of the first line, the whole lines between
 /// and the start of the last line.
-priv fn TextInput.place_selection(ti: TextInput, mut t: ovel.core.Tree) {
-    let lo = std.num.min(ti.ed.cursor, ti.ed.anchor)
-    let hi = std.num.max(ti.ed.cursor, ti.ed.anchor)
+priv fn TextInput.place_range(ti: TextInput, mut t: ovel.core.Tree, first: u32, mid: u32, last: u32, lo: u64, hi: u64) {
     let on = ti.focused && lo != hi
-    t.set_visible(ti.sel_first, on)
-    t.set_visible(ti.sel_mid, false)
-    t.set_visible(ti.sel_last, false)
+    t.set_visible(first, on)
+    t.set_visible(mid, false)
+    t.set_visible(last, false)
     if !on { return }
     let fi = t.font_of(ti.text_id.to_u64())
     let lh = t.fonts[fi].line_h
@@ -587,19 +630,19 @@ priv fn TextInput.place_selection(ti: TextInput, mut t: ovel.core.Tree) {
     let (x0, y0) = ti.cell(t, l0, lo)
     let (x1, y1) = ti.cell(t, l1, hi)
     if l0 == l1 {
-        let _ = t.set_rect(ti.sel_first, x0, y0, x1 - x0, lh)
+        let _ = t.set_rect(first, x0, y0, x1 - x0, lh)
         return
     }
     let (left, _) = ti.cell(t, 0u64, 0u64)
     let i = ti.text_id.to_u64()
     let right = t.x[i] + t.w[i] - t.fonts[fi].pad
-    let _ = t.set_rect(ti.sel_first, x0, y0, right - x0, lh)
+    let _ = t.set_rect(first, x0, y0, right - x0, lh)
     if l1 > l0 + 1u64 {
-        let _ = t.set_rect(ti.sel_mid, left, y0 + lh, right - left, y1 - y0 - lh)
-        t.set_visible(ti.sel_mid, true)
+        let _ = t.set_rect(mid, left, y0 + lh, right - left, y1 - y0 - lh)
+        t.set_visible(mid, true)
     }
-    let _ = t.set_rect(ti.sel_last, left, y1, x1 - left, lh)
-    t.set_visible(ti.sel_last, true)
+    let _ = t.set_rect(last, left, y1, x1 - left, lh)
+    t.set_visible(last, true)
 }
 
 /// Show the caret and the selection while the box has focus.
@@ -607,6 +650,8 @@ pub fn TextInput.show_focus(mut ti: TextInput, mut t: ovel.core.Tree, focused: u
     let on = focused == ti.box_id
     if on == ti.focused { return }
     ti.focused = on
+    // Unfinished text goes with the focus: the host ends the composition too.
+    ti.ed.clear_marked()
     ti.refresh(mut t)
 }
 
@@ -632,86 +677,226 @@ pub fn TextInput.on_text(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32,
     true
 }
 
-/// A named key, or a Ctrl (or Cmd) shortcut, with `mods` from
-/// `ovel.input.MOD_*`. Shift extends the selection with the arrows, Home and
-/// End; Ctrl+A selects all, Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes.
-/// Enter breaks the line in a text area; in a one-line field, as Up and
-/// Down, it is left to the host (returns false).
-pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+/// Show `s`, which an input method has not finished, at the caret, in place
+/// of what this showed before. `[lo, hi)` is what the input method selects
+/// in it, in bytes: the part being converted, or its caret when they are
+/// equal. An empty `s` ends it; the finished text comes through `on_text`.
+/// `content` leaves unfinished text out.
+pub fn TextInput.set_marked(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, s: str, lo: u64, hi: u64) -> bool {
     if focused != ti.box_id { return false }
-    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
-    if (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 {
-        let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
-        if k == 97u32 {
-            ti.ed.select_all()
-        } else if k == 122u32 && !shift {
-            let _ = ti.ed.undo()
-        } else if k == 121u32 || k == 122u32 {
-            let _ = ti.ed.redo()
-        } else {
-            return false
-        }
-        ti.after_edit(mut t)
-        return true
-    }
-    let li = ti.line_of(ti.ed.cursor)
-    if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN {
-        if ti.rows == 1u64 { return false }
-        let up = key == ovel.input.KEY_UP
-        let to = if up { if li == 0u64 { 0u64 } else { li - 1u64 } } else { std.num.min(li + 1u64, ti.line_count() - 1u64) }
-        // Past the first or last line the caret jumps to the text's start
-        // or end, and that column becomes the new aim.
-        let jump = to == li
-        let pos = if jump && up { 0u64 } else if jump { ti.ed.text.len() } else { ti.pos_at(t, to, ti.goal) }
-        ti.ed.place(pos, shift)
-        if jump { ti.after_edit(mut t) } else { ti.refresh(mut t) }
-        return true
-    }
-    if key == ovel.input.KEY_BACKSPACE {
-        ti.ed.backspace()
-    } else if key == ovel.input.KEY_DELETE {
-        ti.ed.delete_forward()
-    } else if key == ovel.input.KEY_LEFT {
-        ti.ed.move_left(shift)
-    } else if key == ovel.input.KEY_RIGHT {
-        ti.ed.move_right(shift)
-    } else if key == ovel.input.KEY_HOME {
-        ti.ed.place(ti.pos_at(t, li, 0.0), shift)
-    } else if key == ovel.input.KEY_END {
-        ti.ed.place(ti.pos_at(t, li, 1.0e30), shift)
-    } else if key == ovel.input.KEY_ENTER && ti.rows > 1u64 {
-        ti.ed.insert("\n")
-    } else {
-        return false
-    }
+    ti.ed.set_marked(s, lo, hi)
     ti.after_edit(mut t)
     true
 }
 
-/// A press at screen point (`px`, `py`) inside the focused box puts the
-/// caret at the nearest character gap; `extend` (Shift) selects up to it.
-pub fn TextInput.on_pointer(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, extend: bool) -> bool {
-    if focused != ti.box_id { return false }
+/// Ctrl or Cmd with a letter, and the older Insert and Delete keys.
+/// `.Ignored` for anything else.
+priv fn TextInput.shortcut(mut ti: TextInput, key: u32, mods: u8) -> KeyReply {
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
+    // Ctrl with Alt is AltGr on many keyboards, and types a letter.
+    if (mods & ovel.input.MOD_ALT) != 0u8 { return .Ignored }
+    let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+    let copy = ctrl && (k == 99u32 || (k == ovel.input.KEY_INSERT && !shift))
+    let cut = (ctrl && k == 120u32) || (shift && !ctrl && k == ovel.input.KEY_DELETE)
+    if copy || cut {
+        let s = ti.ed.selected()
+        // With nothing selected the clipboard keeps what it has.
+        if s.is_empty() { return .Done }
+        if copy { return .Copy(s) }
+        ti.ed.delete_selection()
+        return .Cut(s)
+    }
+    if (ctrl && k == 118u32) || (shift && !ctrl && k == ovel.input.KEY_INSERT) { return .Paste }
+    if !ctrl { return .Ignored }
+    if k == 97u32 {
+        ti.ed.select_all()
+    } else if k == 122u32 && !shift {
+        let _ = ti.ed.undo()
+    } else if k == 121u32 || k == 122u32 {
+        let _ = ti.ed.redo()
+    } else {
+        return .Ignored
+    }
+    .Done
+}
+
+/// A named key, or a Ctrl (or Cmd) shortcut, with `mods` from
+/// `ovel.input.MOD_*`. Shift extends the selection with every key that
+/// moves the caret.
+///
+/// - The arrows move by a character or a line, Page Up and Page Down by the
+///   lines the box shows, Home and End within the line. With Ctrl or Alt
+///   (Option), Left and Right move by a word. Ctrl or Cmd with Home and End,
+///   and Cmd with Up and Down, go to the ends of the text; Cmd with Left and
+///   Right to the ends of the line.
+/// - Backspace and Delete take a character, with Ctrl or Alt a word, with
+///   Cmd the line up to its end on that side.
+/// - Ctrl+A selects all, Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes.
+/// - Ctrl+C, Ctrl+X and Ctrl+V ask the host for the clipboard: see `KeyReply`.
+///
+/// Enter breaks the line in a text area. In a one-line field Enter, Up, Down
+/// and the page keys are left to the host (`.Ignored`).
+pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> KeyReply {
+    if focused != ti.box_id { return .Ignored }
+    let r = ti.shortcut(key, mods)
+    if r.took() {
+        ti.after_edit(mut t)
+        return r
+    }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let ctrl = (mods & ovel.input.MOD_CTRL) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let cmd = (mods & ovel.input.MOD_META) != 0u8
+    let word = (ctrl || alt) && !(ctrl && alt) && !cmd
+    let plain = !ctrl && !cmd
+    let li = ti.line_of(ti.ed.cursor)
+    let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
+    if up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN {
+        let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
+        if ti.rows == 1u64 || ctrl || (page && cmd) { return .Ignored }
+        let step = if page { ti.rows - 1u64 } else { 1u64 }
+        let last = ti.line_count() - 1u64
+        let to = if up { li - std.num.min(li, step) } else { std.num.min(li + step, last) }
+        // Past the first or last line the caret jumps to the text's start
+        // or end, and that column becomes the new aim.
+        let jump = to == li || cmd
+        let pos = if jump && up { 0u64 } else if jump { ti.ed.text.len() } else { ti.pos_at(t, to, ti.goal) }
+        ti.ed.place(pos, shift)
+        if jump { ti.after_edit(mut t) } else { ti.refresh(mut t) }
+        return .Done
+    }
+    let back = key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_LEFT || key == ovel.input.KEY_HOME
+    let line_end = ti.pos_at(t, li, if back { 0.0 } else { 1.0e30 })
+    if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        if word {
+            ti.ed.delete_word(back)
+        } else if cmd {
+            if ti.ed.cursor == ti.ed.anchor { ti.ed.place(line_end, true) }
+            ti.ed.delete_selection()
+        } else if ctrl {
+            return .Ignored
+        } else if back {
+            ti.ed.backspace()
+        } else {
+            ti.ed.delete_forward()
+        }
+    } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
+        if word {
+            ti.ed.move_word(back, shift)
+        } else if cmd {
+            ti.ed.place(line_end, shift)
+        } else if ctrl {
+            return .Ignored
+        } else if back {
+            ti.ed.move_left(shift)
+        } else {
+            ti.ed.move_right(shift)
+        }
+    } else if key == ovel.input.KEY_HOME || key == ovel.input.KEY_END {
+        ti.ed.place(if plain { line_end } else if back { 0u64 } else { ti.ed.text.len() }, shift)
+    } else if key == ovel.input.KEY_ENTER && ti.rows > 1u64 && plain {
+        ti.ed.insert("\n")
+    } else {
+        return .Ignored
+    }
+    ti.after_edit(mut t)
+    .Done
+}
+
+/// The byte whose caret position is nearest to the screen point (`px`,
+/// `py`); with `on_char`, the start of the character under it.
+priv fn TextInput.pos_under(ti: TextInput, t: ovel.core.Tree, px: f32, py: f32, on_char: bool) -> u64 {
     let v = t.layer_view(ti.layer)
     let i = ti.text_id.to_u64()
     let fi = t.font_of(i)
     let gx = px + v.dx - t.x[i] - t.fonts[fi].pad
     let gy = py + v.dy - t.y[i] - t.fonts[fi].line_top(0u64)
-    let li = if gy > 0.0 { (gy / t.fonts[fi].line_h).to_u64() } else { 0u64 }
-    ti.ed.place(ti.pos_at(t, std.num.min(li, ti.line_count() - 1u64), gx), extend)
+    let at = if gy > 0.0 { (gy / t.fonts[fi].line_h).to_u64() } else { 0u64 }
+    let li = std.num.min(at, ti.line_count() - 1u64)
+    let pos = ti.pos_at(t, li, gx)
+    if !on_char || li >= ti.lines.len() { return pos }
+    // Right of a character's middle the nearest gap is the one after it, and
+    // past the end of the line the last character stands for the empty room.
+    let ln = ti.lines[li]
+    let start = ln.start.to_u64()
+    if pos > start && (ti.x_of(t, pos, li) > gx || pos == start + ln.len.to_u64()) { ovel.text.prev_char(ti.ed.text, pos) } else { pos }
+}
+
+/// A press at screen point (`px`, `py`) inside the focused box puts the
+/// caret at the nearest character gap; `extend` (Shift) selects up to it.
+pub fn TextInput.on_pointer(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, extend: bool) -> bool {
+    ti.on_press(mut t, focused, px, py, 1u32, extend)
+}
+
+/// The left button went down at screen point (`px`, `py`) inside the focused
+/// box. `clicks` is `InputState.clicks`: a double click selects the word
+/// there, a third press the whole line, up to its line breaks. A single one
+/// puts the caret at the nearest character gap, or with `extend` (Shift)
+/// selects up to it. Then give the box the pointer, so that a drag selects:
+///
+///     if name.on_press(mut t, st.focused, x, y, st.clicks, shift) { st.capture(name.box_id, 0.0) }
+pub fn TextInput.on_press(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, px: f32, py: f32, clicks: u32, extend: bool) -> bool {
+    if focused != ti.box_id { return false }
+    ti.unit = if extend { 1u32 } else { std.num.min(std.num.max(clicks, 1u32), 3u32) }
+    ti.ed.place(ti.pos_under(t, px, py, ti.unit > 1u32), extend)
+    ti.unit_at = ti.ed.cursor
+    if ti.unit > 1u32 { ti.select_units(ti.unit_at) }
     ti.after_edit(mut t)
     true
 }
 
+/// The pointer that pressed inside the box is at (`px`, `py`) now, inside it
+/// or not: select up to there, by the characters, words or lines that the
+/// press took. Past an edge the text scrolls along.
+pub fn TextInput.on_drag(mut ti: TextInput, mut t: ovel.core.Tree, px: f32, py: f32) {
+    let pos = ti.pos_under(t, px, py, ti.unit > 1u32)
+    if ti.unit > 1u32 { ti.select_units(pos) } else { ti.ed.place(pos, true) }
+    ti.after_edit(mut t)
+}
+
+/// Select from the word or line of the press to the one at byte `pos`, both
+/// of them whole.
+priv fn TextInput.select_units(mut ti: TextInput, pos: u64) {
+    ti.ed.clear_marked()
+    let b = ti.ed.text
+    let (a0, a1) = if ti.unit == 2u32 { ovel.text.word_at(b, ti.unit_at) } else { ovel.text.line_at(b, ti.unit_at) }
+    let (b0, b1) = if ti.unit == 2u32 { ovel.text.word_at(b, pos) } else { ovel.text.line_at(b, pos) }
+    if b0 < a0 {
+        ti.ed.place(a1, false)
+        ti.ed.place(b0, true)
+    } else {
+        ti.ed.place(a0, false)
+        ti.ed.place(std.num.max(a1, b1), true)
+    }
+}
+
+/// Scroll the text under the wheel, and leave the caret where it is.
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn TextInput.on_wheel(ti: TextInput, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != ti.layer { return false }
+    let b = ti.box_id.to_u64()
+    let i = ti.text_id.to_u64()
+    let ly = t.layers[ti.layer.to_u64()]
+    let nx = std.num.max(0.0, std.num.min(ly.scroll_x + w.dx, t.x[i] + t.w[i] - t.x[b] - t.w[b]))
+    let ny = std.num.max(0.0, std.num.min(ly.scroll_y + w.dy, t.y[i] + t.h[i] - t.y[b] - t.h[b]))
+    if nx == ly.scroll_x && ny == ly.scroll_y { return false }
+    t.scroll_layer(ti.layer, nx - ly.scroll_x, ny - ly.scroll_y)
+    true
+}
+
 pub fn TextInput.undo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    // Unfinished text goes away even when there is nothing to undo.
+    let marked = ti.ed.mark_len > 0u64
     let done = ti.ed.undo()
-    if done { ti.after_edit(mut t) }
+    if done || marked { ti.after_edit(mut t) }
     done
 }
 
 pub fn TextInput.redo(mut ti: TextInput, mut t: ovel.core.Tree) -> bool {
+    let marked = ti.ed.mark_len > 0u64
     let done = ti.ed.redo()
-    if done { ti.after_edit(mut t) }
+    if done || marked { ti.after_edit(mut t) }
     done
 }
 

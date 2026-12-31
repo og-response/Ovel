@@ -108,9 +108,8 @@ pub fn run_workspace() -> Workspace {
 
     // Hover & click the button -> focus + a11y update
     let _ = h.input.pointer_move(h.tree, 12.0, 28.0)
-    let clicked = h.input.pointer_down(h.tree, 12.0, 28.0)
-    h.sem.set_focused(clicked)
-    let _ = h.input.pointer_up(h.tree, 12.0, 28.0)
+    if h.input.pointer_down(h.tree, 12.0, 28.0, .Left, 0u8, 0u32) is .Some(clicked) { h.sem.set_focused(clicked) }
+    let _ = h.input.pointer_up(h.tree, 12.0, 28.0, .Left)
 
     // The header fade repaints the header only.
     let p_fade = h.step_frame(1.0 / 60.0)
@@ -223,8 +222,8 @@ pub fn run_settings() -> SettingsReport {
     let p_first = h.step_frame(1.0 / 60.0)
 
     // Click the checkbox label: the press focuses the box, the release toggles.
-    let _ = h.input.pointer_down(h.tree, 30.0, 32.0)
-    if h.input.pointer_up(h.tree, 30.0, 32.0) is .Some(n) { let _ = wrap.on_click(mut h.tree, n) }
+    let _ = h.input.pointer_down(h.tree, 30.0, 32.0, .Left, 0u8, 0u32)
+    if h.input.pointer_up(h.tree, 30.0, 32.0, .Left) is .Click(n) { let _ = wrap.on_click(mut h.tree, n) }
     h.sem.set_value(wrap.box_id, if wrap.checked { 1u32 } else { 0u32 })
     ring.follow(mut h.tree, h.input.focused)
     let p_toggle = h.step_frame(1.0 / 60.0)
@@ -237,9 +236,8 @@ pub fn run_settings() -> SettingsReport {
     let p_tab = h.step_frame(1.0 / 60.0)
 
     // Press the slider rail at three quarters.
-    let hit = h.input.pointer_down(h.tree, 88.0, 122.0)
-    let _ = zoom.on_press(mut h.tree, hit, 88.0)
-    let _ = h.input.pointer_up(h.tree, 88.0, 122.0)
+    if h.input.pointer_down(h.tree, 88.0, 122.0, .Left, 0u8, 0u32) is .Some(hit) { let _ = zoom.on_press(mut h.tree, hit, 88.0) }
+    let _ = h.input.pointer_up(h.tree, 88.0, 122.0, .Left)
     h.sem.set_value(zoom.area, zoom.permille())
     ring.follow(mut h.tree, h.input.focused)
     load.set(mut h.tree, 0.6)
@@ -247,8 +245,8 @@ pub fn run_settings() -> SettingsReport {
     let _ = h.step_frame(1.0 / 60.0)
 
     // Click into the name field and type.
-    let _ = h.input.pointer_down(h.tree, 20.0, 146.0)
-    let _ = h.input.pointer_up(h.tree, 20.0, 146.0)
+    let _ = h.input.pointer_down(h.tree, 20.0, 146.0, .Left, 0u8, 0u32)
+    let _ = h.input.pointer_up(h.tree, 20.0, 146.0, .Left)
     name.show_focus(mut h.tree, h.input.focused)
     let _ = name.on_text(mut h.tree, h.input.focused, "Ovel")
     ring.follow(mut h.tree, h.input.focused)

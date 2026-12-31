@@ -462,11 +462,9 @@ void ovel_window_paste_into(uint8_t *out, size_t len) {
 
 // ---------------------------------------------------------------- events
 
-// The buttons count as released: the window went away under a drag.
-static void release_buttons(void) {
-    for (int b = 0; b < 3; b++) {
-        if (H.buttons & (1 << b)) queue_push(EV_UP, H.last_x, H.last_y, b, 0, 0);
-    }
+// The window went away under a drag. The user did not let go.
+static void lose_pointer(void) {
+    if (H.buttons) queue_push(EV_LOST, 0, 0, 0, 0, 0);
     H.buttons = 0;
 }
 
@@ -484,7 +482,7 @@ static void button_event(XButtonEvent *e) {
     H.last_y = e->y;
     if (e->type == ButtonPress) {
         H.buttons |= 1 << b;
-        queue_push(EV_DOWN, e->x, e->y, b, mods_of(e->state), 0);
+        queue_push(EV_DOWN, e->x, e->y, b, mods_of(e->state), (int32_t)(uint32_t)e->time);
     } else if (H.buttons & (1 << b)) {
         H.buttons &= ~(1 << b);
         queue_push(EV_UP, e->x, e->y, b, mods_of(e->state), 0);
@@ -522,7 +520,7 @@ static void handle(XEvent *e) {
         break;
     case UnmapNotify:
         H.minimized = 1;
-        release_buttons();
+        lose_pointer();
         break;
     case MotionNotify:
         H.time = e->xmotion.time;
@@ -834,6 +832,7 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         e.xbutton.x = a;
         e.xbutton.y = b;
         e.xbutton.button = kind == EV_WHEEL ? (c > 0 ? 4 : 5) : c == 0 ? 1 : c == 1 ? 3 : 2;
+        e.xbutton.time = (Time)(uint32_t)(now_ns() / 1000000);
         break;
     // `a` is an Ovel key code, `b` is 1 down, 0 up, 2 repeating.
     case EV_KEY:
@@ -859,6 +858,9 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
     }
     case EV_SCALE:
         change_scale(a);
+        return;
+    case EV_LOST:
+        lose_pointer();
         return;
     case EV_LEAVE:
         e.type = LeaveNotify;

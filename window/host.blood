@@ -52,6 +52,7 @@ const EV_FOCUS: i32 = 13i32
 const EV_THEME: i32 = 14i32
 const EV_WAKE: i32 = 15i32
 const EV_SCROLL: i32 = 16i32
+const EV_LOST: i32 = 17i32
 const EVENT_INTS: u64 = 6u64
 
 const WAIT_EVENT: i32 = 0i32
@@ -144,7 +145,7 @@ pub fn WindowHost.poll(mut w: WindowHost, wait: bool) -> Vec<ovel.host.Event> ne
     }
 }
 
-fn button_of(b: i32) -> ovel.host.PointerButton {
+fn button_of(b: i32) -> ovel.input.PointerButton {
     if b == 1i32 { .Right } else if b == 2i32 { .Middle } else { .Left }
 }
 
@@ -169,7 +170,9 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
     } else if kind == EV_MOVE {
         out.push(.PointerMove { x, y })
     } else if kind == EV_DOWN {
-        out.push(.PointerDown { x, y, button: button_of(c), mods: d.to_u8() })
+        // The time is 32 bits without a sign.
+        let time = if e < 0i32 { (e.to_i64() + 4294967296i64).to_u32() } else { e.to_u32() }
+        out.push(.PointerDown { x, y, button: button_of(c), mods: d.to_u8(), time })
     } else if kind == EV_UP {
         out.push(.PointerUp { x, y, button: button_of(c), mods: d.to_u8() })
     } else if kind == EV_WHEEL {
@@ -194,6 +197,8 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         w.host.set_scale(scale)
         w.full = true
         out.push(.Scale(scale))
+    } else if kind == EV_LOST {
+        out.push(.PointerLost)
     } else if kind == EV_LEAVE {
         out.push(.PointerLeave)
     } else if kind == EV_EXPOSE {

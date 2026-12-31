@@ -204,6 +204,14 @@ pub fn VirtualList.scroll_by(mut l: VirtualList, mut t: ovel.core.Tree, dy: f32,
     l.bind(mut t, texts)
 }
 
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn VirtualList.on_wheel(mut l: VirtualList, mut t: ovel.core.Tree, w: ovel.input.Wheel, texts: [str]) -> bool {
+    if w.layer != l.view.layer_id { return false }
+    let was = l.scroll_px
+    l.scroll_by(mut t, w.dy, texts)
+    l.scroll_px != was
+}
+
 /// Keep the scroll inside the content after it shrank.
 priv fn VirtualList.clamp_scroll(mut l: VirtualList, mut t: ovel.core.Tree) {
     let max = l.max_scroll(t)

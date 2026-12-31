@@ -201,6 +201,11 @@ pub struct TextEditor {
     log: Vec<u8>
     /// Steps applied: undo walks back from here, redo forward.
     done: u64
+    /// The text an input method has not finished: `mark_len` bytes at
+    /// `mark_at`, 0 for none. It stands in `text` but not in the history,
+    /// and any other edit or caret move takes it out first.
+    mark_at: u64
+    mark_len: u64
 }
 
 pub fn TextEditor.new(initial: str) -> TextEditor {
@@ -215,6 +220,8 @@ pub fn TextEditor.new(initial: str) -> TextEditor {
         ops: Vec.new<EditOp>()
         log: Vec.new<u8>()
         done: 0u64
+        mark_at: 0u64
+        mark_len: 0u64
     }
 }
 
@@ -223,8 +230,8 @@ pub fn TextEditor.len(ed: TextEditor) -> u64 {
     ed.text.len()
 }
 
-/// Replace `del` bytes at `at` with `ins` bytes copied from the log at `from`.
-fn TextEditor.splice(mut ed: TextEditor, at: u64, del: u64, from: u64, ins: u64) {
+/// Make the `del` bytes at `at` a run of `ins` bytes, for the caller to write.
+fn TextEditor.make_room(mut ed: TextEditor, at: u64, del: u64, ins: u64) {
     let tail = ed.text.len() - at - del
     if ins > del {
         let grow = ins - del
@@ -235,6 +242,11 @@ fn TextEditor.splice(mut ed: TextEditor, at: u64, del: u64, from: u64, ins: u64)
         ed.text.copy_within(at + ins, at + del, tail)
         ed.text.truncate(ed.text.len() - (del - ins))
     }
+}
+
+/// Replace `del` bytes at `at` with `ins` bytes copied from the log at `from`.
+fn TextEditor.splice(mut ed: TextEditor, at: u64, del: u64, from: u64, ins: u64) {
+    ed.make_room(at, del, ins)
     let j: u64 = 0u64
     while j < ins {
         ed.text[at + j] = ed.log[from + j]
@@ -312,8 +324,183 @@ pub fn next_char(b: [u8], pos: u64) -> u64 {
     p
 }
 
+// What a double click and the word keys take as one piece.
+const CLASS_SPACE: u8 = 0u8
+const CLASS_WORD: u8 = 1u8
+const CLASS_SIGN: u8 = 2u8
+const CLASS_BREAK: u8 = 3u8
+/// Chinese characters and kana have no spaces between words: a run of each
+/// kind stands in for a word, as finding real ones takes a dictionary.
+const CLASS_HAN: u8 = 4u8
+const CLASS_HIRAGANA: u8 = 5u8
+const CLASS_KATAKANA: u8 = 6u8
+
+fn class_of(c: u32) -> u8 {
+    if c == 10u32 || c == 13u32 { return CLASS_BREAK }
+    if c <= 32u32 || c == 160u32 || c == 0x3000u32 || (c >= 0x2000u32 && c <= 0x200Bu32) || c == 0x202Fu32 || c == 0x205Fu32 { return CLASS_SPACE }
+    if c < 128u32 {
+        let digit = c >= 48u32 && c <= 57u32
+        let letter = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        return if digit || letter || c == 95u32 { CLASS_WORD } else { CLASS_SIGN }
+    }
+    // Latin-1 signs, all but the letters among them: a and o as ordinals, and mu.
+    if c < 192u32 { return if c == 170u32 || c == 181u32 || c == 186u32 { CLASS_WORD } else { CLASS_SIGN } }
+    if c == 215u32 || c == 247u32 { return CLASS_SIGN }
+    // The joiner that Persian and Indic words have inside them.
+    if c == 0x200Cu32 { return CLASS_WORD }
+    if c >= 0x200Du32 && c <= 0x2BFFu32 { return CLASS_SIGN }
+    if c >= 0x3001u32 && c <= 0x303Fu32 { return if c == 0x3005u32 { CLASS_HAN } else { CLASS_SIGN } }
+    if c >= 0x3041u32 && c <= 0x309Fu32 { return CLASS_HIRAGANA }
+    if c >= 0x30A0u32 && c <= 0x30FFu32 { return CLASS_KATAKANA }
+    if (c >= 0x3400u32 && c <= 0x9FFFu32) || (c >= 0xF900u32 && c <= 0xFAFFu32) || (c >= 0x20000u32 && c <= 0x3FFFFu32) { return CLASS_HAN }
+    if (c >= 0xFE00u32 && c <= 0xFE6Fu32) || (c >= 0xFF01u32 && c <= 0xFF0Fu32) || (c >= 0xFF1Au32 && c <= 0xFF20u32) { return CLASS_SIGN }
+    if c >= 0x1F000u32 && c <= 0x1FAFFu32 { return CLASS_SIGN }
+    CLASS_WORD
+}
+
+/// Class of the character at byte `i`. An apostrophe between letters is part
+/// of the word, as in "don't".
+fn class_at(b: [u8], i: u64) -> u8 {
+    let c = decode_at(b, i)
+    if (c == 39u32 || c == 0x2019u32) && i > 0u64 {
+        let n = next_char(b, i)
+        if n < b.len() && class_of(decode_at(b, prev_char(b, i))) == CLASS_WORD && class_of(decode_at(b, n)) == CLASS_WORD { return CLASS_WORD }
+    }
+    class_of(c)
+}
+
+/// Start of the word before byte `pos`, past the spaces and line breaks between.
+pub fn word_before(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p > 0u64 {
+        let k = class_at(b, prev_char(b, p))
+        if k != CLASS_SPACE && k != CLASS_BREAK { break }
+        p = prev_char(b, p)
+    }
+    if p == 0u64 { return 0u64 }
+    let k = class_at(b, prev_char(b, p))
+    while p > 0u64 && class_at(b, prev_char(b, p)) == k { p = prev_char(b, p) }
+    p
+}
+
+/// End of the word after byte `pos`, past the spaces and line breaks between.
+pub fn word_after(b: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < b.len() {
+        let k = class_at(b, p)
+        if k != CLASS_SPACE && k != CLASS_BREAK { break }
+        p = next_char(b, p)
+    }
+    if p >= b.len() { return b.len() }
+    let k = class_at(b, p)
+    while p < b.len() && class_at(b, p) == k { p = next_char(b, p) }
+    p
+}
+
+/// The word at byte `pos`, or the run of spaces or signs there. At the end
+/// of a line it is the last one of that line, and on an empty line nothing.
+pub fn word_at(b: [u8], pos: u64) -> (u64, u64) {
+    let lo = std.num.min(pos, b.len())
+    if lo == b.len() || class_at(b, lo) == CLASS_BREAK {
+        if lo == 0u64 || class_at(b, prev_char(b, lo)) == CLASS_BREAK { return (lo, lo) }
+        lo = prev_char(b, lo)
+    }
+    let k = class_at(b, lo)
+    let hi = lo
+    while hi < b.len() && class_at(b, hi) == k { hi = next_char(b, hi) }
+    while lo > 0u64 && class_at(b, prev_char(b, lo)) == k { lo = prev_char(b, lo) }
+    (lo, hi)
+}
+
+/// The text between the line breaks around byte `pos`, without them.
+pub fn line_at(b: [u8], pos: u64) -> (u64, u64) {
+    let lo = std.num.min(pos, b.len())
+    let hi = lo
+    while lo > 0u64 && b[lo - 1u64] != 10u8 { lo = lo - 1u64 }
+    while hi < b.len() && b[hi] != 10u8 { hi = hi + 1u64 }
+    (lo, hi)
+}
+
+/// Take out the text an input method has not finished.
+pub fn TextEditor.clear_marked(mut ed: TextEditor) {
+    if ed.mark_len == 0u64 { return }
+    ed.make_room(ed.mark_at, ed.mark_len, 0u64)
+    ed.mark_len = 0u64
+    ed.cursor = ed.mark_at
+    ed.anchor = ed.mark_at
+}
+
+/// Show `s`, which an input method has not finished, at the caret, in place
+/// of what this showed before; a selection it starts on is deleted, as one
+/// undo step. `[lo, hi)` is what the input method selects in `s`, in bytes:
+/// the part it converts, or the caret when they are equal. An empty `s` ends
+/// it. The finished text comes through `insert`.
+pub fn TextEditor.set_marked(mut ed: TextEditor, s: [u8], lo: u64, hi: u64) {
+    ed.clear_marked()
+    if s.len() == 0u64 { return }
+    let from = std.num.min(ed.cursor, ed.anchor)
+    let to = std.num.max(ed.cursor, ed.anchor)
+    if from != to { replace_range(mut ed, from, to, "") }
+    let at = ed.cursor
+    ed.make_room(at, 0u64, s.len())
+    let j: u64 = 0u64
+    while j < s.len() {
+        ed.text[at + j] = if ed.single_line && (s[j] == 10u8 || s[j] == 13u8) { 32u8 } else { s[j] }
+        j = j + 1u64
+    }
+    ed.mark_at = at
+    ed.mark_len = s.len()
+    ed.anchor = at + char_floor(s, std.num.min(lo, hi))
+    ed.cursor = at + char_floor(s, hi)
+}
+
+/// `pos`, or the start of the character it is inside of.
+fn char_floor(b: [u8], pos: u64) -> u64 {
+    let p = std.num.min(pos, b.len())
+    while p > 0u64 && p < b.len() && !starts_char(b[p]) { p = p - 1u64 }
+    p
+}
+
+/// The selected text, or an empty string. What an input method has not
+/// finished is not the user's to copy.
+pub fn TextEditor.selected(ed: TextEditor) -> str {
+    if ed.mark_len > 0u64 { return "" }
+    let lo = std.num.min(ed.cursor, ed.anchor)
+    std.text.from_utf8_lossy(ed.text[lo..std.num.max(ed.cursor, ed.anchor)])
+}
+
+/// Move the caret to the start of the word before it (`back`), or to the
+/// end of the one after it; `extend` (Shift) keeps the anchor.
+pub fn TextEditor.move_word(mut ed: TextEditor, back: bool, extend: bool) {
+    ed.clear_marked()
+    ed.cursor = if back { word_before(ed.text, ed.cursor) } else { word_after(ed.text, ed.cursor) }
+    if !extend { ed.anchor = ed.cursor }
+}
+
+/// Delete the selection, or up to where `move_word` goes.
+pub fn TextEditor.delete_word(mut ed: TextEditor, back: bool) {
+    ed.clear_marked()
+    if ed.cursor == ed.anchor { ed.move_word(back, true) }
+    ed.delete_selection()
+}
+
+/// Delete the selection as one undo step; nothing when there is none.
+pub fn TextEditor.delete_selection(mut ed: TextEditor) {
+    ed.clear_marked()
+    replace_range(mut ed, std.num.min(ed.cursor, ed.anchor), std.num.max(ed.cursor, ed.anchor), "")
+}
+
+/// Select the word at byte `pos`, as a double click does.
+pub fn TextEditor.select_word(mut ed: TextEditor, pos: u64) {
+    ed.place(pos, false)
+    let (lo, hi) = word_at(ed.text, ed.cursor)
+    ed.anchor = lo
+    ed.cursor = hi
+}
+
 /// Type or paste `s` over the selection.
 pub fn TextEditor.insert(mut ed: TextEditor, s: [u8]) {
+    ed.clear_marked()
     let lo = std.num.min(ed.cursor, ed.anchor)
     let hi = std.num.max(ed.cursor, ed.anchor)
     replace_range(mut ed, lo, hi, s)
@@ -322,6 +509,7 @@ pub fn TextEditor.insert(mut ed: TextEditor, s: [u8]) {
 /// Delete the selection, or the whole character before the caret
 /// (two bytes for Cyrillic, up to four for emoji).
 pub fn TextEditor.backspace(mut ed: TextEditor) {
+    ed.clear_marked()
     let lo = std.num.min(ed.cursor, ed.anchor)
     let hi = std.num.max(ed.cursor, ed.anchor)
     if hi == 0u64 { return }
@@ -331,6 +519,7 @@ pub fn TextEditor.backspace(mut ed: TextEditor) {
 
 /// Delete the selection, or the whole character after the caret.
 pub fn TextEditor.delete_forward(mut ed: TextEditor) {
+    ed.clear_marked()
     let lo = std.num.min(ed.cursor, ed.anchor)
     let hi = std.num.max(ed.cursor, ed.anchor)
     if lo == ed.text.len() { return }
@@ -341,15 +530,17 @@ pub fn TextEditor.delete_forward(mut ed: TextEditor) {
 /// Put the caret at byte `pos` (moved back to a character start);
 /// `extend` (Shift) keeps the anchor.
 pub fn TextEditor.place(mut ed: TextEditor, pos: u64, extend: bool) {
-    let p = std.num.min(pos, ed.text.len())
-    while p > 0u64 && p < ed.text.len() && !starts_char(ed.text[p]) { p = p - 1u64 }
-    ed.cursor = p
-    if !extend { ed.anchor = p }
+    // `pos` counts the unfinished text, which goes away.
+    let at = if ed.mark_len == 0u64 || pos <= ed.mark_at { pos } else if pos >= ed.mark_at + ed.mark_len { pos - ed.mark_len } else { ed.mark_at }
+    ed.clear_marked()
+    ed.cursor = char_floor(ed.text, at)
+    if !extend { ed.anchor = ed.cursor }
 }
 
 /// Left arrow; `extend` (Shift) keeps the anchor. Without Shift a selection
 /// collapses to its start.
 pub fn TextEditor.move_left(mut ed: TextEditor, extend: bool) {
+    ed.clear_marked()
     let next = if !extend && ed.cursor != ed.anchor {
         std.num.min(ed.cursor, ed.anchor)
     } else if ed.cursor == 0u64 {
@@ -364,6 +555,7 @@ pub fn TextEditor.move_left(mut ed: TextEditor, extend: bool) {
 /// Right arrow; `extend` (Shift) keeps the anchor. Without Shift a selection
 /// collapses to its end.
 pub fn TextEditor.move_right(mut ed: TextEditor, extend: bool) {
+    ed.clear_marked()
     let next = if !extend && ed.cursor != ed.anchor {
         std.num.max(ed.cursor, ed.anchor)
     } else if ed.cursor >= ed.text.len() {
@@ -376,11 +568,13 @@ pub fn TextEditor.move_right(mut ed: TextEditor, extend: bool) {
 }
 
 pub fn TextEditor.select_all(mut ed: TextEditor) {
+    ed.clear_marked()
     ed.anchor = 0u64
     ed.cursor = ed.text.len()
 }
 
 pub fn TextEditor.undo(mut ed: TextEditor) -> bool {
+    ed.clear_marked()
     if ed.done == 0u64 { return false }
     ed.done = ed.done - 1u64
     let o = ed.ops[ed.done]
@@ -391,6 +585,7 @@ pub fn TextEditor.undo(mut ed: TextEditor) -> bool {
 }
 
 pub fn TextEditor.redo(mut ed: TextEditor) -> bool {
+    ed.clear_marked()
     if ed.done >= ed.ops.len() { return false }
     let o = ed.ops[ed.done]
     ed.done = ed.done + 1u64
@@ -400,8 +595,12 @@ pub fn TextEditor.redo(mut ed: TextEditor) -> bool {
     true
 }
 
-/// The text as a new string (allocates; read `text` for the bytes). The
-/// buffer only ever holds whole UTF-8 characters.
+/// The text as a new string (allocates; read `text` for the bytes), without
+/// what an input method has not finished. The buffer only ever holds whole
+/// UTF-8 characters.
 pub fn TextEditor.content(ed: TextEditor) -> str {
-    std.text.from_utf8_lossy(ed.text)
+    if ed.mark_len == 0u64 { return std.text.from_utf8_lossy(ed.text) }
+    let head = std.text.from_utf8_lossy(ed.text[0u64..ed.mark_at])
+    let tail = std.text.from_utf8_lossy(ed.text[ed.mark_at + ed.mark_len..ed.text.len()])
+    "${head}${tail}"
 }

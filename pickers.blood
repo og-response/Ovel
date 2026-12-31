@@ -683,29 +683,31 @@ pub fn Combobox.on_text(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, s:
     true
 }
 
-pub fn Combobox.on_key(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
-    if focused != c.input.box_id { return false }
+pub fn Combobox.on_key(mut c: Combobox, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != c.input.box_id { return .Ignored }
     if c.popup.open {
         if key == ovel.input.KEY_DOWN {
             c.popup.set_hot(mut t, if c.popup.hot + 1u64 < c.count { c.popup.hot + 1u64 } else { 0u64 })
-            return true
+            return .Done
         }
         if key == ovel.input.KEY_UP {
             c.popup.set_hot(mut t, if c.popup.hot > 0u64 && c.popup.hot < c.count { c.popup.hot - 1u64 } else { c.count - 1u64 })
-            return true
+            return .Done
         }
         if key == ovel.input.KEY_ENTER {
             c.take(mut t, c.popup.hot)
-            return true
+            return .Done
         }
         if key == ovel.input.KEY_ESCAPE {
             c.popup.set_open(mut t, false)
-            return true
+            return .Done
         }
     }
-    if !c.input.on_key(mut t, focused, key, mods) { return false }
-    c.refilter(mut t)
-    true
+    // Copying or moving the caret leaves the list as it is.
+    let was = c.input.content()
+    let r = c.input.on_key(mut t, focused, key, mods)
+    if c.input.content() != was { c.refilter(mut t) }
+    r
 }
 
 pub fn Combobox.on_click(mut c: Combobox, mut t: ovel.core.Tree, node: u32) -> bool {
@@ -821,19 +823,33 @@ pub fn Palette.on_text(mut p: Palette, mut t: ovel.core.Tree, focused: u32, s: s
     true
 }
 
-/// Up and Down move the highlight; Enter returns the command to run.
-pub fn Palette.on_key(mut p: Palette, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> Option<u64> {
-    if focused != p.input.box_id { return .None }
+/// What a key did in the palette.
+@derive(Eq, Show)
+pub enum PaletteReply {
+    /// Enter: the command to run.
+    Run(u64)
+    /// Anything else, as the text field answers it.
+    Field(ovel.controls.KeyReply)
+}
+
+/// Up and Down move the highlight, Enter chooses, and the rest edits the text.
+pub fn Palette.on_key(mut p: Palette, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> PaletteReply {
+    if focused != p.input.box_id { return .Field(.Ignored) }
     if key == ovel.input.KEY_DOWN && p.count > 0u64 {
         p.popup.set_hot(mut t, (p.popup.hot + 1u64) % p.count)
-    } else if key == ovel.input.KEY_UP && p.count > 0u64 {
-        p.popup.set_hot(mut t, (p.popup.hot + p.count - 1u64) % p.count)
-    } else if key == ovel.input.KEY_ENTER {
-        return p.chosen()
-    } else if p.input.on_key(mut t, focused, key, mods) {
-        p.rank(mut t)
+        return .Field(.Done)
     }
-    .None
+    if key == ovel.input.KEY_UP && p.count > 0u64 {
+        p.popup.set_hot(mut t, (p.popup.hot + p.count - 1u64) % p.count)
+        return .Field(.Done)
+    }
+    if key == ovel.input.KEY_ENTER {
+        return if p.chosen() is .Some(i) { .Run(i) } else { .Field(.Done) }
+    }
+    let was = p.input.content()
+    let r = p.input.on_key(mut t, focused, key, mods)
+    if p.input.content() != was { p.rank(mut t) }
+    .Field(r)
 }
 
 pub fn Palette.hover(mut p: Palette, mut t: ovel.core.Tree, node: u32) {

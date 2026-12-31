@@ -14,7 +14,7 @@ enum {
     EV_CLOSE = 1,
     EV_RESIZE = 2,  // width, height
     EV_MOVE = 3,    // x, y
-    EV_DOWN = 4,    // x, y, button (0 left, 1 right, 2 middle), mods
+    EV_DOWN = 4,    // x, y, button (0 left, 1 right, 2 middle), mods, time (ms, 32 bits)
     EV_UP = 5,      // x, y, button, mods
     EV_WHEEL = 6,   // x, y, dx, dy (120ths of a line, right and down), mods
     EV_KEY = 7,     // key, mods, 1 down or 0 up, 1 when held down and repeating
@@ -27,6 +27,7 @@ enum {
     EV_THEME = 14,  // 1 dark, 0 light
     EV_WAKE = 15,
     EV_SCROLL = 16, // x, y, dx, dy (1/1000 of a pixel, right and down), mods
+    EV_LOST = 17,   // the pointer went away with a button down, and no EV_UP comes
 };
 
 enum { WAIT_EVENT = 0, WAIT_TICK = 1, WAIT_POLL = 2 };

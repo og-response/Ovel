@@ -290,7 +290,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         H.buttons |= 1 << b;
         H.last_x = GET_X_LPARAM(lp);
         H.last_y = GET_Y_LPARAM(lp);
-        push(EV_DOWN, H.last_x, H.last_y, b, mods(), 0);
+        push(EV_DOWN, H.last_x, H.last_y, b, mods(), (int32_t)GetMessageTime());
         return 0;
     }
     case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: {
@@ -303,10 +303,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CAPTURECHANGED:
-        // Another window took the pointer mid-drag: the buttons count as released.
-        for (int b = 0; b < 3; b++) {
-            if (H.buttons & (1 << b)) push(EV_UP, H.last_x, H.last_y, b, mods(), 0);
-        }
+        // Another window took the pointer mid-drag. The user did not let go.
+        if (H.buttons) push(EV_LOST, 0, 0, 0, 0, 0);
         H.buttons = 0;
         return 0;
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
@@ -742,6 +740,8 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         break;
     }
     case EV_LEAVE: PostMessageW(w, WM_MOUSELEAVE, 0, 0); break;
+    // Windows answers this by taking the pointer from the window.
+    case EV_LOST: PostMessageW(w, WM_CANCELMODE, 0, 0); break;
     case EV_EXPOSE: PostMessageW(w, WM_PAINT, 0, 0); break;
     case EV_FOCUS: PostMessageW(w, a ? WM_SETFOCUS : WM_KILLFOCUS, 0, 0); break;
     // As if the last theme seen was the other one.

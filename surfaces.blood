@@ -873,10 +873,19 @@ pub fn ScrollArea.scroll_by(mut a: ScrollArea, mut t: ovel.core.Tree, dy: f32) -
     true
 }
 
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn ScrollArea.on_wheel(mut a: ScrollArea, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != a.layer { return false }
+    // Part of a pixel counts, though the text moves by whole ones.
+    let was = a.aim
+    let _ = a.scroll_by(mut t, w.dy)
+    a.aim != was
+}
+
 pub fn ScrollArea.on_key(mut a: ScrollArea, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
     if focused != a.view { return false }
     let page = t.h[a.view.to_u64()] - ROW_H
-    if key == ovel.input.KEY_DOWN { let _ = a.scroll_by(mut t, ROW_H) } else if key == ovel.input.KEY_UP { let _ = a.scroll_by(mut t, -ROW_H) } else if key == ovel.input.KEY_SPACE { let _ = a.scroll_by(mut t, page) } else if key == ovel.input.KEY_HOME { let _ = a.scroll_by(mut t, -a.aim) } else if key == ovel.input.KEY_END { let _ = a.scroll_by(mut t, a.max_scroll(t)) } else { return false }
+    if key == ovel.input.KEY_DOWN { let _ = a.scroll_by(mut t, ROW_H) } else if key == ovel.input.KEY_UP { let _ = a.scroll_by(mut t, -ROW_H) } else if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_PAGE_DOWN { let _ = a.scroll_by(mut t, page) } else if key == ovel.input.KEY_PAGE_UP { let _ = a.scroll_by(mut t, -page) } else if key == ovel.input.KEY_HOME { let _ = a.scroll_by(mut t, -a.aim) } else if key == ovel.input.KEY_END { let _ = a.scroll_by(mut t, a.max_scroll(t)) } else { return false }
     true
 }
 
@@ -983,6 +992,14 @@ pub fn VirtualGrid.scroll_by(mut g: VirtualGrid, mut t: ovel.core.Tree, dy: f32)
     let first = (to / g.tile_h).floor().to_u64()
     for r in first..first + g.ring_rows { g.bind(mut t, r % g.ring_rows, r) }
     true
+}
+
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn VirtualGrid.on_wheel(mut g: VirtualGrid, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != g.layer { return false }
+    let was = g.aim
+    let _ = g.scroll_by(mut t, w.dy)
+    g.aim != was
 }
 
 pub fn VirtualGrid.on_key(mut g: VirtualGrid, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
