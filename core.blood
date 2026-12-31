@@ -528,7 +528,8 @@ pub fn Tree.set_radius(mut t: Tree, id: u32, r: f32) requires r >= 0.0 {
 
 /// Fade a node's fill over `w` units inside each edge, as a blurred box
 /// fades: a shadow is a soft node a little larger than what it is under.
-/// Square corners; it takes the place of a radius.
+/// Square corners; it takes the place of a radius. A soft node is only
+/// paint: `hit_test` passes through it to the nodes below.
 pub fn Tree.set_soft(mut t: Tree, id: u32, w: f32) requires w >= 0.0 {
     t.set_shape(id, -w)
 }

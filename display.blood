@@ -114,7 +114,8 @@ pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
     let color = tone_color(theme, tone)
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(box_id, theme.radius)
-    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x, y, 2.0, h, color, theme.text)
+    // The bar stays clear of the box's rounded corners.
+    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x, y + theme.radius, 2.0, h - 2.0 * theme.radius, color, theme.text)
     t.set_radius(bar, theme.radius)
     let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 5.0, y + 4.0, color)
     let tl = ovel.widgets.label(mut t, box_id, layer, theme, title, x + 16.0, y + 4.0)
