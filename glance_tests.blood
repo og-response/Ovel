@@ -257,7 +257,7 @@ test "route map: the map goes under the arrow, and only the route is written" {
     m.jump(mut t, 0.3)
     assert written(mut t) <= 2u64
     m.jump(mut t, 0.75)
-    assert fill(t, m.ahead[1]) == m.past && fill(t, m.ahead[last]) == theme().accent && near(m.way.0, 1.0)
+    assert fill(t, m.ahead[1]) == m.past && fill(t, m.ahead[last]) == m.past && fill(t, m.tip) == theme().accent && near(m.way.0, 1.0)
     let v = t.layer_view(m.layer)
     assert near(m.x + 100.0 - quarter - v.dx, at.0) && near(m.y - v.dy, at.1)
     m.set(0.0)
