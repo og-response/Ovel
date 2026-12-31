@@ -195,6 +195,73 @@ test "pickers: a menu opens at a point, skips separators and runs a command" {
     assert m.on_click(mut t, m.keys[1]) is .Some(1u64)
 }
 
+test "pickers: a menu greys off commands, colors a danger, and moves by Home, End and letters" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(96u64)
+    let m = ovel.pickers.menu(mut t, 0u16, theme, ["Undo", "Redo", "-", "Cut", "Copy", "Paste", "-", "Delete"], ["", "", "", "", "", "", "", "Del"], 80.0)
+    m.set_enabled(mut t, 1u64, false)
+    m.set_danger(mut t, 7u64, true)
+    assert t.fg[m.popup.rows[1].to_u64()] == theme.text_muted && t.fg[m.popup.rows[7].to_u64()] == theme.danger
+    assert !m.can_run(1u64) && !m.can_run(2u64) && m.can_run(7u64)
+    m.open_at(mut t, 10.0, 10.0)
+    // Down skips the off command and the separator.
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    let _ = m.on_key(mut t, ovel.input.KEY_DOWN)
+    assert m.popup.hot == 3u64
+    // The pointer gives no highlight to an off command, and a click on it runs nothing.
+    m.hover(mut t, m.popup.rows[1])
+    assert m.popup.hot == 3u64
+    assert m.on_click(mut t, m.popup.rows[1]) is .None && m.is_open()
+    let _ = m.on_key(mut t, ovel.input.KEY_HOME)
+    assert m.popup.hot == 0u64
+    let _ = m.on_key(mut t, ovel.input.KEY_END)
+    assert m.popup.hot == 7u64
+    // A letter goes to the next command that starts with it, round the end, in either case.
+    let _ = m.on_key(mut t, 99u32)
+    assert m.popup.hot == 3u64
+    let _ = m.on_key(mut t, 99u32)
+    assert m.popup.hot == 4u64
+    let _ = m.on_key(mut t, 67u32)
+    assert m.popup.hot == 3u64
+    let _ = m.on_key(mut t, 114u32)
+    assert m.popup.hot == 3u64
+    m.set_enabled(mut t, 1u64, true)
+    assert t.fg[m.popup.rows[1].to_u64()] == theme.text
+    let _ = m.on_key(mut t, 114u32)
+    assert m.popup.hot == 1u64
+    // Turning the highlighted command off takes the highlight away.
+    m.set_enabled(mut t, 1u64, false)
+    assert m.popup.hot == 8u64 && m.on_key(mut t, ovel.input.KEY_ENTER) is .None
+}
+
+test "pickers: a context menu opens away from the edges, over a shadow that takes no press" {
+    let theme = ovel.visual.Theme.crimson()
+    let t = ovel.core.Tree.with_capacity(64u64)
+    let m = ovel.pickers.menu(mut t, 0u16, theme, ["Open", "Rename", "-", "Delete"], ["", "", "", ""], 80.0)
+    let (f, sh) = (m.popup.frame.to_u64(), m.popup.shadow.to_u64())
+    assert t.w[f] == 82.0 && t.h[f] == 48.0
+    m.open_within(mut t, 10.0, 10.0, 200.0, 100.0)
+    assert t.x[f] == 9.0 && t.y[f] == 9.0
+    // Near the right and bottom edges it opens to the left of the point and above it.
+    m.open_within(mut t, 190.0, 90.0, 200.0, 100.0)
+    assert t.x[f] == 108.0 && t.y[f] == 42.0
+    // And it keeps its margin from the top left.
+    m.open_within(mut t, 0.0, 0.0, 200.0, 100.0)
+    assert t.x[f] == ovel.pickers.MENU_MARGIN && t.y[f] == ovel.pickers.MENU_MARGIN
+    // The shadow moves with the frame, shows with it and is only paint.
+    assert t.x[sh] == t.x[f] - 4.0 && t.radius[sh] < 0.0 && t.shown(m.popup.shadow)
+    assert ovel.input.hit_test(t, t.x[f] + 30.0, t.y[f] + t.h[f] + 2.0) == ovel.core.NO_NODE
+    let clear = 0x808080FFu32
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(200u32, 100u32, clear)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, clear)
+    assert (fb.pixel_at((t.x[f] + 30.0).to_u32(), (t.y[f] + t.h[f] + 1.0).to_u32()) >> 24u32) < 0x80u32
+    m.close(mut t)
+    assert !t.shown(m.popup.shadow)
+}
+
 test "pickers: a combobox suggests what contains the text and takes one" {
     let theme = ovel.visual.Theme.crimson()
     let t = ovel.core.Tree.with_capacity(96u64)
