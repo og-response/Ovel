@@ -632,6 +632,17 @@ int32_t ovel_window_wait(int32_t mode, int32_t *out, size_t out_len, uint8_t *te
     return n;
 }
 
+// A frame goes to the window in bands of this many pixels. Windows can take
+// the frame as it is, but moves the channels one pixel at a time, which takes
+// 40 times as long as to hand it pixels of its own kind.
+#define BAND_PIXELS (1 << 17)
+static uint32_t band[BAND_PIXELS];
+
+// From 0xRRGGBBAA to 0x00RRGGBB.
+static void to_window_pixels(uint32_t *restrict out, const uint32_t *restrict in, size_t n) {
+    for (size_t i = 0; i < n; i++) out[i] = in[i] >> 8;
+}
+
 // Copy `rects` (x0, y0, x1, y1 each, inside the frame) of the `w` x `h` frame
 // `px`, 0xRRGGBBAA a pixel, to the same place in the window. The first call
 // shows the window.
@@ -645,11 +656,7 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
     // The app's thread may still count in the pixels of a 100% screen.
     DPI_AWARENESS_CONTEXT was = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     HDC dc = GetDC(H.hwnd);
-    // Windows reads the frame as it is, with the channels where Ovel has them.
-    struct {
-        BITMAPINFOHEADER head;
-        DWORD red, green, blue;
-    } bmi = {{sizeof(BITMAPINFOHEADER), w, 0, 1, 32, BI_BITFIELDS, 0, 0, 0, 0, 0}, 0xFF000000, 0x00FF0000, 0x0000FF00};
+    BITMAPINFO bmi = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB, 0, 0, 0, 0, 0}};
     for (size_t i = 0; dc && i + 3 < rects_len; i += 4) {
         int32_t x0 = rects[i], y0 = rects[i + 1], x1 = rects[i + 2], y1 = rects[i + 3];
         if (x0 < 0) x0 = 0;
@@ -657,9 +664,16 @@ void ovel_window_present(const uint32_t *px, size_t len, int32_t w, int32_t h, c
         if (x1 > w) x1 = w;
         if (y1 > h) y1 = h;
         if (x0 >= x1 || y0 >= y1) continue;
-        // The rect's rows as an image of their own, top row first.
-        bmi.head.biHeight = -(y1 - y0);
-        SetDIBitsToDevice(dc, x0, y0, (DWORD)(x1 - x0), (DWORD)(y1 - y0), x0, 0, 0, (UINT)(y1 - y0), px + (size_t)y0 * (size_t)w, (BITMAPINFO *)&bmi, DIB_RGB_COLORS);
+        int32_t wide = x1 - x0, rows = BAND_PIXELS / wide;
+        if (rows < 1) continue;
+        bmi.bmiHeader.biWidth = wide;
+        for (int32_t y = y0; y < y1; y += rows) {
+            int32_t n = y1 - y < rows ? y1 - y : rows;
+            for (int32_t r = 0; r < n; r++) to_window_pixels(band + (size_t)r * (size_t)wide, px + (size_t)(y + r) * (size_t)w + x0, (size_t)wide);
+            // The top row comes first.
+            bmi.bmiHeader.biHeight = -n;
+            SetDIBitsToDevice(dc, x0, y, (DWORD)wide, (DWORD)n, 0, 0, 0, (UINT)n, band, &bmi, DIB_RGB_COLORS);
+        }
     }
     GdiFlush();
     if (dc) ReleaseDC(H.hwnd, dc);
