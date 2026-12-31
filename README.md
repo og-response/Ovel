@@ -38,7 +38,7 @@ It combines:
 - **Sidebar (`sidebar.blood`)**: the places of an app with icons, counts and titled parts, a mark that glides to the chosen one, and a narrow form with the icons alone.
 - **Chat (`chat.blood`)**: messages that stay at the newest one, or where the user reads, with a button that counts what came since. An answer can grow word by word, older messages can come in above, and dots move while someone writes. Only the messages in view have nodes.
 - **Inputs (`inputs.blood`)**: `rating` in stars, `toggle_group` and `code_field` for one-time codes, which takes a pasted code whole.
-- **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each of the 48 components, and it pins this repository by commit.
+- **Site**: the site has its own repository, [og-response/ovel-site](https://github.com/og-response/ovel-site). It is in Blood on blood-web, with a live scene for each of the 68 components, and it pins this repository by commit.
 
 ## Quick start
 
@@ -173,6 +173,7 @@ What it does not show:
 - The dock, the sidebar and the chat are measured against Organza at commit `389bc4a`.
 - Memory is the growth of the process for a copy, the instances with it. The layer that a posed card is drawn into, on the GPU, is not in it.
 - Organza's cards in depth were not in its main branch yet: those two rows are measured at commit `ebc70c2` of its pull request 46.
+- Without a video card, a frame of the 7 cards takes Ovel 11 ms at 1280x800 pixels (`--cards-cpu`): only what no nearer card hides is laid down.
 - The texts are in Inter in Ovel and in the system's font in Organza, which also shapes them.
 
 ### In a window

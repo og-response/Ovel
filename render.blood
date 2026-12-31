@@ -2186,6 +2186,43 @@ pub struct FrameBuffer {
     busy: Vec<bool>
     /// Groups open while rasterizing, in the order they opened.
     open: Vec<GroupFrame>
+    /// The posed cards of this frame that hide what is under them.
+    covers: Vec<Cover>
+    /// The parts of a row of pixels that later cards hide.
+    hidden: Vec<(i32, i32)>
+    /// The place in painter's order of the card that is being drawn.
+    at: u64
+}
+
+/// Four corners between which a posed card is opaque, going round, and the
+/// place in painter's order that it has.
+@derive(Copy, Eq, Show)
+struct Cover {
+    at: u64
+    corners: [(f32, f32); 4]
+    clip: Clip
+}
+
+/// The pixels `[x0, x1)` of row `y` that lie in the cover with all of their
+/// area; none when `x0 >= x1`.
+fn Cover.on_row(c: Cover, y: i32) -> (i32, i32) {
+    if y < c.clip.y0 || y >= c.clip.y1 { return (0i32, 0i32) }
+    let (lo, hi) = (c.clip.x0, c.clip.x1)
+    for line in [y, y + 1i32] {
+        let v = line.to_f32()
+        let (least, most) = (1.0e9f32, -1.0e9f32)
+        for k in 0..4u64 {
+            let ((ax, ay), (bx, by)) = (c.corners[k], c.corners[(k + 1u64) % 4u64])
+            if (ay <= v) == (by <= v) { continue }
+            let x = ax + (bx - ax) * (v - ay) / (by - ay)
+            least = std.f32.min(least, x)
+            most = std.f32.max(most, x)
+        }
+        if least > most { return (0i32, 0i32) }
+        lo = std.num.max(lo, pixel(least) + 1i32)
+        hi = std.num.min(hi, pixel(most))
+    }
+    (lo, hi)
 }
 
 /// An open group while rasterizing: its node, the group it composites
@@ -2213,6 +2250,9 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         layers: Vec.new<u32>()
         busy: Vec.new<bool>()
         open: Vec.new<GroupFrame>()
+        covers: Vec.new<Cover>()
+        hidden: Vec.new<(i32, i32)>()
+        at: 0u64
     }
 }
 
@@ -2597,11 +2637,18 @@ pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
 /// and clears what it drew, so the layer is ready for the next group.
 fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
     fb.open.clear()
+    fb.covers.clear()
+    for k in 0..dl.plan.len() {
+        if dl.plan[k].turn == NO_TURN { continue }
+        if cover_of(dl, k) is .Some(c) { fb.covers.push(c) }
+    }
     let b: u64 = 0u64
     for k in 0..dl.stretches() {
         let s = dl.stretch(k)
         // A posed card that is not seen here.
-        if s.turn != NO_TURN && dl.turned[s.turn.to_u64()].dest.intersect(limit).is_empty() { continue }
+        if s.turn != NO_TURN && (dl.turned[s.turn.to_u64()].dest.intersect(limit).is_empty() || fb.is_hidden(dl.turned[s.turn.to_u64()].dest.intersect(limit), k)) { continue }
+        // What is above it leaves less of it to lay down.
+        fb.at = k
         // The batches lie in the buffer's order, and the stretches may go back.
         if b >= dl.batches.len() || dl.batches[b].first > s.lo { b = 0u64 }
         while b < dl.batches.len() && dl.batches[b].first + dl.batches[b].count <= s.lo { b = b + 1u64 }
@@ -2614,6 +2661,46 @@ fn raster_within(dl: DrawList, mut fb: FrameBuffer, limit: Clip) {
             b = b + 1u64
         }
     }
+}
+
+/// Where the card in stretch `k` of the plan hides what is under it:
+/// inside the fill that it begins with, if that is opaque.
+fn cover_of(dl: DrawList, k: u64) -> Option<Cover> {
+    let s = dl.plan[k]
+    if s.lo + 1u32 >= s.hi { return .None }
+    let (g, c) = (dl.cmds[s.lo.to_u64()], dl.cmds[s.lo.to_u64() + 1u64])
+    if g.kind != CMD_GROUP_BEGIN || (g.color & 255u32) != 255u32 || c.group != g.group { return .None }
+    let opaque = c.kind == CMD_GRADIENT_BAR || (c.kind == CMD_RECT && (c.color & 255u32) == 255u32)
+    if !opaque || (c.glyph & 65535u32) != 0u32 { return .None }
+    let e = dl.turned[s.turn.to_u64()]
+    if e.outer != NO_TURN || e.dest.is_empty() { return .None }
+    let (dx, dy, clip) = view_pixels(dl.views[c.layer_id.to_u64()])
+    let own = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }.intersect(clip).intersect(e.source)
+    // A square in the round corners, and the pixels that the edge fades over.
+    let inset = 0.3 * (c.glyph >> SHAPE_RADIUS_SHIFT).to_f32() + 2.0
+    let (x0, y0) = (own.x0.to_f32() + inset - e.cx, own.y0.to_f32() + inset - e.cy)
+    let (x1, y1) = (own.x1.to_f32() - inset - e.cx, own.y1.to_f32() - inset - e.cy)
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let .Some(to) = e.back.back() else { return .None }
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    for i in 0..4u64 {
+        let .Some((x, y)) = to.at(corners[i].0, corners[i].1) else { return .None }
+        corners[i] = (x + e.cx, y + e.cy)
+    }
+    .Some(Cover { at: k, corners, clip: e.dest })
+}
+
+/// One card after stretch `k` hides all of `area`.
+fn FrameBuffer.is_hidden(fb: FrameBuffer, area: Clip, k: u64) -> bool {
+    let v = area.intersect(fb.bounds())
+    if v.is_empty() { return true }
+    for c in fb.covers {
+        if c.at <= k { continue }
+        // Its corners bend inwards nowhere, so the first and the last row are enough.
+        let ((a0, a1), (b0, b1)) = (c.on_row(v.y0), c.on_row(v.y1 - 1i32))
+        if a0 <= v.x0 && a1 >= v.x1 && b0 <= v.x0 && b1 >= v.x1 { return true }
+    }
+    false
 }
 
 fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
@@ -2710,8 +2797,17 @@ fn FrameBuffer.layer_draw(mut fb: FrameBuffer, plane: u64, c: DrawCmd, v: Clip, 
     let line = line_shape(c)
     let letter = letter_shape(c, atlas.w)
     let span = if c.w > 1i32 { (c.w - 1i32).to_u32() } else { 1u32 }
+    // An opaque fill has the same row again and again between its corners.
+    let radius = (c.glyph >> SHAPE_RADIUS_SHIFT).to_i32()
+    let same = (c.kind == CMD_GRADIENT_BAR || (c.kind == CMD_RECT && alpha == 255u32)) && (c.glyph & 65535u32) == 0u32
     let py = w.y0
     while py < w.y1 {
+        if same && py > w.y0 && py - 1i32 - y >= radius && py - y < c.h - radius {
+            let row = base + py.to_u64() * stride + w.x0.to_u64()
+            fb.layers.copy_within(row, row - stride, (w.x1 - w.x0).to_u64())
+            py = py + 1i32
+            continue
+        }
         let px = w.x0
         while px < w.x1 {
             let idx = base + py.to_u64() * stride + px.to_u64()
@@ -2832,6 +2928,7 @@ struct Mix {
 
 fn mix_of(c: u32) -> Mix {
     let a = (c & 255u32).to_f32()
+    if a == 255.0 { return Mix { r: (c >> 24u32).to_f32(), g: ((c >> 16u32) & 255u32).to_f32(), b: ((c >> 8u32) & 255u32).to_f32(), a } }
     let k = a / 255.0
     Mix { r: ((c >> 24u32) & 255u32).to_f32() * k, g: ((c >> 16u32) & 255u32).to_f32() * k, b: ((c >> 8u32) & 255u32).to_f32() * k, a }
 }
@@ -2856,7 +2953,29 @@ fn FrameBuffer.composite_turned(mut fb: FrameBuffer, from: u64, into: u64, e: Tu
     let (left, top) = (source.x0.to_f32() - 0.5, source.y0.to_f32() - 0.5)
     let (right, low) = (source.x1.to_f32() - 0.5, source.y1.to_f32() - 0.5)
     for py in v.y0..v.y1 {
-        for px in v.x0..v.x1 {
+        fb.hidden.clear()
+        // Nothing is hidden in a group, which keeps its own alpha.
+        if into == NO_PLANE {
+            for i in 0..fb.covers.len() {
+                let c = fb.covers[i]
+                if c.at <= fb.at { continue }
+                let (lo, hi) = c.on_row(py)
+                if lo < hi { fb.hidden.push((lo, hi)) }
+            }
+        }
+        let next = v.x0
+        while next < v.x1 {
+            let px = next
+            next = px + 1i32
+            let past = px
+            for i in 0..fb.hidden.len() {
+                let (lo, hi) = fb.hidden[i]
+                if px >= lo && px < hi { past = std.num.max(past, hi) }
+            }
+            if past > px {
+                next = past
+                continue
+            }
             let (r, g, b, a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
             for k in 0..taps {
                 let (ox, oy) = if e.fine { FINE[k] } else { (0.0f32, 0.0f32) }
@@ -2933,10 +3052,13 @@ fn lay_on(d: u32, s: Mix) -> u32 {
 /// The four pixels of the layer at `base` from (`x`, `y`) on, mixed at
 /// (`fx`, `fy`) between them. Pixels outside `source` are empty.
 fn FrameBuffer.sample(fb: FrameBuffer, base: u64, source: Clip, x: i32, y: i32, fx: f32, fy: f32) -> Mix {
-    let a = fb.texel(base, source, x, y)
-    let b = fb.texel(base, source, x + 1i32, y)
-    let c = fb.texel(base, source, x, y + 1i32)
-    let d = fb.texel(base, source, x + 1i32, y + 1i32)
+    let (a, b, c, d) = if x >= source.x0 && y >= source.y0 && x + 1i32 < source.x1 && y + 1i32 < source.y1 {
+        let i = base + y.to_u64() * fb.width.to_u64() + x.to_u64()
+        let j = i + fb.width.to_u64()
+        (fb.layers[i], fb.layers[i + 1u64], fb.layers[j], fb.layers[j + 1u64])
+    } else {
+        (fb.texel(base, source, x, y), fb.texel(base, source, x + 1i32, y), fb.texel(base, source, x, y + 1i32), fb.texel(base, source, x + 1i32, y + 1i32))
+    }
     // Most of a card is one color.
     if a == b && a == c && a == d { return mix_of(a) }
     let (p, q, r, s) = (mix_of(a), mix_of(b), mix_of(c), mix_of(d))

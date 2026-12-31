@@ -737,6 +737,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fa
         provide { ovel_win.Native } { run_window()? }
         return
     }
+    if has_flag("--cards-cpu") {
+        time_cards()?
+        return
+    }
     if has_flag("--components") || has_flag("--components-memory") {
         time_components()?
         return
