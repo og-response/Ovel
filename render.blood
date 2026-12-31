@@ -1195,6 +1195,11 @@ struct Look {
     text: bool
 }
 
+/// A text size in a node's look.
+fn size_bits(k: f32) -> u64 {
+    std.f32.to_bits(k).to_u64() << 32u64
+}
+
 fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let a = dl.alpha[i]
     // A pane fades as a whole, with the picture behind it: its shape holds how
@@ -1222,7 +1227,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: end
-            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) } else { 0u64 }
+            text: if text { ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) ^ size_bits(t.text_size(i)) } else { 0u64 }
             tx: if text { t.x[i] } else { 0.0 }
             ty: if text { t.y[i] } else { 0.0 }
             tw: if text { t.w[i] } else { 0.0 }
@@ -1390,8 +1395,9 @@ fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         return dl.scratch.len()
     }
     let b = t.text(i.to_u32())
-    t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]), mut dl.lines)
-    let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines(t.h[i]))
+    let k = t.text_size(i)
+    t.fonts[fid].wrap_into(b, t.fonts[fid].inner_w(t.w[i]) / k, mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), t.fonts[fid].fit_lines_at(t.h[i], k))
     let n: u64 = 0u64
     let li: u64 = 0u64
     while li < shown {
@@ -2085,19 +2091,24 @@ const ICON_SIDE: f32 = 7.0
 fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32, f: ovel.font.Font, fid: u64) {
     let b = t.text(i.to_u32())
     let tag = dl.tag_of(t, i)
-    f.wrap_into(b, f.inner_w(t.w[i]), mut dl.lines)
-    let shown = std.num.min(dl.lines.len(), f.fit_lines(t.h[i]))
+    // Every length of the text scales with its size; the box's inset stays.
+    let k = t.text_size(i)
+    f.wrap_into(b, f.inner_w(t.w[i]) / k, mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), f.fit_lines_at(t.h[i], k))
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
     let (x0, y0, w, h) = px_rect(t, i)
     let pad = f.pad_px.round().to_i32()
-    let block_h = shown.to_f32() * f.line_px - (f.line_px - f.ink_px)
+    let (ascent_px, ink_px, line_px) = f.metrics_at(k)
+    let block_h = shown.to_f32() * line_px - (line_px - ink_px)
     let top = if center { y0 + ((h.to_f32() - block_h) * 0.5).round().to_i32() } else { y0 + pad }
-    let ascent = f.ascent_px.round().to_i32()
+    let ascent = ascent_px.round().to_i32()
     let sub_n = ovel.atlas.SUBPIXELS.to_f32()
-    // Icons take a bitmap cell's room, centered on the line's ink box, and are shapes a little larger.
-    let cell = std.f32.max(t.zoom.floor(), 1.0).to_i32()
-    let icon_dy = ((f.ink_px - (ovel.font.GLYPH_H * cell).to_f32()) * 0.5).round().to_i32()
-    let icon_side = (ICON_SIDE * t.zoom).round().to_i32()
+    // Icons take a bitmap cell's room, centered on the line's ink box, and
+    // are shapes a little larger. The room scales with the text's size.
+    let cell = std.f32.max(t.zoom.floor(), 1.0) * k
+    let (iw, ih) = ((ovel.font.GLYPH_W.to_f32() * cell).round().to_i32(), (ovel.font.GLYPH_H.to_f32() * cell).round().to_i32())
+    let icon_dy = ((ink_px - ih.to_f32()) * 0.5).round().to_i32()
+    let icon_side = (ICON_SIDE * t.zoom * k).round().to_i32()
     // The color changes on the way through a text with inks.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
@@ -2106,9 +2117,9 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
         let ln = dl.lines[li]
         let lo = ln.start.to_u64()
         let hi = lo + ln.len.to_u64()
-        let start = if center { x0 + ((w.to_f32() - f.run_px(b, lo, hi)) * 0.5).round().to_i32() } else { x0 + pad }
+        let start = if center { x0 + ((w.to_f32() - f.run_px(b, lo, hi) * k) * 0.5).round().to_i32() } else { x0 + pad }
         let pen = start.to_f32()
-        let base = top + (li.to_f32() * f.line_px).round().to_i32() + ascent
+        let base = top + (li.to_f32() * line_px).round().to_i32() + ascent
         let prev: u32 = 0u32
         let j = lo
         while j < hi {
@@ -2118,15 +2129,13 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                     next_ink = next_ink + 1u64
                 }
                 let c = ovel.text.decode_at(b, j)
-                pen = pen + f.kern_px(prev, c)
+                pen = pen + f.kern_px(prev, c) * k
                 if ovel.font.is_icon(c) {
                     // An icon whose cell does not fit whole in the node's
                     // rect draws nothing. Of the shape, only its clear edge
                     // can reach past that, and is cut.
                     let ix = pen.round().to_i32()
                     let iy = base - ascent + icon_dy
-                    let iw = ovel.font.GLYPH_W * cell
-                    let ih = ovel.font.GLYPH_H * cell
                     if ix >= x0 && iy >= y0 && ix + iw <= x0 + w && iy + ih <= y0 + h {
                         if dl.atlas.icon(c, icon_side.cast_unsigned()) is .Some(slot) {
                             let (gx, gy) = (ix + (iw - icon_side) / 2i32, iy + (ih - icon_side) / 2i32)
@@ -2149,7 +2158,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                 } else if c != 32u32 {
                     let px = pen.floor()
                     let sub = ((pen - px) * sub_n).to_u32()
-                    let slot = dl.atlas.glyph(f, fid.to_u32(), f.glyph(c), sub)
+                    let slot = dl.atlas.glyph_at(f, fid.to_u32(), f.glyph(c), sub, k)
                     // Cut to the node's rect, moving the texel origin with
                     // the cut: a bearing, an accent or a line wider than the
                     // box never draws where the node's damage does not reach.
@@ -2174,7 +2183,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
                         })
                     }
                 }
-                pen = pen + f.advance_px(c)
+                pen = pen + f.advance_px(c) * k
                 prev = c
             }
             j = j + 1u64
@@ -2193,21 +2202,27 @@ fn half_gap(d: f32, unit: bool) -> f32 {
 fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     let b = t.text(i.to_u32())
     let tag = dl.tag_of(t, i)
-    ovel.text.wrap_into(b, ovel.font.fit_cols(t.w[i]), mut dl.lines)
-    let shown = std.num.min(dl.lines.len(), ovel.font.fit_lines(t.h[i]))
+    // A size of its own is a whole number of cells, at least 1.
+    let m = std.f32.max(t.text_size(i).round(), 1.0).to_i32()
+    ovel.text.wrap_into(b, ovel.font.cols_at(t.w[i], m), mut dl.lines)
+    let shown = std.num.min(dl.lines.len(), ovel.font.lines_at(t.h[i], m))
     let center = t.kinds[i] == ovel.core.KIND_BUTTON
     // Lay out in units, then place each cell at `zoom` pixels per unit. At
     // zoom 1 the rect is cut to whole pixels first, as `px_rect` cuts the
     // node's own box, so text sits where it always did.
     let z = t.zoom
     let unit = z == 1.0
-    let cell = std.f32.max(z.floor(), 1.0).to_i32()
+    let cell = std.f32.max(z.floor(), 1.0).to_i32() * m
     let x0 = if unit { t.x[i].to_i32().to_f32() } else { t.x[i] }
     let y0 = if unit { t.y[i].to_i32().to_f32() } else { t.y[i] }
     let w = if unit { t.w[i].to_i32().to_f32() } else { t.w[i] }
     let h = if unit { t.h[i].to_i32().to_f32() } else { t.h[i] }
-    let block_h = (shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)).to_f32()
+    let block_h = ((shown.to_i32() * ovel.font.LINE_H - (ovel.font.LINE_H - ovel.font.GLYPH_H)) * m).to_f32()
     let top = if center { y0 + half_gap(h - block_h, unit) } else { y0 + ovel.font.PAD.to_f32() }
+    // A cell cannot be cut: one whose place in the layout does not fit
+    // whole in the node's box draws nothing, so a glyph never draws far past
+    // the box, where the node's damage does not reach.
+    let (cell_w, cell_h) = ((ovel.font.GLYPH_W * m).to_f32(), (ovel.font.GLYPH_H * m).to_f32())
     // The color changes on the way through a text with inks.
     let runs = t.inks(i.to_u32())
     let (now, next_ink) = (ink, 0u64)
@@ -2216,9 +2231,11 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
         let ln = dl.lines[li]
         let lo = ln.start.to_u64()
         let hi = lo + ln.len.to_u64()
-        let width = (ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32).to_f32()
+        let width = ((ovel.text.count_chars(b, lo, hi).to_i32() * ovel.font.ADVANCE - 1i32) * m).to_f32()
         let pen = if center { x0 + half_gap(w - width, unit) } else { x0 + ovel.font.PAD.to_f32() }
-        let gy = ((top + (li.to_i32() * ovel.font.LINE_H).to_f32()) * z).round().to_i32()
+        let ly = top + (li.to_i32() * ovel.font.LINE_H * m).to_f32()
+        let gy = (ly * z).round().to_i32()
+        let row_fits = ly >= y0 && ly + cell_h <= y0 + h
         let j = lo
         while j < hi {
             let ch = b[j]
@@ -2227,7 +2244,7 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                     now = if runs[next_ink].color == 0u32 { ink } else { scale_alpha(runs[next_ink].color, dl.alpha[i]) }
                     next_ink = next_ink + 1u64
                 }
-                if ch != 32u8 {
+                if ch != 32u8 && row_fits && pen >= x0 && pen + cell_w <= x0 + w {
                     dl.scratch.push(DrawCmd {
                         kind: CMD_GLYPH
                         layer_id: t.layer_ids[i]
@@ -2241,7 +2258,7 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
                         group: tag
                     })
                 }
-                pen = pen + ovel.font.ADVANCE.to_f32()
+                pen = pen + (ovel.font.ADVANCE * m).to_f32()
             }
             j = j + 1u64
         }

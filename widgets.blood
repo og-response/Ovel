@@ -84,9 +84,25 @@ pub fn text_height(t: ovel.core.Tree, lines: u64) -> f32 {
 
 /// Lines `text` wraps to in a box `w` px wide, in the tree's UI font.
 pub fn wrapped_lines(t: ovel.core.Tree, text: [u8], w: f32) -> u64 {
-    let f = ovel.core.FONT_UI
+    sized_lines(t, text, w, 1.0)
+}
+
+/// `text_width` for text `k` times the font's size, as `Tree.set_text_size`
+/// draws it.
+pub fn sized_width(t: ovel.core.Tree, s: [u8], k: f32) -> f32 {
+    t.fonts[ovel.core.FONT_UI].box_w_at(s, k)
+}
+
+/// `text_height` for text `k` times the font's size.
+pub fn sized_height(t: ovel.core.Tree, lines: u64, k: f32) -> f32 {
+    t.fonts[ovel.core.FONT_UI].box_h_at(lines, k)
+}
+
+/// `wrapped_lines` for text `k` times the font's size.
+pub fn sized_lines(t: ovel.core.Tree, text: [u8], w: f32, k: f32) -> u64 {
+    let f = t.fonts[ovel.core.FONT_UI]
     let lines = Vec.new<ovel.text.WrapLine>()
-    t.fonts[f].wrap_into(text, t.fonts[f].inner_w(w), mut lines)
+    f.wrap_into(text, f.inner_w(w) / f.size_for(k), mut lines)
     lines.len()
 }
 

@@ -1,0 +1,374 @@
+// Text at a size of its own: `Tree.set_text_size`.
+namespace ovel
+
+fn size_near(a: i32, b: i32) -> bool {
+    a - b <= 2i32 && b - a <= 2i32
+}
+
+/// The atlas glyphs and bitmap cells after a sync of `t`.
+fn size_cmds(mut t: ovel.core.Tree, mut dl: ovel.render.DrawList) -> Vec<ovel.render.DrawCmd> {
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let out = Vec.new<ovel.render.DrawCmd>()
+    for c in dl.cmds {
+        if (c.kind == ovel.render.CMD_ATLAS || c.kind == ovel.render.CMD_GLYPH) && c.w > 0i32 { out.push(c) }
+    }
+    out
+}
+
+test "text size: Inter twice as large draws glyphs twice as large, wraps at half the width and fills a box twice as tall" { provide { std.sys.Host } { size_ttf() } }
+
+fn size_ttf() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 80.0, 0x000000FFu32, 0u32)
+    let one = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 2.0, 60.0, 11.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(one, "H")
+    let two = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 20.0, 60.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xFFFFFFFFu32)
+    t.set_text(two, "H")
+    t.set_text_size(two, 2.0)
+    let dl = ovel.render.DrawList.new()
+    let cmds = size_cmds(mut t, mut dl)
+    assert cmds.len() == 2u64
+    let (a, b) = (cmds[0u64], cmds[1u64])
+    assert size_near(b.w, 2i32 * a.w) && size_near(b.h, 2i32 * a.h)
+    // Each lies inside its node's rect, and its top twice as far below the
+    // inset as at the font's size.
+    let pad = t.fonts[ovel.core.FONT_UI].pad_px.round().to_i32()
+    assert b.y >= 40i32 && b.y + b.h <= 40i32 + (ovel.widgets.sized_height(t, 1u64, 2.0) * 2.0).to_i32()
+    assert size_near(b.y - 40i32 - pad, 2i32 * (a.y - 4i32 - pad))
+    // Advances and kerning scale: seven kerned pairs span twice as far.
+    t.set_text(one, "AVAVAVAV")
+    t.set_text(two, "AVAVAVAV")
+    assert t.set_rect(one, 2.0, 2.0, 190.0, 11.0)
+    assert t.set_rect(two, 2.0, 20.0, 190.0, ovel.widgets.sized_height(t, 1u64, 2.0))
+    let kerned = size_cmds(mut t, mut dl)
+    assert kerned.len() == 16u64
+    assert size_near(kerned[15u64].x - kerned[8u64].x, 2i32 * (kerned[7u64].x - kerned[0u64].x))
+    // A line that fits at the font's size takes two at twice it.
+    let s = "Hello world"
+    let w = ovel.widgets.text_width(t, s)
+    assert ovel.widgets.sized_lines(t, s, w, 1.0) == 1u64 && ovel.widgets.sized_lines(t, s, w, 2.0) == 2u64
+    let inset = t.fonts[ovel.core.FONT_UI].pad
+    assert std.f32.abs((ovel.widgets.sized_width(t, s, 2.0) - 2.0 * inset) - 2.0 * (w - 2.0 * inset)) <= 0.5
+    t.set_text(one, "")
+    assert t.set_rect(two, 2.0, 20.0, w, ovel.widgets.sized_height(t, 2u64, 2.0))
+    t.set_text(two, s)
+    let both = size_cmds(mut t, mut dl)
+    assert both.len() == 10u64
+    // The second line is a line of twice the font's height lower.
+    assert t.set_rect(two, 2.0, 20.0, ovel.widgets.text_width(t, "HH HH"), ovel.widgets.sized_height(t, 2u64, 2.0))
+    t.set_text(two, "HH HH")
+    let rows = size_cmds(mut t, mut dl)
+    let line = (t.fonts[ovel.core.FONT_UI].line_px * 2.0).round().to_i32()
+    assert rows.len() == 4u64 && rows[2u64].y - rows[0u64].y == line && rows[2u64].x == rows[0u64].x
+    t.set_text(two, s)
+    // One line less tall shows the first line only.
+    assert t.set_rect(two, 2.0, 20.0, w, ovel.widgets.sized_height(t, 2u64, 2.0) - 0.5)
+    assert size_cmds(mut t, mut dl).len() == 5u64
+    // A button centers its label by its width at the size.
+    let button = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 100.0, 2.0, 60.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xFFFFFFFFu32)
+    t.set_text(button, "HHH")
+    t.set_text_size(button, 2.0)
+    t.set_text(two, "")
+    let centered = size_cmds(mut t, mut dl)
+    assert centered.len() == 3u64 && size_near(centered[0u64].x + centered[2u64].x + centered[2u64].w, 2i32 * 260i32)
+    t.set_text(button, "")
+    // An icon in it is twice as large too.
+    t.set_text_bytes(one, [72u8, 0xEEu8, 0x80u8, 0x80u8])
+    t.set_text_bytes(two, [72u8, 0xEEu8, 0x80u8, 0x80u8])
+    let icons = size_cmds(mut t, mut dl)
+    assert icons.len() == 4u64 && icons[3u64].w == 2i32 * icons[1u64].w && icons[3u64].h == 2i32 * icons[1u64].h
+}
+
+test "text size: the bitmap font takes the nearest whole size, at least 1" {
+    let t = ovel.core.Tree.new()
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 100.0, 60.0, 0x000000FFu32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, ovel.widgets.sized_width(t, "AB", 2.0), ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "AB")
+    t.set_text_size(id, 1.5)
+    assert ovel.widgets.sized_width(t, "AB", 1.5) == 26.0 && ovel.widgets.sized_height(t, 1u64, 1.5) == 18.0
+    assert ovel.widgets.sized_lines(t, "AB", 26.0, 1.5) == 1u64 && ovel.widgets.sized_lines(t, "AB", 25.0, 1.5) == 2u64
+    // The gap between lines scales too: two lines fill the box made for two.
+    let two_lines = ovel.widgets.sized_height(t, 2u64, 2.0)
+    assert t.fonts[ovel.core.FONT_UI].fit_lines_at(two_lines, 2.0) == 2u64 && ovel.font.lines_at(two_lines, 2i32) == 2u64
+    assert t.fonts[ovel.core.FONT_UI].fit_lines_at(two_lines - 1.0, 2.0) == 1u64 && ovel.font.lines_at(two_lines - 1.0, 2i32) == 1u64
+    let dl = ovel.render.DrawList.new()
+    let cmds = size_cmds(mut t, mut dl)
+    assert cmds.len() == 2u64 && cmds[0u64].w == 10i32 && cmds[0u64].h == 14i32 && cmds[1u64].x - cmds[0u64].x == 12i32
+    assert cmds[0u64].x == 6i32 && cmds[0u64].y == 6i32
+    // A box one unit narrower holds one of the two letters a line.
+    assert t.set_rect(id, 4.0, 4.0, 25.0, 40.0)
+    let wrapped = size_cmds(mut t, mut dl)
+    assert wrapped.len() == 2u64 && wrapped[1u64].x == wrapped[0u64].x && wrapped[1u64].y - wrapped[0u64].y == 18i32
+    // A box a unit too low for the letters at their size shows none.
+    assert t.set_rect(id, 4.0, 4.0, 26.0, 17.0)
+    assert size_cmds(mut t, mut dl).len() == 0u64
+    // A button centers them by their width at the size.
+    let button = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 40.0, 4.0, 40.0, 30.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(button, "AB")
+    t.set_text_size(button, 2.0)
+    let centered = size_cmds(mut t, mut dl)
+    assert centered.len() == 2u64 && centered[0u64].x == 49i32 && centered[0u64].y == 12i32
+    t.set_text(button, "")
+    assert t.set_rect(id, 4.0, 4.0, 26.0, 40.0)
+    t.set_text_size(id, 0.4)
+    let small = size_cmds(mut t, mut dl)
+    assert small.len() == 2u64 && small[0u64].w == 5i32 && small[1u64].x - small[0u64].x == 6i32
+}
+
+test "text size: it costs nodes without one nothing, repaints its node, and 1 again draws what was drawn before" {
+    assert ovel.core.node_bytes() == 46u64
+    let t = black_page(60.0, 30.0, 1.0)
+    let ids = Vec.new<u32>()
+    for k in 0..10u64 {
+        let id = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 2.0, (k * 2u64).to_f32(), 50.0, 20.0, 0u32, 0xFFFFFFFFu32)
+        ids.push(id)
+    }
+    t.set_text(ids[5u64], "Hi")
+    // Sizes kept out of order of setting, by id.
+    t.set_text_size(ids[9u64], 3.0)
+    t.set_text_size(ids[2u64], 2.0)
+    t.set_text_size(ids[7u64], 0.5)
+    assert t.text_size(ids[2u64].to_u64()) == 2.0 && t.text_size(ids[7u64].to_u64()) == 0.5 && t.text_size(ids[9u64].to_u64()) == 3.0
+    assert t.text_size(ids[3u64].to_u64()) == 1.0 && t.text_size(ids[0u64].to_u64()) == 1.0
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(60u32, 30u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    let before = fb.pixels.clone()
+    t.set_text_size(ids[5u64], 2.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixels != before
+    t.set_text_size(ids[5u64], 1.0)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixels == before
+    t.set_text_size(ids[5u64], 1.0)
+    t.set_text_size(ids[4u64], 1.0)
+    assert !t.has_changes()
+}
+
+test "text size: sized line metrics are whole pixels on a 100% screen, a line never shorter than its ink, and at 1 the font's own" { provide { std.sys.Host } { size_metrics() } }
+
+fn size_metrics() needs { std.sys.Fs } {
+    for zoom in [1.0f32, 1.5f32, 2.0f32] {
+        for scale in [1.0f32, 1.5f32] {
+            let f = inter(13.0)
+            f.set_scale(scale)
+            f.set_zoom(zoom)
+            assert f.metrics_at(1.0) == (f.ascent_px, f.ink_px, f.line_px)
+            assert f.heights_at(1.0) == (f.ink_h, f.line_h)
+            for step in 1..80u64 {
+                let k = step.to_f32() * 0.05
+                let (a, i, l) = f.metrics_at(k)
+                let (ascent, ink, line) = (a / scale, i / scale, l / scale)
+                if k != 1.0 { assert near_whole(ascent) && near_whole(ink) && near_whole(line) }
+                assert line >= ink && ink >= ascent && ascent > 0.0
+                // The ink below the baseline holds the face's own descent.
+                let .Some(face) = f.face else { assert false; return }
+                assert i - a >= -face.descent.to_f32() * f.size / face.upem.to_f32() * k - 0.001
+            }
+        }
+    }
+}
+
+fn near_whole(v: f32) -> bool {
+    std.f32.abs(v - v.round()) <= 0.001
+}
+
+test "text size: a sized box keeps its height in units and holds its lines on every screen" { provide { std.sys.Host } { size_scales() } }
+
+fn size_scales() needs { std.sys.Fs } {
+    for base in [13.0f32, 14.0f32] {
+        let f = inter(base)
+        f.set_zoom(2.0)
+        let (ink1, line1) = (Vec.new<f32>(), Vec.new<f32>())
+        for step in 1..64u64 {
+            let (ink, line) = f.heights_at(step.to_f32() * 0.125)
+            ink1.push(ink)
+            line1.push(line)
+        }
+        for scale in [1.25f32, 1.5f32, 1.75f32, 2.0f32] {
+            let g = inter(base)
+            g.set_scale(scale)
+            g.set_zoom(2.0 * scale)
+            for step in 1..64u64 {
+                let (ink, line) = g.heights_at(step.to_f32() * 0.125)
+                let at = step - 1u64
+                assert std.f32.abs(ink - ink1[at]) <= 0.001 && std.f32.abs(line - line1[at]) <= 0.001
+            }
+        }
+    }
+    // A box laid out on a 100% screen still shows its line at 125%.
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(13.0), inter(12.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 80.0, 0x000000FFu32, 0u32)
+    let id = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 2.0, 100.0, ovel.widgets.sized_height(t, 1u64, 2.0), 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "Hg")
+    t.set_text_size(id, 2.0)
+    let dl = ovel.render.DrawList.new()
+    assert size_cmds(mut t, mut dl).len() == 2u64
+    t.set_scale(1.25)
+    assert size_cmds(mut t, mut dl).len() == 2u64
+}
+
+test "text size: the bitmap font fills a box made for it at any zoom, and at 1 measures what it always did" {
+    for scale in [0.6f32, 0.75f32, 0.98f32, 1.1f32, 1.2f32, 1.25f32, 1.45f32, 1.75f32, 1.96f32, 2.25f32, 3.7f32] {
+        for m in [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 7.0f32] {
+            let t = black_page(200.0, 200.0, 1.0)
+            t.set_scale(scale)
+            if m == 1.0 { assert ovel.widgets.text_height(t, 3u64) == 29.0 }
+            // The width it measures holds the line as the renderer wraps it.
+            assert ovel.font.cols_at(ovel.widgets.sized_width(t, "HH", m), m.to_i32()) == 2u64
+            for y in [4.0f32, 5.41f32, 7.7f32] {
+                let id = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 3.3, y, ovel.widgets.sized_width(t, "Hi", m), ovel.widgets.sized_height(t, 2u64, m), 0u32, 0xFFFFFFFFu32)
+                t.set_text(id, "Hi\nHi")
+                t.set_text_size(id, m)
+                let dl = ovel.render.DrawList.new()
+                assert size_cmds(mut t, mut dl).len() == 4u64
+                t.set_text(id, "")
+            }
+        }
+    }
+}
+
+test "atlas: a glyph at another size is a slot of its own, at the font's size the one it always was" { provide { std.sys.Host } { atlas_sizes() } }
+
+fn atlas_sizes() needs { std.sys.Fs } {
+    let f = inter(20.0)
+    let a = ovel.atlas.Atlas.new()
+    let g = f.glyph(72u32)
+    let one = a.glyph(f, 0u32, g, 0u32)
+    assert a.glyph_at(f, 0u32, g, 0u32, 1.0) == one
+    let two = a.glyph_at(f, 0u32, g, 0u32, 2.0)
+    assert two != one && size_near(two.w.to_i32(), 2i32 * one.w.to_i32()) && size_near(two.h.to_i32(), 2i32 * one.h.to_i32())
+    assert a.glyph_at(f, 0u32, g, 0u32, 2.0) == two
+}
+
+test "text size: hidden text keeps the glyph slots its size shows, so showing it patches in place" { provide { std.sys.Host } { size_hidden() } }
+
+fn size_hidden() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(inter(14.0), inter(13.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 60.0, 0x000000FFu32, 0u32)
+    // A box for two lines at half the font's size holds one at its size.
+    let w = ovel.widgets.text_width(t, "Hidden menu")
+    let h = ovel.widgets.sized_height(t, 2u64, 0.5)
+    assert t.fonts[ovel.core.FONT_UI].fit_lines(h) == 1u64
+    let hidden = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, w, h, 0u32, 0xFFFFFFFFu32)
+    t.set_text(hidden, "Hidden menu Hidden menu")
+    t.set_text_size(hidden, 0.5)
+    t.set_visible(hidden, false)
+    let (_, _) = t.commit_frame()
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(t)
+    let regrows = dl.regrows
+    t.set_visible(hidden, true)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    assert atlas_glyphs(dl) == 20u64 && dl.regrows == regrows
+}
+
+test "text size: a box sized for n lines holds all their ink, at any size and zoom" { provide { std.sys.Host } { size_fits() } }
+
+fn size_fits() needs { std.sys.Fs } {
+    for (base, zoom, scale) in [(13.0f32, 1.0f32, 1.0f32), (13.0f32, 1.5f32, 1.0f32), (13.0f32, 2.0f32, 1.0f32), (13.0f32, 1.0f32, 1.5f32), (14.0f32, 1.0f32, 1.5f32),
+            (12.0f32, 1.0f32, 1.25f32), (16.0f32, 1.5f32, 1.25f32), (13.0f32, 2.0f32, 1.25f32)] {
+        let t = ovel.core.Tree.new()
+        t.set_zoom(zoom)
+        t.set_scale(scale)
+        t.set_fonts(inter(base), inter(12.0))
+        let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 300.0, 300.0, 0u32, 0u32)
+        let tight = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 3.0, 3.0, 140.0, 20.0, 0u32, 0xFFFFFFFFu32)
+        let roomy = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 150.0, 3.0, 140.0, 280.0, 0u32, 0xFFFFFFFFu32)
+        let dl = ovel.render.DrawList.new()
+        for k in [0.23f32, 0.25f32, 0.32f32, 0.35f32, 0.4f32, 0.45f32, 0.5f32, 0.62f32, 0.75f32, 0.8f32, 0.9f32, 1.25f32, 1.5f32, 2.5f32] {
+            for n in [1u64, 3u64] {
+                let text = if n == 1u64 { "Hgj" } else { "Hgj\nHgj\nHgj" }
+                t.set_text(tight, text)
+                t.set_text(roomy, text)
+                t.set_text_size(tight, k)
+                t.set_text_size(roomy, k)
+                let _ = t.set_rect(tight, 3.0, 3.0, 140.0, ovel.widgets.sized_height(t, n, k))
+                let cmds = size_cmds(mut t, mut dl)
+                // Every glyph of the tight box is the roomy box's, moved over.
+                assert cmds.len() == 6u64 * n
+                let shift = ((150.0 - 3.0) * t.zoom).round().to_i32()
+                for g in 0..(3u64 * n) {
+                    let (a, b) = (cmds[g], cmds[g + 3u64 * n])
+                    assert a.y == b.y && a.h == b.h && a.w == b.w && size_near(a.x + shift, b.x)
+                }
+            }
+        }
+    }
+}
+
+test "text size: a bitmap cell that does not fit its box draws nothing, and leaves nothing behind" {
+    let blank = ovel.render.FrameBuffer.new(40u32, 40u32, 0x000000FFu32).pixels.clone()
+    // A box 9 wide holds an "A" at the font's size, and not at twice it.
+    let t = black_page(40.0, 40.0, 1.0)
+    let id = t.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 9.0, 30.0, 0u32, 0xFFFFFFFFu32)
+    t.set_text(id, "A")
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(40u32, 40u32, 0x000000FFu32)
+    let _ = sync_frame(mut t, mut dl, mut fb)
+    assert fb.pixels != blank
+    let big = black_page(40.0, 40.0, 1.0)
+    let other = big.add_node(0u32, ovel.core.KIND_TEXT, 0u16, 4.0, 4.0, 9.0, 30.0, 0u32, 0xFFFFFFFFu32)
+    big.set_text(other, "A")
+    big.set_text_size(other, 2.0)
+    let dl2 = ovel.render.DrawList.new()
+    let fb2 = ovel.render.FrameBuffer.new(40u32, 40u32, 0x000000FFu32)
+    let _ = sync_frame(mut big, mut dl2, mut fb2)
+    assert fb2.pixels == blank
+    big.set_text(other, "")
+    let _ = sync_frame(mut big, mut dl2, mut fb2)
+    assert fb2.pixels == blank
+}
+
+test "text size: a box for a line of the font holds a line a little smaller, and icons scale with their text" { provide { std.sys.Host } { size_near_one() } }
+
+fn size_near_one() needs { std.sys.Fs } {
+    for (base, zoom, scale) in [(13.0f32, 2.0f32, 1.0f32), (13.0f32, 1.0f32, 1.0f32), (12.0f32, 1.0f32, 1.25f32), (14.0f32, 1.5f32, 1.0f32)] {
+        let t = ovel.core.Tree.new()
+        t.set_zoom(zoom)
+        t.set_scale(scale)
+        t.set_fonts(inter(base), inter(12.0))
+        let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 200.0, 80.0, 0x000000FFu32, 0u32)
+        let h = ovel.widgets.text_height(t, 1u64)
+        let text = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 2.0, 60.0, h, 0u32, 0xFFFFFFFFu32)
+        let button = t.add_node(root, ovel.core.KIND_BUTTON, 0u16, 70.0, 2.0, 60.0, h, 0u32, 0xFFFFFFFFu32)
+        t.set_text(text, "Hg")
+        t.set_text(button, "OK")
+        let dl = ovel.render.DrawList.new()
+        for k in [0.95f32, 0.97f32, 0.99f32, 0.999f32, 1.0f32] {
+            t.set_text_size(text, k)
+            t.set_text_size(button, k)
+            assert t.fonts[ovel.core.FONT_UI].fit_lines_at(h, k) == 1u64
+            assert size_cmds(mut t, mut dl).len() == 4u64
+        }
+    }
+    // An icon after a letter, in a box made for them, at any size: drawn,
+    // and as far from the letter as at the font's size, scaled.
+    let t = ovel.core.Tree.new()
+    t.set_fonts(inter(13.0), inter(12.0))
+    let root = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 400.0, 200.0, 0x000000FFu32, 0u32)
+    let one = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 2.0, 100.0, 40.0, 0u32, 0xFFFFFFFFu32)
+    let other = t.add_node(root, ovel.core.KIND_TEXT, 0u16, 2.0, 50.0, 100.0, 40.0, 0u32, 0xFFFFFFFFu32)
+    let s = [72u8, 0xEEu8, 0x80u8, 0x80u8]
+    t.set_text_bytes(one, s)
+    t.set_text_bytes(other, s)
+    let dl = ovel.render.DrawList.new()
+    let at_one = size_cmds(mut t, mut dl)
+    let gap = at_one[1u64].x - at_one[0u64].x
+    for k in [0.2f32, 0.3f32, 0.5f32, 0.7f32, 1.5f32, 1.9f32, 2.5f32] {
+        let _ = t.set_rect(other, 2.0, 50.0, ovel.widgets.sized_width(t, s, k), ovel.widgets.sized_height(t, 1u64, k))
+        t.set_text_size(other, k)
+        let cmds = size_cmds(mut t, mut dl)
+        assert cmds.len() == 4u64
+        let d = (cmds[3u64].x - cmds[2u64].x).to_f32()
+        assert std.f32.abs(d - gap.to_f32() * k) <= 1.5
+    }
+}

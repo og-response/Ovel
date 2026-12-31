@@ -161,6 +161,10 @@ pub struct Tree {
     inks: Vec<InkRuns>
     /// Stays empty: the inks of a text with one color.
     no_inks: Vec<Ink>
+    /// The nodes whose text has a size of its own, in id order, and the
+    /// sizes: `set_text_size`. A node with none costs nothing here.
+    sized: Vec<u32>
+    sizes: Vec<f32>
     /// Bumped when a pose, or the rect of a posed node, changes.
     pose_gen: u64
     /// The glass nodes that blur what is behind them, in id order, and how far.
@@ -231,6 +235,8 @@ pub fn Tree.new() -> Tree {
         inked: Vec.new<u32>()
         inks: Vec.new<InkRuns>()
         no_inks: Vec.new<Ink>()
+        sized: Vec.new<u32>()
+        sizes: Vec.new<f32>()
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
@@ -278,6 +284,8 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         inked: Vec.new<u32>()
         inks: Vec.new<InkRuns>()
         no_inks: Vec.new<Ink>()
+        sized: Vec.new<u32>()
+        sizes: Vec.new<f32>()
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
@@ -746,6 +754,51 @@ pub fn Tree.set_inks(mut t: Tree, id: u32, runs: [Ink]) {
     }
     t.inks[k].hash = hash
     mark_dirty(mut t, id)
+}
+
+/// The largest `set_text_size`: a glyph that large still fits the atlas.
+pub const MAX_TEXT_SIZE: f32 = 8.0
+
+/// Draw node `id`'s text `k` times its font's size: 2 for a heading twice
+/// as large. Its lines, their spacing and where they wrap scale with it, and
+/// the box keeps its inset. A TrueType font is drawn from its outlines at
+/// that size, from the same bytes; the bitmap font takes the nearest whole
+/// size, at least 1. Fields and the editor measure their caret at the font's
+/// own size, so a text that is edited takes no size of its own.
+pub fn Tree.set_text_size(mut t: Tree, id: u32, k: f32)
+    requires id.to_u64() < t.kinds.len() && k > 0.0 && k <= MAX_TEXT_SIZE
+{
+    let s = t.sized_slot(id)
+    let has = s < t.sized.len() && t.sized[s] == id
+    if (if has { t.sizes[s] } else { 1.0 }) == k {
+        t.skipped_noop = t.skipped_noop + 1u64
+        return
+    }
+    if has {
+        t.sizes[s] = k
+    } else {
+        t.sized.insert(s, id) ?? ()
+        t.sizes.insert(s, k) ?? ()
+    }
+    mark_dirty(mut t, id)
+}
+
+/// How many times its font's size node `i`'s text is drawn: 1 until
+/// `set_text_size`.
+pub fn Tree.text_size(t: Tree, i: u64) -> f32 {
+    if t.sized.len() == 0u64 { return 1.0 }
+    let s = t.sized_slot(i.to_u32())
+    if s < t.sized.len() && t.sized[s].to_u64() == i { t.sizes[s] } else { 1.0 }
+}
+
+/// Where `id` is in `sized`, or would be.
+fn Tree.sized_slot(t: Tree, id: u32) -> u64 {
+    let (lo, hi) = (0u64, t.sized.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if t.sized[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
 }
 
 /// Where `id` is in `inked`, or would be.
