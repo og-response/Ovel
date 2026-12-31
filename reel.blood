@@ -488,7 +488,8 @@ pub struct Confetti {
     w: f32
     h: f32
     colors: [u32; 4]
-    pieces: Vec<u32>
+    /// A node for each burst, with a mark for each of its pieces.
+    bursts: Vec<u32>
     /// What was rolled for each piece: `DICE` numbers.
     dice: Vec<f32>
     /// How long ago each burst was, below 0 for none.
@@ -498,7 +499,7 @@ pub struct Confetti {
 
 /// It falls over the page of `w` x `h` units at (`x`, `y`): have `layer` be over that.
 pub fn confetti(parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> Confetti {
-    Confetti { parent, layer, x, y, w, h, colors: [theme.accent, theme.accent_2, theme.text_muted, theme.danger], pieces: Vec.new<u32>(), dice: Vec.new<f32>(), ages: [-1.0f32; 4], thrown: 0u64 }
+    Confetti { parent, layer, x, y, w, h, colors: [theme.accent, theme.accent_2, theme.text_muted, theme.danger], bursts: Vec.new<u32>(), dice: Vec.new<f32>(), ages: [-1.0f32; 4], thrown: 0u64 }
 }
 
 /// A number from 0 to 1 that is always the same for `n`.
@@ -519,10 +520,11 @@ pub fn Confetti.burst(mut c: Confetti, mut t: ovel.core.Tree) {
         }
         if c.ages[k] > c.ages[slot] { slot = k }
     }
-    while c.pieces.len() < (slot + 1u64) * PIECES {
-        let id = t.add_node(c.parent, ovel.core.KIND_LINE, c.layer, c.x, c.y, 0.0, 0.0, 0u32, 0u32)
-        c.pieces.push(id)
-        for _ in 0..DICE { c.dice.push(0.0) }
+    while c.bursts.len() <= slot {
+        // One that leaves the page reaches a little past its edge.
+        c.bursts.push(t.add_marks(c.parent, c.layer, PIECES, c.x - 8.0, c.y - 8.0, c.w + 16.0, c.h + 16.0))
+        c.dice.reserve(PIECES * DICE)
+        for _ in 0..PIECES * DICE { c.dice.push(0.0) }
     }
     c.thrown = c.thrown + 1u64
     c.ages[slot] = 0.0
@@ -554,7 +556,7 @@ pub fn Confetti.tick(mut c: Confetti, mut t: ovel.core.Tree, dt_s: f32) -> bool 
         c.ages[k] = c.ages[k] + dt_s
         if c.ages[k] >= FALL {
             c.ages[k] = -1.0
-            for i in k * PIECES..(k + 1u64) * PIECES { t.set_bg(c.pieces[i], 0u32) }
+            c.clear(mut t, k)
             continue
         }
         moves = true
@@ -565,34 +567,54 @@ pub fn Confetti.tick(mut c: Confetti, mut t: ovel.core.Tree, dt_s: f32) -> bool 
 
 /// No more confetti, at once.
 pub fn Confetti.finish(mut c: Confetti, mut t: ovel.core.Tree) {
-    for k in 0..MOST { c.ages[k] = -1.0 }
-    for id in c.pieces { t.set_bg(id, 0u32) }
+    for k in 0..MOST {
+        if c.ages[k] >= 0.0 { c.clear(mut t, k) }
+        c.ages[k] = -1.0
+    }
+}
+
+fn Confetti.clear(c: Confetti, mut t: ovel.core.Tree, burst: u64) {
+    let list = t.marks_of(c.bursts[burst])
+    for k in 0..PIECES { t.put_mark(list, k, ovel.core.NO_MARK) }
+    t.end_marks(c.bursts[burst], list)
+}
+
+const QUARTER: f32 = 0.25 * TURN
+
+/// The sine of `a`, to 0.0011: less than a hundredth of a pixel here, and a
+/// fifth of the time.
+@inline(always)
+fn wave(a: f32) -> f32 {
+    let turns = a / TURN
+    // From -1 to 1 over a turn, and a bow through that.
+    let u = 2.0 * (turns - (turns + 0.5).floor())
+    let bow = 4.0 * u * (1.0 - std.f32.abs(u))
+    bow * (0.775 + 0.225 * std.f32.abs(bow))
 }
 
 fn Confetti.draw(c: Confetti, mut t: ovel.core.Tree, burst: u64) {
     let age = c.ages[burst]
     let left = (255.0 * (1.0 - ovel.launch.part(age, FALL - 0.7, FALL)) + 0.5).to_u32()
     let slow = 1.0 - (-AIR * age).exp()
+    let list = t.marks_of(c.bursts[burst])
     for k in 0..PIECES {
-        let id = c.pieces[burst * PIECES + k]
         let at = (burst * PIECES + k) * DICE
         // It turns over as it falls, so its one side gets shorter and longer.
-        let flat = (c.dice[at + 7u64] + age * c.dice[at + 8u64]).cos()
+        let flat = wave(c.dice[at + 7u64] + age * c.dice[at + 8u64] + QUARTER)
         let (long, thick) = (c.dice[at + 9u64], c.dice[at + 10u64] * std.f32.abs(flat))
-        let sway = (age * c.dice[at + 2u64] + c.dice[at + 3u64]).sin() * 7.0 * slow
+        let sway = wave(age * c.dice[at + 2u64] + c.dice[at + 3u64]) * 7.0 * slow
         let x = (if k % 2u64 == 0u64 { 0.0f32 } else { c.w }) + c.dice[at] * slow + sway
         let y = c.h - c.dice[at + 1u64] * slow + c.dice[at + 4u64] * age
         // One that has left the page, or that is seen from its edge, is not drawn.
-        // It is not hidden either: that would have all alphas of the page worked out anew.
         if !(thick > 0.15 && x > -long && x < c.w + long && y > -long && y < c.h - long) {
-            t.set_bg(id, 0u32)
+            t.put_mark(list, k, ovel.core.NO_MARK)
             continue
         }
         let turn = c.dice[at + 5u64] + age * c.dice[at + 6u64]
         // The round ends are part of its length.
         let reach = std.f32.max(long - 0.5 * thick, 0.2)
-        let (ax, ay) = (reach * turn.cos(), reach * turn.sin())
-        t.set_line(id, c.x + x - ax, c.y + y - ay, c.x + x + ax, c.y + y + ay, thick)
-        t.set_bg(id, (c.colors[k / 2u64 % 4u64] & 0xFFFFFF00u32) | left)
+        let (ax, ay) = (reach * wave(turn + QUARTER), reach * wave(turn))
+        t.put_mark(list, k, ovel.core.line_mark(c.x + x - ax, c.y + y - ay, c.x + x + ax, c.y + y + ay, thick, (c.colors[k / 2u64 % 4u64] & 0xFFFFFF00u32) | left))
     }
+    t.end_marks(c.bursts[burst], list)
 }

@@ -269,6 +269,8 @@ const FLY_S: f32 = 0.55
 const SPARKS: u64 = 9u64
 const FAR: f32 = 15.0
 const CLICKS: u64 = 4u64
+/// The furthest a spark gets from its click, its end with it.
+const FLY_FAR: f32 = 24.0
 
 @derive(Copy, Eq, Show)
 struct Click {
@@ -280,8 +282,8 @@ struct Click {
 
 /// Sparks that fly from each click, with one ripple.
 pub struct Sparks {
-    /// For each click its ripple and then its sparks.
-    nodes: Vec<u32>
+    /// For each click its ripple, and the node of its sparks.
+    nodes: Vec<(u32, u32)>
     clicks: Vec<Click>
     count: u32
     colors: [u32; 2]
@@ -290,17 +292,14 @@ pub struct Sparks {
 }
 
 pub fn sparks(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme) -> Sparks {
-    let s = Sparks { nodes: Vec.with_capacity<u32>(CLICKS * (SPARKS + 1u64)), clicks: Vec.with_capacity<Click>(CLICKS), count: 0u32, colors: [theme.accent_2, theme.accent], ways: Vec.with_capacity<(f32, f32, f32)>(CLICKS * SPARKS) }
+    let s = Sparks { nodes: Vec.with_capacity<(u32, u32)>(CLICKS), clicks: Vec.with_capacity<Click>(CLICKS), count: 0u32, colors: [theme.accent_2, theme.accent], ways: Vec.with_capacity<(f32, f32, f32)>(CLICKS * SPARKS) }
     for _ in 0..CLICKS {
         s.clicks.push(Click { x: 0.0, y: 0.0, age: FLY_S })
         let ripple = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
         t.set_paint_only(ripple, true)
         t.set_edge(ripple, 0u32)
-        s.nodes.push(ripple)
-        for _ in 0..SPARKS {
-            s.nodes.push(t.add_node(NO_NODE, ovel.core.KIND_LINE, layer, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text))
-            s.ways.push((0.0, 0.0, 0.0))
-        }
+        s.nodes.push((ripple, t.add_marks(NO_NODE, layer, SPARKS, 0.0, 0.0, 0.0, 0.0)))
+        for _ in 0..SPARKS { s.ways.push((0.0, 0.0, 0.0)) }
     }
     s
 }
@@ -349,25 +348,28 @@ pub fn Sparks.finish(mut s: Sparks, mut t: ovel.core.Tree) {
 
 fn Sparks.draw(s: Sparks, mut t: ovel.core.Tree, k: u64) {
     let c = s.clicks[k]
-    let first = k * (SPARKS + 1u64)
+    let (ripple, flies) = s.nodes[k]
+    let list = t.marks_of(flies)
     let p = c.age / FLY_S
     if p >= 1.0 {
-        t.set_edge(s.nodes[first], 0u32)
-        for i in 1..SPARKS + 1u64 { t.set_bg(s.nodes[first + i], 0u32) }
+        t.set_edge(ripple, 0u32)
+        for i in 0..SPARKS { t.put_mark(list, i, ovel.core.NO_MARK) }
+        t.end_marks(flies, list)
         return
     }
     let r = 2.0 + 8.0 * ovel.motion.ease_out(part(p, 0.0, 0.8))
-    t.set_box(s.nodes[first], c.x - r, c.y - r, 2.0 * r, 2.0 * r)
-    t.set_radius(s.nodes[first], r)
-    t.set_edge(s.nodes[first], faint(s.colors[0], 0.35 * (1.0 - part(p, 0.1, 0.8))))
+    t.set_box(ripple, c.x - r, c.y - r, 2.0 * r, 2.0 * r)
+    t.set_radius(ripple, r)
+    t.set_edge(ripple, faint(s.colors[0], 0.35 * (1.0 - part(p, 0.1, 0.8))))
     // Its end sets off later than its tip, and catches up with it.
     let (end, tip) = (ovel.motion.ease_out(part(p, 0.18, 1.0)), ovel.motion.ease_out(p))
     let thick = 1.2 * (1.0 - p).sqrt()
     for i in 0..SPARKS {
         let (dx, dy, far) = s.ways[k * SPARKS + i]
         let (a, b) = (3.0 + far * end, 3.0 + far * tip)
-        let id = s.nodes[first + 1u64 + i]
-        t.set_line(id, c.x + dx * a, c.y + dy * a, c.x + dx * b, c.y + dy * b, thick)
-        t.set_bg(id, s.colors[i % 2u64])
+        t.put_mark(list, i, ovel.core.line_mark(c.x + dx * a, c.y + dy * a, c.x + dx * b, c.y + dy * b, thick, s.colors[i % 2u64]))
     }
+    // As far as a spark gets, and its end.
+    let _ = t.set_rect(flies, c.x - FLY_FAR, c.y - FLY_FAR, 2.0 * FLY_FAR, 2.0 * FLY_FAR)
+    t.end_marks(flies, list)
 }

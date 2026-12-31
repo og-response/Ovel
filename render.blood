@@ -185,6 +185,15 @@ pub struct DrawList {
     /// Screen areas whose pixels changed since the last `repaint`: at most
     /// `MAX_DAMAGE` rects, none overlapping. A GPU host sets one scissor per rect.
     damage: Vec<Clip>
+    /// The one thing that moved since the last `repaint`: a layer that scrolled.
+    slide: Option<Slide>
+    /// With a `slide`, the damage it does not account for.
+    rest: Vec<Clip>
+    /// Paints so far: a frame buffer of the same count holds the last one.
+    paints: u64
+    /// The rect around each `BOX_RUN` instances where their layers put them,
+    /// or `ANYWHERE` from a change until the next `repaint`.
+    boxes: Vec<Clip>
     /// Per node: its opacity times its ancestors' opacity, 0 when hidden.
     alpha: Vec<f32>
     /// Per node: where its run of instances starts.
@@ -280,6 +289,23 @@ pub struct DrawList {
     seq: Vec<u32>
 }
 
+/// A layer scrolled by whole pixels along one axis: what it shows in `area`
+/// is `dx` and `dy` pixels from where the last paint put it.
+@derive(Copy, Eq, Show)
+pub struct Slide {
+    layer: u16
+    area: Clip
+    dx: i32
+    dy: i32
+}
+
+/// Where the pixels of `c` that slide end up.
+fn Slide.moved(s: Slide, c: Clip) -> Clip {
+    let v = c.intersect(s.area)
+    if v.is_empty() { return NO_CLIP }
+    Clip { x0: v.x0 + s.dx, y0: v.y0 + s.dy, x1: v.x1 + s.dx, y1: v.y1 + s.dy }.intersect(s.area)
+}
+
 /// No entry of `DrawList.turned`.
 pub const NO_TURN: u32 = 4294967295u32
 
@@ -342,6 +368,10 @@ pub fn DrawList.new() -> DrawList {
         bands: Vec.new<Band>()
         drawn: Vec.new<Drawn>()
         damage: Vec.with_capacity<Clip>(MAX_DAMAGE)
+        slide: .None
+        rest: Vec.with_capacity<Clip>(MAX_DAMAGE)
+        paints: 0u64
+        boxes: Vec.new<Clip>()
         alpha: Vec.new<f32>()
         first: Vec.new<u32>()
         fill_slot: Vec.new<bool>()
@@ -448,6 +478,7 @@ pub fn DrawList.clear(mut dl: DrawList) {
     dl.opens.clear()
     dl.closes.clear()
     dl.damage.clear()
+    dl.slide = .None
     dl.panes.clear()
     dl.encoded = false
     // The next tree may use other fonts under the same ids: start the atlas
@@ -478,12 +509,15 @@ fn Clip.joins(a: Clip, b: Clip) -> bool {
 /// Forget the damage, as `repaint` does; a GPU host calls it after drawing.
 pub fn DrawList.clear_damage(mut dl: DrawList) {
     dl.damage.clear()
+    dl.slide = .None
+    dl.paints = dl.paints + 1u64
     dl.panes_painted()
 }
 
 /// Damage all of `bounds`, for a frame buffer that holds nothing of the last frame.
 pub fn DrawList.damage_all(mut dl: DrawList, bounds: Clip) {
     dl.damage.clear()
+    dl.slide = .None
     dl.damage_under(bounds)
 }
 
@@ -494,36 +528,46 @@ pub fn DrawList.damage_px(dl: DrawList, bounds: Clip) -> u64 {
     total
 }
 
-/// Add a damaged area. It absorbs every rect it overlaps or borders (the
+/// Add a damaged area. What a slide would carry away from it is as damaged
+/// where it ends up.
+fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
+    add_rect(mut dl.damage, c)
+    if dl.slide is .Some(s) {
+        add_rect(mut dl.rest, c)
+        add_rect(mut dl.rest, s.moved(c))
+    }
+}
+
+/// Add `c` to `rects`. It absorbs every rect it overlaps or borders (the
 /// grown rect may then reach more), so the rects never overlap. Past
 /// `MAX_DAMAGE` rects, it merges with the one whose union wastes least.
-fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
+fn add_rect(mut rects: Vec<Clip>, c: Clip) {
     if c.is_empty() { return }
     let cur = c
     let k: u64 = 0u64
-    while k < dl.damage.len() {
-        let r = dl.damage[k]
+    while k < rects.len() {
+        let r = rects[k]
         // Most of what changes together lies in one of the rects already.
         if r.x0 <= cur.x0 && r.y0 <= cur.y0 && r.x1 >= cur.x1 && r.y1 >= cur.y1 { return }
         if r.joins(cur) {
             cur = cur.union(r)
-            let last = dl.damage.len() - 1u64
-            dl.damage[k] = dl.damage[last]
-            dl.damage.truncate(last)
+            let last = rects.len() - 1u64
+            rects[k] = rects[last]
+            rects.truncate(last)
             k = 0u64
         } else {
             k = k + 1u64
         }
     }
-    if dl.damage.len() < MAX_DAMAGE {
-        dl.damage.push(cur)
+    if rects.len() < MAX_DAMAGE {
+        rects.push(cur)
         return
     }
     let best: u64 = 0u64
     let best_waste: f64 = 0.0
     let j: u64 = 0u64
-    while j < dl.damage.len() {
-        let r = dl.damage[j]
+    while j < rects.len() {
+        let r = rects[j]
         let waste = r.union(cur).size() - r.size() - cur.size()
         if j == 0u64 || waste < best_waste {
             best = j
@@ -531,11 +575,11 @@ fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
         }
         j = j + 1u64
     }
-    let merged = dl.damage[best].union(cur)
-    let last = dl.damage.len() - 1u64
-    dl.damage[best] = dl.damage[last]
-    dl.damage.truncate(last)
-    dl.add_damage(merged)
+    let merged = rects[best].union(cur)
+    let last = rects.len() - 1u64
+    rects[best] = rects[last]
+    rects.truncate(last)
+    add_rect(mut rects, merged)
 }
 
 /// Append an instance. It joins the previous batch when pipeline and layer
@@ -555,11 +599,42 @@ pub fn DrawList.clear_uploads(mut dl: DrawList) {
 /// So many instances between two spans are sent with them.
 const NEAR_SPAN: u32 = 8u32
 
+/// Instances in one of `DrawList.boxes`.
+const BOX_RUN: u64 = 32u64
+const FAR: i32 = 1073741824i32
+/// A box that misses no area, and one that misses them all.
+const ANYWHERE: Clip = Clip { x0: -FAR, y0: -FAR, x1: FAR, y1: FAR }
+const NOWHERE: Clip = Clip { x0: FAR, y0: FAR, x1: -FAR, y1: -FAR }
+
+/// Nothing of the box shows inside `area` when its layer is scrolled by
+/// (`dx`, `dy`).
+@inline(always)
+fn Clip.misses(c: Clip, dx: i32, dy: i32, area: Clip) -> bool {
+    c.y0 - dy >= area.y1 || c.y1 - dy <= area.y0 || c.x0 - dx >= area.x1 || c.x1 - dx <= area.x0
+}
+
+/// Measure the boxes of the instances that changed.
+fn DrawList.settle_boxes(mut dl: DrawList) {
+    let n = (dl.cmds.len() + BOX_RUN - 1u64) / BOX_RUN
+    dl.boxes.truncate(n)
+    while dl.boxes.len() < n { dl.boxes.push(ANYWHERE) }
+    for b in 0..n {
+        if dl.boxes[b] != ANYWHERE { continue }
+        let r = NOWHERE
+        for i in b * BOX_RUN..std.num.min((b + 1u64) * BOX_RUN, dl.cmds.len()) {
+            let c = dl.cmds[i]
+            if c.w > 0i32 && c.h > 0i32 { r = Clip { x0: std.num.min(r.x0, c.x), y0: std.num.min(r.y0, c.y), x1: std.num.max(r.x1, c.x + c.w), y1: std.num.max(r.y1, c.y + c.h) } }
+        }
+        dl.boxes[b] = r
+    }
+}
+
 /// Instances `[lo, hi)` changed. A span that is near the last one joins it,
 /// which keeps a run of pushes or of moved runs one span; spans may overlap,
 /// which only uploads some instances twice.
 fn DrawList.mark_upload(mut dl: DrawList, lo: u64, hi: u64) {
     if lo >= hi { return }
+    for b in lo / BOX_RUN..std.num.min((hi - 1u64) / BOX_RUN + 1u64, dl.boxes.len()) { dl.boxes[b] = ANYWHERE }
     let s = Span { lo: lo.to_u32(), hi: hi.to_u32() }
     let n = dl.uploads.len()
     if n > 0u64 {
@@ -645,6 +720,9 @@ pub fn DrawList.instance_count(dl: DrawList) -> u64 {
 /// Damage assumes each update is painted before the next one.
 pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
     dl.views_moved = false
+    dl.slide = .None
+    // Damage from before is of a frame that was never painted.
+    let painted = dl.damage.len() == 0u64
     dl.prev_views.clear()
     let k: u64 = 0u64
     while k < dl.views.len() {
@@ -678,6 +756,62 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
         l = l + 1u64
     }
     dl.raw_zoom = t.zoom
+    if painted && dl.views_moved { dl.find_slide() }
+}
+
+/// The views differ from the last ones in how far one layer has scrolled, and
+/// in nothing else.
+fn DrawList.find_slide(mut dl: DrawList) {
+    if dl.views.len() != dl.prev_views.len() { return }
+    let found: Option<Slide> = .None
+    for l in 0..dl.views.len() {
+        if dl.views[l] == dl.prev_views[l] { continue }
+        if found is .Some(_) { return }
+        let ((x, y, area), (px, py, was)) = (view_pixels(dl.views[l]), view_pixels(dl.prev_views[l]))
+        if area != was || area.is_empty() || shown_band(dl.views[l]) == ALL_BAND || (x != px && y != py) { return }
+        found = .Some(Slide { layer: l.to_u16(), area, dx: px - x, dy: py - y })
+    }
+    dl.slide = found
+    dl.rest.clear()
+}
+
+/// Find what a slide leaves wrong. An instance that stands still over or
+/// under the layer looks the same from one row to the next, but for its ends:
+/// what is there is to be painted again, and so is where the slide carries it.
+fn DrawList.settle_slide(mut dl: DrawList, s: Slide) {
+    for b in dl.batches {
+        if b.layer_id == s.layer || b.pipeline == PIPE_GROUP { continue }
+        let (dx, dy, clip) = view_pixels(dl.views[b.layer_id.to_u64()])
+        if clip.intersect(s.area).is_empty() { continue }
+        for i in b.first.to_u64()..b.first.to_u64() + b.count.to_u64() {
+            let c = dl.cmds[i]
+            let own = Clip { x0: c.x - dx, y0: c.y - dy, x1: c.x - dx + c.w, y1: c.y - dy + c.h }
+            let seen = own.intersect(clip)
+            if seen.intersect(s.area).is_empty() { continue }
+            for end in s.ends(c, own, seen) { add_rect(mut dl.rest, end.intersect(s.area)) }
+        }
+    }
+}
+
+/// Where a still instance `c`, whose rect is `own` and of which `seen` is
+/// not cut off, looks other than what slides there. Between its ends, `band`
+/// pixels each, every line across the way of the slide is the same.
+fn Slide.ends(s: Slide, c: DrawCmd, own: Clip, seen: Clip) -> [Clip; 2] {
+    let down = s.dy != 0i32
+    let shape = if c.kind == CMD_GRADIENT_BAR { down } else { is_box(c.kind) && (!down || ((c.glyph >> SHAPE_SHEEN_SHIFT) & 255u32) == 0u32) && (c.kind == CMD_RECT || (c.glyph & 255u32) == 0u32) }
+    let length = if down { c.h } else { c.w }
+    let band = if shape { std.num.max(std.num.max(radius_of(c.glyph), edge_of(c.glyph)), (c.glyph & 255u32).to_i32()) } else { length }
+    let (back, on) = (std.num.min(s.dx + s.dy, 0i32), std.num.max(s.dx + s.dy, 0i32))
+    if down {
+        return [
+            Clip { y0: seen.y0 + back, y1: std.num.max(own.y0 + band, seen.y0) + on, ..seen }
+            Clip { y0: std.num.min(own.y1 - band, seen.y1) + back, y1: seen.y1 + on, ..seen }
+        ]
+    }
+    [
+        Clip { x0: seen.x0 + back, x1: std.num.max(own.x0 + band, seen.x0) + on, ..seen }
+        Clip { x0: std.num.min(own.x1 - band, seen.x1) + back, x1: seen.x1 + on, ..seen }
+    ]
 }
 
 /// Where a layer's pixels are on the screen, and what is seen of them.
@@ -705,11 +839,16 @@ fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
     let z = t.zoom
     if t.is_line(i) { return line_rect(t, i) }
     if t.kinds[i] == ovel.core.KIND_LETTER { return letter_rect(t, i) }
-    if z == 1.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), t.w[i].to_i32(), t.h[i].to_i32()) }
-    let x0 = (t.x[i] * z).round()
-    let y0 = (t.y[i] * z).round()
-    let x1 = ((t.x[i] + t.w[i]) * z).round()
-    let y1 = ((t.y[i] + t.h[i]) * z).round()
+    box_px(z, t.x[i], t.y[i], t.w[i], t.h[i])
+}
+
+@inline(always)
+fn box_px(z: f32, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
+    if z == 1.0 { return (x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()) }
+    let x0 = (x * z).round()
+    let y0 = (y * z).round()
+    let x1 = ((x + w) * z).round()
+    let y1 = ((y + h) * z).round()
     (x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32())
 }
 
@@ -717,11 +856,14 @@ fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
 /// fades over, a slope with its sides rounded as a box's are.
 @inline(always)
 fn line_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
-    let z = t.zoom
-    let (w, h) = (t.w[i], t.h[i])
-    if w <= 0.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), 0i32, 0i32) }
-    let pad: f32 = if t.radius[i] > 0.0 { 0.5 } else { 0.0 }
-    let (x, y) = (t.x[i], t.y[i])
+    if t.w[i] <= 0.0 { return (t.x[i].to_i32(), t.y[i].to_i32(), 0i32, 0i32) }
+    line_box(t.zoom, t.x[i], t.y[i], t.w[i], t.h[i], t.radius[i])
+}
+
+/// `line_rect` for a line `v` thick that fills the box at (`x`, `y`).
+@inline(always)
+fn line_box(z: f32, x: f32, y: f32, w: f32, h: f32, v: f32) -> (i32, i32, i32, i32) {
+    let pad: f32 = if v > 0.0 { 0.5 } else { 0.0 }
     let x0 = (if pad > 0.0 { (x * z - pad).floor() } else { (x * z).round() }).to_i32()
     let x1 = (if pad > 0.0 { ((x + w) * z + pad).ceil() } else { ((x + w) * z).round() }).to_i32()
     let y0 = (y * z - pad).floor().to_i32()
@@ -740,15 +882,16 @@ const LINE_FINE: i32 = 1020i32
 /// high bits its width (7 bits over both words) and whether it is a long one.
 @inline(always)
 fn line_ends(t: ovel.core.Tree, i: u64, x: i32, y: i32, w: i32, h: i32) -> (u32, u32) {
-    let z = t.zoom
-    let v = t.radius[i]
+    line_code(t.zoom, t.x[i], t.y[i], t.w[i], t.h[i], t.radius[i], t.kinds[i] == ovel.core.KIND_LINE_UP, x, y, w, h)
+}
+
+@inline(always)
+fn line_code(z: f32, tx: f32, ty: f32, tw: f32, th: f32, v: f32, is_up: bool, x: i32, y: i32, w: i32, h: i32) -> (u32, u32) {
     let inset = std.f32.max(0.5 * v, 0.0)
     let long = w > LINE_FINE || h > LINE_FINE
     let unit: f32 = if long { 2.0 } else { 16.0 }
-    let (tx, ty) = (t.x[i], t.y[i])
-    let (left, right) = (tx + inset, tx + t.w[i] - inset)
-    let (top, low) = (ty + inset, ty + t.h[i] - inset)
-    let is_up = t.kinds[i] == ovel.core.KIND_LINE_UP
+    let (left, right) = (tx + inset, tx + tw - inset)
+    let (top, low) = (ty + inset, ty + th - inset)
     let code = if v > 0.0 { std.f32.clamp((v * z * 8.0).round(), 1.0, 126.0).to_u32() } else if v == 0.0 { LINE_BELOW } else { LINE_ABOVE }
     let (dx, dy) = (1.0 - x.to_f32(), 1.0 - y.to_f32())
     let ax = line_number((left * z + dx) * unit)
@@ -761,7 +904,7 @@ fn line_ends(t: ovel.core.Tree, i: u64, x: i32, y: i32, w: i32, h: i32) -> (u32,
 @inline(always)
 fn line_number(v: f32) -> u32 {
     // Below 0 it becomes 0.
-    std.f32.min(v + 0.5, 16383.0).to_u32()
+    ovel.ttf.least(v + 0.5, 16383.0).to_u32()
 }
 
 /// A line instance unpacked, in pixels from its rect's corner.
@@ -1282,7 +1425,8 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
     let l = t.layer_ids[i].to_u64()
     let inside = l >= dl.bands.len() || dl.bands[l].touches(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
     let fill = inside && has_fill(t, i) && (shown > 0u32 || (color & 255u32) != 0u32 || (edge_of(shape) > 0i32 && (ink & 255u32) != 0u32)) && w > 0i32 && h > 0i32
-    let text = inside && (ink & 255u32) != 0u32 && t.has_text(i.to_u32())
+    let marks = t.kinds[i] == ovel.core.KIND_MARKS
+    let text = inside && (ink & 255u32) != 0u32 && (marks || t.has_text(i.to_u32()))
     Look {
         rec: Drawn {
             on: fill || text
@@ -1293,7 +1437,7 @@ fn DrawList.look(dl: DrawList, t: ovel.core.Tree, i: u64) -> Look {
             h: h
             color: color
             ink: end
-            text: if text { rect_hash(t, i) ^ ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) ^ size_bits(t.text_size(i)) } else { 0u64 }
+            text: if text && marks { rect_hash(t, i) ^ t.marks[t.marks_of(i.to_u32())].gen } else if text { rect_hash(t, i) ^ ovel.text.hash_bytes(t.text(i.to_u32())) ^ t.font_of(i) ^ (if t.is_gradient(i) { 2u64 } else { 0u64 }) ^ t.ink_hash(i.to_u32()) ^ size_bits(t.text_size(i)) } else { 0u64 }
             comp: if (t.flags[i] & ovel.core.FLAG_GROUP) != 0u8 && i < dl.comp.len() { alpha_u8(dl.comp[i]).to_u8() } else { 0u8 }
             shape
             group: dl.tag_of(t, i)
@@ -1459,6 +1603,7 @@ pub fn DrawList.wants_frame(dl: DrawList) -> bool {
 /// Glyph slots node `i`'s text can need, found without the atlas: on the
 /// lines its box shows, one per character that is not a space.
 fn DrawList.glyph_slots(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    if t.kinds[i] == ovel.core.KIND_MARKS { return t.marks[t.marks_of(i.to_u32())].list.len() }
     // A path or a letter is one mask, and an image one rect.
     if is_one_mask(t, i) { return 1u64 }
     let fid = t.font_of(i)
@@ -1576,13 +1721,14 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     // Glyphs sit at the front of the slots: clear those the old text used
     // past the new one. The slots after them are empty already.
-    while j < cap && dl.cmds[k + j].w != 0i32 {
+    let marks = t.kinds[i] == ovel.core.KIND_MARKS
+    while j < cap && (marks || dl.cmds[k + j].w != 0i32) {
         dl.cmds[k + j] = empty_cmd(CMD_GLYPH, lk.rec.layer_id)
         j = j + 1u64
     }
     // A text that changed once tends to change again: its run gets spare
     // slots at the next layout, so a longer text then fits in place.
-    if glyphs > 0u64 && dl.slack[i] == 0u32 && !is_one_mask(t, i) {
+    if glyphs > 0u64 && dl.slack[i] == 0u32 && !marks && !is_one_mask(t, i) {
         dl.slack[i] = (glyphs / 2u64 + 8u64).to_u32()
         dl.due[i] = true
     }
@@ -1618,7 +1764,14 @@ fn DrawList.recolor(mut dl: DrawList, t: ovel.core.Tree, i: u64, lk: Look) -> u6
         dl.cmds[k].color_end = ink
         k = k + 1u64
     }
-    dl.note_drawn(t, i, lk.rec)
+    let l = lk.rec.layer_id.to_u64()
+    if !lk.rec.on || dl.views_moved || dl.turned.len() > 0u64 || l >= dl.px_views.len() {
+        dl.note_drawn(t, i, lk.rec)
+    } else {
+        // It stayed where it was: one area, not two.
+        dl.damage_by(t, i, dl.px_views[l].cut(lk.rec.x, lk.rec.y, lk.rec.w, lk.rec.h))
+        dl.drawn[i] = lk.rec
+    }
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k)
     k - k0
@@ -1685,6 +1838,115 @@ fn DrawList.patch_plain(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         dl.damage_by(t, i, now)
     }
     1u64
+}
+
+/// Mark `m` as an instance, as a node of its own would be.
+@inline(always)
+fn mark_cmd(z: f32, m: ovel.core.Mark, a: f32, layer_id: u16, group: u32) -> DrawCmd {
+    let color = scale_alpha(m.color, a)
+    let kind = if m.size > 0.0 { CMD_LINE } else { CMD_RECT }
+    if (color & 255u32) == 0u32 { return empty_cmd(kind, layer_id) }
+    if m.size > 0.0 {
+        let half = 0.5 * m.size
+        let (bx, by) = (ovel.ttf.least(m.a, m.c) - half, ovel.ttf.least(m.b, m.d) - half)
+        let (bw, bh) = (std.f32.abs(m.c - m.a) + m.size, std.f32.abs(m.d - m.b) + m.size)
+        let (x, y, w, h) = line_box(z, bx, by, bw, bh, m.size)
+        let (glyph, end) = line_code(z, bx, by, bw, bh, m.size, (m.d < m.b) != (m.c < m.a), x, y, w, h)
+        return DrawCmd { kind, layer_id, x, y, w, h, color, color_end: end, glyph, group }
+    }
+    let (x, y, w, h) = box_px(z, m.a, m.b, m.c, m.d)
+    if w <= 0i32 || h <= 0i32 { return empty_cmd(kind, layer_id) }
+    let r = std.num.min(std.num.min((-m.size * z).round().to_i32(), SHAPE_MAX), std.num.min(w, h) / 2i32)
+    DrawCmd { kind, layer_id, x, y, w, h, color, color_end: 0u32, glyph: r.cast_unsigned() << SHAPE_RADIUS_SHIFT, group }
+}
+
+/// The marks of node `i`, into `scratch`. One that shows nothing keeps its place.
+fn DrawList.emit_marks(mut dl: DrawList, t: ovel.core.Tree, i: u64) {
+    let (a, group) = (dl.alpha[i], dl.tag_of(t, i))
+    for m in t.marks[t.marks_of(i.to_u32())].list { dl.scratch.push(mark_cmd(t.zoom, m, a, t.layer_ids[i], group)) }
+}
+
+/// Two damaged areas become one when that adds at most this many pixels.
+const LOOSE: f32 = 1024.0
+
+/// The pixels of a node whose marks are damaged as one.
+const SMALL: f32 = 16384.0
+/// More marks than this are taken to be all over their node.
+const SPREAD: u64 = 64u64
+
+@inline(always)
+fn pixels(w: i32, h: i32) -> f32 { w.to_f32() * h.to_f32() }
+
+/// `patch_node` for a node of marks: only those that differ are written, and
+/// only where they were and are is damaged.
+fn DrawList.patch_marks(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
+    let old = dl.drawn[i]
+    let l = t.layer_ids[i].to_u64()
+    let list = t.marks_of(i.to_u32())
+    let n = t.marks[list].list.len()
+    if !old.on || old.layer_id.to_u64() != l || dl.views_moved || dl.turned.len() > 0u64 || l >= dl.px_views.len() || dl.glyph_cap[i].to_u64() != n || dl.fill_slot[i] || (i < dl.opens.len() && dl.opens[i]) { return dl.patch_node(t, i) }
+    let rec = dl.look(t, i).rec
+    if rec == old { return 0u64 }
+    if !rec.on || rec.group != old.group { return dl.patch_node(t, i) }
+    let v = dl.px_views[l]
+    let (a, z, k0) = (dl.alpha[i], t.zoom, dl.first[i].to_u64())
+    let (lo, hi, written) = (n, 0u64, 0u64)
+    // The damaged area so far.
+    let (x0, y0, x1, y1) = (0i32, 0i32, 0i32, 0i32)
+    // As a rule the run shows the list as it was before this frame.
+    let few = old.ink == rec.ink && old.text == rect_hash(t, i) ^ t.marks[list].base
+    let many = if few { t.marks[list].put.len() } else { n }
+    // Marks all over a large node: one area for those in each eighth of it.
+    let spread = many > SPREAD
+    // Those of a small node that stays are one area.
+    let small = old.x == rec.x && old.y == rec.y && pixels(rec.w, rec.h) <= SMALL
+    let parts = [NO_CLIP; 8]
+    let per_x = 4.0 / std.num.max(rec.w, 1i32).to_f32()
+    for j in 0..many {
+        let k = if few { t.marks[list].put[j].to_u64() } else { j }
+        let c = mark_cmd(z, t.marks[list].list[k], a, rec.layer_id, rec.group)
+        let was = dl.cmds[k0 + k]
+        if c == was { continue }
+        dl.cmds[k0 + k] = c
+        lo = std.num.min(lo, k)
+        hi = std.num.max(hi, k + 1u64)
+        written = written + 1u64
+        // Nothing was seen of it and nothing is.
+        if c.w == 0i32 && was.w == 0i32 { continue }
+        // Where it was and is, in the layer; the view cuts what they come to.
+        let one = if c.w == 0i32 { was } else { c }
+        let two = if was.w == 0i32 { c } else { was }
+        let (bx, by) = (std.num.min(one.x, two.x), std.num.min(one.y, two.y))
+        let (ex, ey) = (std.num.max(one.x + one.w, two.x + two.w), std.num.max(one.y + one.h, two.y + two.h))
+        if spread {
+            let across = (((bx - rec.x).to_f32() * per_x).to_u32() & 3u32).to_u64()
+            let b = across + (if by - rec.y > rec.h / 2i32 { 4u64 } else { 0u64 })
+            let p = parts[b]
+            parts[b] = if p.x1 == p.x0 { Clip { x0: bx, y0: by, x1: ex, y1: ey } } else { Clip { x0: std.num.min(p.x0, bx), y0: std.num.min(p.y0, by), x1: std.num.max(p.x1, ex), y1: std.num.max(p.y1, ey) } }
+            continue
+        }
+        if x1 > x0 {
+            let (nx, ny, mx, my) = (std.num.min(x0, bx), std.num.min(y0, by), std.num.max(x1, ex), std.num.max(y1, ey))
+            if small || pixels(mx - nx, my - ny) <= pixels(x1 - x0, y1 - y0) + pixels(ex - bx, ey - by) + LOOSE {
+                x0 = nx
+                y0 = ny
+                x1 = mx
+                y1 = my
+                continue
+            }
+            dl.damage_by(t, i, v.cut(x0, y0, x1 - x0, y1 - y0))
+        }
+        x0 = bx
+        y0 = by
+        x1 = ex
+        y1 = ey
+    }
+    if x1 > x0 { dl.damage_by(t, i, v.cut(x0, y0, x1 - x0, y1 - y0)) }
+    if spread { for p in parts { if p.x1 > p.x0 { dl.damage_by(t, i, v.cut(p.x0, p.y0, p.x1 - p.x0, p.y1 - p.y0)) } } }
+    dl.drawn[i] = rec
+    dl.patched_nodes = dl.patched_nodes + 1u64
+    if hi > lo { dl.mark_upload(k0 + lo, k0 + hi) }
+    written
 }
 
 /// Recompute inherited alpha in place and list the nodes whose value
@@ -1778,7 +2040,7 @@ fn DrawList.emit_run(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
         dl.fresh_cmds.push(empty_cmd(cmd_kind(t, i), lk.rec.layer_id))
     }
     let cap: u32 = 0u32
-    if room && t.has_text(i.to_u32()) && (t.fg[i] & 255u32) != 0u32 {
+    if room && (t.has_text(i.to_u32()) || t.kinds[i] == ovel.core.KIND_MARKS) && (t.fg[i] & 255u32) != 0u32 {
         dl.scratch.clear()
         // Hidden or faded text gets empty slots for every glyph it can
         // draw, and asks the atlas for none: it must not take the room of
@@ -2019,7 +2281,7 @@ fn DrawList.sync_nodes(mut dl: DrawList, t: ovel.core.Tree) -> u64 {
     while !regrow && k < t.committed.len() + dl.touched.len() {
         let i = if k < t.committed.len() { t.committed[k].to_u64() } else { dl.touched[k - t.committed.len()].to_u64() }
         if i < old_n {
-            let n = if dl.is_plain(t, i) { dl.patch_plain(t, i) } else { dl.patch_node(t, i) }
+            let n = if dl.is_plain(t, i) { dl.patch_plain(t, i) } else if t.kinds[i] == ovel.core.KIND_MARKS { dl.patch_marks(t, i) } else { dl.patch_node(t, i) }
             if n == OUTGROWN { regrow = true } else { written = written + n }
         }
         k = k + 1u64
@@ -2096,6 +2358,10 @@ fn DrawList.emit_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32) {
     }
     if t.kinds[i] == ovel.core.KIND_IMAGE {
         dl.emit_image(t, i, ink)
+        return
+    }
+    if t.kinds[i] == ovel.core.KIND_MARKS {
+        dl.emit_marks(t, i)
         return
     }
     let fid = t.font_of(i)
@@ -2701,7 +2967,12 @@ pub struct FrameBuffer {
     veils: (Veil, Veil)
     /// All of the frame is being drawn, so no kept picture counts.
     whole: bool
+    /// `DrawList.paints` after the paint it holds, or `NEVER`.
+    paints: u64
 }
+
+/// The frame buffer holds no whole paint of a draw list.
+const NEVER: u64 = 18446744073709551615u64
 
 /// Four corners between which a posed card is opaque, going round, and the
 /// place in painter's order that it has.
@@ -2767,6 +3038,7 @@ pub fn FrameBuffer.new(width: u32, height: u32, clear_rgba: u32) -> FrameBuffer 
         frosts: Vec.new<Frost>()
         veils: (Veil.new(), Veil.new())
         whole: false
+        paints: NEVER
     }
 }
 
@@ -2796,6 +3068,20 @@ fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     ((rb + (((rb - PAIR_ONE) >> 8u32) & PAIR)) & 0xFF00FF00u32) | (((g + ((g - 1u32) >> 8u32)) & 0xFF00u32) << 8u32) | 255u32
 }
 
+/// `blend_rgba` on eight pixels, each at its own alpha.
+@inline(always)
+@overflow(wrap)
+fn blend_eight(dst: simd<u32, 8>, src: u32, alpha: simd<u32, 8>) -> simd<u32, 8> {
+    let (pair, one, by) = (std.simd.u32x8.splat(PAIR), std.simd.u32x8.splat(PAIR_ONE), std.simd.u32x8.splat(8u32))
+    let (byte, two) = (std.simd.u32x8.splat(255u32), std.simd.u32x8.splat(16u32))
+    let keep = byte - alpha
+    let rb = ((dst >> by) & pair) * keep + std.simd.u32x8.splat((src >> 8u32) & PAIR) * alpha + std.simd.u32x8.splat(PAIR_ONE * 128u32)
+    let g = ((dst >> two) & byte) * keep + std.simd.u32x8.splat((src >> 16u32) & 255u32) * alpha + std.simd.u32x8.splat(128u32)
+    let rb_out = (rb + (((rb - one) >> by) & pair)) & std.simd.u32x8.splat(0xFF00FF00u32)
+    let g_out = (g + ((g - std.simd.u32x8.splat(1u32)) >> by)) & std.simd.u32x8.splat(0xFF00u32)
+    rb_out | (g_out << by) | byte
+}
+
 /// `src` at `alpha` over a `dst` of alpha `da`, as inside a group's layer:
 /// straight alpha, so the layer composites like one rect.
 fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
@@ -2814,13 +3100,25 @@ fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
 // wherever it lands.
 
 /// `rgba` at `alpha` over each pixel of `row`. An opaque one overwrites; only
-/// a see-through one pays for blending.
+/// a see-through one pays for blending, and what lies under a fill is mostly
+/// one color, which blends once.
 fn fill_row(mut row: [u32], rgba: u32, alpha: u32) {
     if alpha == 255u32 {
         std.slice.fill(mut row, rgba)
         return
     }
-    for i in 0..row.len() { row[i] = blend_rgba(row[i], rgba, alpha) }
+    if row.len() == 0u64 { return }
+    let under = row[0u64]
+    let over = blend_rgba(under, rgba, alpha)
+    let (unders, overs) = (std.simd.u32x8.splat(under), std.simd.u32x8.splat(over))
+    let at: u64 = 0u64
+    while at + 8u64 <= row.len() {
+        let dst = std.simd.u32x8.load_slice(row, at)
+        let out = if std.simd.boolx8.all(dst == unders) { overs } else { blend_eight(dst, rgba, std.simd.u32x8.splat(alpha)) }
+        std.simd.u32x8.store_slice(out, mut row, at)
+        at = at + 8u64
+    }
+    for i in at..row.len() { row[i] = if row[i] == under { over } else { blend_rgba(row[i], rgba, alpha) } }
 }
 
 /// `ink` over `row`, each pixel as far as `cover` of 255 says, and all of it
@@ -2829,12 +3127,30 @@ fn cover_row(mut row: [u32], cover: [u8], ink: u32, alpha: u32) {
     for i in 0..std.num.min(row.len(), cover.len()) {
         let cov = cover[i].to_u32()
         if cov == 0u32 { continue }
-        let a = (alpha * cov + 127u32) / 255u32
-        row[i] = if a >= 255u32 { ink } else { blend_rgba(row[i], ink, a) }
+        row[i] = blend_rgba(row[i], ink, (alpha * cov + 127u32) / 255u32)
     }
 }
 
+/// `cover_row` for the eight pixels of `row` from `at` on, whose covers are
+/// the bytes of `word`, the lowest first. A pixel with no cover stays as it is.
+@inline(always)
+@overflow(wrap)
+fn cover_eight(mut row: [u32], at: u64, word: u64, ink: u32, alpha: u32) {
+    let (lo, hi) = ((word & 4294967295u64).to_u32(), (word >> 32u32).to_u32())
+    let bytes = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]) >> std.simd.u32x8.from_array([0u32, 8u32, 16u32, 24u32, 0u32, 8u32, 16u32, 24u32])
+    let cov = bytes & std.simd.u32x8.splat(255u32)
+    let v = cov * std.simd.u32x8.splat(alpha) + std.simd.u32x8.splat(127u32)
+    let a = (v + std.simd.u32x8.splat(1u32) + (v >> std.simd.u32x8.splat(8u32))) >> std.simd.u32x8.splat(8u32)
+    let dst = std.simd.u32x8.load_slice(row, at)
+    std.simd.u32x8.store_slice(std.simd.u32x8.select(cov == std.simd.u32x8.splat(0u32), dst, blend_eight(dst, ink, a)), mut row, at)
+}
+
+/// The lowest `n` bytes of a word, all of it from 8 on.
+@inline(always)
+fn low_bytes(n: u64) -> u64 { if n >= 8u64 { std.u64.MAX } else { (1u64 << (n * 8u64)) - 1u64 } }
+
 pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
+    fb.paints = NEVER
     let n = fb.pixels.len()
     std.slice.fill(mut fb.pixels[0u64..n], rgba)
 }
@@ -3119,10 +3435,27 @@ pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, at
     let ax = (c.glyph >> 16u32).to_u64()
     let ay = (c.glyph & 65535u32).to_u64()
     let n = (v.x1 - v.x0).to_u64()
-    for py in v.y0..v.y1 {
-        let to = py.to_u64() * stride + v.x0.to_u64()
-        let from = (ay + (py - y).to_u64()) * aw + ax + (v.x0 - x).to_u64()
-        cover_row(mut fb.pixels[to..to + n], atlas.pixels[from..from + n], c.color, alpha)
+    let h = (v.y1 - v.y0).to_u64()
+    let to = v.y0.to_u64() * stride + v.x0.to_u64()
+    let from = (ay + (v.y0 - y).to_u64()) * aw + ax + (v.x0 - x).to_u64()
+    // Eight pixels at a time, where the rows after the last one hold eight more.
+    let wide = (n + 7u64) & (std.u64.MAX - 7u64)
+    if to + (h - 1u64) * stride + wide > fb.pixels.len() || from + (h - 1u64) * aw + wide > atlas.pixels.len() {
+        for r in 0..h { cover_row(mut fb.pixels[to + r * stride..to + r * stride + n], atlas.pixels[from + r * aw..from + r * aw + n], c.color, alpha) }
+        return
+    }
+    let last = low_bytes(n + 8u64 - wide)
+    for r in 0..h { cover_words(mut fb.pixels[to + r * stride..to + r * stride + wide], atlas.pixels[from + r * aw..from + r * aw + wide], last, c.color, alpha) }
+}
+
+/// `cover_row` in whole words. Of the last one only the bytes in `last` count.
+fn cover_words(mut row: [u32], cover: [u8], last: u64, ink: u32, alpha: u32) {
+    let at: u64 = 0u64
+    while at + 8u64 <= cover.len() && at + 8u64 <= row.len() {
+        let word = std.bytes.load_u64_le(cover, at)
+        if at + 8u64 == cover.len() { word = word & last }
+        if word != 0u64 { cover_eight(mut row, at, word, ink, alpha) }
+        at = at + 8u64
     }
 }
 
@@ -3216,29 +3549,60 @@ fn layer_pixels(dl: DrawList, layer_id: u16, fb: FrameBuffer) -> (i32, i32, Clip
 /// Rasterize every instance of every batch, each through its layer's view.
 pub fn rasterize(dl: DrawList, mut fb: FrameBuffer) {
     let all = fb.bounds()
+    fb.paints = NEVER
     fb.whole = true
     raster_within(dl, mut fb, all)
     fb.whole = false
 }
 
 /// Repaint only the damaged areas: clear each, then draw every instance cut
-/// to it. Returns the pixels repainted (0 when nothing changed) and forgets
-/// the damage. The rects never overlap, so no pixel is painted twice, and
-/// the result equals a full redraw at the cost of the damaged pixels.
+/// to it. A layer that scrolled is moved as it is, if `fb` holds the last
+/// paint, and only what came into view is drawn. Returns the pixels the
+/// damage covers (0 when nothing changed) and forgets the damage. The rects
+/// never overlap, so no pixel is painted twice, and the result equals a full
+/// redraw at the cost of the damaged pixels.
 pub fn repaint(mut dl: DrawList, mut fb: FrameBuffer, clear_rgba: u32) -> u64 {
-    let total: u64 = 0u64
-    let k: u64 = 0u64
-    while k < dl.damage.len() {
-        let area = dl.damage[k].intersect(fb.bounds())
-        if !area.is_empty() {
-            fb.clear_rect(area, clear_rgba)
-            raster_within(dl, mut fb, area)
-            total = total + area.area()
-        }
-        k = k + 1u64
+    let total = dl.damage_px(fb.bounds())
+    dl.settle_boxes()
+    // A posed card is seen elsewhere than where its layer has it.
+    let flat = dl.turned.len() == 0u64 && dl.plan.len() == 0u64
+    let slides = false
+    if dl.slide is .Some(s) && fb.paints == dl.paints && flat {
+        slides = true
+        dl.settle_slide(s)
+        for c in fb.slide(s) { add_rect(mut dl.rest, c) }
+    }
+    for k in 0..(if slides { dl.rest.len() } else { dl.damage.len() }) {
+        let area = (if slides { dl.rest[k] } else { dl.damage[k] }).intersect(fb.bounds())
+        if area.is_empty() { continue }
+        fb.clear_rect(area, clear_rgba)
+        raster_within(dl, mut fb, area)
     }
     dl.clear_damage()
+    fb.paints = dl.paints
     total
+}
+
+/// Move what a layer shows. Returns the parts of its area, one on each side,
+/// that nothing was moved into.
+fn FrameBuffer.slide(mut fb: FrameBuffer, s: Slide) -> [Clip; 2] {
+    let v = s.area.intersect(fb.bounds())
+    let to = Clip { x0: v.x0 + s.dx, y0: v.y0 + s.dy, x1: v.x1 + s.dx, y1: v.y1 + s.dy }.intersect(v)
+    if to.is_empty() { return [v, NO_CLIP] }
+    let (stride, n) = (fb.width.to_u64(), (to.x1 - to.x0).to_u64())
+    let from = (to.y0 - s.dy).to_u64() * stride + (to.x0 - s.dx).to_u64()
+    let at = to.y0.to_u64() * stride + to.x0.to_u64()
+    let rows = (to.y1 - to.y0).to_u64()
+    // Never over a row that is still to be moved.
+    for k in 0..rows {
+        let r = if s.dy > 0i32 { rows - 1u64 - k } else { k }
+        fb.pixels.copy_within(at + r * stride, from + r * stride, n)
+    }
+    if s.dy != 0i32 {
+        [Clip { y1: to.y0, ..v }, Clip { y0: to.y1, ..v }]
+    } else {
+        [Clip { x1: to.x0, ..v }, Clip { x0: to.x1, ..v }]
+    }
 }
 
 /// Rasterize, drawing only inside `limit`. An instance inside a group
@@ -3330,7 +3694,17 @@ fn raster_batch(dl: DrawList, mut fb: FrameBuffer, batch: Batch, limit: Clip) {
         let i = batch.first.to_u64()
         // A batch outside the area costs nothing.
         let end = if clip.is_empty() { i } else { i + batch.count.to_u64() }
+        let stop = i
         while i < end {
+            // Neither do the instances of a box outside it.
+            if i == stop {
+                let b = i / BOX_RUN
+                stop = std.num.min((b + 1u64) * BOX_RUN, end)
+                if b < dl.boxes.len() && dl.boxes[b].misses(dx, dy, clip) {
+                    i = stop
+                    continue
+                }
+            }
             let c = dl.cmds[i]
             let x = c.x - dx
             let y = c.y - dy

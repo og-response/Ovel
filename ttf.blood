@@ -242,6 +242,36 @@ pub fn Face.glyph_id(f: Face, code: u32) -> u32 {
     if g == 0u32 { 0u32 } else { (g + delta) & 65535u32 }
 }
 
+/// `glyph_id` of the codes from 0 to `n`, without `n`. The groups of a format
+/// 12 table lie in order, so it is read from the front once.
+pub fn Face.glyph_ids(f: Face, n: u32) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(n.to_u64())
+    if f.cmap_fmt != 12u32 {
+        for c in 0u32..n { out.push(f.glyph_id(c)) }
+        return out
+    }
+    let d = f.data.view_of()
+    let groups = u32_at(d, f.cmap + 12u64)
+    let (k, count) = (0u64, n.to_u64())
+    while k < groups && out.len() < count {
+        let g = f.cmap + 16u64 + k * 12u64
+        let (start, end, id) = (u32_at(d, g), u32_at(d, g + 4u64), u32_at(d, g + 8u64))
+        // Out of order: a broken table, which the search reads as it can.
+        if start < out.len() || end < start { break }
+        while out.len() < std.num.min(start, count) { out.push(0u32) }
+        while out.len() < std.num.min(end + 1u64, count) {
+            let to = id + out.len() - start
+            out.push(if to < f.glyphs.to_u64() { to.to_u32() } else { 0u32 })
+        }
+        k = k + 1u64
+    }
+    while out.len() < count {
+        let code = out.len().to_u32()
+        out.push(if k < groups { f.glyph_id(code) } else { 0u32 })
+    }
+    out
+}
+
 /// Advance width of glyph `gid` in font units.
 pub fn Face.advance(f: Face, gid: u32) -> u32 {
     let d = f.data.view_of()
@@ -623,6 +653,74 @@ pub fn Face.kerning(f: Face, left: u32, right: u32) -> i32 {
     total
 }
 
+/// `kerning` of every two of `gids`, those of the first one first. It reads
+/// what a table says of a glyph once, not once for every pair.
+pub fn Face.kerning_of(f: Face, gids: [u32]) -> Vec<i32> {
+    let d = f.data.view_of()
+    let n = gids.len()
+    let total = Vec.filled<i32>(n * n, 0i32)
+    let done = Vec.filled<bool>(n * n, false)
+    let by_id = Vec.with_capacity<(u32, u64)>(n)
+    for k in 0..n { by_id.push((gids[k], k)) }
+    by_id.sort()
+    let classes = Vec.filled<u64>(n, 0u64)
+    for sub in f.kern {
+        if sub == 0u64 {
+            for k in 0..n * n { done[k] = false }
+            continue
+        }
+        let fmt = u16_at(d, sub)
+        let (v1, v2) = (u16_at(d, sub + 4u64), u16_at(d, sub + 6u64))
+        let (cov, one, two) = (sub + u16_at(d, sub + 2u64).to_u64(), value_len(v1), value_len(v2))
+        if fmt == 2u32 { for k in 0..n { classes[k] = class_of(d, sub + u16_at(d, sub + 10u64).to_u64(), gids[k]) } }
+        for a in 0..n {
+            let .Some(ci) = coverage(d, cov, gids[a]) else { continue }
+            if fmt == 1u32 {
+                let set = sub + u16_at(d, sub + 10u64 + ci * 2u64).to_u64()
+                let (count, rec) = (u16_at(d, set).to_u64(), 2u64 + one + two)
+                let at: u64 = 0u64
+                for (g, b) in by_id {
+                    at = pair_from(d, set + 2u64, rec, at, count, g)
+                    if at >= count { break }
+                    let r = set + 2u64 + at * rec
+                    if u16_at(d, r) != g || done[a * n + b] { continue }
+                    total[a * n + b] = total[a * n + b] + x_advance(d, v1, r + 2u64)
+                    done[a * n + b] = true
+                }
+            } else if fmt == 2u32 {
+                let c1 = class_of(d, sub + u16_at(d, sub + 8u64).to_u64(), gids[a])
+                let (n1, n2) = (u16_at(d, sub + 12u64).to_u64(), u16_at(d, sub + 14u64).to_u64())
+                for b in 0..n {
+                    if done[a * n + b] { continue }
+                    if c1 < n1 && classes[b] < n2 {
+                        total[a * n + b] = total[a * n + b] + x_advance(d, v1, sub + 16u64 + (c1 * n2 + classes[b]) * (one + two))
+                    }
+                    done[a * n + b] = true
+                }
+            }
+        }
+    }
+    total
+}
+
+/// The first of `count` pair records at `set`, `rec` bytes each, that is not
+/// before `from` and whose second glyph is `g` or one after it. The steps
+/// grow, so a near one is found at once, and a far one still soon.
+fn pair_from(d: [u8], set: u64, rec: u64, from: u64, count: u64, g: u32) -> u64 {
+    let (lo, hi, step) = (from, from, 1u64)
+    while hi < count && u16_at(d, set + hi * rec) < g {
+        lo = hi + 1u64
+        hi = hi + step
+        step = step * 2u64
+    }
+    hi = std.num.min(hi, count)
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if u16_at(d, set + mid * rec) < g { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
 /// The X advance pair subtable `sub` gives `left` then `right`, if it
 /// applies to them.
 fn pair_value(d: [u8], sub: u64, left: u32, right: u32) -> Option<i32> {
@@ -678,14 +776,13 @@ struct Cover {
     /// Signed area each texel adds to its row; all 0 between two masks.
     acc: Vec<f32>
     /// Per row: the texels from the first to past the last that edges touch.
-    from: Vec<u32>
-    to: Vec<u32>
+    spans: Vec<(u32, u32)>
     /// A row of empty texels to copy from.
     blank: Vec<u8>
 }
 
 pub fn Raster.new() -> Raster {
-    Raster { outline: Outline.new(), cover: Cover { acc: Vec.new<f32>(), from: Vec.new<u32>(), to: Vec.new<u32>(), blank: Vec.new<u8>() } }
+    Raster { outline: Outline.new(), cover: Cover { acc: Vec.new<f32>(), spans: Vec.new<(u32, u32)>(), blank: Vec.new<u8>() } }
 }
 
 /// Rasterize glyph `gid` at `scale` pixels per font unit, shifted right by
@@ -755,7 +852,19 @@ pub fn Raster.styled(mut r: Raster, f: Face, gid: u32, scale: f32, sub_x: f32, s
 pub fn Raster.path(mut r: Raster, b: [u8], scale: f32, ox: f32, oy: f32, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: u64) {
     let stride = w + 2u64
     r.cover.start(stride, h)
-    let n = ovel.path.count(b)
+    let (nx, ny, dx, dy, n) = ovel.path.field(b)
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let right = if nx > 1u64 { dx * ix.to_f32() / (nx - 1u64).to_f32() } else { 0.0 }
+            let down = if ny > 1u64 { dy * iy.to_f32() / (ny - 1u64).to_f32() } else { 0.0 }
+            contours(mut r.cover, b, n, scale, ox + right * scale, oy + down * scale, stride, h)
+        }
+    }
+    r.cover.resolve(w, h, mut px, at, pitch)
+}
+
+/// The edges of the first `n` points of a path, `scale` pixels a unit.
+fn contours(mut cover: Cover, b: [u8], n: u64, scale: f32, ox: f32, oy: f32, stride: u64, h: u64) {
     let first: (f32, f32) = (0.0, 0.0)
     let prev: (f32, f32) = (0.0, 0.0)
     let open = false
@@ -763,16 +872,15 @@ pub fn Raster.path(mut r: Raster, b: [u8], scale: f32, ox: f32, oy: f32, w: u64,
     while i < n {
         if ovel.path.at(b, i) is .Some(p) {
             let q = (p.0 * scale + ox, p.1 * scale + oy)
-            if open { line(mut r.cover, stride, h, prev.0, prev.1, q.0, q.1) } else { first = q }
+            if open { line(mut cover, stride, h, prev.0, prev.1, q.0, q.1) } else { first = q }
             prev = q
             open = true
         } else {
-            if open { line(mut r.cover, stride, h, prev.0, prev.1, first.0, first.1) }
+            if open { line(mut cover, stride, h, prev.0, prev.1, first.0, first.1) }
             open = false
         }
         i = i + 1u64
     }
-    r.cover.resolve(w, h, mut px, at, pitch)
 }
 
 /// Make room for `h` rows of `stride` texels, with no edge in any.
@@ -783,11 +891,9 @@ fn Cover.start(mut c: Cover, stride: u64, h: u64) {
         k = k + 1u64
     }
     while c.blank.len() < stride { c.blank.push(0u8) }
-    c.from.clear()
-    c.to.clear()
+    c.spans.clear()
     for _ in 0..h {
-        c.from.push(stride.to_u32())
-        c.to.push(0u32)
+        c.spans.push((stride.to_u32(), 0u32))
     }
 }
 
@@ -801,10 +907,10 @@ fn Cover.resolve(mut c: Cover, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: 
     while row < h {
         let base = row * stride
         let out = at + row * pitch
-        let lo = std.num.min(c.from[row].to_u64(), w)
-        let hi = std.num.max(std.num.min(c.to[row].to_u64(), w), lo)
-        px.copy_from_slice(out, c.blank, 0u64, lo)
-        px.copy_from_slice(out + hi, c.blank, 0u64, w - hi)
+        let (from, to) = c.spans[row]
+        let lo = std.num.min(from.to_u64(), w)
+        let hi = std.num.max(std.num.min(to.to_u64(), w), lo)
+        px.copy_from_slice(out, c.blank, 0u64, w)
         let sum: f32 = 0.0
         let v: u8 = 0u8
         let x = lo
@@ -813,10 +919,10 @@ fn Cover.resolve(mut c: Cover, w: u64, h: u64, mut px: Vec<u8>, at: u64, pitch: 
             // Past an edge the coverage stays what it was.
             if a != 0.0 {
                 sum = sum + a
-                v = (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8()
+                v = (least(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u32().to_u8()
                 c.acc[base + x] = 0.0
             }
-            px[out + x] = v
+            if v != 0u8 { px[out + x] = v }
             x = x + 1u64
         }
         c.acc[base + w] = 0.0
@@ -911,6 +1017,32 @@ fn quad(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
 /// row: a pixel gets the part of the row's height the line spans times the
 /// part of the pixel left of the line, and the pixel after it the rest, so a
 /// running sum along the row gives each pixel's coverage.
+/// The pixel that `v` of 0 or more, and never far past a mask, is in. By way
+/// of 32 bits this takes half the time.
+@inline(always)
+fn whole(v: f32) -> u64 { v.to_u32().to_u64() }
+
+/// Of two numbers, both of them numbers: `std.f32.min` also asks for that.
+@inline(always)
+pub fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline(always)
+pub fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline(always)
+fn Cover.add(mut c: Cover, at: u64, here: f32, next: f32) {
+    c.acc[at] = c.acc[at] + here
+    c.acc[at + 1u64] = c.acc[at + 1u64] + next
+}
+
+/// An edge touches the texels `from` up to `to` of row `k`.
+@inline(always)
+fn Cover.reach(mut c: Cover, k: u64, from: u64, to: u64) {
+    let (a, b) = (from.to_u32(), to.to_u32())
+    let (was, end) = c.spans[k]
+    if a < was || b > end { c.spans[k] = (std.num.min(was, a), std.num.max(end, b)) }
+}
+
 fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f32) {
     if y0 == y1 { return }
     // A line that crosses the mask's left or right edge is cut there: the
@@ -918,19 +1050,17 @@ fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
     // line's own slope instead of one squeezed between the edges.
     let wedge = (stride - 2u64).to_f32()
     let zero: f32 = 0.0
-    let (left, right) = (std.f32.min(x0, x1), std.f32.max(x0, x1))
-    if left >= 0.0 && right <= wedge && std.f32.min(y0, y1) >= 0.0 {
+    let (left, right) = (least(x0, x1), most(x0, x1))
+    if left >= 0.0 && right <= wedge && least(y0, y1) >= 0.0 {
         // Most pieces of a curve stay in one pixel: its height, and the part
         // of it that is left of the line.
-        let (row, c) = (std.f32.min(y0, y1).to_u64(), left.to_u64())
-        if row < h && std.f32.max(y0, y1) <= (row + 1u64).to_f32() && right <= (c + 1u64).to_f32() {
+        let (row, c) = (whole(least(y0, y1)), whole(left))
+        if row < h && most(y0, y1) <= (row + 1u64).to_f32() && right <= (c + 1u64).to_f32() {
             let dy = y1 - y0
             let area = dy * (1.0 - ((left + right) * 0.5 - c.to_f32()))
             let at = row * stride + c
-            cover.acc[at] = cover.acc[at] + area
-            cover.acc[at + 1u64] = cover.acc[at + 1u64] + (dy - area)
-            cover.from[row] = std.num.min(cover.from[row], c.to_u32())
-            cover.to[row] = std.num.max(cover.to[row], c.to_u32() + 2u32)
+            cover.add(at, area, dy - area)
+            cover.reach(row, c, c + 2u64)
             return
         }
     } else {
@@ -946,45 +1076,43 @@ fn line(mut cover: Cover, stride: u64, h: u64, x0: f32, y0: f32, x1: f32, y1: f3
     let dir: f32 = if y1 > y0 { 1.0 } else { -1.0 }
     let (ax, ay, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
     let dxdy = (bx - ax) / (by - ay)
-    let ylo = std.f32.max(ay, 0.0)
-    let yhi = std.f32.min(by, h.to_f32())
+    let ylo = most(ay, 0.0)
+    let yhi = least(by, h.to_f32())
     if ylo >= yhi { return }
-    let k = ylo.to_u64()
+    let k = whole(ylo)
     // Where a row ends the next one begins.
     let r0 = ylo
-    let xa = std.f32.min(std.f32.max(ax + (r0 - ay) * dxdy, 0.0), wedge)
+    let xa = least(most(ax + (r0 - ay) * dxdy, 0.0), wedge)
     while r0 < yhi {
-        let r1 = std.f32.min((k + 1u64).to_f32(), yhi)
+        let r1 = least((k + 1u64).to_f32(), yhi)
         let dy = (r1 - r0) * dir
-        let xb = std.f32.min(std.f32.max(ax + (r1 - ay) * dxdy, 0.0), wedge)
+        let xb = least(most(ax + (r1 - ay) * dxdy, 0.0), wedge)
         let base = k * stride
-        let lo = std.f32.min(xa, xb)
-        let hi = std.f32.max(xa, xb)
+        let lo = least(xa, xb)
+        let hi = most(xa, xb)
         r0 = r1
         xa = xb
-        let ci = lo.to_u64()
+        let ci = whole(lo)
         let c0 = ci.to_f32()
-        cover.from[k] = std.num.min(cover.from[k], ci.to_u32())
-        cover.to[k] = std.num.max(cover.to[k], hi.to_u32() + 2u32)
+        cover.reach(k, ci, whole(hi) + 2u64)
         k = k + 1u64
         if hi - c0 <= 1.0 {
             // The piece stays in one pixel column.
             let area = dy * (1.0 - ((lo + hi) * 0.5 - c0))
-            cover.acc[base + ci] = cover.acc[base + ci] + area
-            cover.acc[base + ci + 1u64] = cover.acc[base + ci + 1u64] + (dy - area)
+            cover.add(base + ci, area, dy - area)
         } else {
             // Split it at each column edge; each part's height is its share of the width.
             let span = hi - lo
             let c = c0
+            let at = base + ci
             while c < hi {
-                let pa = std.f32.max(lo, c)
-                let pb = std.f32.min(hi, c + 1.0)
+                let pa = most(lo, c)
+                let pb = least(hi, c + 1.0)
                 let pdy = dy * (pb - pa) / span
-                let ci = c.to_u64()
                 let area = pdy * (1.0 - ((pa + pb) * 0.5 - c))
-                cover.acc[base + ci] = cover.acc[base + ci] + area
-                cover.acc[base + ci + 1u64] = cover.acc[base + ci + 1u64] + (pdy - area)
+                cover.add(at, area, pdy - area)
                 c = c + 1.0
+                at = at + 1u64
             }
         }
     }

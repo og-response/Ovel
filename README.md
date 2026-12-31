@@ -12,7 +12,7 @@ It combines:
 - **PNG (`png.blood`)**: `ovel.png.decode` reads a PNG file into a `Picture`: `0xRRGGBBAA` pixels, the color not multiplied by the alpha. It reads every color type and bit depth, palettes and their transparency, a transparent gray or RGB color, the five row filters and the deflate stream they are packed in, and it checks the stream's sum. Codes up to 9 bits long come from a table and longer ones bit by bit: a 1024×768 photo reads in 23 ms (`blood test --release`). A file it cannot follow gives `.None`. It never reads past the file's end, and a header that asks for more than 4096 × 4096 pixels or a side past 16384 is refused before anything is allocated.
 - **Zoom**: the kit works in units, and a one-line box is 11 units high in every font. `Tree.set_zoom(z)` draws `z` pixels per unit: node rects scale with their edges rounded, so neighbours still meet, and a TrueType font keeps its pixel size and pads its line box to 11 units, so a kit laid out for the bitmap font fits Inter at zoom 2 with no change. That holds while the font's ink is at most 10 units at the zoom, about 7 px of font size per unit of zoom (Inter 14 px from zoom 2). A taller font suits an app's own boxes; the kit's one-line boxes cannot hold it, and a line that does not fit its box is not drawn. The bitmap font scales by whole pixels. With the bitmap font at zoom 1, every pixel is as before. A TrueType font's sizes in units change with the zoom, and boxes the kit sized from it keep theirs: when the zoom changes, set fonts made for it and build the tree again. `Tree.set_scale(s)` is the screen's own scale on top of that, for a window that moved to another screen, 1.5 at 150%: rects and glyphs get `s` times more pixels, text is rasterized at its new size, and every size in units stays, so a page laid out at one scale fits at any other and no line wraps in a new place.
 - **Images (`image.blood`)**: `DrawList.images` keeps the app's pictures, `0xRRGGBBAA` pixels with straight alpha, and a `KIND_IMAGE` node shows one with `Tree.set_image`: one 32-byte instance. An image as large as its node in pixels is copied row by row, a 1920x1080 one in 0.3 ms, and stays sharp when rounding makes the node a pixel larger or smaller; any other size is stretched smoothly, in whole numbers, so the CPU and the GPU draw the same pixels. The pixels of an image never change: `add` gives a new id for new pixels, so an unchanged node costs nothing, and `remove` gives the buffer back for the next image. The Direct3D 11 host sends each image once, as a texture of its own. `Tree.set_fit` says how an image fills its node: stretched (`FIT_FILL`, until set), whole and in its proportions in the node's middle (`FIT_CONTAIN`), or over all of the node in its proportions, cut evenly at its edges (`FIT_COVER`); the fit stays when the node shows another image. The node's radius rounds the picture as it is drawn, a contained one by at most half its own shorter side. Both are worked out in whole pixels, the same steps on the CPU and in the GPU shader, and cost nothing more but in the rows of the rounded corners, which are drawn pixel by pixel.
-- **Render (`render.blood`)**: instanced `DrawList`: consecutive instances with the same pipeline and layer share one batch, and each keeps its own kind, rect and color. Rects, gradients and glyphs share the quad pipeline (its shader picks the fill by instance kind), so a feed of text rows is one draw per layer; glass reads the backdrop and has its own pipeline. `Tree.set_radius` rounds a box's corners: its fill is cut to the rounded rect, with the edge anti-aliased in sixteen steps. `Tree.set_soft` fades a box's fill over a width inside its edges, on each axis, and the two ramps multiply, as a blurred box fades: a shadow is a soft node a little larger than the card it is under. A soft node is only paint: `hit_test` passes through it to what is below. A node has one or the other, both in the node's radius column, so they cost no memory; glass stays square. The rect instance carries the shape in its glyph field in whole pixels, and its coverage is worked out in whole numbers, the same steps on the CPU and in the GPU shader, so both draw the same pixels. Opacity and visibility pass down the tree in one forward pass (a hidden or faded parent hides or fades its subtree) and scale the color alpha; hidden and fully transparent nodes draw nothing. `Tree.set_group` makes a node a group: its subtree draws at full alpha into an offscreen layer that composites with the node's opacity, so overlapping children of a half-transparent card do not show through each other, and children's opacity is relative to the group. A group's run starts with a `CMD_GROUP_BEGIN` instance (alpha and enclosing group), the run of its last node ends with a `CMD_GROUP_END`, and every instance names the group it draws into (`DrawCmd.group`); these go in their own `PIPE_GROUP` batches, where a GPU host switches render targets. A group composites where its last node draws, so a node outside it that is painted between draws under it. Groups nest, and their spans in the buffer may overlap without nesting. The software rasterizer keeps one frame-sized layer per group open at once, made on first use; fading a group rewrites one instance and repaints its subtree's area. Nothing of this runs before the first group. Each layer has a view (scroll offset + clip) applied at raster time. Each node owns a fixed run of instances (a background slot, then glyph slots; unused ones are zero-sized), and `DrawList.sync` does the least work that is correct: nothing when idle, the layer views only for a scroll that stays inside the encoded band, an in-place rewrite of the runs of changed nodes (and of nodes whose inherited alpha changed), with added nodes appended at the end of the buffer (they come last in painter order, unless `Tree.paint_after` moved them: `regrow` then puts them in between). When a node outgrows its run (a growing text, a first background) or a scroll leaves the band, `regrow` moves the runs of unchanged nodes in place with memory copies and lays out only the changed nodes, the ones that entered or left the band, and the added ones; a growing text then gets spare glyph slots, and so does every text that changed in place since the last layout, so the next longer text fits without one. A patch writes the background slot and the new glyphs, and clears only the slots the old text used past them. `sync` returns the instances it wrote: after a regrow, the fresh runs and the runs that moved, not the whole buffer. Nothing re-encodes the whole tree after the first frame. Runs skip nodes outside their layer's band: what the view shows plus one view size past each edge. Spare glyph slots and the empty slot a hidden node keeps cost 36 B each and draw nothing. Text nodes emit one `CMD_GLYPH` instance per visible character, word-wrapped to the node's width and cut at its height; a button centers its label. In a TrueType font a character is a `CMD_ATLAS` instance instead: its rect is the glyph's mask, placed at the pen with kerning, and its glyph field holds the mask's texel position in the atlas. Icons stay bitmap glyphs in any font. Damage tracking: each node is compared with how it looked at the last encode, and a layer whose view moved damages its clip. Damage is up to `MAX_DAMAGE` (8) rects that never overlap: a new rect absorbs the ones it overlaps or borders, and a ninth merges with the rect it wastes least on. `repaint` clears and redraws only those rects (one scissor rect each on a GPU), and the result equals a full redraw. Deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, glyphs, 1px borders, clipping), `diff_pixels` visual regression check, and `to_ppm()` image export.
+- **Render (`render.blood`)**: instanced `DrawList`: consecutive instances with the same pipeline and layer share one batch, and each keeps its own kind, rect and color. Rects, gradients and glyphs share the quad pipeline (its shader picks the fill by instance kind), so a feed of text rows is one draw per layer; glass reads the backdrop and has its own pipeline. `Tree.set_radius` rounds a box's corners: its fill is cut to the rounded rect, with the edge anti-aliased in sixteen steps. `Tree.set_soft` fades a box's fill over a width inside its edges, on each axis, and the two ramps multiply, as a blurred box fades: a shadow is a soft node a little larger than the card it is under. A soft node is only paint: `hit_test` passes through it to what is below. A node has one or the other, both in the node's radius column, so they cost no memory; glass stays square. The rect instance carries the shape in its glyph field in whole pixels, and its coverage is worked out in whole numbers, the same steps on the CPU and in the GPU shader, so both draw the same pixels. Opacity and visibility pass down the tree in one forward pass (a hidden or faded parent hides or fades its subtree) and scale the color alpha; hidden and fully transparent nodes draw nothing. `Tree.set_group` makes a node a group: its subtree draws at full alpha into an offscreen layer that composites with the node's opacity, so overlapping children of a half-transparent card do not show through each other, and children's opacity is relative to the group. A group's run starts with a `CMD_GROUP_BEGIN` instance (alpha and enclosing group), the run of its last node ends with a `CMD_GROUP_END`, and every instance names the group it draws into (`DrawCmd.group`); these go in their own `PIPE_GROUP` batches, where a GPU host switches render targets. A group composites where its last node draws, so a node outside it that is painted between draws under it. Groups nest, and their spans in the buffer may overlap without nesting. The software rasterizer keeps one frame-sized layer per group open at once, made on first use; fading a group rewrites one instance and repaints its subtree's area. Nothing of this runs before the first group. Each layer has a view (scroll offset + clip) applied at raster time. Each node owns a fixed run of instances (a background slot, then glyph slots; unused ones are zero-sized), and `DrawList.sync` does the least work that is correct: nothing when idle, the layer views only for a scroll that stays inside the encoded band, an in-place rewrite of the runs of changed nodes (and of nodes whose inherited alpha changed), with added nodes appended at the end of the buffer (they come last in painter order, unless `Tree.paint_after` moved them: `regrow` then puts them in between). When a node outgrows its run (a growing text, a first background) or a scroll leaves the band, `regrow` moves the runs of unchanged nodes in place with memory copies and lays out only the changed nodes, the ones that entered or left the band, and the added ones; a growing text then gets spare glyph slots, and so does every text that changed in place since the last layout, so the next longer text fits without one. A patch writes the background slot and the new glyphs, and clears only the slots the old text used past them. `sync` returns the instances it wrote: after a regrow, the fresh runs and the runs that moved, not the whole buffer. Nothing re-encodes the whole tree after the first frame. Runs skip nodes outside their layer's band: what the view shows plus one view size past each edge. Spare glyph slots and the empty slot a hidden node keeps cost 36 B each and draw nothing. Text nodes emit one `CMD_GLYPH` instance per visible character, word-wrapped to the node's width and cut at its height; a button centers its label. In a TrueType font a character is a `CMD_ATLAS` instance instead: its rect is the glyph's mask, placed at the pen with kerning, and its glyph field holds the mask's texel position in the atlas. Icons stay bitmap glyphs in any font. Damage tracking: each node is compared with how it looked at the last encode, and a layer whose view moved damages its clip. Damage is up to `MAX_DAMAGE` (8) rects that never overlap: a new rect absorbs the ones it overlaps or borders, and a ninth merges with the rect it wastes least on. `repaint` clears and redraws only those rects (one scissor rect each on a GPU), and the result equals a full redraw. On the CPU a layer that scrolled moves inside the frame buffer, and `repaint` draws only what came into view, what changed, and the ends of what stands still over the layer or under it. Deterministic headless RGBA8 `FrameBuffer` rasterizer (solid rects, alpha-blended glass, horizontal gradients, glyphs, 1px borders, clipping), `diff_pixels` visual regression check, and `to_ppm()` image export.
 - **Widgets (`widgets.blood`)**: retained theme-styled `panel`, `glass_card`, `button` (with its label), `gradient_text`, `text_block` (with its text), `label` (glyphs only), `badge` (sized to its text), `divider`, and `scroll_view` builders, `ellipsized(t, s, w)`, which shortens a title to one line that ends with an ellipsis, plus `text_width(t, s)`, `text_height(t, lines)` and `wrapped_lines(t, s, w)` for sizing in the tree's font. A scroll view sits in its parent's layer; its children go in a content layer clipped to the view. `button_tone` gives a button one of four tones: `BUTTON_PRIMARY` (the accent, as `button` has), `BUTTON_SECONDARY` (the raised surface), `BUTTON_GHOST` (accent text, no fill) and `BUTTON_DANGER`. Across the kit, boxes, buttons, fields and panels round their corners by `Theme.radius` (3 units; 0 keeps them square), and switches, sliders, chips, avatars, step markers and skeleton lines are round; tables, tabs and the drawer's edge stay square.
 - **Controls (`controls.blood`)**: stateful `checkbox`, `switch`, `radio_group`, `slider`, `progress_bar`, `tabs`, `text_input` and `text_area` (over `TextEditor`), `tooltip`, and `focus_ring`. A text field clips a scroll layer of its own that holds the selection, the text (or a muted placeholder) and the caret: `text_input` is one line that scrolls sideways to keep the caret in view, `text_area` wraps at the box width, takes Enter as a line break, moves by line with Up/Down (keeping the column) and scrolls down. Both select with Shift and any key that moves the caret, or Shift+click. `on_press` places the caret at the nearest character gap, selects the word on a double click and the line on a triple one, and `on_drag` goes on by the same unit. Ctrl or Option moves and deletes by word, Cmd up to the line's end; Ctrl+A, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z work. The field has no clipboard of its own: `on_key` returns a `KeyReply`, where `Copy(text)`, `Cut(text)` and `Paste` ask the host for it. `set_marked` shows the text an input method has not finished yet, which `content` leaves out, `caret_at` says where the caret is on the screen, and `on_wheel` scrolls without moving the caret. Each is a small struct of node ids and state; it reads its geometry back from the tree, so layout can move it. `on_click`, `on_press` and `on_key` take the node or key from `InputState` and say whether they used it. A change writes only the nodes that look different: a checkbox click patches one node in place.
 - **List (`list.blood`)**: `VirtualList`, a scroll view over a ring of row nodes sized to the view plus overscan. Row `r` lives in slot `r % pool`; a scroll moves the layer and rebinds only the rows that came into view. It keeps no copy of the rows: calls that may bind a row take the texts as a slice. `node_of` and `row_at` map rows to nodes and back; `set_rows` follows a feed that grows or shrinks. `set_row_h` gives a row its own height: the list then keeps heights and a running sum of row tops up to the last such row (8 B a row), finds the first row in view by binary search, and moves the scroll with a row above the view so the view stays still. `resize` follows a new view size. The ring grows when the view gets taller or a row gets shorter than any before; it never shrinks.
@@ -20,7 +20,7 @@ It combines:
 - **Text (`text.blood`)**: FNV-1a `ShapeCache`, greedy `wrap_text`/`wrap_into` (counts characters, not bytes; `wrap_into` reuses its buffer), and `TextEditor` with selection, `select_all`, `insert`, `backspace`, `delete_forward`, `place`, `move_left`/`move_right` (Shift extends), `selected`, `move_word`, `delete_word`, `select_word`, `set_marked` for unfinished input, and undo/redo. A word ends at spaces, signs and line breaks; Chinese and Japanese, which put no spaces between words, go by runs of one script. The text is a byte buffer edited in place; the history is a log of edits whose bytes share one arena, capped at 128 steps and 16 KiB (the oldest quarter goes past either), so a warm edit, undo or redo allocates nothing. Backspace and arrows step over whole UTF-8 characters (Cyrillic, emoji).
 - **Overlay & Motion (`overlay.blood`)**: z-ordered `OverlayStack` (modal, popover, tooltip, toast) with Escape dismissal and auto-pruning `AnimPool` (settled springs are dropped immediately for 0 idle CPU).
 - **Accessibility (`a11y.blood`)**: flat semantic `SemTree` (`Window`, `Group`, `Button`, `Text`, `TextInput`, `ScrollArea`, `Modal`, `List`, `Checkbox`, `Switch`, `Radio`, `Slider`, `ProgressBar`, `Tab`) with a state value per node (checked, selected index, or thousandths) and dirty-only announcement flushing.
-- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, `DrawList.sync`, a repaint of the damaged area only, and a11y deltas. `HeadlessHost.with_capacity` sizes the tree and draw list up front. `FramePacket.encoded_cmds` reports the instances written each frame and `damage_px` the pixels repainted; `HeadlessHost.damage` keeps the rects themselves, for a host that presents only what changed. `resize` gives the frame a new size and repaints all of it, `set_scale` follows the screen's scale, `size` is the window in kit units, and `needs_frame` says whether the next step has anything to do. `Event` is what any window tells the app, in kit units.
+- **Host (`host.blood`)**: pure-Blood `FramePacket` platform contract + `HeadlessHost` stepping animations, dirty commit, `DrawList.sync`, a repaint of the damaged area only, and a11y deltas. `HeadlessHost.with_capacity` sizes the tree and draw list up front. `FramePacket.encoded_cmds` reports the instances written each frame and `damage_px` the pixels of the damaged area; `HeadlessHost.damage` keeps the rects themselves, for a host that presents only what changed. `resize` gives the frame a new size and repaints all of it, `set_scale` follows the screen's scale, `size` is the window in kit units, and `needs_frame` says whether the next step has anything to do. `Event` is what any window tells the app, in kit units.
 - **Windows host (`win/`)**: `WinHost` puts a tree in a window and draws it with Direct3D 11. The C side, `ovel_win.c`, holds the window, the device, a flip-model swap chain and the GPU buffers, and turns window messages into a queue of five-int events; the Blood side, `host.blood`, decides what to send. A frame copies to the GPU only the instance spans `DrawList.sync` wrote (`DrawList.uploads`, up to 8 spans, nearest ones merged), new images, the atlas's dirty rect and the layer views, then draws once per damage rect, scissored, and presents those rects only. Instances keep their 32 bytes on the GPU: one vertex buffer, one draw of 4 vertices per instance, and one shader (`quad.hlsl`) that picks rect, gradient, bitmap glyph or atlas glyph by kind and clips by the layer's view. A group draws into its own layer and composites with its alpha. With nothing changed a frame draws nothing, and `wait(WAIT_EVENT)` sleeps in the message wait; `WAIT_TICK` wakes at the next vertical blank, or twice a second while the window is hidden (minimized, or on a locked screen), and then nothing is drawn until it shows again. Layer views go to the GPU in whole pixels, cut as the CPU cuts them, in a buffer that grows with the tree's layers. Messages are pumped on a fiber of their own, so frames go on while the window is dragged or sized. A lost device (a driver update, a reset) is made again and the frame drawn whole. A process has one host. Off Windows, `stub.c` answers every call, `WinHost.open` gives `.None`, and the rest of the workspace builds and runs as before. Its tests draw scenes on Windows' software rasterizer (WARP) and compare every pixel with the CPU rasterizer: fills, blends, glass, images, bitmap and TrueType text, a faded group, a scrolled layer, a second frame drawn from its damage rects, twenty groups open at once, a scroll by a fraction of a pixel, and a layer numbered past 300. `shaders.sh` compiles the shader into `shaders.h`, which is committed, so a build needs only clang and the Windows SDK.
 - **Window (`window/`)**: `WindowHost` puts a `HeadlessHost` in a system window: `open`, `poll(wait)` for the events since the last call, `frame` to step and copy only the damaged rects to the window, and `close`; also `set_title`, `set_theme` for the title bar, `set_cursor`, `set_min_size`, `clipboard`, `set_clipboard`, and `wake` for another thread, for which a program provides `Waker` beside `Native`. `open_frameless` opens it on Windows without the system's title bar, for an app that draws a bar of its own: `set_frame_areas` says which rects drag the window and which are its minimize, maximize and close buttons, and Windows still resizes it from its edges, snaps it, offers the places to snap to over the maximize button, maximizes it on a double click of the bar, keeps a maximized one on the screen and gives it its shadow. `minimize`, `toggle_maximize`, `restore` and the `Maximized` event go with it. On Linux and macOS the window opens with the system's bar, `is_frameless` is false and these commands and that event do not work yet. `ask_file` shows the system's own dialog and returns at once, so the window goes on drawing; the path comes as a `File` event, the same one a file dropped on the window brings (on Linux only the dialog, from `zenity` or `kdialog`). `ask_save` shows the save dialog with a title, a suggested name and the endings to save as; it asks before an existing file, and the path comes as a `SavePath` event. `open_url` opens an `http`, `https` or `mailto` address with the system's program for it, and `open_folder` shows a folder in the file manager; neither ever runs a file. A resize or a new screen scale has reached the frame buffer before its event comes. An input method's unfinished text comes as `ImeMarked`, for `TextInput.set_marked`, and the finished one as `ImeCommit`; a press or a lost focus ends the unfinished text before the app hears of it. `set_text_caret` takes `TextInput.caret_at`: the input method opens its list of words there, and while no text field has the focus it leaves the keys alone; when the app moves the focus itself, what was unfinished in the old field is dropped. `poll` sleeps while nothing changes and comes back at the next display tick while something does, so an idle window costs no CPU. The C side is one file per system, behind the same functions: `win32.c`, with the window on a thread of its own, so it keeps drawing while the user drags an edge, and `x11.c` for Linux, on Xlib alone, which a Wayland desktop runs through XWayland and which takes the scale and the theme from the desktop's settings, and `cocoa.m` for macOS, on AppKit, which opens windows on the main thread only. Its test runs a real window that stays off the screen, sends it the system's own messages, and compares the window's pixels with the frame buffer.
 - **Showcase (`showcase.blood`)**: `run_settings` builds a 240×160 settings panel from every control and drives it with pointer and key input through `HeadlessHost`: a checkbox click writes 4 instances (the box, the mark and the focus ring) and repaints a 16×16 box, and a list scroll writes none. `run_workspace` is an end-to-end AI glass workspace driven through `HeadlessHost`: streamed Markdown blocks become feed rows that show their text (markers stripped), sized to their wrapped lines and stacked by the flex solver, scrolling the feed moves pixels with 0 dirty nodes and 0 re-encoded instances and repaints only the feed viewport, the header fade repaints only the header, and the final frame equals a full redraw.
@@ -32,6 +32,7 @@ It combines:
 - **Surfaces (`surfaces.blood`)**: pieces that hold content and move it: `accordion`, `dialog` (modal, Escape cancels), `drawer` (slides in a scroll layer), `toaster` (fades each toast as a group), `popover`, `split_pane`, `table` (sorts by a column, numbers as numbers; a drag of a column's right edge sets its width, at least `COL_MIN`, and the columns to its right follow), `tree_view` (the outline of a document or a tree of files: only the rows in view have nodes, so thousands of entries cost a screenful; long titles end with an ellipsis), `scroll_area` and `virtual_grid` (a ring of cells that the app fills, such as page thumbnails: it says which cells enter and leave, each row can have its own height, and one cell is chosen). They lean on what the core does cheaply: a hidden node hides its subtree, a scroll layer moves its content in O(1), and a group fades as one layer.
 - **Paths and gradients (`path.blood`)**: `ovel.path.Path` holds the corners of a shape (`point`, `close`) or makes one: a `stroke`, a `star`, a `sector` of a ring, or any shape SVG path data draws. `svg(d, view_w, view_h, w, h, stroke)` reads M, L, H, V, C, S, Q, T, A and Z, absolute and relative, a command repeating while numbers follow it (it stops at the first thing it cannot read and keeps what came before), and fits the view box to a box `w` by `h` units from the node's corner: scaled evenly and centered, as SVG does. A `stroke` of 0 fills by the nonzero rule; a wider one draws the lines that wide in the view's units, with round ends and joins. `Shape` builds the same in code (`move_to`, `line_to`, `quad_to`, `cubic_to`, `arc_to` with one of four `Arc` ways, `circle`, `close`) for `Path.shape`. Curves and round joins become corners within 0.03 of a unit; a stroke is one outline round each line, so its edge is covered once, and strokes that cross in one path add up. The fit is made when the path is set: a node that changes size needs its path again. A `KIND_PATH` node draws it in its text color, smooth at any zoom, from a mask in the glyph atlas: one 32-byte instance. A shape that changes is drawn again over its old mask, so an animated one takes no more room. Two kinds of shape up to 32 pixels a side keep their masks instead, one for each quarter of a pixel: one that only moves (24 masks at most), and one that `comes_back` marked, for the few steps of a mark that turns. `Tree.set_gradient` runs a box's fill, or a text's letters, from one color to another, left to right; a box keeps its rounded corners.
 - **Lines (`Tree.set_line`, `Tree.set_slope`, `Tree.set_box`)**: a `KIND_LINE` node is a straight stroke with round ends, or the fill on one side of a line. The shader and the CPU work out its coverage from the two ends, so it needs no mask: one that moves every frame costs one instance. The width is at most 15 pixels.
+- **Marks (`Tree.add_marks`, `line_mark`, `box_mark`)**: a `KIND_MARKS` node is many lines and plain boxes that belong together, each in its own color, as the sparks of a click or the streets of a map. A mark looks as a node of its own would, for 64 B with its instance instead of about 160. `put_mark` and `end_marks` change some of them: only those are written, and only where they were and are is drawn again.
 - **Charts (`charts.blood`)**: `chart` draws series of bars, lines and areas over one axis that ends at round numbers, with a legend, and shows the values of a place under the pointer or by the arrow keys; `ring_chart` cuts a ring into shares with a list beside it. New values write only what looks different and allocate nothing.
 - **Color (`color.blood`)**: `color_panel`, with an area for saturation and brightness, a strip of hues, a field for the code and ready colors; `Hsv`, `hex` and `from_hex` on their own.
 - **Motion (`motion.blood`)**: `rolling_number`, whose digits roll to the next value, `carousel`, whose slides move one scroll layer, and `hover_card`. Each has a `tick(t, dt)` that says whether it still moves; while one does, set `HeadlessHost.ticking`, so frames keep coming.
@@ -122,18 +123,18 @@ In Organza's repository: `cargo run --release -p organza-perf -- --headless --au
 
 Scenes: **Spinner** turns the toolbar spinner; **ScrollSidebar** scrolls the sidebar; **ScrollPage** scrolls the components page; **ScrollTable** scrolls the table; **RefreshTable** updates a third of the first 2,000 rows every 33 ms; **ScrollList** scrolls the message list.
 
-Medians of three rounds, run in turn on one PC: Intel Core i5-10500, Intel UHD Graphics 630, 32 GB, Windows 11. Organza at commit `7bfd57a`; both release builds. Ovel's median frame is 4.4× to 20.5× shorter.
+Medians of three rounds, run in turn on one Windows 11 PC with a fast video card while little else ran on it. Ovel at commit `af1067a`, Organza at `fb826d8`; both release builds. Ovel's median frame is 3.1× to 19.8× shorter.
 
 Frame time in µs, median and p95 of 240 frames:
 
 | Scene | Ovel, median | Ovel, p95 | Organza, median | Organza, p95 |
 |---|---:|---:|---:|---:|
-| Spinner | **8.6** | 31.0 | 42.5 | 99.1 |
-| ScrollSidebar | **2.6** | 33.9 | 48.3 | 96.5 |
-| ScrollPage | **2.4** | 31.8 | 49.1 | 102 |
-| ScrollTable | **13.0** | 49.4 | 171 | 341 |
-| RefreshTable | **21.0** | 57.2 | 92.2 | 183 |
-| ScrollList | **6.0** | 50.7 | 104 | 224 |
+| Spinner | **5.0** | 13.4 | 18.8 | 42.9 |
+| ScrollSidebar | **1.6** | 29.1 | 23.3 | 42.6 |
+| ScrollPage | **1.6** | 18.8 | 21.6 | 39.8 |
+| ScrollTable | **9.2** | 47.0 | 84.1 | 133 |
+| RefreshTable | **12.4** | 28.5 | 38.0 | 80.6 |
+| ScrollList | **2.2** | 65.8 | 43.5 | 122 |
 
 Instances written to the buffer the GPU reads, a frame on average, and their size: 32 B each in Ovel, 64 B in Organza. Both scroll by moving a layer. Organza keeps every instance of a layer encoded, so a scroll writes only the rows a virtual list brings in. Ovel keeps instances only for what shows plus one view past each edge, and writes more each time the scroll leaves that band.
 
@@ -143,38 +144,40 @@ Instances written to the buffer the GPU reads, a frame on average, and their siz
 | ScrollSidebar | 107.8 | 3.4 | 0.0 | 0.0 |
 | ScrollPage | 54.5 | 1.7 | 0.0 | 0.0 |
 | ScrollTable | 152.3 | 4.9 | 82.7 | 5.3 |
-| RefreshTable | 46.1 | 1.5 | 0.1 | 0.0 |
-| ScrollList | 218.2 | 7.0 | 52.5 | 3.4 |
+| RefreshTable | 46.1 | 1.5 | 0.2 | 0.0 |
+| ScrollList | 284.4 | 9.1 | 52.5 | 3.4 |
 
-Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added.
+Finished pixels: frame work plus drawing, median µs. Ovel repaints its damage rects on the CPU at 1280×820. Organza draws the frame on the GPU and waits for the GPU to finish, at 1× (1280×820) and at its default 2× (2560×1640); its two medians are added. A slower card takes longer: with the older versions of both, on a PC with Intel UHD Graphics 630, these were 862 to 1,771 µs at 1× and 852 to 3,921 at 2×, and Ovel's 12 to 615.
 
 | Scene | Ovel, CPU | Organza, GPU 1× | Organza, GPU 2× |
 |---|---:|---:|---:|
-| Spinner | **11.9** | 862 | 852 |
-| ScrollSidebar | **217** | 1,058 | 1,648 |
-| ScrollPage | **517** | 1,359 | 2,909 |
-| ScrollTable | **558** | 1,771 | 3,921 |
-| RefreshTable | **112** | 1,142 | 1,832 |
-| ScrollList | **615** | 1,234 | 2,004 |
+| Spinner | **6.9** | 230 | 213 |
+| ScrollSidebar | **80.7** | 502 | 489 |
+| ScrollPage | **164** | 482 | 486 |
+| ScrollTable | **208** | 579 | 586 |
+| RefreshTable | **59.1** | 491 | 494 |
+| ScrollList | **213** | 536 | 531 |
 
 Memory:
 
 | Measure | Ovel | Organza | BamboUI |
 |---|---:|---:|---:|
-| process, peak | **10.1 MiB** | 37.4 MiB | - |
-| heap, biggest scene | **6.9 MiB** | 9.9 MiB | - |
-| a tree node | **46 B** | 904 B | - |
+| process, peak | **12.4 MiB** | 42.4 MiB | - |
+| heap, biggest scene | **2.9 MiB** | 4.0 MiB | - |
+| heap, with the pixels Ovel draws | 6.9 MiB | **4.0 MiB** | - |
+| a tree node | **46 B** | 368 B | - |
 | a GPU instance | **32 B** | 64 B | 128 B |
 
 What it does not show:
 
 - Ovel's frame time is the wall time of the frame's work on the main thread. Organza's is its main thread's CPU time. Wall time also counts waits, so this favors Organza.
-- These numbers are with Ovel's 5×7 bitmap font. Ovel also draws TrueType fonts now, with kerning and a glyph atlas but no shaping; Organza shapes text. On the gallery page (808 instances), the first frame in Inter takes 0.5 ms against 0.07 ms in the bitmap font, most of it rasterizing glyphs into the atlas, and a changed label then takes 4 µs. The atlas holds 68 KB, and the font file stays in memory (402 KB for Inter).
+- These numbers are with Ovel's 5×7 bitmap font. Ovel also draws TrueType fonts now, with kerning and a glyph atlas but no shaping; Organza shapes text. On the gallery page (814 instances), the first frame in Inter takes 0.58 ms against 0.08 ms in the bitmap font, most of it rasterizing glyphs into the atlas, and a changed label then takes under 2 µs. The atlas holds 70 KB, and the font file stays in memory (402 KB for Inter).
 - Ovel's tree has about half the nodes for the same screen (485 against 932 on the table page), because a text lives in its node.
-- Organza's process holds a GPU device even with no window; Ovel makes none. Organza's heap is the most it held at once, read with a counting allocator added to `organza-perf` for this measure only. Ovel's is every byte allocated to build the scene and draw it once, freed or not, with its 4 MiB CPU framebuffer, so it is an upper bound.
+- Organza's process holds a GPU device even with no window; Ovel makes none. Organza's peak is what it held after these six scenes. Its heap is the most it held at once in any of them, read with a counting allocator added to `organza-perf` for this measure only. Ovel's is every byte allocated to build the scene and prepare its first frame, freed or not, so it is an upper bound. To draw the pixels too, it adds a 4 MiB framebuffer; Organza's pixels are in the memory of the video card, which is not counted.
+- Organza's time to finished pixels is mostly a wait for the GPU, and twice the scale takes no longer on this card. Ovel's is all the work of one thread.
 - The tables above run without a window. The instance table counts what each frame writes for a GPU; the finished-pixels table sets Ovel's CPU rasterizer against Organza's GPU. The window measures are below.
 - Organza's three workspace scenes are not built in Ovel.
-- From round to round, a median moved by up to 38% for Ovel and 33% for Organza.
+- From round to round, a median moved by up to 10% for Ovel and 15% for Organza.
 
 ### Single components
 
@@ -213,7 +216,7 @@ These came later: medians of five rounds, with Organza at commit `80090b4`, and 
 | a drum that turns | **1.6** | 5.4 | **6** | 47 | **104** | 320 |
 | 12 items of an endless row | **0.5** | 4.8 | **24** | 75 | **40** | 257 |
 | the line between two pictures | **0.7** | 2.9 | **4** | 13 | **94** | 1,063 |
-| 150 pieces of confetti | 16.7 | **9.6** | | | **315** | 852 |
+| 150 pieces of confetti | **8.7** | 9.6 | | | **309** | 852 |
 | a card that opens to a page | **0.5** | 3.4 | **2** | 14 | 5,452 | **2,837** |
 
 What is around an assistant, text that lives and what follows the pointer came after those: medians of three rounds, with Organza at commit `192d214`:
@@ -228,7 +231,7 @@ What is around an assistant, text that lives and what follows the pointer came a
 | a prompt box while the assistant works | **6.4** | 52.6 | **16** | 32 | **22** | 8,007 |
 | the trail behind the pointer | **2.7** | 2.8 | **5** | 6 | **46** | 661 |
 | the ring around the pointer | **0.3** | 0.8 | **0.4** | 7 | **20** | 287 |
-| sparks of a click | 1.6 | **0.9** | **5** | 6 | **37** | 431 |
+| sparks of a click | 1.1 | **0.9** | **4** | 6 | **34** | 431 |
 | a raised button that is pressed | **0.3** | 2.1 | **3** | 11 | **245** | 1,341 |
 | a loading screen, 1280x800, that opens | **2.8** | 4.9 | **15** | 52 | **152** | 638 |
 | a ball under 600x300 pixels of glass | **0.2** | 0.5 | **2** | 12 | **1,523** | 2,620 |
@@ -239,20 +242,22 @@ The small things of a day came last: medians of three rounds, with the same Orga
 
 | A frame that changes | Ovel, median µs | Organza, median µs | Ovel, KB a copy | Organza, KB a copy | Ovel draws, µs | Organza draws, µs |
 |---|---:|---:|---:|---:|---:|---:|
-| a map, 376x180, that follows a route | **0.5** | 2.8 | 23 | **18** | **318** | 1,676 |
-| the place in a waveform | **0.4** | 2.6 | 14 | **13** | **1** | 249 |
-| 49 columns of dots | **1.2** | 7.2 | 61 | **25** | **1** | 774 |
+| a map, 376x180, that follows a route | **0.4** | 2.8 | **14** | 18 | **318** | 1,676 |
+| the place in a waveform | **0.4** | 2.6 | **12** | 13 | **1** | 249 |
+| 49 columns of dots | **1.3** | 7.1 | **8** | 25 | **1** | 774 |
 | a countdown whose digits roll | **0.4** | 1.4 | **4** | 51 | **9** | 190 |
 | eyes that follow the pointer | **0.4** | 0.6 | **2** | 4 | **0.03** | 193 |
 | 7 bars of which another is picked | **0.4** | 0.6 | **6** | 37 | **10** | 699 |
-| a strip of 7 days | 0.6 | **0.5** | **7** | 51 | **13** | 172 |
-| a journey | 4.0 | **3.2** | **14** | 19 | **14** | 556 |
+| a strip of 7 days | **0.4** | 0.5 | **6** | 51 | **13** | 172 |
+| a journey | 3.8 | **3.1** | **13** | 19 | **14** | 556 |
 | a button that plays and pauses | **0.38** | 0.42 | **1** | 7 | **5** | 215 |
-| a pulse line of 110 values | **1.7** | 2.9 | 16 | **6** | **58** | 296 |
+| a pulse line of 110 values | **1.0** | 2.9 | 8 | **6** | **63** | 296 |
 
-The journey stays the longer one in Ovel: its plane is drawn anew in each frame, as it turns while it moves. The strip is even: what counts there is one frame in twenty, in which Organza takes 5.5 µs and Ovel never more than 0.8.
+The journey stays the longer one in Ovel, by 0.7 µs: its plane turns while it moves, so its shape is drawn anew in each frame, on the CPU. The pulse line keeps 2 KB more: each of its 110 lines is there as the app put it and as the GPU reads it. The dots of the copies are one picture, 6 KB, that all of them share.
 
 The rows of the thinking steps, the trail, the sparks, the bars, the days, the journey, the button, the pulse line and the tags were measured again on 2026-12-31 after work on them: medians of 25 rounds in turn with Organza on one core, their drawing in Organza as before. A box or a line that moves is now compared and written on a shorter way, text that only fades keeps its glyphs, a small icon that moves keeps a mask for each quarter of a pixel, and a mark that goes through the same few shapes (`Path.comes_back`) has each drawn once.
+
+The confetti, the sparks, the days, the journey, the dots, the map and the pulse line were measured once more after that, the same way. Many lines and boxes that belong together are one node now (`Tree.add_marks`), and a field of dots keeps the shape of one dot (`Path.again`). Over all frames the sparks take both 1.0 µs.
 
 The parts of a window, measured the same way:
 
@@ -268,7 +273,7 @@ In the last three most frames change nothing in Organza, so its medians are thos
 
 Organza's voice ball is a shader, so its cost is all in the drawing; Ovel works the picture out on the CPU, 30 times a second at most, and none while the ball is idle.
 
-Ovel is slower where each frame changes everything (confetti, sparks: each piece is a node that is compared and written), and its CPU draws large cards in depth on one thread, where lavapipe uses all four.
+Ovel's CPU draws large cards in depth on one thread, where lavapipe uses all four.
 
 The look that these ten have since then, with an edge, a shadow and light on their tops, takes the same time a frame to within 0.13 µs, and has their drawing take up to a third longer: 1.87 ms after 1.45 for the launch bar, 0.57 after 0.43 for the island, on another machine than the table's.
 
@@ -310,15 +315,16 @@ Drawing is not in the table above, and is no measure of a video card: this conta
 
 With `--auto`, `--only SCENE`, `--frames N` and `--no-activate`, the same program opens a 1280×820 window, times the screen's scale, and runs the scenes in it on the Direct3D 11 host with `organza-perf`'s flags and report lines, so one tool outside both processes can measure the two. Text is Inter at 14 px when `fonts/` is next to the program, as in Organza.
 
-Both showcases at rest, the first page drawn, measured from outside the process over 6 s:
+Both showcases at rest, the first page drawn, measured from outside the process over 6 s, medians of three starts on the same PC:
 
 | Measure | Ovel | Organza |
 |---|---:|---:|
 | CPU | 0 ms | 0 ms |
-| working set | **26.0 MB** | 36.4 MB |
-| private bytes | **13.4 MB** | 16.6 MB |
-| threads | **4** | 7 |
+| working set | **43.2 MB** | 48.5 MB |
+| private bytes | 62.0 MB | **60.2 MB** |
+| threads | 59 | **28** |
 
+- What a process holds here depends on the driver of the video card: with Intel UHD Graphics 630, older versions of Ovel and Organza held 13.4 and 16.6 MB of private bytes, in 4 and 7 threads.
 - The scene frame rates and CPU per frame in a window need the window on screen: while it is hidden, Windows holds back its presents, and Ovel draws nothing at all. They are not in this README yet.
 
 ## Ovel and BamboUI
@@ -334,7 +340,7 @@ What its source at `ed4e365` shows:
 | Text | 5×7 bitmap font, or TrueType with kerning and an atlas; no shaping | FreeType, HarfBuzz, ICU: shaping, bidi, any script |
 | Graphics | Direct3D 11 on Windows, one C file; a CPU rasterizer for tests and headless runs | Dawn on Vulkan, D3D12 or Metal |
 | A change costs | the changed slots of the changed nodes | a paint, a relayout inside a fixed box, or a full layout |
-| Repaint | up to 8 damage rects | damage rects over a kept frame; the whole frame past 60% of it |
+| Repaint | up to 8 damage rects; a scroll on the CPU moves the pixels | damage rects over a kept frame; the whole frame past 60% of it |
 
 ## Ovel vs real `pkg/ui` (`compare/`)
 
@@ -348,31 +354,31 @@ On Windows this compiles the C stubs of `pkg/ui`. Blood accepts their MSVC heade
 
 Frame kinds: **color** changes the background of one visible row; **text** changes the text of one visible row, as a streamed token does; **grow** streams a text into one visible row, 4 to 88 characters, 4 more each frame; **append** adds a row to the feed, as a chat does with a new message; **scroll** moves the feed 2 px. Variants: **all rows** keeps every row as a node (Ovel) or declares every row each frame inside `v.scroll` (`pkg/ui`); **window** keeps only the visible rows and overscan: `v.list` with `ui.VList` in `pkg/ui`, and `ovel.list.VirtualList` (31 row nodes) in Ovel. The program also prints both Ovel window variants with 13 px **Inter** in place of the 5×7 font.
 
-Median µs per frame, with heap allocations over the 200 frames in brackets. One release build on one Windows PC; two more runs stayed within about 10%, except cold, which is a single sample and moves by up to 50%.
+Median µs per frame, with heap allocations over the 200 frames in brackets: medians of fifteen runs of one release build on one Windows 11 PC, whose clock counts in steps of 0.1 µs. The first frame is a single sample in each run and moves by up to 40%.
 
 | Frame | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---|---:|---:|---:|---:|---:|
-| cold (build + first frame) | 236 (15) | 1,689 (13) | **47** (8) | 157 (6) | 471 (8) |
-| idle | 0.1 (0) | 0.1 (0) | 0.1 (0) | 0.0 (0) | 0.1 (0) |
-| color | **0.3** (0) | 689 (0) | **0.3** (0) | 30 (0) | 4.4 (0) |
-| text | **5.2** (0) | 709 (0) | **0.3** (0) | 30 (0) | 8.0 (0) |
-| grow | **5.5** (1) | 711 (0) | **0.5** (2) | 31 (0) | 9.3 (2) |
-| append | **9.9** (1) | 785 (241) | **0.2** (0) | 31 (0) | 0.2 (0) |
-| scroll | **0.1** (0) | 408 (0) | **0.2**, p95 3.4 (1) | 32 (0) | 217 (1) |
+| cold (build + first frame) | **208** (21) | 887 (13) | **39** (14) | 95 (6) | 297 (59) |
+| idle | 0.1 (0) | 0.0 (0) | 0.1 (0) | 0.0 (0) | 0.1 (0) |
+| color | **0.2** (0) | 448 (0) | **0.2** (0) | 19.2 (0) | 3.1 (0) |
+| text | **4.0** (0) | 452 (0) | **0.4** (0) | 19.2 (0) | 4.4 (0) |
+| grow | **4.3** (1) | 451 (0) | **0.6** (2) | 19.4 (0) | 5.3 (2) |
+| append | **7.4** (1) | 504 (241) | **0.2** (0) | 19.2 (0) | 0.2 (0) |
+| scroll | **0.1** (0) | 287 (0) | **0.2**, p95 5.5 (1) | 20.4 (0) | 94.2 (1) |
 
 Heap bytes allocated from creating the window state to the end of the first frame (`std.perf.heap_bytes()` counts every allocation, freed or not):
 
 | Ovel, all rows | `pkg/ui`, all rows | Ovel, window | `pkg/ui`, window | Ovel, window + CPU raster |
 |---:|---:|---:|---:|---:|
-| **354 KB** | 21,317 KB | **89 KB** | 20,905 KB | 1,964 KB (1,875 KB of it the 800×600 framebuffer) |
+| **360 KB** | 21,524 KB | **90 KB** | 21,111 KB | 2,057 KB (1,875 KB of it the 800×600 framebuffer) |
 
 Ovel's share includes the per-node bookkeeping that lets a frame move runs in place instead of encoding again (about 6 B a node) and the group each instance draws into (4 B an instance).
 
 What it shows:
 
-- A change frame rewrites only the changed row's run (26 instances), so even with all 1,000 rows as nodes Ovel is 100× faster than `pkg/ui` with a virtual list. The text frame's 5.2 µs is mostly the flex solver re-run over 1,000 rows, which this benchmark does on every text change.
+- A change frame rewrites only the changed row's run (26 instances), so even with all 1,000 rows as nodes Ovel is about 100× faster than `pkg/ui` with a virtual list. The text frame's 4.0 µs is mostly the flex solver re-run over 1,000 rows, which this benchmark does on every text change.
 - A scroll does not touch the instance buffers while it stays inside the encoded band (one screenful past each edge): only the layer offset moves. Leaving the band regrows the buffer in place.
-- Streaming and new messages stay cheap: a growing text patches its run while it fits and regrows the buffer when it does not, and an appended row is laid out at the end of the buffer. With all rows as nodes, most of the 5–9 µs is the flex solver re-run over 1,000 rows, which this benchmark does on every change.
+- Streaming and new messages stay cheap: a growing text patches its run while it fits and regrows the buffer when it does not, and an appended row is laid out at the end of the buffer. With all rows as nodes, most of the 4–7 µs is the flex solver re-run over 1,000 rows, which this benchmark does on every change.
 - Ovel makes 0 allocations on repeated warm frames, like `pkg/ui`. The few in the grow, append and windowed scroll frames come from buffers growing to fit longer texts and more rows; they then keep their size. `pkg/ui`'s all-rows append allocates once per new row.
 
 What it does not show:
@@ -391,38 +397,38 @@ IMGUI=<folder> CLAY=<folder> LVGL=<folder> sh compare-native/run.sh
 
 It runs on Linux and needs Blood, Rust, Clang, Python 3, the headers of fontconfig, and the sources of the three C and C++ libraries. The `compare-native` workflow fetches them at the measured versions, runs the script, and keeps the logs and pictures of the last frame.
 
-Median µs per frame over 200 frames, then the median of five rounds, on one GitHub runner (AMD EPYC 9V45, 4 cores), so do not mix these numbers with the tables above. **First frame** builds the window and loads the font, once a round. A second run got a runner with an Intel Xeon 6975P-C: the times were up to 57% longer, and the ratios to Ovel with Inter differed by at most 21%.
+Median µs per frame over 200 frames, then the median of five rounds, on one GitHub runner (Intel Xeon 6975P-C, 4 cores), so do not mix these numbers with the tables above. **First frame** builds the window and loads the font, once a round. A second run got a runner with an Intel Xeon Platinum 8370C: the times were up to 55% longer, and the ratios to Ovel with Inter differed by at most 22%. Only Slint's append, under half a microsecond, moved more.
 
 Until the frame is ready for the GPU:
 
 | Library | Language | color | text | grow | append | scroll | scroll, p95 | first frame |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Ovel**, Inter | Blood | 0.58 | 0.53 | 0.92 | 0.11 | 0.13 | 3.0 | 1,307 |
-| Ovel, 5×7 font | Blood | 0.22 | 0.21 | 0.32 | 0.11 | 0.13 | 2.1 | 15.9 |
-| Clay 0.14 | C | 5.3 | 5.3 | 5.4 | 5.3 | 5.5 | 5.7 | 324 |
-| iced 0.14 | Rust | 5.2 | 8.8 | 12.3 | 5.2 | 5.9 | 118 | 482 |
-| Dear ImGui 1.93 | C++ | 6.0 | 6.0 | 6.1 | 5.9 | 5.9 | 6.1 | 743 |
-| `pkg/ui` 0.0.26 | Blood | 16.9 | 17.0 | 17.0 | 17.0 | 17.9 | 18.5 | 90.8 |
-| egui 0.38 | Rust | 21.2 | 27.8 | 32.3 | 21.5 | 22.2 | 32.0 | 2,479 |
-| Masonry 0.5 (Xilem) | Rust | 27.0 | 67.6 | 71.8 | 53.1 | 56.9 | 148 | 2,443 |
-| GPUI 0.3 | Rust | 99.0 | 111 | 127 | 97.4 | 105 | 131 | 2,800 |
+| **Ovel**, Inter | Blood | 0.17 | 0.83 | 1.44 | 0.16 | 0.24 | 6.2 | 501 |
+| Ovel, 5×7 font | Blood | 0.17 | 0.42 | 0.59 | 0.16 | 0.23 | 5.2 | 25.4 |
+| Clay 0.14 | C | 6.2 | 6.2 | 6.2 | 6.1 | 6.3 | 6.8 | 311 |
+| iced 0.14 | Rust | 6.2 | 10.6 | 15.5 | 6.2 | 7.1 | 145 | 493 |
+| Dear ImGui 1.93 | C++ | 7.3 | 7.2 | 7.4 | 7.1 | 7.2 | 7.6 | 723 |
+| `pkg/ui` 0.0.28 | Blood | 21.4 | 21.5 | 21.4 | 21.4 | 22.5 | 25.9 | 105 |
+| egui 0.38 | Rust | 25.1 | 33.5 | 39.1 | 25.8 | 26.6 | 38.0 | 2,580 |
+| Masonry 0.5 (Xilem) | Rust | 30.2 | 69.6 | 77.2 | 57.2 | 58.6 | 165 | 2,209 |
+| GPUI 0.3 | Rust | 114 | 127 | 146 | 113 | 121 | 152 | 2,858 |
 
 Until the pixels are painted on the CPU:
 
 | Library | Language | color | text | grow | append | scroll | scroll, p95 | first frame |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Ovel**, Inter | Blood | 5.8 | 8.0 | 11.2 | 0.11 | 193 | 204 | 1,603 |
-| Ovel, 5×7 font | Blood | 2.8 | 5.2 | 6.0 | 0.11 | 119 | 128 | 227 |
-| LVGL 9.6 | C | 7.0 | 10.6 | 15.2 | 0.26 | 200 | 212 | 1,290 |
-| Slint 1.19 | Rust | 43.7 | 41.1 | 54.1 | 0.14 | 380 | 399 | 6,338 |
-| iced 0.14 | Rust | 108 | 84.5 | 108 | 66.2 | 4,344 | 4,991 | 3,912 |
+| **Ovel**, Inter | Blood | 4.3 | 5.6 | 7.7 | 0.20 | 22.1 | 32.0 | 818 |
+| Ovel, 5×7 font | Blood | 3.6 | 4.5 | 5.7 | 0.20 | 22.0 | 29.7 | 316 |
+| LVGL 9.6 | C | 8.8 | 13.1 | 18.9 | 0.31 | 291 | 316 | 1,352 |
+| Slint 1.19 | Rust | 50.8 | 47.8 | 63.4 | 0.20 | 453 | 486 | 6,758 |
+| iced 0.14 | Rust | 139 | 110 | 137 | 93.7 | 5,338 | 6,235 | 4,255 |
 
 What to know before reading them:
 
 - One row changes at a time, and that is the case Ovel is built for: it changes the node it is told to change. Clay, Dear ImGui, egui, iced and GPUI declare the visible window again each frame, so the app does not have to track what changed. The tables say nothing about a page where everything changes at once.
 - The first table does not compare equal outputs. Clay, iced and `pkg/ui` hand over strings that the renderer still has to turn into glyphs; the others hand over placed glyphs.
-- A scroll in Ovel moves a layer, and one frame in eleven brings in a row. The p95 column shows those frames.
-- Most of Ovel's first frame with Inter is loading the font: 1.5 of 1.9 ms in a run that timed it apart. iced has read the fonts of the system before its clock starts.
+- A scroll in Ovel moves a layer, and one frame in eleven brings in a row. The p95 column shows those frames. On the CPU Ovel moves the pixels that are there and draws only what came into view; LVGL draws the whole window again.
+- Nearly all of Ovel's first frame with Inter is the font, loading it and drawing its glyphs: with the 5×7 font that frame takes 25.4 µs. iced has read the fonts of the system before its clock starts.
 - egui, GPUI, Masonry, Slint and Dear ImGui use their own virtual lists. For iced, Clay and LVGL the program picks the visible rows.
 - GPUI runs in its test platform with accessibility off. LVGL draws its built-in Montserrat at 14 px, the others Inter at 13 px.
 - Every number here fits into the 16,667 µs of a frame at 60 Hz. The gain is CPU time, not smoothness.

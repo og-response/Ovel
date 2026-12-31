@@ -409,14 +409,14 @@ test "confetti: it lets clicks through, has fallen after a while, and uses its n
     assert !c.tick(mut t, 0.016) && t.len() == 1u64
     for _ in 0..9u64 { c.burst(mut t) }
     let nodes = t.len()
-    assert nodes == 1u64 + 4u64 * ovel.reel.PIECES
+    assert nodes == 5u64
     for _ in 0..60u64 { assert c.tick(mut t, 0.016) }
     let up: u64 = 0u64
-    for id in c.pieces { if t.bg[id.to_u64()] != 0u32 { up = up + 1u64 } }
+    for id in c.bursts { for k in 0..ovel.reel.PIECES { if t.mark_at(t.marks_of(id), k).color != 0u32 { up = up + 1u64 } } }
     assert up > 300u64
     for x in 0..30u64 { assert ovel.input.hit_test(t, x.to_f32() * 10.0, 100.0) == page }
     while c.tick(mut t, 0.016) {}
-    for id in c.pieces { assert t.bg[id.to_u64()] == 0u32 }
+    for id in c.bursts { for k in 0..ovel.reel.PIECES { assert t.mark_at(t.marks_of(id), k).color == 0u32 } }
     c.burst(mut t)
     assert t.len() == nodes && c.tick(mut t, 0.016)
     c.finish(mut t)

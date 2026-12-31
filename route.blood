@@ -211,10 +211,12 @@ pub fn route_map(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     let inner = t.add_node(view, ovel.core.KIND_BOX, still, x, y, w, h, 0u32, theme.text)
     let ground = t.add_scroll_layer(inner)
     let (street, park, house, water) = (mix(theme.surface, theme.text_muted, 0.27), mix(theme.surface, theme.ok, 0.17), mix(theme.surface, theme.text_muted, 0.09), mix(theme.surface, 0x5B93C9FFu32, 0.22))
-    patches(mut t, inner, ground, plan.houses, x, y, house, 2.0)
-    patches(mut t, inner, ground, plan.parks, x, y, park, 4.0)
-    for s in plan.water { draw(mut t, inner, ground, s, x, y, water) }
-    for s in plan.streets { draw(mut t, inner, ground, s, x, y, street) }
+    let land = Vec.new<ovel.core.Mark>()
+    patches(mut land, plan.houses, x, y, house, 2.0)
+    patches(mut land, plan.parks, x, y, park, 4.0)
+    for s in plan.water { draw(mut land, t.zoom, s, x, y, water) }
+    for s in plan.streets { draw(mut land, t.zoom, s, x, y, street) }
+    let _ = t.add_mark_list(inner, ground, land)
     let route = rounded(plan.route)
     let n = route.len()
     let m = RouteMap { view, layer: ground, gone: (0.0, 0.0), route, far: Vec.with_capacity<f32>(n), ahead: Vec.with_capacity<u32>(n), tip: 0u32, arrow: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), way: (0.0, 0.0), at: ovel.motion.glide(clamp01(value), 0.6), passed: 0u64, line: theme.accent, past: mix(theme.surface, theme.accent, 0.36), x, y, w, h }
@@ -290,16 +292,13 @@ fn rounded(points: [(f32, f32)]) -> Vec<(f32, f32)> {
     out
 }
 
-fn patches(mut t: ovel.core.Tree, parent: u32, layer: u16, list: [(f32, f32, f32, f32)], x: f32, y: f32, ink: u32, r: f32) {
-    for b in list {
-        let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x + b.0, y + b.1, b.2, b.3, ink, 0u32)
-        t.set_radius(id, r)
-    }
+fn patches(mut land: Vec<ovel.core.Mark>, list: [(f32, f32, f32, f32)], x: f32, y: f32, ink: u32, r: f32) {
+    for b in list { land.push(ovel.core.box_mark(x + b.0, y + b.1, b.2, b.3, r, ink)) }
 }
 
 /// A line through the points of `s`, from (`x`, `y`) on.
-fn draw(mut t: ovel.core.Tree, parent: u32, layer: u16, s: Stroke, x: f32, y: f32, ink: u32) {
-    let most = WIDEST / t.zoom
+fn draw(mut land: Vec<ovel.core.Mark>, zoom: f32, s: Stroke, x: f32, y: f32, ink: u32) {
+    let most = WIDEST / zoom
     let n = if s.width > most { ((s.width - most) / (0.7 * most)).ceil().to_u64() + 1u64 } else { 1u64 }
     let thick = std.f32.min(s.width, most)
     for i in 1..s.points.len() {
@@ -308,8 +307,7 @@ fn draw(mut t: ovel.core.Tree, parent: u32, layer: u16, s: Stroke, x: f32, y: f3
         for k in 0..n {
             let aside = if n > 1u64 { (s.width - thick) * (k.to_f32() / (n - 1u64).to_f32() - 0.5) } else { 0.0 }
             let (nx, ny) = (-(by - ay) / long * aside, (bx - ax) / long * aside)
-            let id = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, ink, 0u32)
-            t.set_line(id, x + ax + nx, y + ay + ny, x + bx + nx, y + by + ny, thick)
+            land.push(ovel.core.line_mark(x + ax + nx, y + ay + ny, x + bx + nx, y + by + ny, thick, ink))
         }
     }
 }
