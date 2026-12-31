@@ -75,6 +75,17 @@ jobs:
           if command -v cygpath > /dev/null; then dir=$(cygpath -w "$dir"); fi
           echo "$dir" >> "$GITHUB_PATH"
 
+      # A build uses the compiled shaders in win/shaders.h, so they have to be
+      # those of quad.hlsl. The new file is in the log, to commit.
+      - name: Compare the compiled shaders with their source
+        if: runner.os == 'Windows'
+        run: |
+          sh win/shaders.sh
+          git diff --quiet --ignore-space-at-eol -- win/shaders.h && exit 0
+          echo "::error::win/shaders.h is not what win/shaders.sh makes of quad.hlsl"
+          echo "BEGIN shaders.h"; tr -d '\r' < win/shaders.h; echo "END shaders.h"
+          exit 1
+
       - name: Check
         run: |
           blood --version

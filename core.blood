@@ -11,6 +11,13 @@ pub const KIND_GLASS: u8 = 4u8
 pub const KIND_CANVAS: u8 = 5u8
 /// A shape from `set_path`, drawn in the node's text color.
 pub const KIND_PATH: u8 = 6u8
+/// A straight stroke, or the fill on one side of a straight line, in the
+/// node's background color: `Tree.set_line` and `Tree.set_slope` place it. It
+/// takes no mask, so one that moves every frame costs an instance. The line
+/// runs down to the right in the first kind and up to the right in the
+/// second. It is only paint: `hit_test` passes through it.
+pub const KIND_LINE: u8 = 7u8
+pub const KIND_LINE_UP: u8 = 8u8
 
 /// Node state bitflags (1 byte).
 pub const FLAG_DIRTY: u8 = 1u8
@@ -330,6 +337,38 @@ pub fn Tree.is_gradient(t: Tree, i: u64) -> bool {
     (t.flags[i] & FLAG_GRADIENT) != 0u8
 }
 
+/// Make a `KIND_LINE` node the line from (`ax`, `ay`) to (`bx`, `by`),
+/// `thick` units wide with round ends. A line is at most 15 pixels wide.
+pub fn Tree.set_line(mut t: Tree, id: u32, ax: f32, ay: f32, bx: f32, by: f32, thick: f32) requires thick > 0.0 {
+    t.set_shape(id, thick)
+    let is_up = (by < ay) != (bx < ax)
+    t.set_kind(id, if is_up { KIND_LINE_UP } else { KIND_LINE })
+    let _ = t.set_rect(id, std.f32.min(ax, bx) - 0.5 * thick, std.f32.min(ay, by) - 0.5 * thick, std.f32.abs(bx - ax) + thick, std.f32.abs(by - ay) + thick)
+}
+
+/// Make a `KIND_LINE` node the fill below the line from (`ax`, `ay`) to
+/// (`bx`, `by`), down to the lower of the two, or with `above` the fill over
+/// it, up to the higher. `bx` is right of `ax`; the sides are whole pixels.
+pub fn Tree.set_slope(mut t: Tree, id: u32, ax: f32, ay: f32, bx: f32, by: f32, above: bool) requires bx >= ax {
+    t.set_shape(id, if above { -1.0 } else { 0.0 })
+    t.set_kind(id, if by < ay { KIND_LINE_UP } else { KIND_LINE })
+    let _ = t.set_rect(id, ax, std.f32.min(ay, by), bx - ax, std.f32.abs(by - ay))
+}
+
+/// Make a line or slope node a plain square box.
+pub fn Tree.set_box(mut t: Tree, id: u32, x: f32, y: f32, w: f32, h: f32) {
+    t.set_shape(id, 0.0)
+    t.set_kind(id, KIND_BOX)
+    let _ = t.set_rect(id, x, y, w, h)
+}
+
+fn Tree.set_kind(mut t: Tree, id: u32, kind: u8) {
+    let i = id.to_u64()
+    if t.kinds[i] == kind { return }
+    t.kinds[i] = kind
+    mark_dirty(mut t, id)
+}
+
 /// Give a `KIND_PATH` node its shape, if it differs from the one it has. The
 /// shape's corners are in units from the node's top-left corner, and what
 /// lies outside the node's rect is cut off. The path takes the place of the
@@ -565,7 +604,8 @@ pub fn Tree.set_soft(mut t: Tree, id: u32, w: f32) requires w >= 0.0 {
 }
 
 /// The radius column holds both: a radius when positive, a soft edge's
-/// width when negative.
+/// width when negative. For a line it is the width, or 0 for the fill below
+/// the line and negative for the one above.
 fn Tree.set_shape(mut t: Tree, id: u32, v: f32) {
     let idx = id.to_u64()
     if t.radius[idx] == v {
