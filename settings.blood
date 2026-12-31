@@ -1,0 +1,310 @@
+/// Ovel Settings — a page of settings: the places at the left, the settings
+/// of the open one in groups at the right, and a search over all of them.
+namespace ovel.settings
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// Around the settings, and beside the words in a group.
+const AROUND: f32 = 12.0
+const INSET: f32 = 8.0
+/// Over the settings of a page, for its title.
+const HEAD: f32 = 26.0
+/// The most width of the settings.
+const WIDEST: f32 = 360.0
+const FIELD: f32 = 17.0
+/// How far a page comes up when it opens.
+const RISE: f32 = 7.0
+
+/// A setting: the index of its page, the title of its group (settings with the
+/// same one that follow each other are in one box) and its own title. `hint`
+/// says more under it, and `keywords` are more words for the search.
+@derive(Eq, Show)
+pub struct Setting {
+    page: u64
+    group: str
+    title: str
+    hint: str = ""
+    keywords: str = ""
+    /// The height that its control needs.
+    control_h: f32 = 18.0
+}
+
+struct Row {
+    node: u32
+    /// The words and the control are on a layer of their own, so that the
+    /// whole setting moves with two writes.
+    layer: u16
+    line: u32
+    group: u64
+    page: u64
+    made_y: f32
+    at_y: f32
+    h: f32
+    shows: bool
+    /// All that the search reads, in small letters.
+    words: str
+}
+
+struct Group {
+    title: u32
+    has_title: bool
+    box_id: u32
+    page: u64
+}
+
+/// The settings page. Give each setting its control: a node added to
+/// `row(i)`, on the layer `row_layer(i)`, that begins at `control_x(i, w)`
+/// and has its middle at `control_y(i)`. The control keeps its state while
+/// its setting is hidden.
+pub struct Settings {
+    node: u32
+    side: ovel.sidebar.Sidebar
+    search: ovel.controls.TextInput
+    view: u32
+    layer: u16
+    titles: Vec<u32>
+    groups: Vec<Group>
+    rows: Vec<Row>
+    nothing: [u32; 2]
+    page: u64
+    searches: bool
+    x: f32
+    y: f32
+    w: f32
+    scroll: f32
+    content: f32
+    rise: ovel.motion.Glide
+    /// What the layer is moved by, with the scroll and the rise in it.
+    moved: f32
+}
+
+fn small(s: str) -> str {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(s) { out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A page with `pages` as the places of its sidebar. It fills the box, and
+/// the settings scroll. `side` is how wide the list of the pages is.
+pub fn settings(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pages: [ovel.sidebar.Item], list: [Setting], side: f32, x: f32, y: f32, w: f32, h: f32) -> Settings requires pages.len() > 0u64 && w > side + 4.0 * AROUND {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.bg, theme.text)
+    t.set_radius(node, 2.0 * theme.radius)
+    t.set_edge(node, theme.border)
+    let back = t.add_node(node, ovel.core.KIND_BOX, layer, x + 0.5, y + 0.5, side - 0.5, h - 1.0, theme.surface, theme.text)
+    t.set_radius(back, 2.0 * theme.radius - 0.5)
+    let glass = ovel.display.smooth_icon(mut t, back, layer, ovel.icons.SEARCH, x + 10.0, y + 11.0, 8.0, theme.text_muted)
+    let search = ovel.controls.text_input(mut t, back, layer, theme, "Search settings", x + 19.0, y + 7.0, side - 25.0)
+    t.set_bg(search.box_id, 0u32)
+    t.set_edge(search.box_id, 0u32)
+    t.move_to(glass, x + 10.0, y + 7.0 + 0.5 * (t.h[search.box_id.to_u64()] - 8.0))
+    let bar = ovel.sidebar.sidebar(mut t, back, layer, theme, pages, x, y + 7.0 + FIELD, side, h - 11.0 - FIELD, 0u64)
+    t.set_bg(bar.view, 0u32)
+    let _ = t.add_node(node, ovel.core.KIND_BOX, layer, x + side, y, 0.5, h, theme.border, theme.text)
+    let vx = x + side + 0.5
+    let view = t.add_node(node, ovel.core.KIND_SCROLL, layer, vx, y + 0.5, w - side - 1.0, h - 1.0, 0u32, theme.text)
+    let inner = t.add_scroll_layer(view)
+    let left = vx + AROUND
+    let wide = std.f32.min(w - side - 1.0 - 2.0 * AROUND, WIDEST)
+    let s = Settings {
+        node, side: bar, search, view, layer: inner, titles: Vec.new<u32>(), groups: Vec.new<Group>(), rows: Vec.new<Row>(), nothing: [NO_NODE, NO_NODE]
+        page: 0u64, searches: false, x: left, y: y + 0.5, w: wide, scroll: 0.0, content: 0.0, rise: ovel.motion.glide(0.0, 0.26), moved: 0.0
+    }
+    for p in pages { s.titles.push(ovel.widgets.label_in(mut t, view, inner, theme, ovel.core.FONT_TITLE, p.title, left, y).node_id) }
+    let line = ovel.widgets.text_height(t, 1u64)
+    for i in 0..list.len() {
+        let page = std.num.min(list[i].page, pages.len() - 1u64)
+        let is_next = i > 0u64 && list[i - 1u64].page == list[i].page && list[i - 1u64].group == list[i].group
+        if !is_next {
+            let title = ovel.widgets.label(mut t, view, inner, theme, list[i].group, left + 1.0, y).node_id
+            t.set_fg(title, theme.text_muted)
+            let box_id = t.add_node(view, ovel.core.KIND_BOX, inner, left, y, wide, 1.0, theme.surface, theme.text)
+            t.set_radius(box_id, theme.radius + 1.5)
+            t.set_edge(box_id, theme.border)
+            s.groups.push(Group { title, has_title: list[i].group != "", box_id, page })
+        }
+        let words_h = if list[i].hint == "" { line } else { 2.0 * line + 1.0 }
+        let rh = std.f32.max(std.f32.max(words_h, list[i].control_h) + 9.0, 27.0).round()
+        let row = t.add_node(view, ovel.core.KIND_BOX, inner, left, y, wide, rh, 0u32, theme.text)
+        let own = t.add_scroll_layer(row)
+        let rule = t.add_node(row, ovel.core.KIND_BOX, own, left + INSET, y, wide - INSET, 0.5, theme.border, theme.text)
+        let top = y + 0.5 * (rh - words_h)
+        let _ = ovel.widgets.label(mut t, row, own, theme, list[i].title, left + INSET, top)
+        if list[i].hint != "" {
+            let hint = ovel.widgets.label(mut t, row, own, theme, list[i].hint, left + INSET, top + line + 1.0).node_id
+            t.set_fg(hint, theme.text_muted)
+        }
+        let words = small("${list[i].title} ${list[i].hint} ${list[i].keywords} ${list[i].group} ${pages[page].title}")
+        s.rows.push(Row { node: row, layer: own, line: rule, group: s.groups.len() - 1u64, page, made_y: y, at_y: y, h: rh, shows: true, words })
+    }
+    let (a, b) = ("No settings found", "Try another word.")
+    let mid = left + 0.5 * wide
+    let one = ovel.widgets.label_in(mut t, view, inner, theme, ovel.core.FONT_STRONG, a, left, y + 60.0).node_id
+    t.move_to(one, mid - 0.5 * t.w[one.to_u64()], y + 60.0)
+    let two = ovel.widgets.label(mut t, view, inner, theme, b, mid - 0.5 * ovel.widgets.text_width(t, b), y + 76.0).node_id
+    t.set_fg(two, theme.text_muted)
+    s.nothing = [one, two]
+    s.arrange(mut t)
+    s
+}
+
+pub fn Settings.row(s: Settings, i: u64) -> u32 { s.rows[i].node }
+
+pub fn Settings.row_layer(s: Settings, i: u64) -> u16 { s.rows[i].layer }
+
+/// Where a control of the width `w` begins, to stand at the right of setting `i`.
+pub fn Settings.control_x(s: Settings, w: f32) -> f32 { s.x + s.w - INSET - w }
+
+/// Where the middle of the control of setting `i` is.
+pub fn Settings.control_y(s: Settings, i: u64) -> f32 { s.rows[i].made_y + 0.5 * s.rows[i].h }
+
+/// Shows the open page, or all that the search finds, from the top down.
+fn Settings.arrange(mut s: Settings, mut t: ovel.core.Tree) {
+    let q = small(s.search.content())
+    let words = Vec.new<str>()
+    for part in std.text.split(q, " ") { if part != "" { words.push(part.clone()) } }
+    s.searches = words.len() > 0u64
+    let line = ovel.widgets.text_height(t, 1u64)
+    let pen = s.y + AROUND
+    let (page, group) = (s.titles.len(), s.groups.len())
+    let top = pen
+    let finds = Vec.with_capacity<bool>(s.rows.len())
+    for r in s.rows {
+        let is_found = !s.searches && r.page == s.page
+        if s.searches {
+            is_found = true
+            for word in words { is_found = is_found && ovel.pickers.contains_ci(r.words, word) }
+        }
+        finds.push(is_found)
+    }
+    for p in 0..s.titles.len() {
+        let shows = !s.searches && p == s.page
+        for i in 0..s.rows.len() { shows = shows || (s.rows[i].page == p && finds[i]) }
+        t.set_visible(s.titles[p], shows)
+    }
+    for g in 0..s.groups.len() {
+        let shows = false
+        for i in 0..s.rows.len() { shows = shows || (s.rows[i].group == g && finds[i]) }
+        t.set_visible(s.groups[g].title, shows && s.groups[g].has_title)
+        t.set_visible(s.groups[g].box_id, shows)
+    }
+    if !s.searches { t.move_to(s.titles[s.page], s.x + 1.0, pen) }
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.shows != finds[i] {
+            s.rows[i].shows = finds[i]
+            t.set_visible(s.rows[i].node, finds[i])
+        }
+        if !finds[i] { continue }
+        let (rp, rg, rh) = (s.rows[i].page, s.rows[i].group, s.rows[i].h)
+        if rp != page {
+            if page < s.titles.len() { pen = pen + AROUND }
+            t.move_to(s.titles[rp], s.x + 1.0, pen)
+            pen = pen + HEAD
+            page = rp
+        } else if rg != group {
+            pen = pen + 10.0
+        }
+        if rg != group {
+            if s.groups[rg].has_title {
+                t.move_to(s.groups[rg].title, s.x + 1.0, pen)
+                pen = pen + line + 3.0
+            }
+            top = pen
+        }
+        t.set_visible(s.rows[i].line, rg == group)
+        group = rg
+        let dy = pen - s.rows[i].at_y
+        if dy != 0.0 {
+            t.move_to(s.rows[i].node, s.x, pen)
+            t.scroll_layer(s.rows[i].layer, 0.0, -dy)
+            s.rows[i].at_y = pen
+        }
+        pen = pen + rh
+        let _ = t.set_rect(s.groups[rg].box_id, s.x, top, s.w, pen - top)
+    }
+    let none = s.searches && page == s.titles.len()
+    for id in s.nothing { t.set_visible(id, none) }
+    s.content = pen - s.y + AROUND
+    s.side.choose(mut t, if s.searches { s.titles.len() } else { s.page })
+    s.scroll = 0.0
+    s.shift(mut t)
+}
+
+/// The layer follows the scroll and the rise.
+fn Settings.shift(mut s: Settings, mut t: ovel.core.Tree) {
+    let to = (2.0 * (s.scroll - s.rise.at)).round() * 0.5
+    if to == s.moved { return }
+    t.scroll_layer(s.layer, 0.0, to - s.moved)
+    s.moved = to
+}
+
+/// Open page `i`, which ends a search.
+pub fn Settings.open(mut s: Settings, mut t: ovel.core.Tree, i: u64) {
+    if i >= s.titles.len() { return }
+    let other = i != s.page || s.searches
+    s.page = i
+    if s.search.content() != "" { s.search.set_content(mut t, "") }
+    if other {
+        s.rise.jump(RISE)
+        s.rise.go(0.0)
+    }
+    s.arrange(mut t)
+}
+
+/// Look for `words` in the settings of all pages.
+pub fn Settings.find(mut s: Settings, mut t: ovel.core.Tree, words: str) {
+    s.search.set_content(mut t, words)
+    s.arrange(mut t)
+}
+
+pub fn Settings.on_text(mut s: Settings, mut t: ovel.core.Tree, focused: u32, words: str) -> bool {
+    if !s.search.on_text(mut t, focused, words) { return false }
+    s.arrange(mut t)
+    true
+}
+
+/// The keys of the search field; Escape in it ends the search.
+pub fn Settings.on_field_key(mut s: Settings, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != s.search.box_id { return .Ignored }
+    let was = s.search.content()
+    if key == ovel.input.KEY_ESCAPE && was != "" {
+        s.open(mut t, s.page)
+        return .Done
+    }
+    let r = s.search.on_key(mut t, focused, key, mods)
+    if s.search.content() != was { s.arrange(mut t) }
+    r
+}
+
+/// The keys of the list of pages, while one of them has the focus.
+pub fn Settings.on_key(mut s: Settings, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if !s.side.on_key(mut t, mut st, key) { return false }
+    s.open(mut t, s.side.chosen)
+    true
+}
+
+/// A press on a page opens it.
+pub fn Settings.on_click(mut s: Settings, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = s.side.index_of(node)
+    if i >= s.titles.len() { return false }
+    s.open(mut t, i)
+    true
+}
+
+pub fn Settings.on_wheel(mut s: Settings, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if s.side.on_wheel(mut t, w) { return true }
+    if w.layer != s.layer { return false }
+    let was = s.scroll
+    s.scroll = std.f32.clamp(was + w.dy, 0.0, std.f32.max(s.content - t.h[s.view.to_u64()], 0.0))
+    s.shift(mut t)
+    s.scroll != was
+}
+
+/// Move what moves. False when nothing does.
+pub fn Settings.tick(mut s: Settings, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = s.side.tick(mut t, dt_s)
+    if !s.rise.rests() {
+        moves = s.rise.step(dt_s) || moves
+        s.shift(mut t)
+    }
+    moves
+}

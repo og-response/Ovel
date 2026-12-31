@@ -1,0 +1,279 @@
+// The fields of fields.blood, the parts of a window in bars.blood and the
+// settings page.
+namespace ovel.fields_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn parts(t: ovel.core.Tree, f: ovel.fields.TimeField) -> str {
+    let out = ""
+    for id in f.texts { out = "${out}${t.text_str(id)} " }
+    out
+}
+
+fn typed(mut t: ovel.core.Tree, spec: ovel.fields.TimeSpec, s: str) -> i32 {
+    let f = ovel.fields.time_field(mut t, NO, 0u16, theme(), -1i32, spec, 0.0, 0.0)
+    f.show_focus(mut t, f.node)
+    for b in std.bytes.of_str(s) { let _ = f.on_text(mut t, f.node, std.text.from_utf8_lossy([b])) }
+    f.show_focus(mut t, NO)
+    f.value
+}
+
+test "time field: digits fill the parts and go on by themselves" {
+    let t = ovel.core.Tree.new()
+    let day = ovel.fields.TimeSpec {}
+    for (s, want) in [("0930", 34200i32), ("930", 34200), ("9:30", 34200), ("23:59", 86340), ("253", 10380), ("12", -1), ("", -1), ("abc", -1)] {
+        assert typed(mut t, day, s) == want
+    }
+    let half = ovel.fields.TimeSpec { twelve: true }
+    for (s, want) in [("930p", 77400i32), ("0:05a", 300), ("1200a", 0), ("1200p", 43200), ("1:5 a", 3900)] {
+        assert typed(mut t, half, s) == want
+    }
+    assert typed(mut t, ovel.fields.TimeSpec { seconds: true }, "101112") == 36672i32
+}
+
+test "time field: a whole time is pasted, and nonsense is not" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.fields.time_field(mut t, NO, 0u16, theme(), 60i32, ovel.fields.TimeSpec {}, 0.0, 0.0)
+    for (s, want) in [("9:30 pm", 77400i32), ("0745", 27900), ("12 am", 0), ("7.05", 25500), ("99:99", 25500), ("99999999999999", 25500), ("noon", 25500), ("83015", 30600)] {
+        assert f.on_text(mut t, f.node, s) && f.value == want
+    }
+    assert !f.on_text(mut t, NO, "1200")
+}
+
+test "time field: the arrows step a part round, and 11 to 12 changes the half" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.fields.time_field(mut t, NO, 0u16, theme(), 41400i32, ovel.fields.TimeSpec { twelve: true }, 0.0, 0.0)
+    assert parts(t, f) == "11 30 AM "
+    let id = f.node
+    f.show_focus(mut t, id)
+    assert f.on_key(mut t, id, ovel.input.KEY_UP, 0u8) && parts(t, f) == "12 30 PM " && f.take_changed() && !f.take_changed()
+    assert f.on_key(mut t, id, ovel.input.KEY_DOWN, 0u8) && f.value == 41400i32
+    assert f.on_key(mut t, id, ovel.input.KEY_END, 0u8) && f.on_key(mut t, id, ovel.input.KEY_UP, 0u8) && f.value == 84600i32
+    assert f.on_key(mut t, id, ovel.input.KEY_LEFT, 0u8) && f.on_key(mut t, id, ovel.input.KEY_BACKSPACE, 0u8)
+    assert parts(t, f) == "11 -- PM " && f.value == -1i32
+    // From an empty part Backspace goes to the one before.
+    assert f.on_key(mut t, id, ovel.input.KEY_BACKSPACE, 0u8) && f.at == 0u64
+    assert !f.on_key(mut t, id, ovel.input.KEY_UP, ovel.input.MOD_CTRL) && !f.on_key(mut t, id, ovel.input.KEY_TAB, 0u8)
+    // The arrows of the field, and its parts, answer the pointer.
+    f.set(mut t, 0i32)
+    assert f.on_press(mut t, f.texts[1], f.mids[1]) && f.at == 1u64 && f.on_press(mut t, f.down_icon, 0.0) && f.value == 3540i32
+}
+
+test "time field: it stays in its limits once the user is done" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.fields.time_field(mut t, NO, 0u16, theme(), 36000i32, ovel.fields.TimeSpec { first: 32400i32, last: 61200i32 }, 0.0, 0.0)
+    f.show_focus(mut t, f.node)
+    let _ = f.on_text(mut t, f.node, "0")
+    let _ = f.on_text(mut t, f.node, "8")
+    assert parts(t, f) == "08 00 " && f.value == 36000i32
+    f.show_focus(mut t, NO)
+    assert f.value == 32400i32 && parts(t, f) == "09 00 "
+    let _ = written(mut t)
+    assert !f.tick(mut t, 1.0) && written(mut t) == 0u64
+}
+
+test "shortcut field: it waits for keys, and takes only those that type nothing" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.fields.shortcut_field(mut t, NO, 0u16, theme(), "Cmd", 0.0, 0.0, 100.0)
+    let id = f.node
+    assert t.text_str(f.label) == "No shortcut" && !t.shown(f.cross)
+    assert !f.on_key(mut t, id, 107u32, ovel.input.MOD_CTRL)
+    assert f.on_click(mut t, f.label) && f.waits && f.tick(mut t, 0.1)
+    // A letter alone is typed, and does nothing here.
+    assert f.on_key(mut t, id, 107u32, 0u8) && f.waits && !f.on_key(mut t, id, ovel.input.KEY_TAB, 0u8)
+    assert f.on_key(mut t, id, 75u32, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT) && !f.waits && f.take_changed()
+    assert f.key == 107u32 && t.text_str(f.caps[0]) == "Ctrl" && t.text_str(f.caps[1]) == "Shift" && t.text_str(f.caps[2]) == "K" && !t.shown(f.caps[3])
+    // Escape leaves it, and the same keys are no change.
+    assert f.on_key(mut t, id, ovel.input.KEY_ENTER, 0u8) && f.on_key(mut t, id, ovel.input.KEY_ESCAPE, 0u8) && f.key == 107u32
+    assert f.on_key(mut t, id, ovel.input.KEY_SPACE, 0u8) && f.on_key(mut t, id, 107u32, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT) && !f.take_changed()
+    assert f.on_key(mut t, id, ovel.input.KEY_ENTER, 0u8) && f.on_key(mut t, id, ovel.input.KEY_F1 + 4u32, 0u8) && t.text_str(f.caps[0]) == "F5"
+    let _ = f.on_click(mut t, f.node)
+    f.show_focus(mut t, NO)
+    assert !f.waits && !f.tick(mut t, 0.1)
+    assert f.on_click(mut t, f.cross_icon) && f.key == 0u32 && f.take_changed() && t.shown(f.label)
+}
+
+fn tools() -> [str; 5] { ["Render", "Text", "Input", "Tests", "Rest"] }
+
+test "multi select: text finds, Enter adds, and Backspace takes the last" {
+    let t = ovel.core.Tree.new()
+    let m = ovel.fields.multi_select(mut t, NO, 0u16, theme(), "Add", tools(), [4u64, 4, 99], 0.0, 0.0, 200.0)
+    let id = m.field.box_id
+    assert m.chosen.len() == 1u64 && t.shown(m.tags[4].node) && !t.shown(m.tags[0].node)
+    assert m.on_text(mut t, id, "te") && m.popup.open && m.found.len() == 2u64 && t.text_str(m.popup.rows[0]) == "Text"
+    assert m.on_key(mut t, id, ovel.input.KEY_DOWN, 0u8).took() && m.on_key(mut t, id, ovel.input.KEY_ENTER, 0u8).took()
+    assert m.chosen == [4u64, 3].to_vec() && m.field.content() == "" && m.popup.open && m.found.len() == 5u64 && m.take_changed()
+    // A press on a chosen row takes it away; the list stays.
+    assert m.on_press(mut t, m.popup.rows[4]) && m.chosen == [3u64].to_vec() && m.popup.open
+    assert m.on_key(mut t, id, ovel.input.KEY_BACKSPACE, 0u8).took() && m.chosen.len() == 0u64
+    assert m.on_key(mut t, id, ovel.input.KEY_ESCAPE, 0u8).took() && !m.popup.open && !m.on_key(mut t, id, ovel.input.KEY_ESCAPE, 0u8).took()
+    // Nothing is found: Enter does nothing.
+    assert m.on_text(mut t, id, "zz") && m.found.len() == 0u64 && m.on_key(mut t, id, ovel.input.KEY_ENTER, 0u8).took() && m.chosen.len() == 0u64
+    m.show_focus(mut t, NO)
+    assert !m.popup.open && m.field.content() == ""
+    assert !m.on_press(mut t, NO)
+}
+
+test "multi select: it grows with its tags, and they glide" {
+    let t = ovel.core.Tree.new()
+    let m = ovel.fields.multi_select(mut t, NO, 0u16, theme(), "Add", tools(), [0u64, 1, 2, 3], 10.0, 20.0, 130.0)
+    let high = m.height()
+    assert high > ovel.fields.FIELD_H && t.h[m.node.to_u64()] == high
+    for i in m.chosen {
+        let k = m.tags[i].node.to_u64()
+        assert t.x[k] >= 10.0 && t.x[k] + t.w[k] <= 140.0 && t.y[k] + t.h[k] <= 20.0 + high
+    }
+    let was = t.x[m.tags[1].node.to_u64()]
+    assert m.on_press(mut t, m.tags[0].cross) && t.x[m.tags[1].node.to_u64()] == was
+    for _ in 0..40u64 { let _ = m.tick(mut t, 0.016) }
+    assert t.x[m.tags[1].node.to_u64()] == 12.5 && t.x[m.tags[1].label.to_u64()] == 16.5 && !m.tick(mut t, 0.016)
+    assert m.take_changed()
+    m.set(mut t, [])
+    for _ in 0..40u64 { let _ = m.tick(mut t, 0.016) }
+    assert t.h[m.node.to_u64()] == ovel.fields.FIELD_H && !m.take_changed()
+    // The list is under the box.
+    m.set_open(mut t, true)
+    assert t.y[m.popup.frame.to_u64()] >= 20.0 + ovel.fields.FIELD_H && t.y[m.popup.rows[0].to_u64()] > t.y[m.popup.frame.to_u64()]
+}
+
+test "toolbar: the arrows go over all its controls, and stop at the ends" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.bars.toolbar(mut t, NO, 0u16, theme(), 0.0, 0.0, 300.0)
+    let one = b.tool(mut t, ovel.icons.PLUS, "New")
+    b.divider(mut t)
+    let two = b.tool(mut t, ovel.icons.STAR, "")
+    b.to_right()
+    let last = b.tool(mut t, ovel.icons.MORE, "")
+    let sw = ovel.controls.switch(mut t, b.node, 0u16, theme(), b.room(26.0), 5.0, false)
+    assert t.x[last.to_u64()] + t.w[last.to_u64()] == 296.0
+    let st = ovel.input.InputState.new()
+    assert !b.on_key(t, mut st, ovel.input.KEY_RIGHT)
+    st.focus(one)
+    for (key, want) in [(ovel.input.KEY_LEFT, one), (ovel.input.KEY_RIGHT, two), (ovel.input.KEY_RIGHT, sw.track), (ovel.input.KEY_RIGHT, last), (ovel.input.KEY_RIGHT, last), (ovel.input.KEY_HOME, one), (ovel.input.KEY_END, last), (ovel.input.KEY_LEFT, sw.track)] {
+        assert b.on_key(t, mut st, key) && st.focused == want
+    }
+    assert !b.on_key(t, mut st, ovel.input.KEY_DOWN)
+    b.set_on(mut t, two, true)
+    assert t.bg[two.to_u64()] != 0u32 && b.tool_of(b.tools[1].icon) == two && b.tool_of(NO) == NO
+}
+
+test "status bar: only words that move are written" {
+    let t = ovel.core.Tree.new()
+    let s = ovel.bars.status_bar(mut t, NO, 0u16, theme(), ["Saved", "3 words"], ["UTF-8", "Ln 1"], 0.0, 0.0, 200.0)
+    let end = t.x[s.right[1].to_u64()] + t.w[s.right[1].to_u64()]
+    assert end == 194.0
+    let _ = written(mut t)
+    s.set_left(mut t, 0u64, "Saved")
+    assert written(mut t) == 0u64
+    s.set_left(mut t, 1u64, "14 words")
+    assert written(mut t) == 1u64
+    s.set_right(mut t, 1u64, "Ln 100")
+    assert t.x[s.right[1].to_u64()] + t.w[s.right[1].to_u64()] == 194.0 && written(mut t) == 2u64
+}
+
+test "description list: values stand under each other, and a long one makes room" {
+    let t = ovel.core.Tree.new()
+    let d = ovel.bars.description_list(mut t, NO, 0u16, theme(), [("Id", "7"), ("A longer name", "x"), ("Size", "1 MB")], 0.0, 0.0, 160.0)
+    let x = t.x[d.values[0].to_u64()]
+    assert x > t.x[d.names[1].to_u64()] + t.w[d.names[1].to_u64()] && t.x[d.values[2].to_u64()] == x
+    let (y, h) = (t.y[d.values[2].to_u64()], d.height)
+    d.set(mut t, 1u64, "one two three four five six seven eight nine ten")
+    assert t.y[d.values[2].to_u64()] > y && t.y[d.names[2].to_u64()] == t.y[d.values[2].to_u64()] && d.height > h
+}
+
+test "panes: a drag writes the panes and the grip, not what is in them" {
+    let t = ovel.core.Tree.new()
+    let p = ovel.bars.panes(mut t, NO, 0u16, theme(), false, 80.0, 40.0, 0.0, 0.0, 205.0, 100.0)
+    let a = t.add_node(p.first, ovel.core.KIND_BOX, p.first_layer, 0.0, 0.0, 40.0, 10.0, 255u32, 0u32)
+    let b = t.add_node(p.second, ovel.core.KIND_BOX, p.second_layer, 85.0, 0.0, 20.0, 10.0, 255u32, 0u32)
+    let _ = written(mut t)
+    assert p.on_press(mut t, p.grip, 1u32)
+    p.drag_to(mut t, 122.5, 0.0)
+    assert p.size == 120.0 && written(mut t) == 4u64
+    assert ovel.input.hit_test(t, 130.0, 5.0) == b && ovel.input.hit_test(t, 90.0, 5.0) == p.first && ovel.input.hit_test(t, 10.0, 5.0) == a
+    p.drag_to(mut t, 900.0, 0.0)
+    assert p.size == 160.0
+    p.drag_to(mut t, -900.0, 0.0)
+    assert p.size == 40.0
+    p.on_release()
+    assert p.on_press(mut t, p.line, 2u32) && p.size == 80.0 && ovel.input.hit_test(t, 86.0, 5.0) == b
+    assert p.on_key(mut t, p.grip, ovel.input.KEY_RIGHT) && p.size == 88.0 && !p.on_key(mut t, p.grip, ovel.input.KEY_UP)
+    let q = ovel.bars.panes(mut t, NO, 0u16, theme(), true, 30.0, 10.0, 0.0, 0.0, 50.0, 100.0)
+    assert q.on_key(mut t, q.grip, ovel.input.KEY_END) && q.size == 85.0 && q.on_key(mut t, q.grip, ovel.input.KEY_ENTER) && q.size == 30.0
+}
+
+fn page(mut t: ovel.core.Tree) -> ovel.settings.Settings {
+    let pages = [ovel.sidebar.Item { icon: ovel.icons.GEAR, title: "General" }, ovel.sidebar.Item { icon: ovel.icons.SUN, title: "Look" }]
+    let list = [
+        ovel.settings.Setting { page: 0u64, group: "Startup", title: "Open at login" },
+        ovel.settings.Setting { page: 0u64, group: "Startup", title: "Restore windows", hint: "The last ones" },
+        ovel.settings.Setting { page: 1u64, group: "Text", title: "Size", keywords: "font zoom" },
+        ovel.settings.Setting { page: 1u64, group: "", title: "Calm motion" }
+    ]
+    ovel.settings.settings(mut t, NO, 0u16, theme(), pages, list, 90.0, 0.0, 0.0, 330.0, 90.0)
+}
+
+@derive(Copy)
+struct Seen {
+    x: f32
+    y: f32
+    h: f32
+}
+
+/// Where a node is on the screen.
+fn on_screen(t: ovel.core.Tree, id: u32) -> Seen {
+    let (i, v) = (id.to_u64(), t.layer_view(t.layer_ids[id.to_u64()]))
+    Seen { x: t.x[i] - v.dx, y: t.y[i] - v.dy, h: t.h[i] }
+}
+
+fn shown(t: ovel.core.Tree, s: ovel.settings.Settings) -> str {
+    let out = ""
+    for i in 0..s.rows.len() { out = "${out}${if t.shown(s.row(i)) { i.to_u32() } else { 9u32 }}" }
+    out
+}
+
+test "settings: a page shows its own, and the search looks in all of them" {
+    let t = ovel.core.Tree.new()
+    let s = page(mut t)
+    assert shown(t, s) == "0199" && t.shown(s.titles[0]) && !t.shown(s.titles[1])
+    assert s.on_click(mut t, s.side.rows[1].title) && shown(t, s) == "9923" && s.page == 1u64
+    for (words, want) in [("FONT", "9929"), ("last window", "9199"), ("general", "0199"), ("o", "0123"), ("nowhere", "9999"), ("  ", "9923")] {
+        s.find(mut t, words)
+        assert shown(t, s) == want && t.shown(s.nothing[0]) == (want == "9999")
+    }
+    s.find(mut t, "size")
+    assert s.side.chosen == 2u64 && s.on_field_key(mut t, s.search.box_id, ovel.input.KEY_ESCAPE, 0u8).took()
+    assert shown(t, s) == "9923" && s.search.content() == "" && s.side.chosen == 1u64
+}
+
+test "settings: a control moves with its setting, and stays as it was made" {
+    let t = ovel.core.Tree.new()
+    let s = page(mut t)
+    let c = t.add_node(s.row(1u64), ovel.core.KIND_BUTTON, s.row_layer(1u64), s.control_x(20.0), s.control_y(1u64) - 5.0, 20.0, 10.0, 255u32, 255u32)
+    let at = t.y[c.to_u64()]
+    let seen = on_screen(t, c)
+    let row = on_screen(t, s.row(1u64))
+    assert seen.y > row.y && seen.y + seen.h < row.y + row.h
+    s.find(mut t, "restore")
+    let up = on_screen(t, c)
+    assert up.y < seen.y && t.y[c.to_u64()] == at && ovel.input.hit_test(t, up.x + 5.0, up.y + 5.0) == c
+}
+
+test "settings: they scroll, and another page begins at its top" {
+    let t = ovel.core.Tree.new()
+    let s = page(mut t)
+    let w = ovel.input.Wheel { layer: s.layer, view: s.view, dx: 0.0, dy: 20.0 }
+    assert s.on_wheel(mut t, w) && s.scroll == 20.0
+    assert s.on_wheel(mut t, ovel.input.Wheel { dy: 9999.0, ..w }) && !s.on_wheel(mut t, w)
+    s.open(mut t, 1u64)
+    for _ in 0..60u64 { let _ = s.tick(mut t, 0.016) }
+    assert s.scroll == 0.0 && s.moved == 0.0 && !s.tick(mut t, 0.016)
+}

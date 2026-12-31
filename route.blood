@@ -7,14 +7,14 @@ fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
 fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
 
 /// Write `from` into `out`, turned about (`mid`, `mid`) so that what points
-/// up points along (`dx`, `dy`), which is one long.
-fn turn(from: ovel.path.Path, mid: f32, dx: f32, dy: f32, mut out: ovel.path.Path) {
+/// up points along (`dx`, `dy`), which is one long, and moved by `aside`.
+fn turn(from: ovel.path.Path, mid: f32, dx: f32, dy: f32, aside: (f32, f32), mut out: ovel.path.Path) {
     out.clear()
     for k in 0..ovel.path.count(from.bytes) {
         match ovel.path.at(from.bytes, k) {
             .Some(p) => {
                 let (x, y) = (p.0 - mid, p.1 - mid)
-                out.point(mid - y * dx - x * dy, mid - y * dy + x * dx)
+                out.point(mid - y * dx - x * dy + aside.0, mid - y * dy + x * dx + aside.1)
             }
             .None => { out.close() }
         }
@@ -45,6 +45,8 @@ pub struct Journey {
     at: ovel.motion.Glide
     /// How steep the mark was drawn; 2 before it was.
     lean: f32
+    /// The part of a pixel that it was drawn aside, in quarters.
+    aside: (f32, f32)
     /// Pieces that the mark has passed.
     lit: u64
     x: f32
@@ -60,7 +62,7 @@ pub struct Journey {
 pub fn journey(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, mark: str, value: f32, x: f32, y: f32, w: f32, behind: u32) -> Journey requires w > 2.0 * SIDE {
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, JOURNEY_H, 0u32, theme.text)
     let rest = mix(theme.surface, theme.text_muted, 0.6)
-    let j = Journey { node, pieces: Vec.with_capacity<u32>(PIECES), tip: 0u32, disc: 0u32, mark: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), at: ovel.motion.glide(clamp01(value), 0.5), lean: 2.0, lit: 0u64, x, y, w, line: theme.accent, rest }
+    let j = Journey { node, pieces: Vec.with_capacity<u32>(PIECES), tip: 0u32, disc: 0u32, mark: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), at: ovel.motion.glide(clamp01(value), 0.5), lean: 2.0, aside: (0.0, 0.0), lit: 0u64, x, y, w, line: theme.accent, rest }
     for k in 0..PIECES {
         let id = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, j.ahead(k), 0u32)
         let (ax, ay) = j.place(k.to_f32() / PIECES.to_f32())
@@ -78,7 +80,7 @@ pub fn journey(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
     j.disc = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, MARK + 3.0, MARK + 3.0, behind, theme.text)
     t.set_radius(j.disc, 100.0)
     j.shape.svg(mark, 24.0, 24.0, MARK, MARK, 0.0)
-    j.mark = t.add_node(node, ovel.core.KIND_PATH, layer, x, y, MARK, MARK, 0u32, theme.accent)
+    j.mark = t.add_node(node, ovel.core.KIND_PATH, layer, x, y, MARK + 1.0, MARK + 1.0, 0u32, theme.accent)
     j.paint(mut t)
     j
 }
@@ -93,6 +95,13 @@ fn Journey.place(j: Journey, at: f32) -> (f32, f32) {
 
 /// Go to `value`, 0 to 1.
 pub fn Journey.set(mut j: Journey, value: f32) { j.at.go(clamp01(value)) }
+
+/// Be at `value` at once, as while the app moves it.
+pub fn Journey.jump(mut j: Journey, mut t: ovel.core.Tree, value: f32) {
+    if j.at.rests() && j.at.at == clamp01(value) { return }
+    j.at.jump(clamp01(value))
+    j.paint(mut t)
+}
 
 pub fn Journey.value(j: Journey) -> f32 { j.at.goal }
 
@@ -123,13 +132,19 @@ fn Journey.paint(mut j: Journey, mut t: ovel.core.Tree) {
         t.set_bg(j.tip, 0u32)
     }
     t.move_to(j.disc, x - 0.5 * MARK - 1.5, y - 0.5 * MARK - 1.5)
-    t.move_to(j.mark, x - 0.5 * MARK, y - 0.5 * MARK)
+    // A node is on whole pixels. The shape makes up for the rest, so that a
+    // slow mark glides and does not step.
+    let z = t.zoom
+    let (px, py) = ((x - 0.5 * MARK) * z, (y - 0.5 * MARK) * z)
+    let aside = ((4.0 * (px - px.floor())).floor() * 0.25 / z, (4.0 * (py - py.floor())).floor() * 0.25 / z)
+    t.move_to(j.mark, px.floor() / z, py.floor() / z)
     let (dx, dy) = (j.w - 2.0 * SIDE, 4.0 * (2.0 * j.at.at - 1.0) * (JOURNEY_H - SIDE - TOP))
     let long = std.f32.sqrt(dx * dx + dy * dy)
     // The sine of a degree: a smaller turn than that does not show.
-    if std.f32.abs(dy / long - j.lean) > 0.017 {
+    if std.f32.abs(dy / long - j.lean) > 0.017 || aside.0 != j.aside.0 || aside.1 != j.aside.1 {
         j.lean = dy / long
-        turn(j.shape, 0.5 * MARK, dx / long, dy / long, mut j.turned)
+        j.aside = aside
+        turn(j.shape, 0.5 * MARK, dx / long, dy / long, aside, mut j.turned)
         t.set_path(j.mark, j.turned)
     }
 }
@@ -157,6 +172,11 @@ const WAY: f32 = 3.5
 const LOW: f32 = 0.62
 const FADE: f32 = 13.0
 const ARROW: f32 = 7.0
+/// How far from a corner the way leaves its street, and the pieces of the bend.
+const BEND: f32 = 8.0
+const BENDS: u64 = 8u64
+/// The arrow points from this far behind to as far ahead.
+const REACH: f32 = 7.0
 /// A line has at most this many pixels; a wider one is lines side by side.
 const WIDEST: f32 = 14.0
 
@@ -167,11 +187,12 @@ pub struct RouteMap {
     /// The layer of the streets, and how far it is scrolled.
     layer: u16
     gone: (f32, f32)
+    /// The way with its corners rounded.
     route: Vec<(f32, f32)>
     /// The length of the route up to each of its points.
     far: Vec<f32>
     ahead: Vec<u32>
-    /// The part of the current line that is behind.
+    /// The part of the current line that is still ahead.
     tip: u32
     arrow: u32
     shape: ovel.path.Path
@@ -199,7 +220,9 @@ pub fn route_map(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     patches(mut t, inner, ground, plan.parks, x, y, park, 4.0)
     for s in plan.water { draw(mut t, inner, ground, s, x, y, water) }
     for s in plan.streets { draw(mut t, inner, ground, s, x, y, street) }
-    let m = RouteMap { view, layer: ground, gone: (0.0, 0.0), route: plan.route.clone(), far: Vec.with_capacity<f32>(plan.route.len()), ahead: Vec.with_capacity<u32>(plan.route.len()), tip: 0u32, arrow: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), way: (0.0, 0.0), at: ovel.motion.glide(clamp01(value), 0.6), passed: 0u64, line: theme.accent, past: mix(theme.surface, theme.accent, 0.36), x, y, w, h }
+    let route = rounded(plan.route)
+    let n = route.len()
+    let m = RouteMap { view, layer: ground, gone: (0.0, 0.0), route, far: Vec.with_capacity<f32>(n), ahead: Vec.with_capacity<u32>(n), tip: 0u32, arrow: 0u32, shape: ovel.path.Path.new(), turned: ovel.path.Path.new(), way: (0.0, 0.0), at: ovel.motion.glide(clamp01(value), 0.6), passed: 0u64, line: theme.accent, past: mix(theme.surface, theme.accent, 0.36), x, y, w, h }
     let far: f32 = 0.0
     for i in 0..m.route.len() {
         let (bx, by) = m.route[i]
@@ -239,6 +262,39 @@ pub fn route_map(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     m
 }
 
+fn apart(a: (f32, f32), b: (f32, f32)) -> f32 { std.f32.sqrt((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)) }
+
+fn between(a: (f32, f32), b: (f32, f32), k: f32) -> (f32, f32) { (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k) }
+
+/// The points with a bend in place of each corner. It stays within a third
+/// of `BEND` of the corner, so a street is not left.
+fn rounded(points: [(f32, f32)]) -> Vec<(f32, f32)> {
+    let out = Vec.with_capacity<(f32, f32)>(points.len() * (BENDS + 1u64))
+    let last = points.len() - 1u64
+    for i in 0..points.len() {
+        let c = points[i]
+        if i == 0u64 || i == last {
+            out.push(c)
+            continue
+        }
+        let (a, b) = (points[i - 1u64], points[i + 1u64])
+        let (la, lb) = (apart(a, c), apart(c, b))
+        if la <= 0.0 || lb <= 0.0 { continue }
+        let turn_by = ((c.0 - a.0) * (b.1 - c.1) - (c.1 - a.1) * (b.0 - c.0)) / (la * lb)
+        if std.f32.abs(turn_by) < 0.03 {
+            out.push(c)
+            continue
+        }
+        let cut = std.f32.min(BEND, 0.5 * std.f32.min(la, lb))
+        let (p, q) = (between(c, a, cut / la), between(c, b, cut / lb))
+        for k in 0..BENDS + 1u64 {
+            let u = k.to_f32() / BENDS.to_f32()
+            out.push(between(between(p, c, u), between(c, q, u), u))
+        }
+    }
+    out
+}
+
 fn patches(mut t: ovel.core.Tree, parent: u32, layer: u16, list: [(f32, f32, f32, f32)], x: f32, y: f32, ink: u32, r: f32) {
     for b in list {
         let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x + b.0, y + b.1, b.2, b.3, ink, 0u32)
@@ -263,31 +319,23 @@ fn draw(mut t: ovel.core.Tree, parent: u32, layer: u16, s: Stroke, x: f32, y: f3
     }
 }
 
-/// The line of the route that is `at` of its length, the point there, and
-/// the way the line goes.
-fn RouteMap.along(m: RouteMap, at: f32) -> (u64, (f32, f32), (f32, f32)) {
+/// The line of the route that is `left` units on the way, and the point there.
+fn RouteMap.along(m: RouteMap, left: f32) -> (u64, (f32, f32)) {
     let n = m.route.len()
-    let left = clamp01(at) * m.far[n - 1u64]
     let i: u64 = 0u64
     while i + 2u64 < n && m.far[i + 1u64] <= left { i = i + 1u64 }
-    let ((ax, ay), (bx, by)) = (m.route[i], m.route[i + 1u64])
     let long = m.far[i + 1u64] - m.far[i]
-    if long <= 0.0 { return (i, (ax, ay), (0.0, 0.0)) }
-    let k = std.f32.min((left - m.far[i]) / long, 1.0)
-    (i, (ax + (bx - ax) * k, ay + (by - ay) * k), ((bx - ax) / long, (by - ay) / long))
+    if long <= 0.0 { return (i, m.route[i]) }
+    (i, between(m.route[i], m.route[i + 1u64], clamp01((left - m.far[i]) / long)))
 }
 
-/// The way around the place that is `at` of the route: it turns before a
-/// corner and goes on turning after it.
-fn RouteMap.heading(m: RouteMap, at: f32) -> (f32, f32) {
-    let (x, y): (f32, f32) = (0.0, 0.0)
-    for i in 0..7u64 {
-        let (_, _, way) = m.along(at + (i.to_f32() - 3.0) * 0.01)
-        x = x + way.0
-        y = y + way.1
-    }
-    let long = std.f32.sqrt(x * x + y * y)
-    if long > 0.001 { (x / long, y / long) } else { (0.0, -1.0) }
+/// The way around the place `left` units on: it turns evenly from before a
+/// bend to after it, at any speed.
+fn RouteMap.heading(m: RouteMap, left: f32) -> (f32, f32) {
+    let (_, a) = m.along(left - REACH)
+    let (_, b) = m.along(left + REACH)
+    let long = apart(a, b)
+    if long > 0.001 { ((b.0 - a.0) / long, (b.1 - a.1) / long) } else { (0.0, -1.0) }
 }
 
 /// Go to `value` of the route, 0 to 1.
@@ -309,25 +357,28 @@ pub fn RouteMap.tick(mut m: RouteMap, mut t: ovel.core.Tree, dt_s: f32) -> bool 
 }
 
 fn RouteMap.paint(mut m: RouteMap, mut t: ovel.core.Tree) {
-    let (i, here, _) = m.along(m.at.at)
+    let left = m.at.at * m.far[m.far.len() - 1u64]
+    let (i, here) = m.along(left)
     let to = (here.0 - 0.5 * m.w, here.1 - LOW * m.h)
     t.scroll_layer(m.layer, to.0 - m.gone.0, to.1 - m.gone.1)
     m.gone = to
-    while m.passed < i {
+    while m.passed <= i {
         t.set_bg(m.ahead[m.passed], m.past)
         m.passed = m.passed + 1u64
     }
-    while m.passed > i {
+    while m.passed > i + 1u64 {
         m.passed = m.passed - 1u64
         t.set_bg(m.ahead[m.passed], m.line)
     }
-    let from = m.route[i]
-    t.set_line(m.tip, m.x + from.0, m.y + from.1, m.x + here.0, m.y + here.1, WAY)
-    t.set_bg(m.tip, m.past)
-    let way = m.heading(m.at.at)
+    // The bright part lies over the dull one: the other way round, the edge of
+    // the bright line would show beside it.
+    let end = m.route[i + 1u64]
+    t.set_line(m.tip, m.x + here.0, m.y + here.1, m.x + end.0, m.y + end.1, WAY)
+    t.set_bg(m.tip, m.line)
+    let way = m.heading(left)
     if std.f32.abs(way.0 - m.way.0) + std.f32.abs(way.1 - m.way.1) > 0.01 {
         m.way = way
-        turn(m.shape, 0.5 * ARROW, way.0, way.1, mut m.turned)
+        turn(m.shape, 0.5 * ARROW, way.0, way.1, (0.0, 0.0), mut m.turned)
         t.set_path(m.arrow, m.turned)
     }
 }
