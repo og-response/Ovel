@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "ovel" }
     ]
-    test_caps: [.Fs, .Stdio, .Clock]
+    test_caps: [.Fs, .Stdio, .Clock, .Env]
     ffi: .Some { value: Ffi {
         symbols: ["ovel_window_*"]
         macos: Link {

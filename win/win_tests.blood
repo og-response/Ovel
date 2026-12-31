@@ -352,7 +352,7 @@ fn gpu_images() needs { Native, std.sys.Env } {
     let t = ovel.core.Tree.new()
     let (label, card, layer) = test_scene(mut t)
     let .Some(host) = target(160i32, 100i32, 0x000000FFu32) else { assert false; return }
-    let sizes = [(30u32, 20u32, false), (7u32, 5u32, false), (90u32, 70u32, false), (30u32, 20u32, true), (1u32, 1u32, false)]
+    let sizes = [(30u32, 20u32, false), (7u32, 5u32, false), (90u32, 70u32, false), (30u32, 20u32, true), (1u32, 1u32, false), (12000u32, 1u32, false)]
     let ids = Vec.new<u32>()
     for (w, h, clear) in sizes { ids.push(host.dl.images.add(w, h, speckle(w, h, clear))) }
     let nodes = Vec.new<u32>()
@@ -362,6 +362,8 @@ fn gpu_images() needs { Native, std.sys.Env } {
         (0u32, 0u16, 5.0f32, 70.0f32, 31.0f32, 21.0f32),
         (card, 0u16, 105.0f32, 22.0f32, 41.0f32, 15.0f32),
         (0u32, layer, 95.0f32, 72.0f32, 12.0f32, 40.0f32),
+        // So large that a place in it needs more than 32 bits on the way.
+        (0u32, 0u16, -90000.0f32, 96.0f32, 200000.0f32, 4.0f32),
     ] {
         let id = t.add_node(parent, ovel.core.KIND_IMAGE, at, x, y, w, h, 0u32, 0xFFFFFFFFu32)
         t.set_image(id, ids[nodes.len()])
