@@ -1,7 +1,7 @@
 /// Ovel in a Windows window, drawn with Direct3D 11.
 ///
 /// `WinHost` keeps a draw list and feeds it to the GPU. A frame copies only
-/// the instance spans the last sync wrote, the glyph atlas's dirty rect and
+/// the instance spans the last sync wrote, new images, the glyph atlas's dirty rect and
 /// the layer views, then draws once per damage rect and presents those rects.
 /// With nothing changed it draws nothing, and `wait(WAIT_EVENT)` sleeps until
 /// the next event, so an idle window costs no CPU and no GPU.
@@ -18,6 +18,7 @@ pub extern service Native {
     fn upload(at: u32, data: [u32]) = "ovel_win_upload"
     fn views(v: [i32]) -> i32 = "ovel_win_views"
     fn atlas(px: [u8], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32) -> i32 = "ovel_win_atlas"
+    fn image(slot: u32, px: [u32], w: u32, h: u32) -> i32 = "ovel_win_image"
     fn draw(prog: [i32], rects: [i32], clear: u32, full: i32) -> i32 = "ovel_win_draw"
     fn read(mut out: [u32]) -> i32 = "ovel_win_read"
     fn stats(mut out: [u64]) = "ovel_win_stats"
@@ -106,7 +107,14 @@ pub struct WinHost {
     frames: u64
     /// The GPU objects were made anew: send every instance and the whole atlas.
     fresh: bool
+    /// Per image slot, the id whose texture the GPU has, and the draw
+    /// list's `images.changes` when that was last compared.
+    sent: Vec<u32>
+    sent_changes: u64
 }
+
+/// The id of no image and not `NO_IMAGE` either: the slot's texture is unknown.
+const UNKNOWN_IMAGE: u32 = 0u32
 
 fn WinHost.made(clear: u32) -> WinHost {
     let raw = Vec.with_capacity<i32>(1280u64)
@@ -132,6 +140,8 @@ fn WinHost.made(clear: u32) -> WinHost {
         over_alpha: Vec.new<i32>()
         frames: 0u64
         fresh: false
+        sent: Vec.new<u32>()
+        sent_changes: 0u64
     }
 }
 
@@ -161,9 +171,35 @@ pub fn WinHost.offscreen(w: i32, h: i32, clear: u32, warp: bool) -> Option<WinHo
 }
 
 /// Draw another tree from now on: the next frame encodes and draws it all.
+/// The images of the last one are gone.
 pub fn WinHost.reset(mut h: WinHost) {
     h.dl = ovel.render.DrawList.with_capacity(2048u64)
     h.full = true
+    h.forget_images()
+}
+
+fn WinHost.forget_images(mut h: WinHost) {
+    for id in mut h.sent { id = UNKNOWN_IMAGE }
+    h.sent_changes = 18446744073709551615u64
+}
+
+/// Bring the GPU's textures in line with the draw list's images.
+fn WinHost.send_images(mut h: WinHost) -> bool needs { Native } {
+    if h.sent_changes == h.dl.images.changes { return true }
+    while h.sent.len() < h.dl.images.list.len() { h.sent.push(ovel.image.NO_IMAGE) }
+    for slot in 0..h.sent.len() {
+        let id = h.dl.images.id_at(slot)
+        if h.sent[slot] == id { continue }
+        let made = if id == ovel.image.NO_IMAGE {
+            Native.image(slot.to_u32(), [], 0u32, 0u32)
+        } else {
+            Native.image(slot.to_u32(), h.dl.images.list[slot].pixels, h.dl.images.list[slot].w, h.dl.images.list[slot].h)
+        }
+        if made != 0i32 { return false }
+        h.sent[slot] = id
+    }
+    h.sent_changes = h.dl.images.changes
+    true
 }
 
 /// Screen pixels per logical pixel: 1 at 96 dpi, 1.5 at 144.
@@ -243,6 +279,8 @@ fn WinHost.present(mut h: WinHost) -> i32 needs { Native } {
         }
     }
     h.dl.clear_uploads()
+    if h.fresh { h.forget_images() }
+    if !h.send_images() { return h.failed() }
     let (ax, ay, aw, ah) = h.dl.atlas.take_dirty()
     // A texture that cannot be made sends everything again next time.
     let sent = if h.fresh && h.dl.atlas.pixels.len() > 0u64 {
@@ -317,15 +355,15 @@ fn WinHost.upload(mut h: WinHost, lo: u64, hi: u64) needs { Native } {
     Native.upload(lo.to_u32(), h.packed)
 }
 
-/// The draws of a frame. With no group it is one draw of every instance;
-/// with groups, each run of instances that share a target is a draw, a
+/// The draws of a frame. With no group and no image it is one draw of every
+/// instance; else each run of instances that share a target and an image is a draw, a
 /// group's start clears a layer and its end lays the layer over its outer
 /// target, as the CPU rasterizer does.
 fn WinHost.program(mut h: WinHost) {
     h.prog.clear()
     let n = h.dl.cmds.len()
-    if h.dl.grp.len() == 0u64 {
-        for x in [OP_DRAW, 0i32, n.to_i32(), -1i32, 255i32] { h.prog.push(x) }
+    if h.dl.grp.len() == 0u64 && h.dl.images.list.len() == 0u64 {
+        for x in [OP_DRAW, 0i32, n.to_i32(), -1i32, 255i32, -1i32] { h.prog.push(x) }
         return
     }
     h.plane_group.clear()
@@ -334,15 +372,16 @@ fn WinHost.program(mut h: WinHost) {
     h.over_group.clear()
     h.over_plane.clear()
     h.over_alpha.clear()
-    // The run being gathered: its first instance, layer and alpha; -2 starts a new one.
+    // The run being gathered: its first instance, layer, alpha and image; -2 starts a new one.
     let start: u64 = 0u64
     let plane: i32 = -2i32
     let alpha: i32 = 255i32
+    let image: i32 = -1i32
     let k: u64 = 0u64
     while k < n {
         let c = h.dl.cmds[k]
         if c.kind == ovel.render.CMD_GROUP_BEGIN || c.kind == ovel.render.CMD_GROUP_END {
-            h.draw_run(start, k, plane, alpha)
+            h.draw_run(start, k, plane, alpha, image)
             start = k + 1u64
             plane = -2i32
             if c.kind == ovel.render.CMD_GROUP_BEGIN {
@@ -352,21 +391,28 @@ fn WinHost.program(mut h: WinHost) {
             }
         } else {
             let (to, a) = h.target(c.group)
-            if to != plane || a != alpha {
-                h.draw_run(start, k, plane, alpha)
+            let shown = if c.kind == ovel.render.CMD_IMAGE { h.texture_of(c.glyph) } else { image }
+            if to != plane || a != alpha || shown != image {
+                h.draw_run(start, k, plane, alpha, image)
                 start = k
                 plane = to
                 alpha = a
+                image = shown
             }
         }
         k = k + 1u64
     }
-    h.draw_run(start, n, plane, alpha)
+    h.draw_run(start, n, plane, alpha, image)
 }
 
-fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, plane: i32, alpha: i32) {
+fn WinHost.draw_run(mut h: WinHost, lo: u64, hi: u64, plane: i32, alpha: i32, image: i32) {
     if lo >= hi || plane == -2i32 { return }
-    for x in [OP_DRAW, lo.to_i32(), (hi - lo).to_i32(), plane, alpha] { h.prog.push(x) }
+    for x in [OP_DRAW, lo.to_i32(), (hi - lo).to_i32(), plane, alpha, image] { h.prog.push(x) }
+}
+
+/// The texture of image `id`; for a removed one, a slot that has none.
+fn WinHost.texture_of(h: WinHost, id: u32) -> i32 {
+    if h.dl.images.find(id) is .Some(slot) { slot.to_i32() } else { std.i32.MAX }
 }
 
 /// Where group `g`'s instances draw: a layer (-1 is the frame) and an alpha.

@@ -18,6 +18,10 @@ int32_t ovel_win_atlas(const uint8_t *px, size_t len, uint32_t w, uint32_t h, ui
     (void)px; (void)len; (void)w; (void)h; (void)x; (void)y; (void)rw; (void)rh;
     return -1;
 }
+int32_t ovel_win_image(uint32_t slot, const uint32_t *px, size_t len, uint32_t w, uint32_t h) {
+    (void)slot; (void)px; (void)len; (void)w; (void)h;
+    return -1;
+}
 int32_t ovel_win_draw(const int32_t *prog, size_t prog_len, const int32_t *rects, size_t rects_len, uint32_t clear, int32_t full) {
     (void)prog; (void)prog_len; (void)rects; (void)rects_len; (void)clear; (void)full;
     return 1;
