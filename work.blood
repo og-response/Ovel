@@ -1,0 +1,445 @@
+/// Ovel Work — how something goes that takes a while or cannot be taken back:
+/// a button that shows its work, one that has to be held, and a card with a
+/// light that runs round it.
+namespace ovel.work
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const TURN: f32 = 6.2831855
+
+// ------------------------------------------------------------------ work button
+
+pub const IDLE: u64 = 0u64
+pub const BUSY: u64 = 1u64
+pub const DONE: u64 = 2u64
+pub const FAILED: u64 = 3u64
+
+/// The side of a mark, and seconds until it is drawn.
+const MARK: f32 = 7.0
+const DRAWN: f32 = 0.32
+/// How far a label rises as it comes.
+const RISE: f32 = 3.5
+/// Turns a second of the arc, seconds of one breath, and the parts of a turn it is long.
+const SPIN: f32 = 1.1
+const BREATH: f32 = 1.5
+const ARC: (f32, f32) = (0.36, 0.68)
+const HEIGHT: f32 = 16.0
+
+/// A button that closes to a circle with a turning arc while its work goes
+/// on, and opens again with a check mark or a cross. It is as wide as its
+/// longest label, so nothing beside it moves.
+pub struct WorkButton {
+    /// Takes the focus and the press.
+    node: u32
+    fill: u32
+    /// The labels for idle, done and failed.
+    labels: [u32; 3]
+    marks: [u32; 4]
+    /// Two halves of the arc: how far they lie over each other makes it shorter or longer.
+    arcs: [u32; 2]
+    work: u64
+    x: f32
+    y: f32
+    w: f32
+    radius: f32
+    colors: [u32; 4]
+    /// Of the words and marks for idle, done and failed.
+    inks: [u32; 3]
+    wide: ovel.visual.Spring
+    shows: [ovel.visual.Spring; 4]
+    since: f32
+    busy: f32
+}
+
+/// `labels` are the words for idle, done and failed.
+pub fn work_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, labels: [str; 3], x: f32, y: f32) -> WorkButton {
+    let w: f32 = 0.0
+    for i in 0..3u64 { w = std.f32.max(w, ovel.widgets.text_width(t, labels[i]) + (if i > 0u64 { MARK + 4.0 } else { 0.0 })) }
+    w = w + 18.0
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.accent, theme.text)
+    let inks = [theme.accent_ink(), ink_on(theme, theme.ok), theme.text]
+    let b = WorkButton {
+        node, fill, labels: [NO_NODE, NO_NODE, NO_NODE], marks: [NO_NODE, NO_NODE, NO_NODE, NO_NODE], arcs: [NO_NODE, NO_NODE], work: IDLE, x, y, w
+        radius: theme.radius, colors: [theme.accent, theme.accent, theme.ok, theme.danger], inks
+        wide: ovel.cards.spring(1.0, 0.37, 0.28), shows: [quick(1.0), quick(0.0), quick(0.0), quick(0.0)], since: DRAWN, busy: 0.0
+    }
+    for i in 0..3u64 {
+        let mark = if i > 0u64 { MARK + 4.0 } else { 0.0 }
+        let long = ovel.widgets.text_width(t, labels[i])
+        let id = t.add_node(node, ovel.core.KIND_TEXT, layer, (x + 0.5 * (w - long + mark)).round(), y, long + 2.0, 11.0, 0u32, inks[i])
+        t.set_text(id, labels[i])
+        b.labels[i] = id
+    }
+    for i in 0..4u64 { b.marks[i] = t.add_node(node, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, inks[1u64 + i / 2u64], inks[1u64 + i / 2u64]) }
+    let p = ovel.path.Path.new()
+    let r = 0.27 * HEIGHT
+    p.sector(r + 1.0, r + 1.0, r - 0.6, r + 0.6, 0.0, ARC.0)
+    for i in 0..2u64 {
+        b.arcs[i] = t.add_node(node, ovel.core.KIND_PATH, layer, x + 0.5 * w - r - 1.0, y + 0.5 * HEIGHT - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0, 0u32, inks[0u64])
+        t.set_path(b.arcs[i], p)
+    }
+    b.place(mut t)
+    b
+}
+
+/// How light a color is, in tenths of a step of 255.
+fn lightness(c: u32) -> u32 { 3u32 * (c >> 24u32) + 6u32 * ((c >> 16u32) & 255u32) + ((c >> 8u32) & 255u32) }
+
+/// The theme's text or its ground, whichever is farther from `fill` in lightness.
+fn ink_on(theme: ovel.visual.Theme, fill: u32) -> u32 {
+    let (at, text, ground) = (lightness(fill), lightness(theme.text), lightness(theme.bg))
+    let to_text = std.num.max(at, text) - std.num.min(at, text)
+    if std.num.max(at, ground) - std.num.min(at, ground) > to_text { theme.bg } else { theme.text }
+}
+
+fn quick(at: f32) -> ovel.visual.Spring { ovel.cards.spring(at, 0.37, 0.0) }
+
+/// Show how the work goes: `IDLE`, `BUSY`, `DONE` or `FAILED`.
+pub fn WorkButton.set(mut b: WorkButton, work: u64) requires work <= FAILED {
+    if work == b.work { return }
+    b.work = work
+    b.since = 0.0
+    if work == BUSY { b.busy = 0.0 }
+    b.wide.set_target(if work == BUSY { 0.0 } else { 1.0 })
+    for i in 0..4u64 {
+        let s = b.shows[i]
+        s.set_target(if i == work { 1.0 } else { 0.0 })
+        b.shows[i] = s
+    }
+}
+
+pub fn WorkButton.tick(mut b: WorkButton, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = b.work == BUSY || b.since < DRAWN
+    if ovel.cards.step(mut b.wide, dt_s, 0.002) { moves = true }
+    for i in 0..4u64 {
+        let s = b.shows[i]
+        if ovel.cards.step(mut s, dt_s, 0.002) { moves = true }
+        b.shows[i] = s
+    }
+    b.since = std.f32.min(b.since + dt_s, DRAWN)
+    b.busy = b.busy + dt_s
+    // Both the turn and the breath are at their start again after half a minute.
+    if b.busy >= 30.0 { b.busy = b.busy - 30.0 }
+    b.place(mut t)
+    moves
+}
+
+/// Go to where it ends at once. The arc then stands still.
+pub fn WorkButton.finish(mut b: WorkButton, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut b.wide)
+    for i in 0..4u64 {
+        let s = b.shows[i]
+        ovel.launch.settle(mut s)
+        b.shows[i] = s
+    }
+    b.since = DRAWN
+    b.busy = 0.5 * BREATH
+    b.place(mut t)
+}
+
+fn faded(color: u32, share: f32) -> u32 {
+    (color & 0xFFFFFF00u32) | ((color & 255u32).to_f32() * std.f32.clamp(share, 0.0, 1.0) + 0.5).to_u32()
+}
+
+fn WorkButton.place(b: WorkButton, mut t: ovel.core.Tree) {
+    let wide = b.wide.value
+    let side = std.f32.clamp(0.5 * (b.w - HEIGHT) * (1.0 - wide), -2.0, 0.5 * (b.w - HEIGHT))
+    let _ = t.set_rect(b.fill, b.x + side, b.y, b.w - 2.0 * side, HEIGHT)
+    t.set_radius(b.fill, 0.5 * HEIGHT + (b.radius - 0.5 * HEIGHT) * std.f32.clamp(wide, 0.0, 1.0))
+    // The colors of all states, each by how much it shows.
+    let (color, sum) = (b.colors[0], 0.0f32)
+    for i in 0..4u64 {
+        let share = std.f32.max(b.shows[i].value, 0.0)
+        sum = sum + share
+        if share > 0.0 { color = ovel.render.lerp_rgba(color, b.colors[i], (255.0 * share / sum).to_u32()) }
+    }
+    t.set_bg(b.fill, color)
+    let line = b.y + 0.5 * (HEIGHT - 11.0)
+    for i in 0..3u64 {
+        let show = b.shows[if i == 0u64 { IDLE } else { i + 1u64 }].value
+        let seen = ovel.launch.part(show, 0.35, 1.0)
+        let id = b.labels[i]
+        let y = line + (1.0 - std.f32.clamp(show, 0.0, 1.0)) * RISE
+        t.set_visible(id, seen > 0.0)
+        t.set_fg(id, faded(b.inks[i], seen))
+        t.move_to(id, t.x[id.to_u64()], y)
+        if i == 0u64 { continue }
+        let (mx, my) = (t.x[id.to_u64()] - MARK - 3.0, b.y + 0.5 * (HEIGHT - MARK) + y - line)
+        let drawn = if b.work == i + 1u64 { ovel.motion.ease_out(b.since / DRAWN) } else { 1.0 }
+        let (one, two) = (b.marks[2u64 * i - 2u64], b.marks[2u64 * i - 1u64])
+        let ink = faded(b.inks[i], seen)
+        if i == 1u64 {
+            stroke(mut t, one, (mx + 0.1 * MARK, my + 0.55 * MARK), (mx + 0.4 * MARK, my + 0.84 * MARK), std.f32.min(3.0 * drawn, 1.0), ink)
+            stroke(mut t, two, (mx + 0.4 * MARK, my + 0.84 * MARK), (mx + 0.94 * MARK, my + 0.2 * MARK), ovel.launch.part(drawn, 0.333, 1.0), ink)
+        } else {
+            stroke(mut t, one, (mx + 0.15 * MARK, my + 0.15 * MARK), (mx + 0.85 * MARK, my + 0.85 * MARK), std.f32.min(2.0 * drawn, 1.0), ink)
+            stroke(mut t, two, (mx + 0.85 * MARK, my + 0.15 * MARK), (mx + 0.15 * MARK, my + 0.85 * MARK), ovel.launch.part(drawn, 0.5, 1.0), ink)
+        }
+    }
+    let shows = ovel.launch.part(b.shows[BUSY].value, 0.3, 1.0)
+    let breath = 0.5 - 0.5 * (b.busy / BREATH * TURN).cos()
+    let over = (ARC.1 - ARC.0) * breath
+    let start = b.busy * SPIN - 0.5 * over
+    for i in 0..2u64 {
+        t.set_visible(b.arcs[i], shows > 0.0)
+        if shows <= 0.0 { continue }
+        t.set_pose(b.arcs[i], ovel.depth.Pose { turn_z: 360.0 * (start + (if i == 1u64 { over } else { 0.0 })) })
+        t.set_opacity(b.arcs[i], shows)
+    }
+}
+
+/// The first `share` of a line.
+fn stroke(mut t: ovel.core.Tree, id: u32, a: (f32, f32), b: (f32, f32), share: f32, ink: u32) {
+    t.set_visible(id, share > 0.0 && ink & 255u32 != 0u32)
+    t.set_line(id, a.0, a.1, a.0 + (b.0 - a.0) * share, a.1 + (b.1 - a.1) * share, 1.0)
+    t.set_bg(id, ink)
+}
+
+/// The press is for the button: start the work and `set` it to `BUSY`. While
+/// it is busy it takes no press.
+pub fn WorkButton.on_click(b: WorkButton, t: ovel.core.Tree, node: u32) -> bool { b.work != BUSY && ovel.cards.is_in(t, node, b.node) }
+
+pub fn WorkButton.on_key(b: WorkButton, focused: u32, key: u32) -> bool {
+    b.work != BUSY && focused == b.node && (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE)
+}
+
+// ------------------------------------------------------------------ hold button
+
+/// Seconds to hold it, to empty it again, and for a second press to come.
+const HOLD_S: f32 = 0.9
+const BACK_S: f32 = 0.26
+const WAIT_S: f32 = 3.0
+/// Seconds without a key before the same key held is a press again.
+const LET_GO_S: f32 = 1.2
+
+const RESTS: u8 = 0u8
+const HELD: u8 = 1u8
+const PRESSED: u8 = 2u8
+const WAITS: u8 = 3u8
+const CONFIRMED: u8 = 4u8
+
+/// A button that has to be held until it is full, for what cannot be taken
+/// back. With the keyboard hold Enter or Space, or press it twice: the first
+/// press fills it, and one within three seconds confirms.
+pub struct HoldButton {
+    node: u32
+    /// The part that is full, which shows the same words in another color.
+    fill: u32
+    x: f32
+    y: f32
+    w: f32
+    state: u8
+    share: f32
+    /// Where it was when it was let go, and the time since then or since it waits.
+    from: f32
+    time: f32
+    confirmed: bool
+}
+
+pub fn hold_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, x: f32, y: f32) -> HoldButton {
+    let long = ovel.widgets.text_width(t, label)
+    let w = long + 16.0
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.surface_alt, theme.text)
+    t.set_radius(node, theme.radius)
+    t.set_focusable(node, true)
+    let (tx, ty) = ((x + 0.5 * (w - long)).round(), y + 0.5 * (HEIGHT - 11.0))
+    let words = t.add_node(node, ovel.core.KIND_TEXT, layer, tx, ty, long + 2.0, 11.0, 0u32, theme.danger)
+    t.set_text(words, label)
+    let fill = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, y, 0.0, HEIGHT, 0u32, theme.text)
+    let inner = t.add_scroll_layer(fill)
+    let red = t.add_node(fill, ovel.core.KIND_BOX, inner, x, y, w, HEIGHT, theme.danger, theme.text)
+    t.set_radius(red, theme.radius)
+    let over = t.add_node(fill, ovel.core.KIND_TEXT, inner, tx, ty, long + 2.0, 11.0, 0u32, theme.text)
+    t.set_text(over, label)
+    HoldButton { node, fill, x, y, w, state: RESTS, share: 0.0, from: 0.0, time: BACK_S, confirmed: false }
+}
+
+fn HoldButton.stop(mut b: HoldButton) {
+    if b.state == RESTS || b.state == CONFIRMED { return }
+    b.state = RESTS
+    b.from = b.share
+    b.time = 0.0
+}
+
+fn HoldButton.confirm(mut b: HoldButton, by_key: bool) {
+    b.stop()
+    b.confirmed = true
+    // The key is still down, and what it says again is no new press.
+    if by_key { b.state = CONFIRMED }
+}
+
+/// It was confirmed since the last call: do what it says.
+pub fn HoldButton.take_confirmed(mut b: HoldButton) -> bool {
+    let was = b.confirmed
+    b.confirmed = false
+    was
+}
+
+/// The button went down on `hit`. True when that is this one: give `node` the pointer.
+pub fn HoldButton.on_press(mut b: HoldButton, t: ovel.core.Tree, hit: u32) -> bool {
+    if !ovel.cards.is_in(t, hit, b.node) { return false }
+    b.state = HELD
+    true
+}
+
+/// The pointer that holds it is at (`x`, `y`) on the screen: beside the button it lets go.
+pub fn HoldButton.on_drag(mut b: HoldButton, t: ovel.core.Tree, x: f32, y: f32) {
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let (px, py) = (x + v.dx - b.x, y + v.dy - b.y)
+    if b.state == HELD && (px < 0.0 || px >= b.w || py < 0.0 || py >= HEIGHT) { b.stop() }
+}
+
+/// The pointer came up, or was lost.
+pub fn HoldButton.on_drop(mut b: HoldButton) {
+    if b.state == HELD { b.stop() }
+}
+
+/// Enter or Space, also one that is held and comes again and again.
+pub fn HoldButton.on_key(mut b: HoldButton, focused: u32, key: u32) -> bool {
+    if focused != b.node { return false }
+    if key == ovel.input.KEY_ESCAPE && b.state != RESTS && b.state != CONFIRMED {
+        b.stop()
+        return true
+    }
+    if key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE { return false }
+    if b.state == CONFIRMED { b.time = 0.0 } else if b.state == RESTS { b.state = PRESSED } else if b.state == WAITS { b.confirm(true) }
+    true
+}
+
+pub fn HoldButton.tick(mut b: HoldButton, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = true
+    if b.state == HELD || b.state == PRESSED {
+        b.share = std.f32.min(b.share + dt_s / HOLD_S, 1.0)
+        if b.share == 1.0 {
+            if b.state == HELD { b.confirm(false) } else {
+                b.state = WAITS
+                b.time = 0.0
+            }
+        }
+    } else if b.state == WAITS {
+        b.time = b.time + dt_s
+        if b.time >= WAIT_S { b.stop() }
+    } else {
+        b.time = b.time + dt_s
+        b.share = b.from * (1.0 - ovel.motion.ease_out(b.time / BACK_S))
+        if b.time >= BACK_S { b.share = 0.0 }
+        if b.state == CONFIRMED && b.time >= LET_GO_S { b.state = RESTS }
+        moves = b.share > 0.0 || b.state == CONFIRMED
+    }
+    // Only what is cut moves: the words and the color stay as they were drawn.
+    let _ = t.set_rect(b.fill, b.x, b.y, b.w * b.share, HEIGHT)
+    moves
+}
+
+// ------------------------------------------------------------------ busy card
+
+/// Seconds of a round, and the parts of the light: how long each is, in units, and how many lines make it.
+const ROUND_S: f32 = 3.2
+const LINES: u64 = 30u64
+const LONG: f32 = 4.0
+const WIDE: f32 = 1.0
+
+/// A card with a light that runs round its edge while it is busy: a model
+/// that writes an answer, or a build. The light is a few short lines, however
+/// large the card is, and at rest there is none.
+pub struct BusyCard {
+    /// Put what the card holds under this.
+    node: u32
+    lines: Vec<u32>
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    r: f32
+    color: u32
+    busy: bool
+    /// Where the front of the light is, in rounds.
+    at: f32
+    power: ovel.visual.Spring
+}
+
+pub fn busy_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> BusyCard {
+    let r = theme.radius + 2.0
+    let edge = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.border, theme.text)
+    t.set_radius(edge, r)
+    let node = t.add_node(edge, ovel.core.KIND_BOX, layer, x + 0.5, y + 0.5, w - 1.0, h - 1.0, theme.surface, theme.text)
+    t.set_radius(node, r - 0.5)
+    let c = BusyCard { node, lines: Vec.with_capacity<u32>(LINES), x: x + 0.5 * WIDE, y: y + 0.5 * WIDE, w: w - WIDE, h: h - WIDE, r: r - 0.5 * WIDE, color: theme.accent, busy: false, at: 0.0, power: ovel.cards.spring(0.0, 0.9, 0.0) }
+    for _ in 0..LINES {
+        let id = t.add_node(edge, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, theme.text)
+        t.set_visible(id, false)
+        c.lines.push(id)
+    }
+    c
+}
+
+/// The light comes while the card is busy, and goes softly.
+pub fn BusyCard.set(mut c: BusyCard, busy: bool) {
+    c.busy = busy
+    c.power.set_target(if busy { 1.0 } else { 0.0 })
+}
+
+fn BusyCard.around(c: BusyCard) -> f32 { 2.0 * (c.w + c.h) - (8.0 - TURN) * c.r }
+
+/// The point `way` units along the edge, clockwise from the middle of its top.
+fn BusyCard.on_edge(c: BusyCard, way: f32) -> (f32, f32) {
+    let all = c.around()
+    let left = way - (way / all).floor() * all
+    let (a, b, bow) = (0.5 * c.w - c.r, c.h - 2.0 * c.r, 0.25 * TURN * c.r)
+    let (mx, my) = (c.x + 0.5 * c.w, c.y + 0.5 * c.h)
+    // Half of the top, then a corner and a side four times. Each quarter is the last one, turned.
+    if left < a { return (mx + left, c.y) }
+    left = left - a
+    for k in 0..4u64 {
+        let upright = k % 2u64 == 0u64
+        // The half sides that the corner is between.
+        let (hx, hy) = (0.5 * c.w - c.r, 0.5 * c.h - c.r)
+        let (sx, sy) = [(1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32), (-1.0f32, -1.0f32)][k]
+        let (ox, oy) = (mx + sx * hx, my + sy * hy)
+        if left < bow { return ovel.path.on_circle(ox, oy, c.r, (k.to_f32() + left / bow) * 0.25) }
+        left = left - bow
+        let side = if upright { b } else { 2.0 * a }
+        if left < side || k == 3u64 {
+            let (ex, ey) = ovel.path.on_circle(ox, oy, c.r, (k.to_f32() + 1.0) * 0.25)
+            let (dx, dy) = [(0.0f32, 1.0f32), (-1.0f32, 0.0f32), (0.0f32, -1.0f32), (1.0f32, 0.0f32)][k]
+            return (ex + dx * left, ey + dy * left)
+        }
+        left = left - side
+    }
+    (mx, c.y)
+}
+
+pub fn BusyCard.tick(mut c: BusyCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = ovel.cards.step(mut c.power, dt_s, 0.004)
+    c.at = c.at + dt_s / ROUND_S
+    c.at = c.at - c.at.floor()
+    let power = std.f32.clamp(c.power.value, 0.0, 1.0)
+    let all = c.around()
+    // On a small card it is as long as half the way round.
+    let long = std.f32.min(LONG, 0.5 * all / LINES.to_f32())
+    let front = c.at * all
+    let (ax, ay) = c.on_edge(front)
+    for k in 0..LINES {
+        let id = c.lines[k]
+        t.set_visible(id, power > 0.0)
+        if power <= 0.0 { continue }
+        let (bx, by) = c.on_edge(front - (k + 1u64).to_f32() * long)
+        // The round ends of two lines would lie over each other, and be seen as a dot.
+        let e = 0.5 * WIDE
+        if std.f32.abs(ay - by) < 0.01 { t.set_box(id, std.f32.min(ax, bx), ay - e, std.f32.abs(ax - bx), WIDE) } else if std.f32.abs(ax - bx) < 0.01 { t.set_box(id, ax - e, std.f32.min(ay, by), WIDE, std.f32.abs(ay - by)) } else { t.set_line(id, ax, ay, bx, by, WIDE) }
+        // Bright soon after its front, and then long and faint.
+        let p = (k.to_f32() + 0.5) / LINES.to_f32()
+        let near = std.f32.min(p / 0.12, 1.0)
+        t.set_bg(id, faded(c.color, power * near * (1.0 - p) * (1.0 - p)))
+        ax = bx
+        ay = by
+    }
+    c.busy || moves
+}
+
+/// For a user who wants less motion: the light stands still, as long as the card is busy.
+pub fn BusyCard.finish(mut c: BusyCard, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut c.power)
+    let _ = c.tick(mut t, 0.0)
+}

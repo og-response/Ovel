@@ -1,0 +1,585 @@
+/// Ovel Reel — things that go by: a drum with options, a row without an end,
+/// two pictures with a line between them, and confetti. Each has a `tick`
+/// that says whether it still moves.
+namespace ovel.reel
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const TURN: f32 = 6.2831855
+
+fn wrap(v: f32, long: f32) -> f32 { v - (v / long).floor() * long }
+
+/// `v` on a whole pixel of the page.
+fn on_pixel(t: ovel.core.Tree, v: f32) -> f32 { (v * t.zoom).round() / t.zoom }
+
+// ------------------------------------------------------------------ wheel picker
+
+/// The height of the option in front, and the size of the whole drum.
+const ROW: f32 = 18.0
+pub const DRUM_H: f32 = 94.0
+pub const DRUM_W: f32 = 80.0
+/// Degrees from one option to the next, and the radius that comes of it.
+const STEP: f32 = 23.0
+const ROUND: f32 = 44.84
+const EYE: f32 = 350.0
+/// How many options are seen on each side of the one in front.
+const SEEN: i64 = 4i64
+const SLOTS: u64 = 9u64
+const SLOP: f32 = 2.0
+/// Seconds at its speed that the drum goes on when it is let go, and that it rests after a wheel.
+const COAST: f32 = 0.16
+const REST: f32 = 0.12
+const PAGE: i64 = 5i64
+const NOTHING: u64 = 18446744073709551615u64
+
+/// A drum with options, of which the one in front is chosen: for an hour, a
+/// size or a country. It always stops at a whole option. However many there
+/// are, only the nine that are seen have a node.
+pub struct WheelPicker {
+    /// Takes the focus and the pointer.
+    view: u32
+    options: Vec<str>
+    slots: [u32; 9]
+    words: [u32; 9]
+    /// The option that each slot shows.
+    holds: [u64; 9]
+    chosen: u64
+    x: f32
+    y: f32
+    /// The color an option fades to as it turns away.
+    under: u32
+    /// The option in front, with the way to the next one.
+    at: ovel.visual.Spring
+    held: bool
+    gone: f32
+    before: f32
+    speed: f32
+    /// Seconds until the drum goes on to a whole option after a wheel; 0 when it does not wait.
+    rest: f32
+}
+
+pub fn wheel_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, chosen: u64) -> WheelPicker requires chosen < options.len() {
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, DRUM_W, DRUM_H, theme.surface, theme.text)
+    t.set_radius(view, theme.radius + 2.0)
+    t.set_focusable(view, true)
+    let band = t.add_node(view, ovel.core.KIND_BOX, layer, x + 3.0, y + 0.5 * (DRUM_H - ROW), DRUM_W - 6.0, ROW, theme.surface_alt, theme.text)
+    t.set_radius(band, theme.radius)
+    let inner = t.add_scroll_layer(view)
+    let p = WheelPicker {
+        view, options: Vec.with_capacity<str>(options.len()), slots: [NO_NODE; 9], words: [NO_NODE; 9], holds: [NOTHING; 9], chosen, x, y, under: theme.surface & 0xFFFFFF00u32
+        at: ovel.cards.spring(chosen.to_f32(), 0.483, 0.0), held: false, gone: 0.0, before: 0.0, speed: 0.0, rest: 0.0
+    }
+    for s in options { p.options.push(s.clone()) }
+    for i in 0..SLOTS {
+        let slot = t.add_node(view, ovel.core.KIND_BOX, inner, x + 2.0, y + 0.5 * (DRUM_H - ROW), DRUM_W - 4.0, ROW, 0u32, theme.text)
+        p.slots[i] = slot
+        p.words[i] = t.add_node(slot, ovel.core.KIND_TEXT, inner, x + 2.0, y + 0.5 * (DRUM_H - 11.0), 0.0, 11.0, 0u32, theme.text)
+    }
+    p.place(mut t)
+    p
+}
+
+fn WheelPicker.last(p: WheelPicker) -> f32 { (p.options.len() - 1u64).to_f32() }
+
+fn WheelPicker.place(mut p: WheelPicker, mut t: ovel.core.Tree) {
+    let mid = p.at.value.round().to_i64()
+    let n = p.options.len().to_i64()
+    for k in 0..SLOTS {
+        // The option around the one in front that this slot is for.
+        let first = mid - SEEN
+        let nine = SLOTS.to_i64()
+        let i = first + ((k.to_i64() - first) % nine + nine) % nine
+        let off = i.to_f32() - p.at.value
+        let turn = std.f32.clamp(off * STEP, -90.0, 90.0)
+        let (sin, cos) = ((turn / 360.0 * TURN).sin(), (turn / 360.0 * TURN).cos())
+        let shows = i >= 0i64 && i < n && std.f32.abs(off) <= SEEN.to_f32() && cos > 0.02
+        t.set_visible(p.slots[k], shows)
+        if !shows { continue }
+        let index = i.to_u64()
+        if p.holds[k] != index {
+            p.holds[k] = index
+            let w = std.f32.min(ovel.widgets.text_width(t, p.options[index]) + 1.0, DRUM_W - 12.0)
+            t.set_text(p.words[k], p.options[index])
+            // As wide as its words: what is posed is drawn pixel by pixel.
+            let left = (p.x + 0.5 * (DRUM_W - w)).round()
+            let _ = t.set_rect(p.words[k], left, p.y + 0.5 * (DRUM_H - 11.0), w, 11.0)
+            let _ = t.set_rect(p.slots[k], left - 1.0, p.y + 0.5 * (DRUM_H - ROW), w + 2.0, ROW)
+        }
+        // It fades by its veil, which costs no instance as an opacity would.
+        let veil = p.under | (255.0 * (1.0 - cos * cos.sqrt()) + 0.5).to_u32()
+        t.set_pose(p.slots[k], ovel.depth.Pose { turn_x: -turn, dy: ROUND * sin, z: ROUND * (cos - 1.0), eye: EYE, veil })
+    }
+}
+
+/// Go to option `i`, from where the drum is.
+pub fn WheelPicker.set(mut p: WheelPicker, i: u64) requires i < p.options.len() {
+    p.chosen = i
+    p.rest = 0.0
+    p.at.set_target(i.to_f32())
+}
+
+/// Go to the whole option nearest to `at`. True when that is another one than was chosen.
+fn WheelPicker.choose(mut p: WheelPicker, at: f32) -> bool {
+    let was = p.chosen
+    p.set(std.f32.clamp(at.round(), 0.0, p.last()).to_u64())
+    p.chosen != was
+}
+
+/// The drum stands at `at`, without a move of its own.
+fn WheelPicker.stand(mut p: WheelPicker, at: f32) {
+    p.at.value = at
+    p.at.velocity = 0.0
+    p.at.target = at
+}
+
+/// Moves it on. A wheel's option is chosen in here, once the drum has rested: look at `chosen`.
+pub fn WheelPicker.tick(mut p: WheelPicker, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if p.held {
+        if dt_s > 0.0 {
+            p.speed = p.speed + ((p.at.value - p.before) / dt_s - p.speed) * std.f32.min(dt_s * 25.0, 1.0)
+            p.before = p.at.value
+        }
+        return std.f32.abs(p.speed) > 0.05
+    }
+    if p.rest > 0.0 {
+        p.rest = p.rest - dt_s
+        if p.rest > 0.0 { return true }
+        p.rest = 0.0
+        let _ = p.choose(p.at.value)
+    }
+    let was = p.at.value
+    let moves = ovel.cards.step(mut p.at, dt_s, 0.002)
+    if p.at.value != was { p.place(mut t) }
+    moves
+}
+
+/// Go to where it ends at once.
+pub fn WheelPicker.finish(mut p: WheelPicker, mut t: ovel.core.Tree) {
+    if p.held { return }
+    if p.rest > 0.0 { let _ = p.choose(p.at.value) }
+    ovel.launch.settle(mut p.at)
+    p.place(mut t)
+}
+
+/// True when the press is for the drum: give `view` the pointer, from 0 units on.
+pub fn WheelPicker.on_press(mut p: WheelPicker, t: ovel.core.Tree, hit: u32) -> bool {
+    if !ovel.cards.is_in(t, hit, p.view) { return false }
+    p.stand(p.at.value)
+    p.held = true
+    p.rest = 0.0
+    p.gone = 0.0
+    p.speed = 0.0
+    p.before = p.at.value
+    true
+}
+
+/// The pointer went on by `dy` units.
+pub fn WheelPicker.on_drag(mut p: WheelPicker, mut t: ovel.core.Tree, dy: f32) {
+    if !p.held { return }
+    p.gone = p.gone + std.f32.abs(dy)
+    if p.gone <= SLOP { return }
+    // Past an end it goes less and less.
+    let past = p.at.value < 0.0 || p.at.value > p.last()
+    let to = p.at.value - dy / ROW * (if past { 0.35 } else { 1.0 })
+    p.stand(std.f32.clamp(to, -2.0, p.last() + 2.0))
+    p.place(mut t)
+}
+
+/// The pointer came up at `y` on the screen, or was lost. A drag has the drum
+/// go on a little, and a press on another option brings that to the front.
+pub fn WheelPicker.on_drop(mut p: WheelPicker, t: ovel.core.Tree, y: f32) -> bool {
+    if !p.held { return false }
+    p.held = false
+    if p.gone > SLOP {
+        p.at.velocity = p.speed
+        return p.choose(p.at.value + p.speed * COAST)
+    }
+    let v = t.layer_view(t.layer_ids[p.view.to_u64()])
+    let sin = std.f32.clamp((y + v.dy - p.y - 0.5 * DRUM_H) / ROUND, -0.999, 0.999)
+    p.choose(p.at.value + sin.atan2((1.0 - sin * sin).sqrt()) * 360.0 / TURN / STEP)
+}
+
+/// Turn the drum by a wheel. False at its end: the page scrolls then.
+pub fn WheelPicker.on_wheel(mut p: WheelPicker, mut t: ovel.core.Tree, hovered: u32, dy: f32) -> bool {
+    if dy == 0.0 || !ovel.cards.is_in(t, hovered, p.view) { return false }
+    if !(if dy > 0.0 { p.at.value < p.last() } else { p.at.value > 0.0 }) { return false }
+    if p.held { return true }
+    p.stand(std.f32.clamp(p.at.value + std.f32.clamp(dy / ROW, -3.0, 3.0), 0.0, p.last()))
+    p.rest = REST
+    p.place(mut t)
+    true
+}
+
+/// The arrows, Page Up, Page Down, Home and End.
+pub fn WheelPicker.on_key(mut p: WheelPicker, focused: u32, key: u32) -> bool {
+    if focused != p.view { return false }
+    let (now, last) = (p.chosen.to_i64(), p.options.len().to_i64() - 1i64)
+    let to = if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_RIGHT { now + 1i64 } else if key == ovel.input.KEY_UP || key == ovel.input.KEY_LEFT { now - 1i64 } else if key == ovel.input.KEY_PAGE_DOWN { now + PAGE } else if key == ovel.input.KEY_PAGE_UP { now - PAGE } else if key == ovel.input.KEY_HOME { 0i64 } else if key == ovel.input.KEY_END { last } else { return false }
+    p.set(std.num.clamp(to, 0i64, last).to_u64())
+    true
+}
+
+// ------------------------------------------------------------------ endless row
+
+/// The space between two items, and how wide the fade at both ends is.
+const GAP: f32 = 16.0
+const FADE: f32 = 40.0
+const STRIPS: u64 = 20u64
+
+/// A row that goes by without an end: names of customers, news or pictures.
+/// Each item has its own layer, so while the row goes no instance is written.
+/// No item is there twice.
+pub struct EndlessRow {
+    view: u32
+    /// Put what item `i` shows under `items[i]`, in `layers[i]`, from the item's corner on.
+    items: Vec<u32>
+    layers: Vec<u16>
+    x: f32
+    w: f32
+    /// Units a second, to the left; below 0 it goes to the right.
+    speed: f32
+    gone: f32
+    /// 1 while it goes, 0 while it stands.
+    goes: ovel.visual.Spring
+    hovered: bool
+    focused: u32
+}
+
+/// A row of items as wide as `widths` say, seen through a view `w` x `h` large.
+/// Call `cover` once the items are filled, for the fade at both ends.
+pub fn endless_row(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, widths: [f32], x: f32, y: f32, w: f32, h: f32, speed: f32) -> EndlessRow {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, theme.text)
+    let r = EndlessRow { view, items: Vec.with_capacity<u32>(widths.len()), layers: Vec.with_capacity<u16>(widths.len()), x, w, speed, gone: 0.0, goes: ovel.cards.spring(1.0, 0.7, 0.0), hovered: false, focused: NO_NODE }
+    let at = x
+    for wide in widths {
+        let own = t.add_scroll_layer(view)
+        r.layers.push(own)
+        r.items.push(t.add_node(view, ovel.core.KIND_BOX, own, at, y, wide, h, 0u32, theme.text))
+        at = at + wide + GAP
+    }
+    r.place(mut t)
+    r
+}
+
+/// Lay a fade to `under`, the color behind the row, over both of its ends:
+/// strips that let less and less through. They stand still, so they cost no writes.
+pub fn EndlessRow.cover(r: EndlessRow, mut t: ovel.core.Tree, under: u32) {
+    let i = r.view.to_u64()
+    let (layer, y, h) = (t.layer_ids[i], t.y[i], t.h[i])
+    let one = std.f32.min(FADE, 0.5 * r.w) / STRIPS.to_f32()
+    for k in 0..STRIPS {
+        let share = 1.0 - (k.to_f32() + 0.5) / STRIPS.to_f32()
+        let color = (under & 0xFFFFFF00u32) | (255.0 * share * share * (3.0 - 2.0 * share) + 0.5).to_u32()
+        for x in [r.x + k.to_f32() * one, r.x + r.w - (k + 1u64).to_f32() * one] {
+            // A soft node is only paint: the pointer goes through it to the items.
+            t.set_soft(t.add_node(t.parents[i], ovel.core.KIND_BOX, layer, x, y, one, h, color, 0u32), 0.01)
+        }
+    }
+}
+
+/// How far the row is until it begins anew, and the room added to each item.
+/// A short row is stretched, so an item changes its end out of view.
+fn EndlessRow.long(r: EndlessRow, t: ovel.core.Tree) -> (f32, f32) {
+    let (whole, widest) = (0.0f32, 0.0f32)
+    for id in r.items {
+        whole = whole + t.w[id.to_u64()] + GAP
+        widest = std.f32.max(widest, t.w[id.to_u64()])
+    }
+    let all = std.f32.max(whole, r.w + widest)
+    (all, if r.items.len() > 0u64 { (all - whole) / r.items.len().to_f32() } else { 0.0 })
+}
+
+/// Where item `i` is, from the left end of the view.
+fn EndlessRow.place_of(r: EndlessRow, t: ovel.core.Tree, i: u64, all: f32, more: f32) -> f32 {
+    let k = r.items[i].to_u64()
+    let at = wrap(t.x[k] - r.x + i.to_f32() * more - r.gone, all)
+    if at > all - t.w[k] { at - all } else { at }
+}
+
+fn EndlessRow.place(r: EndlessRow, mut t: ovel.core.Tree) {
+    let (all, more) = r.long(t)
+    for i in 0..r.items.len() {
+        let to = on_pixel(t, t.x[r.items[i].to_u64()] - r.x - r.place_of(t, i, all, more))
+        let now = t.layers[r.layers[i].to_u64()].scroll_x
+        if to != now { t.scroll_layer(r.layers[i], to - now, 0.0) }
+    }
+}
+
+pub fn EndlessRow.tick(mut r: EndlessRow, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = ovel.cards.step(mut r.goes, dt_s, 0.004)
+    if r.speed == 0.0 || r.items.len() == 0u64 || (!moves && r.goes.value == 0.0) { return false }
+    let (all, _) = r.long(t)
+    r.gone = wrap(r.gone + r.speed * r.goes.value * dt_s, all)
+    r.place(mut t)
+    true
+}
+
+fn EndlessRow.hold(mut r: EndlessRow) {
+    r.goes.set_target(if r.hovered || r.focused != NO_NODE { 0.0 } else { 1.0 })
+}
+
+/// The pointer is on `hovered`: over the row it slows down and stands.
+pub fn EndlessRow.on_move(mut r: EndlessRow, t: ovel.core.Tree, hovered: u32) {
+    r.hovered = hovered != NO_NODE && ovel.cards.is_in(t, hovered, r.view)
+    r.hold()
+}
+
+/// Call this when the focus has moved: an item with the focus comes into
+/// view, and the row stands there at once.
+pub fn EndlessRow.show_focus(mut r: EndlessRow, mut t: ovel.core.Tree, focused: u32) {
+    if focused == r.focused { return }
+    r.focused = NO_NODE
+    for i in 0..r.items.len() {
+        if !ovel.cards.is_in(t, focused, r.items[i]) { continue }
+        r.focused = focused
+        let (all, more) = r.long(t)
+        let (at, wide) = (r.place_of(t, i, all, more), t.w[r.items[i].to_u64()])
+        // Clear of the fade, where there is room for that.
+        let room = std.f32.clamp(0.5 * (r.w - wide), 0.0, FADE)
+        let by = if at < room || wide > r.w { at - room } else { std.f32.max(at + wide + room - r.w, 0.0) }
+        r.gone = wrap(r.gone + by, all)
+        r.goes.value = 0.0
+        r.goes.velocity = 0.0
+        r.place(mut t)
+    }
+    r.hold()
+}
+
+/// A wheel that goes sideways over the row moves it by hand.
+pub fn EndlessRow.on_wheel(mut r: EndlessRow, mut t: ovel.core.Tree, hovered: u32, dx: f32, dy: f32) -> bool {
+    if std.f32.abs(dx) <= std.f32.abs(dy) || r.items.len() == 0u64 || !ovel.cards.is_in(t, hovered, r.view) { return false }
+    let (all, _) = r.long(t)
+    r.gone = wrap(r.gone + dx, all)
+    r.place(mut t)
+    true
+}
+
+// ------------------------------------------------------------------ before and after
+
+const KNOB: f32 = 18.0
+const BY_KEY: f32 = 0.05
+
+/// Two pictures of one thing on each other with a line between them. A press
+/// or a drag anywhere on them moves the line, and so do the arrow keys.
+pub struct BeforeAfter {
+    /// Takes the focus and the pointer.
+    node: u32
+    /// Put the pictures here, both as large as the widget: `before` in
+    /// `before_layer`, and `after` in the layer of the widget itself.
+    before: u32
+    before_layer: u16
+    after: u32
+    /// What cuts the first picture.
+    cut: u32
+    line: u32
+    shade: u32
+    knob: u32
+    marks: [u32; 4]
+    /// Where the line is: 0 is `after` alone, 1 is `before` alone.
+    at: f32
+    held: bool
+}
+
+pub fn before_after(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, at: f32) -> BeforeAfter {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let after = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let cut = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, theme.text)
+    let inner = t.add_scroll_layer(cut)
+    let before = t.add_node(cut, ovel.core.KIND_BOX, inner, x, y, w, h, 0u32, theme.text)
+    let b = BeforeAfter { node, before, before_layer: inner, after, cut, line: NO_NODE, shade: NO_NODE, knob: NO_NODE, marks: [NO_NODE; 4], at: std.f32.clamp(at, 0.0, 1.0), held: false }
+    // The line is over both pictures, in a layer that is cut at their edges.
+    let over = t.add_scroll_layer(node)
+    b.line = t.add_node(node, ovel.core.KIND_BOX, over, x, y, 1.0, h, 0xFFFFFFFFu32, theme.text)
+    b.shade = t.add_node(node, ovel.core.KIND_BOX, over, x, y, KNOB + 6.0, KNOB + 6.0, 0x00000060u32, theme.text)
+    t.set_radius(b.shade, 0.5 * KNOB)
+    t.set_soft(b.shade, 6.0)
+    b.knob = t.add_node(node, ovel.core.KIND_BOX, over, x, y, KNOB, KNOB, 0xFFFFFFFFu32, theme.text)
+    for i in 0..4u64 { b.marks[i] = t.add_node(node, ovel.core.KIND_LINE, over, x, y, 0.0, 0.0, 0x27272AFFu32, theme.text) }
+    b.place(mut t)
+    b
+}
+
+fn BeforeAfter.place(b: BeforeAfter, mut t: ovel.core.Tree) {
+    let i = b.node.to_u64()
+    let (x, y, w, h) = (t.x[i], t.y[i], t.w[i], t.h[i])
+    let at = on_pixel(t, w * b.at)
+    let _ = t.set_rect(b.cut, x, y, at, h)
+    let _ = t.set_rect(b.line, x + at - 0.5, y, 1.0, h)
+    let (mx, my) = (x + at, y + 0.5 * h)
+    // The knob is a little larger while it is held.
+    let r = 0.5 * KNOB * (if b.held { 1.12 } else { 1.0 })
+    let _ = t.set_rect(b.knob, mx - r, my - r, 2.0 * r, 2.0 * r)
+    t.set_radius(b.knob, r)
+    let _ = t.set_rect(b.shade, mx - r - 3.0, my - r - 2.5, 2.0 * r + 6.0, 2.0 * r + 6.0)
+    for k in 0..4u64 {
+        let side = if k < 2u64 { -1.0f32 } else { 1.0f32 }
+        let up = if k % 2u64 == 0u64 { -1.0f32 } else { 1.0f32 }
+        t.set_line(b.marks[k], mx + side * 2.5, my + up * 2.25, mx + side * 4.75, my, 1.0)
+    }
+}
+
+pub fn BeforeAfter.set(mut b: BeforeAfter, mut t: ovel.core.Tree, at: f32) {
+    b.at = std.f32.clamp(at, 0.0, 1.0)
+    b.place(mut t)
+}
+
+/// The button went down on `hit`, at `x` on the screen. True when that is
+/// this one: give `node` the pointer, from 0 units on.
+pub fn BeforeAfter.on_press(mut b: BeforeAfter, mut t: ovel.core.Tree, hit: u32, x: f32) -> bool {
+    if !ovel.cards.is_in(t, hit, b.node) { return false }
+    b.held = true
+    b.on_drag(mut t, x)
+    true
+}
+
+pub fn BeforeAfter.on_drag(mut b: BeforeAfter, mut t: ovel.core.Tree, x: f32) {
+    let i = b.node.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    if b.held && t.w[i] > 0.0 { b.set(mut t, (x + v.dx - t.x[i]) / t.w[i]) }
+}
+
+/// The pointer came up, or was lost.
+pub fn BeforeAfter.on_drop(mut b: BeforeAfter, mut t: ovel.core.Tree) {
+    if !b.held { return }
+    b.held = false
+    b.place(mut t)
+}
+
+/// The arrow keys, Home and End.
+pub fn BeforeAfter.on_key(mut b: BeforeAfter, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != b.node { return false }
+    let to = if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_DOWN { b.at - BY_KEY } else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_UP { b.at + BY_KEY } else if key == ovel.input.KEY_HOME { 0.0 } else if key == ovel.input.KEY_END { 1.0 } else { return false }
+    b.set(mut t, to)
+    true
+}
+
+// ------------------------------------------------------------------ confetti
+
+/// How many pieces a burst has, and how long they fall, in seconds.
+pub const PIECES: u64 = 150u64
+const FALL: f32 = 3.4
+/// How fast a piece falls at last, in units a second, and how soon the air takes its speed.
+const LAST: f32 = 115.0
+const AIR: f32 = 2.4
+/// Bursts at a time. One more takes the place of the first.
+const MOST: u64 = 4u64
+const DICE: u64 = 11u64
+
+/// Confetti over a page, from both of its lower corners, for the end of
+/// something long. It takes no clicks, and it has no nodes before the first burst.
+pub struct Confetti {
+    parent: u32
+    layer: u16
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    colors: [u32; 4]
+    pieces: Vec<u32>
+    /// What was rolled for each piece: `DICE` numbers.
+    dice: Vec<f32>
+    /// How long ago each burst was, below 0 for none.
+    ages: [f32; 4]
+    thrown: u64
+}
+
+/// It falls over the page of `w` x `h` units at (`x`, `y`): have `layer` be over that.
+pub fn confetti(parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> Confetti {
+    Confetti { parent, layer, x, y, w, h, colors: [theme.accent, theme.ok, theme.warn, theme.danger], pieces: Vec.new<u32>(), dice: Vec.new<f32>(), ages: [-1.0f32; 4], thrown: 0u64 }
+}
+
+/// A number from 0 to 1 that is always the same for `n`.
+fn chance(n: u64) -> f32 {
+    let z = n.wrapping_add(1u64).wrapping_mul(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    ((z ^ (z >> 31u64)) >> 40u64).to_f32() / 16777216.0
+}
+
+/// Throw one more burst.
+pub fn Confetti.burst(mut c: Confetti, mut t: ovel.core.Tree) {
+    let slot: u64 = 0u64
+    for k in 0..MOST {
+        if c.ages[k] < 0.0 {
+            slot = k
+            break
+        }
+        if c.ages[k] > c.ages[slot] { slot = k }
+    }
+    while c.pieces.len() < (slot + 1u64) * PIECES {
+        let id = t.add_node(c.parent, ovel.core.KIND_LINE, c.layer, c.x, c.y, 0.0, 0.0, 0u32, 0u32)
+        c.pieces.push(id)
+        for _ in 0..DICE { c.dice.push(0.0) }
+    }
+    c.thrown = c.thrown + 1u64
+    c.ages[slot] = 0.0
+    for k in 0..PIECES {
+        let at = (slot * PIECES + k) * DICE
+        let seed = c.thrown * 7919u64 + k * DICE
+        let angle = (38.0 + 44.0 * chance(seed)) / 360.0 * TURN
+        let far = 0.45 + 0.65 * chance(seed + 1u64)
+        // One half comes from each lower corner, up and to the middle.
+        let side = if k % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+        c.dice[at] = angle.cos() * side * c.w * 0.75 * far
+        c.dice[at + 1u64] = (angle.sin() * c.h * 1.05 + LAST / AIR) * far
+        c.dice[at + 2u64] = 2.0 + 3.0 * chance(seed + 2u64)
+        c.dice[at + 3u64] = TURN * chance(seed + 3u64)
+        c.dice[at + 4u64] = LAST * (0.7 + 0.6 * chance(seed + 4u64))
+        c.dice[at + 5u64] = TURN * chance(seed + 5u64)
+        c.dice[at + 6u64] = (chance(seed + 6u64) - 0.5) * 9.0
+        c.dice[at + 7u64] = TURN * chance(seed + 7u64)
+        c.dice[at + 8u64] = 5.0 + 7.0 * chance(seed + 8u64)
+        c.dice[at + 9u64] = 1.75 + 1.25 * chance(seed + 9u64)
+        c.dice[at + 10u64] = 2.2 + 2.0 * chance(seed + 10u64)
+    }
+}
+
+pub fn Confetti.tick(mut c: Confetti, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for k in 0..MOST {
+        if c.ages[k] < 0.0 { continue }
+        c.ages[k] = c.ages[k] + dt_s
+        if c.ages[k] >= FALL {
+            c.ages[k] = -1.0
+            for i in k * PIECES..(k + 1u64) * PIECES { t.set_bg(c.pieces[i], 0u32) }
+            continue
+        }
+        moves = true
+        c.draw(mut t, k)
+    }
+    moves
+}
+
+/// No more confetti, at once.
+pub fn Confetti.finish(mut c: Confetti, mut t: ovel.core.Tree) {
+    for k in 0..MOST { c.ages[k] = -1.0 }
+    for id in c.pieces { t.set_bg(id, 0u32) }
+}
+
+fn Confetti.draw(c: Confetti, mut t: ovel.core.Tree, burst: u64) {
+    let age = c.ages[burst]
+    let left = (255.0 * (1.0 - ovel.launch.part(age, FALL - 0.7, FALL)) + 0.5).to_u32()
+    let slow = 1.0 - (-AIR * age).exp()
+    for k in 0..PIECES {
+        let id = c.pieces[burst * PIECES + k]
+        let at = (burst * PIECES + k) * DICE
+        // It turns over as it falls, so its one side gets shorter and longer.
+        let flat = (c.dice[at + 7u64] + age * c.dice[at + 8u64]).cos()
+        let (long, thick) = (c.dice[at + 9u64], c.dice[at + 10u64] * std.f32.abs(flat))
+        let sway = (age * c.dice[at + 2u64] + c.dice[at + 3u64]).sin() * 7.0 * slow
+        let x = (if k % 2u64 == 0u64 { 0.0f32 } else { c.w }) + c.dice[at] * slow + sway
+        let y = c.h - c.dice[at + 1u64] * slow + c.dice[at + 4u64] * age
+        // One that has left the page, or that is seen from its edge, is not drawn.
+        // It is not hidden either: that would have all alphas of the page worked out anew.
+        if !(thick > 0.15 && x > -long && x < c.w + long && y > -long && y < c.h - long) {
+            t.set_bg(id, 0u32)
+            continue
+        }
+        let turn = c.dice[at + 5u64] + age * c.dice[at + 6u64]
+        // The round ends are part of its length.
+        let reach = std.f32.max(long - 0.5 * thick, 0.2)
+        let (ax, ay) = (reach * turn.cos(), reach * turn.sin())
+        t.set_line(id, c.x + x - ax, c.y + y - ay, c.x + x + ax, c.y + y + ay, thick)
+        t.set_bg(id, (c.colors[k / 2u64 % 4u64] & 0xFFFFFF00u32) | left)
+    }
+}

@@ -824,7 +824,8 @@ pub fn Tree.set_group(mut t: Tree, id: u32, on: bool) {
 
 /// Stand the node and its subtree in depth as `pose` says. That makes it a
 /// group. Its flat rect, as `set_rect` puts it, has to be in the window: what
-/// is outside is not drawn, wherever the pose moves it. A new pose costs no
+/// is outside is not drawn, wherever the pose moves it. Add all that is in it
+/// before the next posed node: groups that lie into each other draw wrong. A new pose costs no
 /// instance, so a card can turn at every frame.
 pub fn Tree.set_pose(mut t: Tree, id: u32, pose: ovel.depth.Pose) requires id.to_u64() < t.kinds.len() && pose.scale > 0.0 && pose.room >= 0.0 {
     let k = t.pose_slot(id)

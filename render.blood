@@ -478,6 +478,8 @@ fn DrawList.add_damage(mut dl: DrawList, c: Clip) {
     let k: u64 = 0u64
     while k < dl.damage.len() {
         let r = dl.damage[k]
+        // Most of what changes together lies in one of the rects already.
+        if r.x0 <= cur.x0 && r.y0 <= cur.y0 && r.x1 >= cur.x1 && r.y1 >= cur.y1 { return }
         if r.joins(cur) {
             cur = cur.union(r)
             let last = dl.damage.len() - 1u64
@@ -525,7 +527,10 @@ pub fn DrawList.clear_uploads(mut dl: DrawList) {
     dl.uploads.clear()
 }
 
-/// Instances `[lo, hi)` changed. A span that meets the last one joins it,
+/// So many instances between two spans are sent with them.
+const NEAR_SPAN: u32 = 8u32
+
+/// Instances `[lo, hi)` changed. A span that is near the last one joins it,
 /// which keeps a run of pushes or of moved runs one span; spans may overlap,
 /// which only uploads some instances twice.
 fn DrawList.mark_upload(mut dl: DrawList, lo: u64, hi: u64) {
@@ -534,7 +539,8 @@ fn DrawList.mark_upload(mut dl: DrawList, lo: u64, hi: u64) {
     let n = dl.uploads.len()
     if n > 0u64 {
         let last = dl.uploads[n - 1u64]
-        if s.lo <= last.hi && s.hi >= last.lo {
+        // A few instances between them are sooner copied than told apart.
+        if s.lo <= last.hi + NEAR_SPAN && s.hi + NEAR_SPAN >= last.lo {
             dl.uploads[n - 1u64] = Span { lo: std.num.min(s.lo, last.lo), hi: std.num.max(s.hi, last.hi) }
             return
         }
@@ -852,7 +858,8 @@ fn DrawList.turned_now(dl: DrawList, t: ovel.core.Tree, k: u64) -> Turned {
     let (dx, dy, clip) = view_pixels(dl.views[t.layer_ids[i].to_u64()])
     let (x, y, w, h) = px_rect(t, i)
     let room = (pose.room * t.zoom).ceil().to_i32()
-    let source = Clip { x0: x - dx - room, y0: y - dy - room, x1: x - dx + w + room, y1: y - dy + h + room }.intersect(clip)
+    // What is in it is cut by its own layer, and the node where it is seen.
+    let source = Clip { x0: x - dx - room, y0: y - dy - room, x1: x - dx + w + room, y1: y - dy + h + room }
     let cx = (x - dx).to_f32() + 0.5 * w.to_f32()
     let cy = (y - dy).to_f32() + 0.5 * h.to_f32()
     let to = pose.warp(t.zoom)
@@ -1415,7 +1422,8 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     }
     // Its run is empty while it lies outside its band. A band that comes to it
     // later has to lay it out, though the node itself does not change then.
-    if !dl.has_room(t, i) { dl.due[i] = true }
+    let l = lk.rec.layer_id.to_u64()
+    if l < dl.bands.len() && !dl.bands[l].touches(lk.rec.x.to_f32(), lk.rec.y.to_f32(), lk.rec.w.to_f32(), lk.rec.h.to_f32()) { dl.due[i] = true }
     dl.note_drawn(i, lk.rec)
     dl.patched_nodes = dl.patched_nodes + 1u64
     dl.mark_upload(k0, k + j)

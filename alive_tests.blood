@@ -1,0 +1,491 @@
+/// What moves for a reason: the launch bar, the island, the card that opens,
+/// buttons that show their work, the drum, the endless row and the rest.
+namespace ovel.alive_tests
+
+const NO: u32 = 4294967295u32
+const BLACK: u32 = 0x000000FFu32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.crimson() }
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+fn a_bar(mut t: ovel.core.Tree) -> ovel.launch.LaunchBar {
+    let b = ovel.launch.launch_bar(mut t, NO, 0u16, theme(), 100.0, 50.0)
+    for name in ["One", "Two", "Three", "Four"] { let _ = b.add(mut t, name, 1u32) }
+    b
+}
+
+/// How large icon `i` is seen.
+fn side(t: ovel.core.Tree, b: ovel.launch.LaunchBar, i: u64) -> f32 {
+    let .Some(p) = t.pose_of(b.tiles[i]) else { return ovel.launch.ICON_LARGE }
+    p.scale * ovel.launch.ICON_LARGE
+}
+
+fn run_bar(mut t: ovel.core.Tree, mut b: ovel.launch.LaunchBar) {
+    let n: u64 = 0u64
+    while b.tick(mut t, 0.016) {
+        n = n + 1u64
+        assert n < 400u64
+    }
+}
+
+test "launch bar: icons grow near the pointer without a gap, and rest when it leaves" {
+    let t = ovel.core.Tree.new()
+    let b = a_bar(mut t)
+    assert !b.tick(mut t, 0.016) && near(side(t, b, 0u64), ovel.launch.ICON_SIDE) && !t.shown(b.label)
+    // The middle of the second icon.
+    b.on_move(t, 100.0 + 4.0 + 28.0 + 12.0, 60.0)
+    run_bar(mut t, mut b)
+    assert side(t, b, 1u64) > 38.0 && side(t, b, 0u64) < side(t, b, 1u64) && side(t, b, 3u64) < side(t, b, 2u64)
+    assert near(side(t, b, 0u64), side(t, b, 2u64))
+    assert t.shown(b.label) && t.text_str(b.words) == "Two"
+    // Each stands on the bar's floor and next to the one before.
+    let end: f32 = 0.0
+    for i in 0..4u64 {
+        let k = b.tiles[i].to_u64()
+        let .Some(p) = t.pose_of(b.tiles[i]) else { assert false; return }
+        let (mx, my, r) = (t.x[k] + 20.0 + p.dx, t.y[k] + 20.0 + p.dy, 20.0 * p.scale)
+        assert near(my + r, 50.0 + 4.0 + 24.0)
+        assert i == 0u64 || (mx - r - end > 3.9 && mx - r - end < 7.5)
+        end = mx + r
+    }
+    // A grown icon is hit where it is seen, over the bar.
+    assert ovel.input.hit_test(t, 144.0, 42.0) == b.tiles[1]
+    b.on_move(t, 144.0, 200.0)
+    run_bar(mut t, mut b)
+    assert near(side(t, b, 1u64), ovel.launch.ICON_SIDE) && !t.shown(b.label)
+}
+
+test "launch bar: it is one stop for Tab, and the arrows and Enter go through it" {
+    let t = ovel.core.Tree.new()
+    let b = a_bar(mut t)
+    let st = ovel.input.InputState.new()
+    assert st.tab_focus(t, false) == b.tiles[0]
+    b.show_focus(st.focused)
+    let (took, at) = b.on_key(mut t, mut st, ovel.input.KEY_LEFT)
+    assert took && at is .None && st.focused == b.tiles[3]
+    assert st.tab_focus(t, false) == b.tiles[3]
+    let (_, launched) = b.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+    assert launched == .Some(3u64)
+    run_bar(mut t, mut b)
+    assert side(t, b, 3u64) > 38.0
+    b.show_focus(NO)
+    b.finish(mut t)
+    assert near(side(t, b, 3u64), ovel.launch.ICON_SIDE) && !b.tick(mut t, 0.016)
+}
+
+test "launch bar: an icon that jumps lands on the bar" {
+    let t = ovel.core.Tree.new()
+    let b = a_bar(mut t)
+    assert b.on_click(mut t, b.tiles[2]) == .Some(2u64) && b.on_click(mut t, b.plate) is .None
+    let (high, n) = (0.0f32, 0u64)
+    while b.tick(mut t, 0.016) {
+        let .Some(p) = t.pose_of(b.tiles[2]) else { assert false; return }
+        assert p.dy <= 0.01
+        high = std.f32.max(high, -p.dy)
+        n = n + 1u64
+    }
+    assert high > 6.0 && high < 20.0 && n < 200u64
+}
+
+test "island: it grows from its middle and back, and Escape gives it the focus" {
+    let t = ovel.core.Tree.new()
+    let i = ovel.launch.island(mut t, NO, 0u16, theme(), 150.0, 10.0, (60.0, 20.0), (120.0, 70.0))
+    let play = t.add_node(i.more, ovel.core.KIND_BOX, i.layer, 100.0, 40.0, 20.0, 20.0, 1u32, 1u32)
+    t.set_focusable(play, true)
+    let st = ovel.input.InputState.new()
+    let v = i.view.to_u64()
+    assert near(t.w[v], 60.0) && t.shown(i.face) && !t.shown(i.more) && !i.tick(mut t, 0.016)
+    assert i.on_click(t, i.face)
+    let wide: f32 = 0.0
+    while i.tick(mut t, 0.016) {
+        assert near(t.x[v] + 0.5 * t.w[v], 150.0) && t.y[v] == 10.0
+        wide = std.f32.max(wide, t.w[v])
+    }
+    // It swings a little past its size.
+    assert wide > 120.5 && wide < 140.0 && near(t.w[v], 120.0) && near(t.h[v], 70.0) && t.shown(i.more) && !t.shown(i.face)
+    // A button on it is not the island.
+    assert !i.on_click(t, play) && i.open
+    st.focus(play)
+    assert i.on_key(t, mut st, ovel.input.KEY_ESCAPE) && st.focused == i.view && !i.open
+    i.finish(mut t)
+    assert near(t.w[v], 60.0) && !i.on_key(t, mut st, ovel.input.KEY_ESCAPE)
+    assert i.on_key(t, mut st, ovel.input.KEY_SPACE) && i.open
+}
+
+fn run_card(mut t: ovel.core.Tree, mut c: ovel.launch.OpeningCard) {
+    let n: u64 = 0u64
+    while c.tick(mut t, 0.016) {
+        n = n + 1u64
+        assert n < 400u64
+    }
+}
+
+test "opening card: it opens to its page and closes to where it is" {
+    let t = ovel.core.Tree.new()
+    let c = ovel.launch.opening_card(mut t, NO, 0u16, theme(), 20.0, 30.0, 80.0, 50.0)
+    let st = ovel.input.InputState.new()
+    assert !c.on_click(t, mut st, c.card)
+    c.lay_page(mut t, 0u16, theme(), 400.0, 300.0, 200.0, 500.0)
+    let close = t.add_node(c.page, ovel.core.KIND_BOX, c.layer, 110.0, 20.0, 20.0, 20.0, 1u32, 1u32)
+    let p = c.panel.to_u64()
+    assert !t.shown(c.panel) && ovel.input.hit_test(t, 50.0, 50.0) == c.card
+    assert c.on_click(t, mut st, c.card)
+    assert c.tick(mut t, 0.001) && near(t.x[p], 20.0) && near(t.w[p], 80.0)
+    run_card(mut t, mut c)
+    assert near(t.x[p], 100.0) && near(t.w[p], 200.0) && near(t.h[p], 276.0) && t.pose_of(c.page) == .Some(ovel.depth.Pose {})
+    assert ovel.input.hit_test(t, 115.0, 25.0) == close && !c.on_click(t, mut st, close)
+    // It scrolls to its end and no farther.
+    assert c.on_wheel(mut t, ovel.input.Wheel { layer: c.layer, view: c.panel, dx: 0.0, dy: 900.0 }) && c.scrolled == 224.0
+    // In a narrow window it is smaller, and stays in it.
+    c.fit(mut t, 124.0, 300.0)
+    assert near(t.w[p], 100.0) && near(t.x[p], 12.0) && near(t.h[p], 250.0) && c.scrolled == 0.0
+    let .Some(small) = t.pose_of(c.page) else { assert false; return }
+    assert near(small.scale, 0.5)
+    c.fit(mut t, 400.0, 300.0)
+    assert c.on_click(t, mut st, c.shade) && st.focused == c.card && !c.open
+    // On its way back it turns round.
+    let _ = c.tick(mut t, 0.1)
+    let w = t.w[p]
+    assert w > 80.0 && w < 200.0 && c.on_key(mut st, ovel.input.KEY_ENTER) && c.tick(mut t, 0.001) && std.f32.abs(t.w[p] - w) < 3.0
+    assert c.on_key(mut st, ovel.input.KEY_ESCAPE)
+    run_card(mut t, mut c)
+    assert !t.shown(c.panel) && ovel.input.hit_test(t, 50.0, 50.0) == c.card
+}
+
+test "work button: it shows each state, and takes no press while it is busy" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.work.work_button(mut t, NO, 0u16, theme(), ["Save", "Saved", "Try again"], 10.0, 10.0)
+    let (fill, w) = (b.fill.to_u64(), b.w)
+    assert !b.tick(mut t, 0.016) && b.on_click(t, b.fill) && b.on_key(b.node, ovel.input.KEY_ENTER)
+    b.set(ovel.work.BUSY)
+    for _ in 0..100u64 { assert b.tick(mut t, 0.016) }
+    assert near(t.w[fill], 16.0) && near(t.radius[fill], 8.0) && near(t.x[fill] + 8.0, 10.0 + 0.5 * w)
+    assert !b.on_click(t, b.fill) && !b.on_key(b.node, ovel.input.KEY_ENTER)
+    assert t.shown(b.arcs[0]) && !t.shown(b.labels[0])
+    b.set(ovel.work.DONE)
+    let n: u64 = 0u64
+    while b.tick(mut t, 0.016) { n = n + 1u64 }
+    assert n > 10u64 && n < 120u64 && near(t.w[fill], w) && t.bg[fill] == theme().ok
+    assert t.shown(b.labels[1]) && t.shown(b.marks[0]) && !t.shown(b.marks[2]) && !t.shown(b.arcs[0])
+    b.set(ovel.work.FAILED)
+    b.finish(mut t)
+    assert t.bg[fill] == theme().danger && t.shown(b.marks[3]) && !b.tick(mut t, 0.016)
+}
+
+fn a_hold(mut t: ovel.core.Tree) -> ovel.work.HoldButton { ovel.work.hold_button(mut t, NO, 0u16, theme(), "Hold", 10.0, 10.0) }
+
+test "hold button: the pointer confirms once when it stays long enough, and not when it leaves" {
+    let t = ovel.core.Tree.new()
+    let b = a_hold(mut t)
+    assert !b.tick(mut t, 0.016) && !b.on_press(t, NO) && b.on_press(t, b.fill)
+    for _ in 0..50u64 { let _ = b.tick(mut t, 0.016) }
+    assert !b.take_confirmed() && t.w[b.fill.to_u64()] > 0.8 * b.w
+    b.on_drop()
+    while b.tick(mut t, 0.016) {}
+    assert !b.take_confirmed() && t.w[b.fill.to_u64()] == 0.0
+    assert b.on_press(t, b.node)
+    b.on_drag(t, 12.0, 12.0)
+    for _ in 0..30u64 { let _ = b.tick(mut t, 0.016) }
+    b.on_drag(t, 12.0, 80.0)
+    for _ in 0..90u64 { let _ = b.tick(mut t, 0.016) }
+    assert !b.take_confirmed() && b.on_press(t, b.node)
+    for _ in 0..200u64 { let _ = b.tick(mut t, 0.016) }
+    assert b.take_confirmed() && !b.take_confirmed() && !b.tick(mut t, 0.016)
+}
+
+test "hold button: the keyboard confirms by two presses or by one long one" {
+    let t = ovel.core.Tree.new()
+    let b = a_hold(mut t)
+    assert !b.on_key(NO, ovel.input.KEY_ENTER) && b.on_key(b.node, ovel.input.KEY_ENTER)
+    for _ in 0..80u64 { let _ = b.tick(mut t, 0.016) }
+    assert !b.take_confirmed() && b.on_key(b.node, ovel.input.KEY_ENTER) && b.take_confirmed()
+    // The key is still down: no more comes of it.
+    for _ in 0..200u64 {
+        let _ = b.tick(mut t, 0.03)
+        assert b.on_key(b.node, ovel.input.KEY_ENTER) && !b.take_confirmed()
+    }
+    while b.tick(mut t, 0.016) {}
+    // One press alone is forgotten, and Escape takes one back.
+    assert b.on_key(b.node, ovel.input.KEY_SPACE)
+    let n: u64 = 0u64
+    while b.tick(mut t, 0.016) { n = n + 1u64 }
+    assert n > 230u64 && n < 280u64 && !b.take_confirmed()
+    assert b.on_key(b.node, ovel.input.KEY_SPACE) && b.on_key(b.node, ovel.input.KEY_ESCAPE) && !b.on_key(b.node, ovel.input.KEY_ESCAPE)
+}
+
+test "busy card: the light keeps to the edge, and runs only while the card is busy" {
+    let t = ovel.core.Tree.new()
+    let c = ovel.work.busy_card(mut t, NO, 0u16, theme(), 10.0, 20.0, 100.0, 40.0)
+    assert !c.tick(mut t, 0.016) && !t.shown(c.lines[0])
+    c.set(true)
+    let around = c.around()
+    for step in 0..400u64 {
+        assert c.tick(mut t, 0.016)
+        let (x, y) = c.on_edge(step.to_f32() / 400.0 * around)
+        let (ax, ay) = c.on_edge((step.to_f32() + 1.0) / 400.0 * around)
+        let far = ((ax - x) * (ax - x) + (ay - y) * (ay - y)).sqrt()
+        assert far <= around / 400.0 + 0.01 && far > 0.9 * around / 400.0
+        assert x >= 10.4 && x <= 109.6 && y >= 20.4 && y <= 59.6 && !(x > 17.0 && x < 103.0 && y > 27.0 && y < 53.0)
+    }
+    assert t.shown(c.lines[5])
+    c.set(false)
+    let n: u64 = 0u64
+    while c.tick(mut t, 0.016) { n = n + 1u64 }
+    assert n > 10u64 && n < 200u64 && !t.shown(c.lines[5])
+}
+
+fn a_drum(mut t: ovel.core.Tree, at: u64) -> ovel.reel.WheelPicker {
+    ovel.reel.wheel_picker(mut t, NO, 0u16, theme(), ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"], 10.0, 10.0, at)
+}
+
+/// The option that is seen in front.
+fn front(t: ovel.core.Tree, p: ovel.reel.WheelPicker) -> str {
+    for i in 0..9u64 {
+        if !t.shown(p.slots[i]) { continue }
+        let at = t.pose_of(p.slots[i])
+        if at is .None { return t.text_str(p.words[i]) }
+        if at is .Some(q) { if std.f32.abs(q.dy) < 0.5 { return t.text_str(p.words[i]) } }
+    }
+    ""
+}
+
+fn run_drum(mut t: ovel.core.Tree, mut p: ovel.reel.WheelPicker) {
+    let n: u64 = 0u64
+    while p.tick(mut t, 0.016) {
+        n = n + 1u64
+        assert n < 400u64
+    }
+}
+
+test "drum: the keys turn it, no farther than its ends" {
+    let t = ovel.core.Tree.new()
+    let p = a_drum(mut t, 1u64)
+    assert front(t, p) == "b" && !p.tick(mut t, 0.016) && !p.on_key(NO, ovel.input.KEY_DOWN)
+    for (key, to) in [(ovel.input.KEY_DOWN, "c"), (ovel.input.KEY_PAGE_DOWN, "h"), (ovel.input.KEY_END, "t"), (ovel.input.KEY_DOWN, "t"), (ovel.input.KEY_UP, "s"), (ovel.input.KEY_HOME, "a"), (ovel.input.KEY_PAGE_UP, "a")] {
+        assert p.on_key(p.view, key)
+        run_drum(mut t, mut p)
+        assert front(t, p) == to && p.options[p.chosen] == to
+    }
+}
+
+test "drum: a drag, a throw, a press and a wheel all end at a whole option" {
+    let t = ovel.core.Tree.new()
+    let p = a_drum(mut t, 5u64)
+    assert p.on_press(t, p.words[0])
+    for _ in 0..10u64 {
+        p.on_drag(mut t, -3.6)
+        let _ = p.tick(mut t, 0.016)
+    }
+    // It stands under a finger that rests.
+    for _ in 0..60u64 { let _ = p.tick(mut t, 0.016) }
+    assert front(t, p) == "h" && !p.tick(mut t, 0.016) && p.on_drop(t, 20.0) && p.chosen == 7u64
+    run_drum(mut t, mut p)
+    assert p.on_press(t, p.view)
+    for _ in 0..10u64 {
+        p.on_drag(mut t, -3.6)
+        let _ = p.tick(mut t, 0.016)
+    }
+    assert p.on_drop(t, 20.0) && p.chosen > 10u64 && p.chosen < 14u64
+    run_drum(mut t, mut p)
+    let was = p.chosen
+    // The option under the one in front.
+    assert p.on_press(t, p.view) && p.on_drop(t, 57.0 + 17.0) && p.chosen == was + 1u64
+    run_drum(mut t, mut p)
+    assert p.on_wheel(mut t, p.view, 10.0) && p.chosen == was + 1u64
+    run_drum(mut t, mut p)
+    assert p.chosen == was + 2u64 && front(t, p) == p.options[was + 2u64]
+    // At its end it lets the page scroll.
+    p.set(19u64)
+    p.finish(mut t)
+    assert !p.on_wheel(mut t, p.view, 10.0) && p.on_wheel(mut t, p.view, -10.0)
+}
+
+fn a_row(mut t: ovel.core.Tree, w: f32, speed: f32) -> ovel.reel.EndlessRow {
+    let r = ovel.reel.endless_row(mut t, NO, 0u16, theme(), [50.0, 80.0, 40.0], 10.0, 10.0, w, 20.0, speed)
+    r.cover(mut t, BLACK)
+    for id in r.items { t.set_focusable(id, true) }
+    r
+}
+
+/// Where item `i` is seen, from the left end of the view.
+fn seen_at(t: ovel.core.Tree, r: ovel.reel.EndlessRow, i: u64) -> f32 {
+    t.x[r.items[i].to_u64()] - t.layer_view(r.layers[i]).dx - 10.0
+}
+
+test "endless row: an item is out of view when it changes its end, and none lies on another" {
+    for w in [60.0f32, 200.0f32, 500.0f32] {
+        let t = ovel.core.Tree.new()
+        let r = a_row(mut t, w, 60.0)
+        let was = [seen_at(t, r, 0u64), seen_at(t, r, 1u64), seen_at(t, r, 2u64)]
+        for _ in 0..1500u64 {
+            assert r.tick(mut t, 0.016)
+            for i in 0..3u64 {
+                let at = seen_at(t, r, i)
+                let wide = t.w[r.items[i].to_u64()]
+                let went = was[i] - at
+                assert (went >= -0.01 && went <= 2.01) || (was[i] <= 2.1 - wide && at >= w - 2.1)
+                was[i] = at
+                for k in 0..3u64 {
+                    let other = seen_at(t, r, k)
+                    assert k == i || at + wide <= other + 0.01 || other + t.w[r.items[k].to_u64()] <= at + 0.01
+                }
+            }
+        }
+    }
+}
+
+test "endless row: while it goes no instance is written" {
+    let t = ovel.core.Tree.new()
+    let r = a_row(mut t, 100.0, 60.0)
+    let dl = ovel.render.DrawList.new()
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    for _ in 0..50u64 {
+        let _ = r.tick(mut t, 0.016)
+        let (_, _) = t.commit_frame()
+        assert dl.sync(t) == 0u64
+    }
+}
+
+test "endless row: it stands under the pointer, and an item with the focus comes into view" {
+    let t = ovel.core.Tree.new()
+    let r = a_row(mut t, 160.0, 40.0)
+    // The fade over its end lets the pointer through.
+    let hit = ovel.input.hit_test(t, 14.0, 15.0)
+    assert hit == r.items[0]
+    r.on_move(t, hit)
+    let n: u64 = 0u64
+    while r.tick(mut t, 0.016) { n = n + 1u64 }
+    assert n > 10u64 && n < 200u64
+    r.show_focus(mut t, r.items[2])
+    let at = seen_at(t, r, 2u64)
+    assert at >= 39.0 && at + 40.0 <= 121.0 && !r.tick(mut t, 0.016)
+    r.on_move(t, NO)
+    assert !r.tick(mut t, 0.016)
+    assert r.on_wheel(mut t, r.items[2], 12.0, 1.0) && near(seen_at(t, r, 2u64), at - 12.0) && !r.on_wheel(mut t, r.items[2], 1.0, 12.0)
+    r.show_focus(mut t, NO)
+    assert r.tick(mut t, 0.016)
+}
+
+test "before and after: the line follows the pointer and the keys, and the pictures stay" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.reel.before_after(mut t, NO, 0u16, theme(), 10.0, 10.0, 200.0, 80.0, 0.5)
+    let cut = b.cut.to_u64()
+    assert t.w[cut] == 100.0 && b.on_press(mut t, b.knob, 60.0) && near(b.at, 0.25) && t.w[cut] == 50.0
+    assert t.w[b.knob.to_u64()] > 19.0 && t.w[b.before.to_u64()] == 200.0
+    b.on_drag(mut t, 900.0)
+    assert b.at == 1.0
+    b.on_drop(mut t)
+    b.on_drag(mut t, 30.0)
+    assert b.at == 1.0 && t.w[b.knob.to_u64()] == 18.0
+    assert b.on_key(mut t, b.node, ovel.input.KEY_LEFT) && near(b.at, 0.95) && b.on_key(mut t, b.node, ovel.input.KEY_HOME) && b.at == 0.0
+    assert !b.on_key(mut t, NO, ovel.input.KEY_LEFT) && !b.on_key(mut t, b.node, ovel.input.KEY_TAB)
+}
+
+test "confetti: it lets clicks through, has fallen after a while, and uses its nodes again" {
+    let t = ovel.core.Tree.new()
+    let page = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 300.0, 200.0, 1u32, 1u32)
+    let c = ovel.reel.confetti(NO, 0u16, theme(), 0.0, 0.0, 300.0, 200.0)
+    assert !c.tick(mut t, 0.016) && t.len() == 1u64
+    for _ in 0..9u64 { c.burst(mut t) }
+    let nodes = t.len()
+    assert nodes == 1u64 + 4u64 * ovel.reel.PIECES
+    for _ in 0..60u64 { assert c.tick(mut t, 0.016) }
+    let up: u64 = 0u64
+    for id in c.pieces { if t.bg[id.to_u64()] != 0u32 { up = up + 1u64 } }
+    assert up > 300u64
+    for x in 0..30u64 { assert ovel.input.hit_test(t, x.to_f32() * 10.0, 100.0) == page }
+    while c.tick(mut t, 0.016) {}
+    for id in c.pieces { assert t.bg[id.to_u64()] == 0u32 }
+    c.burst(mut t)
+    assert t.len() == nodes && c.tick(mut t, 0.016)
+    c.finish(mut t)
+    assert !c.tick(mut t, 0.016)
+}
+
+test "alive: a repaint of the damage is the whole frame, whatever moves" {
+    let t = ovel.core.Tree.new()
+    let th = theme()
+    let st = ovel.input.InputState.new()
+    let bar = ovel.launch.launch_bar(mut t, NO, 0u16, th, 12.0, 36.0)
+    for (name, color) in [("One", 0x2563EBFFu32), ("Two", 0x059669FFu32), ("Three", 0xDB2777FFu32)] {
+        let _ = bar.add(mut t, name, color)
+        let _ = bar.picture(mut t, "M4 20V10M10 20V4M16 20v-7M22 20H2", 24.0, 2.0, 0xFFFFFFFFu32)
+    }
+    let isle = ovel.launch.island(mut t, NO, 0u16, th, 190.0, 6.0, (50.0, 16.0), (100.0, 44.0))
+    let _ = t.add_node(isle.more, ovel.core.KIND_BOX, isle.layer, 150.0, 12.0, 30.0, 30.0, th.accent, th.text)
+    let card = ovel.launch.opening_card(mut t, NO, 0u16, th, 190.0, 130.0, 60.0, 40.0)
+    let work = ovel.work.work_button(mut t, NO, 0u16, th, ["Save", "Saved", "Again"], 130.0, 60.0)
+    let hold = ovel.work.hold_button(mut t, NO, 0u16, th, "Hold", 200.0, 60.0)
+    let busy = ovel.work.busy_card(mut t, NO, 0u16, th, 100.0, 84.0, 60.0, 40.0)
+    let drum = ovel.reel.wheel_picker(mut t, NO, 0u16, th, ["a", "bb", "ccc", "dddd", "eeeee", "f"], 10.0, 80.0, 2u64)
+    let row = ovel.reel.endless_row(mut t, NO, 0u16, th, [50.0, 30.0, 70.0], 100.0, 178.0, 150.0, 16.0, 60.0)
+    for id in row.items { t.set_bg(id, th.ok) }
+    row.cover(mut t, BLACK)
+    let photo = ovel.reel.before_after(mut t, NO, 0u16, th, 100.0, 130.0, 80.0, 40.0, 0.5)
+    t.set_bg(photo.before, th.warn)
+    t.set_bg(photo.after, th.accent)
+    let paper = ovel.reel.confetti(NO, 0u16, th, 0.0, 0.0, 260.0, 200.0)
+    card.lay_page(mut t, 0u16, th, 260.0, 200.0, 180.0, 220.0)
+    let _ = t.add_node(card.page, ovel.core.KIND_BOX, card.layer, 60.0, 30.0, 80.0, 60.0, th.ok, th.text)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(260u32, 200u32, BLACK)
+    let seed = 5u64
+    for step in 0..260u64 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let r = seed / 64u64
+        let k = r % 12u64
+        let to = (r / 16u64 % 260u64).to_f32()
+        if k == 0u64 { bar.on_move(t, to, 45.0) } else if k == 1u64 { let _ = bar.on_click(mut t, bar.tiles[r / 16u64 % 3u64]) } else if k == 2u64 { isle.set(!isle.open) } else if k == 3u64 { card.set(!card.open) } else if k == 4u64 { work.set(r / 16u64 % 4u64) } else if k == 5u64 {
+            if hold.state == 0u8 { let _ = hold.on_press(t, hold.node) } else { hold.on_drop() }
+        } else if k == 6u64 { busy.set(!busy.busy) } else if k == 7u64 { drum.set(r / 16u64 % 6u64) } else if k == 8u64 { photo.set(mut t, to / 260.0) } else if k == 9u64 && step % 3u64 == 0u64 { paper.burst(mut t) } else if k == 10u64 { st.focus(card.card) } else { let _ = drum.on_wheel(mut t, drum.view, to - 130.0) }
+        let dt = 0.004 + (r / 512u64 % 40u64).to_f32() * 0.001
+        let _ = bar.tick(mut t, dt)
+        let _ = isle.tick(mut t, dt)
+        let _ = card.tick(mut t, dt)
+        let _ = work.tick(mut t, dt)
+        let _ = hold.tick(mut t, dt)
+        let _ = busy.tick(mut t, dt)
+        let _ = drum.tick(mut t, dt)
+        let _ = row.tick(mut t, dt)
+        let _ = paper.tick(mut t, dt)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+        let whole = ovel.render.DrawList.new()
+        let _ = whole.sync(t)
+        let other = ovel.render.FrameBuffer.new(260u32, 200u32, BLACK)
+        ovel.render.rasterize(whole, mut other)
+        assert ovel.render.diff_pixels(fb, other) == 0u64
+    }
+}
+
+test "alive: a bar in a page that has scrolled is drawn whole" {
+    let t = ovel.core.Tree.new()
+    let th = theme()
+    let view = t.add_node(NO, ovel.core.KIND_SCROLL, 0u16, 0.0, 0.0, 260.0, 120.0, 0u32, 1u32)
+    let layer = t.add_scroll_layer(view)
+    let bar = ovel.launch.launch_bar(mut t, view, layer, th, 60.0, 550.0)
+    for (name, color) in [("One", 0x2563EBFFu32), ("Two", 0x059669FFu32), ("Three", 0xDB2777FFu32)] {
+        let _ = bar.add(mut t, name, color)
+        let _ = bar.picture(mut t, "M4 20V10M10 20V4M16 20v-7M22 20H2", 24.0, 2.0, 0xFFFFFFFFu32)
+    }
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(260u32, 120u32, BLACK)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+    for step in 0..60u64 {
+        if step < 10u64 { t.scroll_layer(layer, 0.0, 50.0) } else { bar.on_move(t, 60.0 + step.to_f32() * 2.0, 65.0) }
+        let _ = bar.tick(mut t, 0.016)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BLACK)
+        let whole = ovel.render.DrawList.new()
+        let _ = whole.sync(t)
+        let other = ovel.render.FrameBuffer.new(260u32, 120u32, BLACK)
+        ovel.render.rasterize(whole, mut other)
+        assert ovel.render.diff_pixels(fb, other) == 0u64
+    }
+}

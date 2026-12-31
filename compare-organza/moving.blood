@@ -1,0 +1,126 @@
+/// The components that move for a reason, for `--components`: each as large
+/// and with the same changes as in the program that times Organza's.
+namespace ovel_vs_organza
+
+struct Moving {
+    bar: ovel.launch.LaunchBar
+    island: ovel.launch.Island
+    work: ovel.work.WorkButton
+    hold: ovel.work.HoldButton
+    busy: ovel.work.BusyCard
+    drum: ovel.reel.WheelPicker
+    row: ovel.reel.EndlessRow
+    photo: ovel.reel.BeforeAfter
+    paper: ovel.reel.Confetti
+    card: ovel.launch.OpeningCard
+}
+
+fn a_bar(mut t: ovel.core.Tree) -> ovel.launch.LaunchBar {
+    let b = ovel.launch.launch_bar(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 50.0, 60.0)
+    for name in ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight"] { let _ = b.add(mut t, name, 0x204060FFu32) }
+    b
+}
+
+fn an_island(mut t: ovel.core.Tree) -> ovel.launch.Island {
+    let theme = ovel.visual.Theme.crimson()
+    let i = ovel.launch.island(mut t, 0u32, 0u16, theme, 450.0, 8.0, (70.0, 22.0), (196.0, 74.0))
+    let _ = ovel.widgets.label(mut t, i.face, i.layer, theme, "Red thread", 422.0, 13.0)
+    let _ = ovel.widgets.label(mut t, i.more, i.layer, theme, "Red thread", 360.0, 16.0)
+    i
+}
+
+fn a_work(mut t: ovel.core.Tree) -> ovel.work.WorkButton { ovel.work.work_button(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), ["Publish", "Done", "Failed"], 8.0, 100.0) }
+
+fn a_hold(mut t: ovel.core.Tree) -> ovel.work.HoldButton { ovel.work.hold_button(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), "Hold to delete", 100.0, 100.0) }
+
+fn a_busy(mut t: ovel.core.Tree) -> ovel.work.BusyCard {
+    let c = ovel.work.busy_card(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 8.0, 130.0, 300.0, 94.0)
+    let _ = ovel.widgets.label(mut t, c.node, 0u16, ovel.visual.Theme.crimson(), "a", 12.0, 134.0)
+    c.set(true)
+    c
+}
+
+fn a_drum(mut t: ovel.core.Tree) -> ovel.reel.WheelPicker { ovel.reel.wheel_picker(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], 320.0, 130.0, 0u64) }
+
+fn a_row(mut t: ovel.core.Tree) -> ovel.reel.EndlessRow {
+    let theme = ovel.visual.Theme.crimson()
+    let widths = Vec.new<f32>()
+    for i in 0..12u64 { widths.push(ovel.widgets.text_width(t, "News number $i of a row")) }
+    let r = ovel.reel.endless_row(mut t, 0u32, 0u16, theme, widths, 8.0, 240.0, 400.0, 14.0, 20.0)
+    for i in 0..12u64 { let _ = ovel.widgets.label(mut t, r.items[i], r.layers[i], theme, "News number $i of a row", t.x[r.items[i].to_u64()], 240.0) }
+    r.cover(mut t, 0x0B0B0CFFu32)
+    r
+}
+
+fn a_photo(mut t: ovel.core.Tree) -> ovel.reel.BeforeAfter {
+    let b = ovel.reel.before_after(mut t, 0u32, 0u16, ovel.visual.Theme.crimson(), 390.0, 90.0, 240.0, 160.0, 0.5)
+    t.set_bg(b.before, 0x808080FFu32)
+    t.set_bg(b.after, 0xF97316FFu32)
+    b
+}
+
+fn a_paper() -> ovel.reel.Confetti { ovel.reel.confetti(0u32, 0u16, ovel.visual.Theme.crimson(), 0.0, 0.0, 640.0, 400.0) }
+
+fn a_story(mut t: ovel.core.Tree) -> ovel.launch.OpeningCard {
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.launch.opening_card(mut t, 0u32, 0u16, theme, 8.0, 270.0, 184.0, 94.0)
+    let _ = ovel.widgets.label(mut t, c.card, 0u16, theme, "Sea", 12.0, 274.0)
+    c.lay_page(mut t, 0u16, theme, 640.0, 400.0, 320.0, 200.0)
+    let _ = ovel.widgets.label(mut t, c.page, c.layer, theme, "Sea", t.x[c.page.to_u64()], t.y[c.page.to_u64()])
+    c
+}
+
+/// Component `k` on the page `t`, where nothing else is, as in the other
+/// program. The rest of them go to `off`, which is not drawn.
+fn moving(mut t: ovel.core.Tree, mut off: ovel.core.Tree, k: u64) -> Moving {
+    Moving {
+        bar: if k == 18u64 { a_bar(mut t) } else { a_bar(mut off) }
+        island: if k == 19u64 { an_island(mut t) } else { an_island(mut off) }
+        work: if k == 20u64 { a_work(mut t) } else { a_work(mut off) }
+        hold: if k == 21u64 { a_hold(mut t) } else { a_hold(mut off) }
+        busy: if k == 22u64 { a_busy(mut t) } else { a_busy(mut off) }
+        drum: if k == 23u64 { a_drum(mut t) } else { a_drum(mut off) }
+        row: if k == 24u64 { a_row(mut t) } else { a_row(mut off) }
+        photo: if k == 25u64 { a_photo(mut t) } else { a_photo(mut off) }
+        paper: a_paper()
+        card: if k == 27u64 { a_story(mut t) } else { a_story(mut off) }
+    }
+}
+
+/// One more of component `k`, for the memory that it takes.
+fn a_moving(mut t: ovel.core.Tree, k: u64) {
+    if k == 18u64 { let _ = a_bar(mut t) } else if k == 19u64 { let _ = an_island(mut t) } else if k == 20u64 { let _ = a_work(mut t) } else if k == 21u64 { let _ = a_hold(mut t) } else if k == 22u64 { let _ = a_busy(mut t) } else if k == 23u64 { let _ = a_drum(mut t) } else if k == 24u64 { let _ = a_row(mut t) } else if k == 25u64 { let _ = a_photo(mut t) } else if k == 26u64 { let _ = a_paper() } else { let _ = a_story(mut t) }
+}
+
+fn Moving.step(mut m: Moving, mut t: ovel.core.Tree, k: u64, n: u64) {
+    let dt: f32 = 1.0 / 60.0
+    let turn = n % 20u64 == 0u64
+    if k == 18u64 {
+        m.bar.on_move(t, 60.0 + (n * 7u64 % 420u64).to_f32() * 0.5, 75.0)
+        let _ = m.bar.tick(mut t, dt)
+    } else if k == 19u64 {
+        if turn { m.island.set(!m.island.open) }
+        let _ = m.island.tick(mut t, dt)
+    } else if k == 20u64 {
+        if turn { m.work.set(1u64 + n / 20u64 % 3u64) }
+        let _ = m.work.tick(mut t, dt)
+    } else if k == 21u64 {
+        if n % 40u64 == 0u64 { let _ = m.hold.on_press(t, m.hold.node) } else if turn { m.hold.on_drop() }
+        let _ = m.hold.tick(mut t, dt)
+    } else if k == 22u64 {
+        let _ = m.busy.tick(mut t, dt)
+    } else if k == 23u64 {
+        if turn { m.drum.set((m.drum.chosen + 1u64) % 12u64) }
+        let _ = m.drum.tick(mut t, dt)
+    } else if k == 24u64 {
+        let _ = m.row.tick(mut t, dt)
+    } else if k == 25u64 {
+        m.photo.set(mut t, 0.1 + (n * 7u64 % 400u64).to_f32() / 500.0)
+    } else if k == 26u64 {
+        if n % 200u64 == 0u64 { m.paper.burst(mut t) }
+        let _ = m.paper.tick(mut t, dt)
+    } else {
+        if n % 30u64 == 0u64 { m.card.set(!m.card.open) }
+        let _ = m.card.tick(mut t, dt)
+    }
+}

@@ -558,6 +558,41 @@ fn gpu_source() needs { Native, std.sys.Fs, std.sys.Env } {
     host.close()
 }
 
+test "win: the gallery's eighth page matches the CPU while all of it moves" { provide { std.sys.Host } { provide { Native } { gpu_alive() } } }
+
+fn gpu_alive() needs { Native, std.sys.Fs, std.sys.Env } {
+    if !std.os.windows() { return }
+    let theme = ovel.visual.Theme.crimson()
+    let .Some(ui) = ovel.font.Font.from_ttf(font_file("Inter-Regular.ttf"), 13.0) else { assert false; return }
+    let .Some(mono) = ovel.font.Font.from_ttf(font_file("JetBrainsMonoNL-Regular.ttf"), 12.0) else { assert false; return }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    t.set_fonts(move ui, move mono)
+    let p = ovel_gallery.build_alive(mut t, theme, 0u16, 0.0)
+    p.build_over(mut t, theme, 0u16, ovel_gallery.PAGE_W, ovel_gallery.PAGE_H)
+    let w = (ovel_gallery.PAGE_W * 2.0).to_u32()
+    let h = (ovel_gallery.PAGE_H * 2.0).to_u32()
+    let .Some(host) = target(w.to_i32(), h.to_i32(), theme.bg) else { assert false; return }
+    for step in 0..9u64 {
+        if step == 1u64 { p.pose(mut t) }
+        if step == 3u64 {
+            p.island.set(false)
+            p.photo.set(mut t, 0.3)
+            p.work.set(ovel.work.DONE)
+        }
+        if step == 4u64 { p.story.set(true) }
+        if step == 7u64 { p.story.set(false) }
+        if step > 1u64 { let _ = p.tick(mut t, if step == 6u64 { 0.09 } else { 0.05 }) }
+        assert host.frame(mut t)
+        let gpu = host.read()
+        let cpu = cpu_pixels(t, w, h, theme.bg)
+        let (bad, worst) = diff(gpu, cpu, 3u32)
+        if bad != 0u64 { let _ = dbg("step ${step}: ${bad} pixels differ, by up to ${worst}: ${first_off(gpu, cpu, w)}") }
+        assert bad == 0u64
+    }
+    host.close()
+}
+
 fn copy_of(s: ovel.image.Images) -> ovel.image.Images {
     let out = ovel.image.Images.new()
     for p in s.list { out.list.push(ovel.image.Image { w: p.w, h: p.h, pixels: p.pixels.clone(), opaque: p.opaque, gen: p.gen }) }
