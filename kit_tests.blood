@@ -267,6 +267,12 @@ test "pickers: a context menu opens away from the edges, over a shadow that take
     t.scroll_layer(view.layer_id, 0.0, 30.0)
     sm.open_within(mut t, 10.0, 10.0, 200.0, 100.0)
     assert t.y[sm.popup.frame.to_u64()] == 39.0
+    // Near the view's edge it opens inside the view, not only inside the window.
+    let small = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 100.0, 60.0)
+    let cm = ovel.pickers.menu(mut t, small.layer_id, theme, ["One", "Two"], ["", ""], 60.0)
+    let cf = cm.popup.frame.to_u64()
+    cm.open_within(mut t, 95.0, 55.0, 800.0, 600.0)
+    assert t.x[cf] + t.w[cf] <= 100.0 && t.y[cf] + t.h[cf] <= 60.0
 }
 
 test "pickers: a combobox suggests what contains the text and takes one" {
@@ -513,6 +519,9 @@ test "surfaces: dragging a column's edge sets its width, and the columns to its 
     let s = ovel.surfaces.table(mut t, view.node_id, view.layer_id, theme, ["A", "B"], [60.0, 40.0], ["1", "2"], 0.0, 0.0)
     t.scroll_layer(view.layer_id, 50.0, 0.0)
     assert s.on_drag(mut t, s.grips[0], 40.0) && node_w(t, s.heads[0]) == 90.0
+    // A column that is not there changes nothing.
+    s.set_width(mut t, s.cols, 50.0)
+    assert node_w(t, s.heads[1]) == 40.0
     // The sort arrow stays inside its column when the column narrows.
     assert tb.on_click(mut t, tb.heads[1])
     tb.set_width(mut t, 1u64, 14.0)

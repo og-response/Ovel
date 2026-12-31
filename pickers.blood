@@ -600,15 +600,18 @@ pub fn Menu.open_at(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32) {
 /// inside an area `w` by `h` from the origin, the window: where it would
 /// cross the right or the bottom edge it opens to the left of or above the
 /// point, and it keeps `MENU_MARGIN` from every edge. A menu in a scrolled
-/// layer still opens at the point on screen.
+/// layer still opens at the point on screen, and inside the view that clips
+/// that layer: what the view cuts off could not be seen or pressed.
 pub fn Menu.open_within(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
     let f = m.popup.frame.to_u64()
     let v = t.layer_view(t.layer_ids[f])
+    let (ax0, ay0) = (std.f32.max(0.0, v.x0), std.f32.max(0.0, v.y0))
+    let (ax1, ay1) = (std.f32.min(w, v.x1), std.f32.min(h, v.y1))
     let (fw, fh) = (t.w[f], t.h[f])
-    let fx = if x - 1.0 + fw > w - MENU_MARGIN { x - fw } else { x - 1.0 }
-    let fy = if y - 1.0 + fh > h - MENU_MARGIN { y - fh } else { y - 1.0 }
-    let cx = std.f32.max(MENU_MARGIN, std.f32.min(fx, w - MENU_MARGIN - fw))
-    let cy = std.f32.max(MENU_MARGIN, std.f32.min(fy, h - MENU_MARGIN - fh))
+    let fx = if x - 1.0 + fw > ax1 - MENU_MARGIN { x - fw } else { x - 1.0 }
+    let fy = if y - 1.0 + fh > ay1 - MENU_MARGIN { y - fh } else { y - 1.0 }
+    let cx = std.f32.max(ax0 + MENU_MARGIN, std.f32.min(fx, ax1 - MENU_MARGIN - fw))
+    let cy = std.f32.max(ay0 + MENU_MARGIN, std.f32.min(fy, ay1 - MENU_MARGIN - fh))
     m.open_at(mut t, cx + 1.0 + v.dx, cy + 1.0 + v.dy)
 }
 
