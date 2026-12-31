@@ -1,0 +1,683 @@
+/// Ovel Charts — bars, lines and areas over one axis, and a ring cut into
+/// shares. A chart is made once; `set_values` then writes only the nodes
+/// whose picture changed and allocates nothing. A line is one node per step
+/// between two places, so a new last value redraws the last step only.
+namespace ovel.charts
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+pub const MARK_BARS: u8 = 0u8
+pub const MARK_LINE: u8 = 1u8
+/// A line with a light fill between it and zero.
+pub const MARK_AREA: u8 = 2u8
+
+/// About how many steps the axis has, and the most lines it can take.
+const STEPS: f32 = 5.0
+const MAX_TICKS: u64 = 9u64
+/// Space between the plot and the words around it.
+const GAP: f32 = 4.0
+const BAR_MAX: f32 = 14.0
+const BAR_ROUND: f32 = 1.5
+const STROKE: f32 = 1.25
+/// Strokes reach a little past their ends, which closes the notch at a bend.
+const BEND: f32 = 0.3
+const DOT: f32 = 5.0
+const WASH: u32 = 40u32
+const SWATCH: f32 = 5.0
+
+/// Colors of the first series, for a dark and for a light theme. Neighbours
+/// stay apart for people who see fewer colors too.
+const DARK: [u32; 8] = [0x4A8DF8FFu32, 0xEA6D1FFFu32, 0x12A594FFu32, 0xC79310FFu32, 0xD052E0FFu32, 0x6F9F1CFFu32, 0x9D7BF5FFu32, 0xEF5F5FFFu32]
+const LIGHT: [u32; 8] = [0x2563EBFFu32, 0xE8590CFFu32, 0x0D9488FFu32, 0xC08304FFu32, 0xC026D3FFu32, 0x4D7C0FFFu32, 0x7C3AEDFFu32, 0xDC2626FFu32]
+
+/// The color of series or share `i`; past the eighth they share a grey.
+pub fn series_color(theme: ovel.visual.Theme, i: u64) -> u32 {
+    if i >= 8u64 { return theme.text_muted }
+    let sum = (theme.surface >> 24u32) + ((theme.surface >> 16u32) & 255u32) + ((theme.surface >> 8u32) & 255u32)
+    if sum < 384u32 { DARK[i] } else { LIGHT[i] }
+}
+
+/// A value that is no number is a gap in the chart.
+fn is_real(v: f32) -> bool {
+    v - v == 0.0
+}
+
+/// Append `v` with at most `places` digits after its point, without the
+/// zeros at the end, unless `fixed` keeps them.
+pub fn push_number(mut out: std.bytes.Bytes, v: f32, places: u32, fixed: bool) {
+    let unit: u64 = 1u64
+    for _ in 0..places { unit = unit * 10u64 }
+    let n = (std.f32.abs(v).to_f64() * unit.to_f64() + 0.5).to_u64()
+    if v < 0.0 && n > 0u64 { out.push_byte(45u8) }
+    out.push_u64(n / unit)
+    let rest = n % unit
+    if places == 0u32 || (rest == 0u64 && !fixed) { return }
+    out.push_byte(46u8)
+    while unit > 1u64 && (rest > 0u64 || fixed) {
+        unit = unit / 10u64
+        out.push_byte(48u8 + (rest / unit).to_u8())
+        rest = rest % unit
+    }
+}
+
+/// The round values an axis shows: `count` of them from `least`, `step` apart.
+@derive(Copy, Eq, Show)
+pub struct Axis {
+    least: f32
+    step: f32
+    count: u64
+    /// Digits a step has after its point.
+    places: u32
+}
+
+/// An axis that holds everything from `lo` to `hi` and ends at round values.
+pub fn Axis.around(lo: f32, hi: f32) -> Axis {
+    let (a, b) = if lo < hi { (lo, hi) } else { (std.f32.min(lo, 0.0), std.f32.max(hi, 0.0)) }
+    if a >= b { b = a + 1.0 }
+    let rough = (b - a) / STEPS
+    let power = std.f32.log10(rough).floor()
+    let unit = std.f32.pow(10.0, power)
+    let step = 10.0 * unit
+    for m in [5.0f32, 2.0f32, 1.0f32] {
+        if m * unit >= rough * 0.999 { step = m * unit }
+    }
+    let first = (a / step + 0.0001).floor()
+    let last = (b / step - 0.0001).ceil()
+    let count = std.num.min((last - first).to_u64() + 1u64, MAX_TICKS)
+    let places = if power < 0.0 { std.f32.min(-power, 6.0).to_u32() } else { 0u32 }
+    Axis { least: first * step, step, count, places }
+}
+
+pub fn Axis.most(a: Axis) -> f32 {
+    a.least + a.step * (a.count - 1u64).to_f32()
+}
+
+// ------------------------------------------------------------------ chart
+
+/// Bars, lines and areas over one axis. The pointer over a place, or Left
+/// and Right with the focus, shows the values there.
+pub struct Chart {
+    /// Transparent area over the whole chart; it takes the focus.
+    area: u32
+    marks: Vec<u8>
+    colors: Vec<u32>
+    names: Vec<str>
+    /// What the chart shows, series after series.
+    values: Vec<f32>
+    count: u64
+    unit: str
+    axis: Axis
+    plot_x: f32
+    plot_y: f32
+    plot_w: f32
+    plot_h: f32
+    grid: Vec<u32>
+    ticks: Vec<u32>
+    /// The stripe behind the marked place.
+    stripe: u32
+    /// Nodes of each series, from `first[s]` on: a bar a place; or a line a
+    /// step; or for an area a slope, a fill under it, and then the lines.
+    first: Vec<u32>
+    /// The dot of each series at the marked place; `NO_NODE` for bars.
+    dots: Vec<u32>
+    shadow: u32
+    tip: u32
+    tip_title: u32
+    tip_rows: Vec<u32>
+    tip_w: f32
+    /// The place whose values show; `count` when none do.
+    at: u64
+    path: ovel.path.Path
+    word: std.bytes.Bytes
+}
+
+/// A chart of `series` over the places `names`, `w` x `h` with its words.
+/// `marks` says how each series is drawn (`MARK_BARS`, ...), and `values`
+/// holds a value for each place, series after series; NaN leaves a gap.
+/// `unit` follows each value, such as " ms". Create the chart after what
+/// the panel with its values may cover.
+pub fn chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], series: [str], marks: [u8], values: [f32], unit: str, x: f32, y: f32, w: f32, h: f32) -> Chart requires marks.len() == series.len() && values.len() == series.len() * names.len() && names.len() > 0u64 {
+    let n = names.len()
+    let area = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(area, true)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let c = Chart {
+        area
+        marks: Vec.new<u8>()
+        colors: Vec.new<u32>()
+        names: Vec.new<str>()
+        values: Vec.with_capacity<f32>(values.len())
+        count: n
+        unit: unit.clone()
+        axis: Axis { least: 0.0, step: 1.0, count: 2u64, places: 0u32 }
+        plot_x: x
+        plot_y: y + 0.5 * line
+        plot_w: w
+        plot_h: h
+        grid: Vec.new<u32>()
+        ticks: Vec.new<u32>()
+        stripe: NO_NODE
+        first: Vec.new<u32>()
+        dots: Vec.new<u32>()
+        shadow: NO_NODE
+        tip: NO_NODE
+        tip_title: NO_NODE
+        tip_rows: Vec.new<u32>()
+        tip_w: 0.0
+        at: n
+        path: ovel.path.Path.new()
+        word: std.bytes.Bytes.new()
+    }
+    for v in values { c.values.push(v) }
+    for m in marks { c.marks.push(m) }
+    for s in names { c.names.push(s.clone()) }
+    for s in 0..series.len() { c.colors.push(series_color(theme, s)) }
+    c.axis = c.fit_axis()
+
+    // The legend, when there is something to tell apart.
+    if series.len() > 1u64 {
+        let pen = x
+        for s in 0..series.len() {
+            let sh = if marks[s] == MARK_BARS { SWATCH } else { 1.5 }
+            let sw = t.add_node(area, ovel.core.KIND_BOX, layer, pen, y + 0.5 * (line - sh), SWATCH, sh, c.colors[s], theme.text)
+            t.set_radius(sw, 1.0)
+            let lb = ovel.widgets.label(mut t, area, layer, theme, series[s], pen + SWATCH + 1.0, y)
+            t.set_fg(lb.node_id, theme.text_muted)
+            pen = pen + SWATCH + 1.0 + t.w[lb.node_id.to_u64()] + GAP
+        }
+        c.plot_y = c.plot_y + line + 2.0
+    }
+
+    // Room for the numbers beside the plot: the widest of them now, and four digits.
+    c.word.clear()
+    c.word.push_str("0000")
+    c.word.push_str(unit)
+    let side = ovel.widgets.text_width(t, c.word.view_of())
+    for k in 0..c.axis.count {
+        c.write_value(c.axis.least + c.axis.step * k.to_f32(), c.axis.places, true)
+        side = std.f32.max(side, ovel.widgets.text_width(t, c.word.view_of()))
+    }
+    c.plot_x = (x + side).ceil()
+    c.plot_w = x + w - c.plot_x
+    c.plot_h = (y + h - line - c.plot_y).floor()
+    let hair = 1.0 / t.zoom
+    for _ in 0..MAX_TICKS {
+        c.grid.push(t.add_node(area, ovel.core.KIND_BOX, layer, c.plot_x, c.plot_y, c.plot_w, hair, theme.border, theme.text))
+        let tick = t.add_node(area, ovel.core.KIND_TEXT, layer, x, c.plot_y, side, line, 0u32, theme.text_muted)
+        c.ticks.push(tick)
+    }
+    // Names that would run into the one before are left out.
+    let pitch = c.plot_w / n.to_f32()
+    let end = c.plot_x - GAP
+    for i in 0..n {
+        let nw = ovel.widgets.text_width(t, names[i])
+        let nx = c.plot_x + (i.to_f32() + 0.5) * pitch - 0.5 * nw
+        if nx >= end && nx + nw <= x + w + 2.0 {
+            let lb = ovel.widgets.label(mut t, area, layer, theme, names[i], nx, c.plot_y + c.plot_h)
+            t.set_fg(lb.node_id, theme.text_muted)
+            end = nx + nw
+        }
+    }
+    c.stripe = t.add_node(area, ovel.core.KIND_BOX, layer, c.plot_x, c.plot_y, pitch, c.plot_h, ovel.display.with_alpha(theme.text_muted, WASH), theme.text)
+    t.set_visible(c.stripe, false)
+
+    // Bars are cut at the plot's lower edge, so they can reach past it and
+    // round their upper corners only.
+    let view = t.add_node(area, ovel.core.KIND_SCROLL, layer, c.plot_x, c.plot_y - GAP, c.plot_w, c.plot_h + GAP, 0u32, theme.text)
+    let cut = t.add_scroll_layer(view)
+    for s in 0..series.len() {
+        c.first.push(t.len().to_u32())
+        let color = c.colors[s]
+        if marks[s] == MARK_BARS {
+            for _ in 0..n {
+                let b = t.add_node(view, ovel.core.KIND_BOX, cut, c.plot_x, c.plot_y, 0.0, 0.0, color, theme.text)
+                t.set_radius(b, BAR_ROUND)
+            }
+        } else {
+            if marks[s] == MARK_AREA {
+                let wash = ovel.display.with_alpha(color, WASH)
+                for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_PATH, layer, c.plot_x, c.plot_y, 0.0, 0.0, 0u32, wash) }
+                for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_BOX, layer, c.plot_x, c.plot_y, 0.0, 0.0, wash, theme.text) }
+            }
+            for _ in 1..n { let _ = t.add_node(area, ovel.core.KIND_PATH, layer, c.plot_x, c.plot_y, 0.0, 0.0, 0u32, color) }
+        }
+    }
+    for s in 0..series.len() {
+        if marks[s] == MARK_BARS {
+            c.dots.push(NO_NODE)
+        } else {
+            let d = t.add_node(area, ovel.core.KIND_BOX, layer, 0.0, 0.0, DOT, DOT, c.colors[s], theme.text)
+            t.set_radius(d, 100.0)
+            t.set_visible(d, false)
+            c.dots.push(d)
+        }
+    }
+    c.make_tip(mut t, layer, theme, series, side)
+    c.draw(mut t, true)
+    c
+}
+
+/// The panel with the values at the marked place, hidden until one is.
+priv fn Chart.make_tip(mut c: Chart, mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, series: [str], value_w: f32) {
+    let line = ovel.widgets.text_height(t, 1u64)
+    let name_w: f32 = 0.0
+    for s in series { name_w = std.f32.max(name_w, ovel.widgets.text_width(t, s)) }
+    for s in c.names { name_w = std.f32.max(name_w, ovel.widgets.text_width(t, s) - value_w - SWATCH) }
+    c.tip_w = 4.0 + SWATCH + 1.0 + name_w + value_w + 12.0
+    let h = 4.0 + line * (series.len() + 1u64).to_f32() + 2.0
+    c.shadow = t.add_node(c.area, ovel.core.KIND_BOX, layer, 0.0, 0.0, c.tip_w + 12.0, h + 12.0, 0x00000060u32, theme.text)
+    t.set_soft(c.shadow, 8.0)
+    c.tip = t.add_node(c.shadow, ovel.core.KIND_BOX, layer, 0.0, 0.0, c.tip_w, h, theme.surface_alt, theme.text)
+    t.set_radius(c.tip, theme.radius)
+    c.tip_title = t.add_node(c.tip, ovel.core.KIND_TEXT, layer, 0.0, 0.0, c.tip_w - 4.0, line, 0u32, theme.text)
+    for s in 0..series.len() {
+        let y = 4.0 + line * (s + 1u64).to_f32() - 1.0
+        let sw = t.add_node(c.tip, ovel.core.KIND_BOX, layer, 4.0, y + 0.5 * (line - SWATCH), SWATCH, SWATCH, c.colors[s], theme.text)
+        t.set_radius(sw, 1.0)
+        let nm = t.add_node(c.tip, ovel.core.KIND_TEXT, layer, 5.0 + SWATCH, y, name_w, line, 0u32, theme.text_muted)
+        t.set_text(nm, series[s])
+        c.tip_rows.push(t.add_node(c.tip, ovel.core.KIND_TEXT, layer, 0.0, y, value_w + 12.0, line, 0u32, theme.text))
+    }
+    t.set_visible(c.shadow, false)
+}
+
+fn Chart.value(c: Chart, s: u64, i: u64) -> f32 {
+    c.values[s * c.count + i]
+}
+
+/// Write `v` with the unit into `word`.
+fn Chart.write_value(mut c: Chart, v: f32, places: u32, fixed: bool) {
+    c.word.clear()
+    push_number(mut c.word, v, places, fixed)
+    c.word.push_str(c.unit)
+}
+
+/// The axis the values ask for: bars and areas start at zero.
+fn Chart.fit_axis(c: Chart) -> Axis {
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let any = false
+    for s in 0..c.marks.len() {
+        if c.marks[s] != MARK_LINE { any = true }
+    }
+    for v in c.values {
+        if is_real(v) {
+            lo = if any { std.f32.min(lo, v) } else { v }
+            hi = if any { std.f32.max(hi, v) } else { v }
+            any = true
+        }
+    }
+    Axis.around(lo, hi)
+}
+
+/// Where value `v` is on the page.
+fn Chart.y_of(c: Chart, v: f32) -> f32 {
+    let room = c.axis.most() - c.axis.least
+    let share = std.f32.clamp((v - c.axis.least) / room, 0.0, 1.0)
+    c.plot_y + c.plot_h * (1.0 - share)
+}
+
+/// The middle of place `i`.
+fn Chart.x_of(c: Chart, i: u64) -> f32 {
+    c.plot_x + (i.to_f32() + 0.5) * c.plot_w / c.count.to_f32()
+}
+
+/// Show other values, in the order `chart` takes them. The axis follows.
+/// Only what looks different is written: with the same axis, a new value
+/// redraws its bar, or the lines that meet at it.
+pub fn Chart.set_values(mut c: Chart, mut t: ovel.core.Tree, values: [f32]) requires values.len() == c.values.len() {
+    for k in 0..values.len() { c.values[k] = values[k] }
+    let next = c.fit_axis()
+    let moved = next != c.axis
+    c.axis = next
+    c.draw(mut t, moved)
+    if c.at < c.count { c.show_values(mut t) }
+}
+
+fn Chart.draw(mut c: Chart, mut t: ovel.core.Tree, axis_too: bool) {
+    if axis_too { c.draw_axis(mut t) }
+    let bars: u64 = 0u64
+    for m in c.marks { if m == MARK_BARS { bars = bars + 1u64 } }
+    let bar: u64 = 0u64
+    for s in 0..c.marks.len() {
+        if c.marks[s] == MARK_BARS {
+            c.draw_bars(mut t, s, bar, bars)
+            bar = bar + 1u64
+        } else {
+            c.draw_line(mut t, s)
+        }
+    }
+}
+
+fn Chart.draw_axis(mut c: Chart, mut t: ovel.core.Tree) {
+    let line = ovel.widgets.text_height(t, 1u64)
+    let hair = 1.0 / t.zoom
+    for k in 0..MAX_TICKS {
+        let on = k < c.axis.count
+        t.set_visible(c.grid[k], on)
+        t.set_visible(c.ticks[k], on)
+        if on {
+            let v = c.axis.least + c.axis.step * k.to_f32()
+            let y = c.y_of(v)
+            let _ = t.set_rect(c.grid[k], c.plot_x, y - hair, c.plot_w, hair)
+            c.write_value(v, c.axis.places, true)
+            t.set_text_bytes(c.ticks[k], c.word.view_of())
+            let w = ovel.widgets.text_width(t, c.word.view_of())
+            let _ = t.set_rect(c.ticks[k], c.plot_x - w - 1.0, y - 0.5 * line, w, line)
+        }
+    }
+}
+
+fn Chart.draw_bars(c: Chart, mut t: ovel.core.Tree, s: u64, k: u64, bars: u64) {
+    let pitch = c.plot_w / c.count.to_f32()
+    let n = bars.to_f32()
+    let w = std.f32.min(BAR_MAX, (pitch * 0.8 - (n - 1.0)) / n)
+    let base = c.y_of(0.0)
+    let floor = c.plot_y + c.plot_h
+    for i in 0..c.count {
+        let id = c.first[s] + i.to_u32()
+        let v = c.value(s, i)
+        let x = c.x_of(i) - 0.5 * (n * w + n - 1.0) + k.to_f32() * (w + 1.0)
+        if !is_real(v) || v == 0.0 {
+            let _ = t.set_rect(id, x, base, w, 0.0)
+        } else {
+            let y = c.y_of(v)
+            let top = std.f32.min(y, base)
+            let past = if base >= floor { 2.0 * BAR_ROUND } else { 0.0 }
+            let _ = t.set_rect(id, x, top, w, std.f32.max(y, base) - top + past)
+        }
+    }
+}
+
+/// Add the line from place `i` to the next to the path of a node at (`x`, `y`).
+/// `near` is 0 for all of it, or the end that the node sees: 1 for the last
+/// and -1 for the first. Then only the part that can reach the node is added.
+fn Chart.add_step(mut c: Chart, s: u64, i: u64, x: f32, y: f32, near: i32) {
+    let (a, b) = (c.value(s, i), c.value(s, i + 1u64))
+    if !is_real(a) || !is_real(b) { return }
+    let (xa, ya, xb, yb) = (c.x_of(i) - x, c.y_of(a) - y, c.x_of(i + 1u64) - x, c.y_of(b) - y)
+    if near != 0i32 {
+        // The line is past the node's side once its middle is half its width away from it.
+        let (dx, dy) = (xb - xa, yb - ya)
+        let long = (dx * dx + dy * dy).sqrt()
+        let part = std.f32.min((STROKE * long / dx + 2.0) / long, 1.0)
+        if near > 0i32 {
+            xa = xb - dx * part
+            ya = yb - dy * part
+        } else {
+            xb = xa + dx * part
+            yb = ya + dy * part
+        }
+    }
+    c.path.stroke(xa, ya, xb, yb, STROKE, BEND)
+}
+
+fn Chart.draw_line(mut c: Chart, mut t: ovel.core.Tree, s: u64) {
+    let steps = c.count - 1u64
+    let is_area = c.marks[s] == MARK_AREA
+    let lines = c.first[s] + (if is_area { 2u64 * steps } else { 0u64 }).to_u32()
+    let base = c.y_of(0.0)
+    for i in 0..steps {
+        let (va, vb) = (c.value(s, i), c.value(s, i + 1u64))
+        let id = lines + i.to_u32()
+        // Steps meet at whole units, which are whole pixels at any whole zoom.
+        let x0 = c.x_of(i).round()
+        let x1 = c.x_of(i + 1u64).round()
+        if !is_real(va) || !is_real(vb) {
+            let _ = t.set_rect(id, x0, base, 0.0, 0.0)
+            if is_area {
+                let _ = t.set_rect(c.first[s] + i.to_u32(), x0, base, 0.0, 0.0)
+                let _ = t.set_rect(c.first[s] + (steps + i).to_u32(), x0, base, 0.0, 0.0)
+            }
+            continue
+        }
+        let (ya, yb) = (c.y_of(va), c.y_of(vb))
+        let top = std.f32.min(ya, yb)
+        let low = std.f32.max(ya, yb)
+        if is_area { c.draw_wash(mut t, c.first[s] + i.to_u32(), c.first[s] + (steps + i).to_u32(), i, ya, yb, base) }
+        // A node holds its own step and the ends of its neighbours, so the
+        // bends are whole. The first and the last have room for their ends.
+        let x = if i == 0u64 { x0 - 2.0 } else { x0 }
+        let end = if i + 1u64 == steps { x1 + 2.0 } else { x1 }
+        let y = (top - 2.0).floor()
+        c.path.clear()
+        if i > 0u64 { c.add_step(s, i - 1u64, x, y, 1i32) }
+        c.add_step(s, i, x, y, 0i32)
+        if i + 1u64 < steps { c.add_step(s, i + 1u64, x, y, -1i32) }
+        let _ = t.set_rect(id, x, y, end - x, (low + 2.0).ceil() - y)
+        t.set_path(id, c.path)
+    }
+}
+
+/// The fill under step `i`: `slope` is cut along the line, and `flat` is the
+/// plain box between that and zero.
+fn Chart.draw_wash(mut c: Chart, mut t: ovel.core.Tree, slope: u32, flat: u32, i: u64, ya: f32, yb: f32, base: f32) {
+    let (xa, xb) = (c.x_of(i), c.x_of(i + 1u64))
+    let x = xa.round()
+    let w = xb.round() - x
+    let top = std.f32.min(std.f32.min(ya, yb), base).floor()
+    // Past zero on either side the slope takes in all of the fill.
+    let low = std.f32.max(ya, yb)
+    let is_above = low <= base
+    let split = if is_above { std.f32.min(low.ceil(), base) } else { low.ceil() }
+    let end = if is_above { split + 2.0 } else { base }
+    // The line goes on past both ends: the node's rect cuts it at its edges.
+    let rise = (yb - ya) / (xb - xa)
+    c.path.clear()
+    c.path.point(xa - 1.0 - x, ya - rise - top)
+    c.path.point(xb + 1.0 - x, yb + rise - top)
+    c.path.point(xb + 1.0 - x, end - top)
+    c.path.point(xa - 1.0 - x, end - top)
+    c.path.close()
+    let _ = t.set_rect(slope, x, top, w, split - top)
+    t.set_path(slope, c.path)
+    let _ = t.set_rect(flat, x, split, w, if is_above { base - split } else { 0.0 })
+}
+
+/// Show the values at place `i`, or none for a place past the last.
+pub fn Chart.mark(mut c: Chart, mut t: ovel.core.Tree, i: u64) {
+    let to = std.num.min(i, c.count)
+    if to == c.at { return }
+    c.at = to
+    let on = to < c.count
+    if on {
+        let pitch = c.plot_w / c.count.to_f32()
+        let _ = t.set_rect(c.stripe, c.plot_x + to.to_f32() * pitch, c.plot_y, pitch, c.plot_h)
+        c.show_values(mut t)
+    } else {
+        for d in c.dots { if d != NO_NODE { t.set_visible(d, false) } }
+    }
+    t.set_visible(c.stripe, on)
+    t.set_visible(c.shadow, on)
+}
+
+fn Chart.show_values(mut c: Chart, mut t: ovel.core.Tree) {
+    let i = c.at
+    let cx = c.x_of(i)
+    let pitch = c.plot_w / c.count.to_f32()
+    // Right of the place, or left of it where the plot ends.
+    let right = cx + 0.5 * pitch + GAP
+    let x = if right + c.tip_w <= c.plot_x + c.plot_w { right } else { std.f32.max(cx - 0.5 * pitch - GAP - c.tip_w, c.plot_x) }
+    let tip = c.tip.to_u64()
+    let dx = x - t.x[tip]
+    let dy = c.plot_y + 2.0 - t.y[tip]
+    // The panel's parts are the nodes after it.
+    let id = c.tip
+    let last = c.tip_rows[c.tip_rows.len() - 1u64]
+    while id <= last {
+        let k = id.to_u64()
+        t.move_to(id, t.x[k] + dx, t.y[k] + dy)
+        id = id + 1u32
+    }
+    t.move_to(c.shadow, x - 6.0, c.plot_y - 2.0)
+    t.move_to(c.tip_title, x + 2.0, c.plot_y + 4.0)
+    t.set_text(c.tip_title, c.names[i])
+    for s in 0..c.marks.len() {
+        let v = c.value(s, i)
+        if is_real(v) { c.write_value(v, c.axis.places + 2u32, false) } else {
+            c.word.clear()
+            c.word.push_str("-")
+        }
+        let w = ovel.widgets.text_width(t, c.word.view_of())
+        let row = c.tip_rows[s]
+        t.set_text_bytes(row, c.word.view_of())
+        let _ = t.set_rect(row, x + c.tip_w - 2.0 - w, t.y[row.to_u64()], w, t.h[row.to_u64()])
+        if c.dots[s] != NO_NODE {
+            t.move_to(c.dots[s], cx - 0.5 * DOT, c.y_of(v) - 0.5 * DOT)
+            t.set_visible(c.dots[s], is_real(v))
+        }
+    }
+}
+
+/// The pointer is at (`px`, `py`) of the window: the place under it shows
+/// its values, and outside the plot none does. True when it is over the plot.
+pub fn Chart.on_move(mut c: Chart, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let v = t.layer_view(t.layer_ids[c.area.to_u64()])
+    let x = px + v.dx - c.plot_x
+    let y = py + v.dy - c.plot_y
+    let seen = px >= v.x0 && px < v.x1 && py >= v.y0 && py < v.y1
+    let over = seen && x >= 0.0 && x < c.plot_w && y >= 0.0 && y < c.plot_h
+    c.mark(mut t, if over { (x * c.count.to_f32() / c.plot_w).to_u64() } else { c.count })
+    over
+}
+
+/// Left, Right, Home and End go from place to place; Escape hides the values.
+pub fn Chart.on_key(mut c: Chart, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.area { return false }
+    let last = c.count - 1u64
+    let none = c.at >= c.count
+    let to = if key == ovel.input.KEY_LEFT {
+        if none { last } else { std.num.max(c.at, 1u64) - 1u64 }
+    } else if key == ovel.input.KEY_RIGHT {
+        if none { 0u64 } else { std.num.min(c.at + 1u64, last) }
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        last
+    } else if key == ovel.input.KEY_ESCAPE && !none {
+        c.count
+    } else {
+        return false
+    }
+    c.mark(mut t, to)
+    true
+}
+
+// ------------------------------------------------------------------ ring chart
+
+/// A ring cut into shares of a whole, with a list of them beside it. Each
+/// share is one node, so a changed amount writes an instance a share.
+pub struct RingChart {
+    empty: u32
+    shares: Vec<u32>
+    amounts: Vec<f32>
+    percents: Vec<u32>
+    /// Words in the middle of the ring.
+    middle: u32
+    x: f32
+    y: f32
+    size: f32
+    right: f32
+    path: ovel.path.Path
+    word: std.bytes.Bytes
+}
+
+/// A ring `size` across at (`x`, `y`), and to its right, up to `w` from
+/// `x`, the `names` with their percent. `middle` stands inside the ring.
+pub fn ring_chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], amounts: [f32], middle: str, x: f32, y: f32, size: f32, w: f32) -> RingChart requires amounts.len() == names.len() {
+    let n = names.len()
+    let line = ovel.widgets.text_height(t, 1u64)
+    let empty = t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, theme.surface_alt)
+    let r = RingChart {
+        empty
+        shares: Vec.with_capacity<u32>(n)
+        amounts: Vec.with_capacity<f32>(n)
+        percents: Vec.with_capacity<u32>(n)
+        middle: NO_NODE
+        x
+        y
+        size
+        right: x + w
+        path: ovel.path.Path.new()
+        word: std.bytes.Bytes.new()
+    }
+    r.path.sector(0.5 * size, 0.5 * size, 0.5 * size * HOLE, 0.5 * size, 0.0, 1.0)
+    t.set_path(empty, r.path)
+    for i in 0..n {
+        r.shares.push(t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, 0.0, 0.0, 0u32, series_color(theme, i)))
+        r.amounts.push(0.0)
+    }
+    r.middle = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y + 0.5 * (size - line), size, line, 0u32, theme.text)
+    t.set_focusable(r.middle, false)
+    t.set_text(r.middle, middle)
+    let step = line + 3.0
+    let top = y + 0.5 * (size - step * n.to_f32() + 3.0)
+    for i in 0..n {
+        let ry = top + step * i.to_f32()
+        let sw = t.add_node(parent, ovel.core.KIND_BOX, layer, x + size + 8.0, ry + 0.5 * (line - SWATCH), SWATCH, SWATCH, series_color(theme, i), theme.text)
+        t.set_radius(sw, 1.0)
+        let lb = ovel.widgets.label(mut t, parent, layer, theme, names[i], x + size + 10.0 + SWATCH, ry)
+        t.set_fg(lb.node_id, theme.text_muted)
+        r.percents.push(t.add_node(parent, ovel.core.KIND_TEXT, layer, x, ry, 1.0, line, 0u32, theme.text))
+    }
+    r.set_amounts(mut t, amounts)
+    r
+}
+
+/// The hole's part of the ring, and the space between two shares in units.
+const HOLE: f32 = 0.62
+const CUT: f32 = 1.0
+
+/// Show other amounts. One that is no positive number takes no share.
+pub fn RingChart.set_amounts(mut r: RingChart, mut t: ovel.core.Tree, amounts: [f32]) requires amounts.len() == r.amounts.len() {
+    let all: f32 = 0.0
+    for i in 0..amounts.len() {
+        r.amounts[i] = if is_real(amounts[i]) && amounts[i] > 0.0 { amounts[i] } else { 0.0 }
+        all = all + r.amounts[i]
+    }
+    t.set_visible(r.empty, all <= 0.0)
+    let outer = 0.5 * r.size
+    let inner = outer * HOLE
+    let at: f32 = 0.0
+    for i in 0..r.shares.len() {
+        let share = if all > 0.0 { r.amounts[i] / all } else { 0.0 }
+        // A share thinner than the space between two keeps half of itself.
+        let cut = if share >= 1.0 { 0.0 } else { std.f32.min(CUT / (ovel.path.TURN * outer), 0.5 * share) }
+        r.draw_share(mut t, r.shares[i], inner, outer, at + 0.5 * cut, at + share - 0.5 * cut)
+        at = at + share
+        r.word.clear()
+        push_number(mut r.word, share * 100.0, 0u32, false)
+        r.word.push_byte(37u8)
+        let w = ovel.widgets.text_width(t, r.word.view_of())
+        let id = r.percents[i]
+        t.set_text_bytes(id, r.word.view_of())
+        let _ = t.set_rect(id, r.right - w, t.y[id.to_u64()], w, t.h[id.to_u64()])
+    }
+}
+
+/// A share in the smallest node that holds it: its four corners, and the
+/// points of the ring furthest up, right, down and left that it reaches.
+fn RingChart.draw_share(mut r: RingChart, mut t: ovel.core.Tree, id: u32, inner: f32, outer: f32, from: f32, to: f32) {
+    if to <= from {
+        let _ = t.set_rect(id, r.x, r.y, 0.0, 0.0)
+        return
+    }
+    let c = 0.5 * r.size
+    let (x0, y0) = ovel.path.on_circle(c, c, outer, from)
+    let (x1, y1) = (x0, y0)
+    for k in 0..8u64 {
+        let turns = if k == 0u64 { to } else if k < 3u64 { if k == 1u64 { from } else { to } } else { (k - 3u64).to_f32() * 0.25 }
+        if turns < from || turns > to { continue }
+        let (px, py) = ovel.path.on_circle(c, c, if k == 1u64 || k == 2u64 { inner } else { outer }, turns)
+        x0 = std.f32.min(x0, px)
+        y0 = std.f32.min(y0, py)
+        x1 = std.f32.max(x1, px)
+        y1 = std.f32.max(y1, py)
+    }
+    let ox = std.f32.max(x0.floor(), 0.0)
+    let oy = std.f32.max(y0.floor(), 0.0)
+    r.path.clear()
+    r.path.sector(c - ox, c - oy, inner, outer, from, to)
+    let _ = t.set_rect(id, r.x + ox, r.y + oy, x1.ceil() - ox, y1.ceil() - oy)
+    t.set_path(id, r.path)
+}

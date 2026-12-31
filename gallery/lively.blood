@@ -1,0 +1,156 @@
+/// The gallery's second page: charts, colors, and the controls that move.
+namespace ovel_gallery
+
+/// What of the page reacts to input or moves.
+pub struct Lively {
+    sales: ovel.charts.Chart
+    load: ovel.charts.Chart
+    picker: ovel.color.ColorPanel
+    slides: ovel.motion.Carousel
+    stars: ovel.inputs.Rating
+    styles: ovel.inputs.ToggleGroup
+    code: ovel.inputs.CodeField
+    count: ovel.motion.RollingNumber
+    /// The buttons beside the number, and what it shows.
+    less: u32
+    more: u32
+    amount: i64
+    name: u32
+    card: ovel.motion.HoverCard
+}
+
+/// Build the page into `layer`, `PAGE_W` x `PAGE_H` from (0, `top`) on.
+pub fn build_lively(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, top: f32) -> Lively {
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, theme.bg, theme.text)
+    let _ = ovel.widgets.gradient_text(mut t, NONE, layer, theme, "Ovel kit in color and motion", 16.0, top + 8.0, theme.accent, theme.warn)
+    let (x, x2, x3) = (16.0f32, 224.0f32, 424.0f32)
+    heading(mut t, theme, layer, "Chart", x, top + 26.0)
+    let revenue_costs = [42.0f32, 55.0, 48.0, 63.0, 71.0, 66.0, 82.0, 94.0, 31.0, 36.0, 40.0, 41.0, 47.0, 52.0, 50.0, 58.0]
+    let sales = ovel.charts.chart(mut t, NONE, layer, theme, ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"], ["Revenue", "Costs"], [ovel.charts.MARK_BARS, ovel.charts.MARK_LINE], revenue_costs, "K", x, top + 40.0, 388.0, 132.0)
+    heading(mut t, theme, layer, "Color", x3, top + 26.0)
+    let picker = ovel.color.color_panel(mut t, NONE, layer, theme, x3, top + 40.0, 200.0, 0x3D7BE5FFu32, [theme.accent, theme.accent_2, theme.warn, theme.ok, 0x3D7BE5FFu32, 0x8B5CF6FFu32, theme.text, theme.surface_alt])
+
+    heading(mut t, theme, layer, "Shares", x, top + 184.0)
+    let _ = ovel.charts.ring_chart(mut t, NONE, layer, theme, ["Blood", "Rust", "C", "Other"], [58.0, 24.0, 12.0, 6.0], "Code", x, top + 198.0, 80.0, 180.0)
+    heading(mut t, theme, layer, "Area", x2, top + 184.0)
+    let load = ovel.charts.chart(mut t, NONE, layer, theme, ["0", "4", "8", "12", "16", "20", "24"], ["Load"], [ovel.charts.MARK_AREA], [12.0, 9.0, 34.0, 58.0, 49.0, 71.0, 40.0], "%", x2, top + 198.0, 180.0, 92.0)
+    heading(mut t, theme, layer, "Carousel", x3, top + 184.0)
+    let slides = ovel.motion.carousel(mut t, NONE, layer, theme, 3u64, x3, top + 198.0, 200.0, 76.0)
+    let colors = [(theme.accent, theme.warn), (0x3D7BE5FFu32, 0x8B5CF6FFu32), (theme.ok, 0x3D7BE5FFu32)]
+    let words = ["One tree, every frame", "A slide moves one layer", "No page is drawn again"]
+    for i in 0..3u64 {
+        let px = slides.page_x(i)
+        let b = t.add_node(slides.view, ovel.core.KIND_BOX, slides.layer, px, top + 198.0, 200.0, 76.0, 0u32, theme.text)
+        t.set_gradient(b, colors[i].0, colors[i].1)
+        let w = ovel.widgets.text_width(t, words[i])
+        let _ = ovel.widgets.label(mut t, b, slides.layer, theme, words[i], px + 0.5 * (200.0 - w), top + 231.0)
+    }
+
+    heading(mut t, theme, layer, "Rating", x, top + 304.0)
+    let stars = ovel.inputs.rating(mut t, NONE, layer, theme, x, top + 318.0, 5u64, 4u64)
+    heading(mut t, theme, layer, "Rolling number", x + 90.0, top + 304.0)
+    let less = button(mut t, theme, layer, "-", x + 90.0, top + 316.0, theme.surface_alt)
+    let more = button(mut t, theme, layer, "+", x + 106.0, top + 316.0, theme.surface_alt)
+    let count = ovel.motion.rolling_number(mut t, NONE, layer, theme, "1024", x + 126.0, top + 318.0, 7u64)
+    heading(mut t, theme, layer, "Toggle group", x, top + 342.0)
+    let styles = ovel.inputs.toggle_group(mut t, NONE, layer, theme, ["Bold", "Italic", "Code"], x, top + 356.0)
+    styles.set(mut t, 0u64, true)
+    styles.set(mut t, 2u64, true)
+    heading(mut t, theme, layer, "One-time code", x2, top + 304.0)
+    let code = ovel.inputs.code_field(mut t, NONE, layer, theme, "000-000", x2, top + 318.0)
+    heading(mut t, theme, layer, "Hover card", x3, top + 304.0)
+    let name = label(mut t, theme, layer, "@ovel", x3, top + 318.0)
+    t.set_fg(name, theme.accent_2)
+    let card = ovel.motion.hover_card(mut t, layer, theme, "OV", "Ovel", "A UI framework in Blood", "Follow", 170.0)
+    Lively { sales, load, picker, slides, stars, styles, code, count, less, more, amount: 1024i64, name, card }
+}
+
+/// The page as if it was in use, for an image of it.
+pub fn Lively.pose(mut p: Lively, mut t: ovel.core.Tree) {
+    p.sales.mark(mut t, 6u64)
+    let _ = p.code.on_text(mut t, p.code.area, "4071")
+    p.code.show_focus(mut t, p.code.area)
+    p.card.show(mut t, p.name)
+    while p.tick(mut t, 0.05) {}
+}
+
+/// Move what moves by `dt_s`. False when nothing does.
+pub fn Lively.tick(mut p: Lively, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = p.slides.tick(mut t, dt_s)
+    let b = p.count.tick(mut t, dt_s)
+    let c = p.card.tick(mut t, dt_s)
+    a || b || c
+}
+
+/// The pointer moved to (`x`, `y`) and is on node `hovered`.
+pub fn Lively.on_move(mut p: Lively, mut t: ovel.core.Tree, hovered: u32, x: f32, y: f32) {
+    let _ = p.sales.on_move(mut t, x, y)
+    let _ = p.load.on_move(mut t, x, y)
+    p.stars.hover(mut t, hovered)
+    p.card.hover(hovered, p.name)
+}
+
+/// A press. The node that holds the pointer from now on, if one does, and
+/// how far the pointer has to move for it.
+pub fn Lively.on_press(mut p: Lively, mut t: ovel.core.Tree, hit: u32, focused: u32, x: f32, y: f32, clicks: u32, extend: bool) -> Option<(u32, f32)> {
+    if p.picker.on_press(mut t, hit, x, y) { return .Some((hit, 0.0)) }
+    if p.picker.field.on_press(mut t, focused, x, y, clicks, extend) { return .Some((p.picker.field.box_id, 0.0)) }
+    if t.layer_ids[hit.to_u64()] == p.slides.layer || hit == p.slides.view { return .Some((p.slides.view, 4.0)) }
+    .None
+}
+
+pub fn Lively.on_drag(mut p: Lively, mut t: ovel.core.Tree, d: ovel.input.Drag) {
+    if d.node == p.slides.view {
+        p.slides.drag(mut t, d.x - d.x0)
+    } else if d.node == p.picker.field.box_id {
+        p.picker.field.on_drag(mut t, d.x, d.y)
+    } else {
+        p.picker.drag_to(mut t, d.x, d.y)
+    }
+}
+
+/// The end of a drag, after its last `on_drag`.
+pub fn Lively.on_drop(mut p: Lively, mut t: ovel.core.Tree, d: ovel.input.Drag) {
+    if d.node == p.slides.view { p.slides.drop(mut t) }
+}
+
+fn Lively.add(mut p: Lively, mut t: ovel.core.Tree, by: i64) {
+    p.amount = p.amount + by
+    p.count.set(mut t, "${p.amount}", by > 0i64)
+}
+
+pub fn Lively.on_click(mut p: Lively, mut t: ovel.core.Tree, n: u32) -> bool {
+    if n == p.less || n == p.more {
+        p.add(mut t, if n == p.more { 37i64 } else { -37i64 })
+        return true
+    }
+    p.stars.on_click(mut t, n) || p.styles.on_click(mut t, n) || p.code.on_click(mut t, n) || p.slides.on_click(mut t, n)
+}
+
+pub fn Lively.on_key(mut p: Lively, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    let focused = st.focused
+    if key == ovel.input.KEY_ESCAPE { p.card.hide() }
+    let r = p.picker.on_key(mut t, focused, key, mods)
+    if r.took() { return r }
+    r = p.code.on_key(mut t, focused, key, mods)
+    if r.took() { return r }
+    if (focused == p.less || focused == p.more) && (key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER) {
+        let _ = p.on_click(mut t, focused)
+        return .Done
+    }
+    let used = p.stars.on_key(mut t, focused, key)
+        || p.styles.on_key(mut t, mut st, key)
+        || p.slides.on_key(mut t, focused, key)
+        || p.sales.on_key(mut t, focused, key)
+        || p.load.on_key(mut t, focused, key)
+    if used { .Done } else { .Ignored }
+}
+
+pub fn Lively.on_text(mut p: Lively, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    p.picker.on_text(mut t, focused, s) || p.code.on_text(mut t, focused, s)
+}
+
+pub fn Lively.show_focus(mut p: Lively, mut t: ovel.core.Tree, focused: u32) {
+    p.picker.field.show_focus(mut t, focused)
+    p.code.show_focus(mut t, focused)
+}

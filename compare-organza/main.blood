@@ -737,6 +737,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fa
         provide { ovel_win.Native } { run_window()? }
         return
     }
+    if has_flag("--components") || has_flag("--components-memory") {
+        time_components()?
+        return
+    }
     std.sys.Stdio.write_out("Ovel on Organza's showcase scenarios, 1280x820, 60 Hz pacing, ${WARMUP} warm-up + ${FRAMES} frames\n\n")?
     std.sys.Stdio.write_out("scenario         mode      p50 us   p95 us   p99 us   max us  instances/frame  nodes  first frame us  heap KB\n")?
     for raster in [false, true] {

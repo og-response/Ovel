@@ -1328,8 +1328,8 @@ test "render: a group fades as one layer, so its children do not show through ea
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(40u32, 10u32, 0x000000FF)
     let _ = sync_frame(mut t, mut dl, mut fb)
-    // Each child fades on its own: red shows through blue.
-    assert fb.pixel_at(15u32, 5u32) == 0x3F0080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
+    // Each child fades on its own: red shows through blue, 128 * 127 / 255 = 63.7 of it.
+    assert fb.pixel_at(15u32, 5u32) == 0x400080FFu32 && fb.pixel_at(5u32, 5u32) == 0x800000FFu32
 
     // As a group, the card draws its children at full alpha into a layer
     // and fades the layer: the overlap is plain half blue.

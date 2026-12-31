@@ -1,0 +1,318 @@
+// Charts, the color panel, and the controls that move or have a look of
+// their own: what they do on input, and how little each change writes.
+namespace ovel
+
+const NO: u32 = ovel.core.NO_NODE
+
+/// A page with its frame, drawn once per `frame`.
+struct Stage {
+    t: ovel.core.Tree
+    dl: ovel.render.DrawList
+    fb: ovel.render.FrameBuffer
+}
+
+fn stage() -> Stage {
+    Stage { t: black_page(320.0, 200.0, 1.0), dl: ovel.render.DrawList.new(), fb: ovel.render.FrameBuffer.new(320u32, 200u32, 0x000000FFu32) }
+}
+
+/// Draw what changed; the instances written. The frame is what a fresh one is.
+fn Stage.frame(mut s: Stage) -> u64 {
+    let n = sync_frame(mut s.t, mut s.dl, mut s.fb)
+    assert diff_from_fresh(s.t, s.fb) == 0u64
+    n
+}
+
+test "chart: new values move the bars, keep the frame right and allocate nothing" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.charts.chart(mut s.t, 0u32, 0u16, theme, ["a", "b", "c"], ["One", "Two", "Three"], [ovel.charts.MARK_BARS, ovel.charts.MARK_LINE, ovel.charts.MARK_AREA], [10.0, 20.0, 30.0, 5.0, 6.0, 7.0, 1.0, 9.0, 3.0], "", 5.0, 5.0, 300.0, 150.0)
+    let _ = s.frame()
+    c.mark(mut s.t, 1u64)
+    let _ = s.frame()
+    let some = [12.0f32, 8.0, 25.0, 5.0, 16.0, 7.0, 4.0, 9.0, 13.0]
+    let other = [30.0f32, 28.0, 5.0, 15.0, 6.0, 27.0, 14.0, 2.0, 1.0]
+    for _ in 0..3u64 {
+        c.set_values(mut s.t, some)
+        let _ = s.frame()
+        c.set_values(mut s.t, other)
+        let _ = s.frame()
+    }
+    // One bar under the same axis: one instance.
+    let near = [29.0f32, 28.0, 5.0, 15.0, 6.0, 27.0, 14.0, 2.0, 1.0]
+    c.set_values(mut s.t, near)
+    assert s.frame() == 1u64
+    c.set_values(mut s.t, other)
+    let _ = s.frame()
+    // The same values again: nothing to write.
+    c.set_values(mut s.t, other)
+    assert s.frame() == 0u64
+    let before = std.perf.heap_allocs()
+    for k in 0..100u64 {
+        c.set_values(mut s.t, if k % 2u64 == 0u64 { some } else { other })
+        let (_, _) = s.t.commit_frame()
+        let _ = s.dl.sync(s.t)
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "chart: gaps, one place, equal and negative values draw" {
+    let theme = ovel.visual.Theme.crimson()
+    let gap = 0.0f32 / 0.0f32
+    for row in [[gap, 4.0f32, gap], [0.0f32, 0.0f32, 0.0f32], [-3.0f32, -8.0f32, -1.0f32], [gap, gap, gap], [-2.0f32, 1.0e9f32, 0.001f32]] {
+        for m in [ovel.charts.MARK_BARS, ovel.charts.MARK_LINE, ovel.charts.MARK_AREA] {
+            let s = stage()
+            let c = ovel.charts.chart(mut s.t, 0u32, 0u16, theme, ["a", "b", "c"], ["One"], [m], [1.0, 2.0, 3.0], "%", 5.0, 5.0, 200.0, 100.0)
+            c.set_values(mut s.t, row)
+            c.mark(mut s.t, 0u64)
+            let _ = s.frame()
+            let one = ovel.charts.chart(mut s.t, 0u32, 0u16, theme, ["a"], ["One"], [m], [row[1]], "", 5.0, 105.0, 200.0, 90.0)
+            one.mark(mut s.t, 0u64)
+            let _ = s.frame()
+        }
+    }
+}
+
+test "chart: the pointer and the arrows choose the place whose values show" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.charts.chart(mut s.t, 0u32, 0u16, theme, ["a", "b", "c", "d"], ["One"], [ovel.charts.MARK_BARS], [10.0, 20.0, 30.0, 45.0], " ms", 5.0, 5.0, 300.0, 150.0)
+    assert !c.on_key(mut s.t, NO, ovel.input.KEY_RIGHT)
+    assert c.on_move(mut s.t, c.plot_x + c.plot_w * 0.6, c.plot_y + 10.0) && c.at == 2u64
+    assert s.t.text_str(c.tip_title) == "c" && s.t.text_str(c.tip_rows[0]) == "30 ms"
+    let _ = s.frame()
+    assert !c.on_move(mut s.t, 1.0, 1.0) && c.at == 4u64
+    let _ = s.frame()
+    for (key, at) in [(ovel.input.KEY_LEFT, 3u64), (ovel.input.KEY_RIGHT, 3u64), (ovel.input.KEY_HOME, 0u64), (ovel.input.KEY_LEFT, 0u64), (ovel.input.KEY_ESCAPE, 4u64), (ovel.input.KEY_RIGHT, 0u64), (ovel.input.KEY_END, 3u64)] {
+        assert c.on_key(mut s.t, c.area, key) && c.at == at
+        let _ = s.frame()
+    }
+}
+
+test "ring chart: percents follow the amounts, and a change writes the shares" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let r = ovel.charts.ring_chart(mut s.t, 0u32, 0u16, theme, ["a", "b", "c"], [1.0, 1.0, 2.0], "all", 5.0, 5.0, 80.0, 180.0)
+    let _ = s.frame()
+    assert s.t.text_str(r.percents[0]) == "25%" && s.t.text_str(r.percents[2]) == "50%"
+    r.set_amounts(mut s.t, [3.0, 1.0, 0.0])
+    // Three shares, and the letters of three percents.
+    assert s.frame() <= 12u64
+    assert s.t.text_str(r.percents[0]) == "75%" && s.t.text_str(r.percents[2]) == "0%"
+    r.set_amounts(mut s.t, [0.0, 0.0, 0.0])
+    let _ = s.frame()
+    r.set_amounts(mut s.t, [0.0, 5.0, 0.0])
+    let _ = s.frame()
+    assert s.t.text_str(r.percents[1]) == "100%"
+}
+
+test "color: codes and positions of a color agree" {
+    let grey = ovel.color.Hsv { h: 0.4, s: 0.7, v: 0.2 }
+    for rgba in [0xFF0000FFu32, 0x00FF00FFu32, 0x0000FFFFu32, 0x3D7BE5FFu32, 0x808080FFu32, 0x000000FFu32, 0xFFFFFFFFu32, 0x102030FFu32, 0xFEDCBAFFu32] {
+        assert grey.of(rgba).rgba() == rgba
+        assert ovel.color.from_hex(ovel.color.hex(rgba)) == .Some(rgba)
+    }
+    // Black and greys leave the hue where it was.
+    assert grey.of(0x000000FFu32).h == 0.4 && grey.of(0x000000FFu32).s == 0.7 && grey.of(0x777777FFu32).h == 0.4
+    assert ovel.color.from_hex("#F80") == .Some(0xFF8800FFu32) && ovel.color.from_hex("abc") == .Some(0xAABBCCFFu32)
+    for bad in ["", "#", "#12", "#1234", "#1234567", "12#456", "#12345g"] { assert ovel.color.from_hex(bad) is .None }
+}
+
+test "color: drags, keys, a typed code and a ready color set the color" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let p = ovel.color.color_panel(mut s.t, 0u32, 0u16, theme, 10.0, 10.0, 160.0, 0xFF0000FFu32, [0x00FF00FFu32, 0x123456FFu32])
+    let _ = s.frame()
+    let a = p.area.to_u64()
+    let (ax, ay, aw, ah) = (s.t.x[a], s.t.y[a], s.t.w[a], s.t.h[a])
+    // The press may land on the shade or the knob over the area.
+    let hit = ovel.input.hit_test(s.t, ax + 0.5 * aw, ay + 0.25 * ah)
+    assert p.on_press(mut s.t, hit, ax + 0.5 * aw, ay)
+    assert p.color() == 0xFF8080FFu32
+    p.drag_to(mut s.t, ax + 2.0 * aw, ay - 50.0)
+    assert p.color() == 0xFF0000FFu32
+    p.drag_to(mut s.t, ax - 9.0, ay + 2.0 * ah)
+    assert p.color() == 0x000000FFu32
+    let _ = s.frame()
+    p.set(mut s.t, 0xFF0000FFu32)
+    let h = p.hue.to_u64()
+    assert p.on_press(mut s.t, p.hue, s.t.x[h] + 0.5 * s.t.w[h], s.t.y[h])
+    assert p.color() == 0x00FFFFFFu32 && p.field.content() == "#00ffff"
+    // The area's gradient, the knobs, the sample and the code; not the 64 steps to black.
+    assert s.frame() < 20u64
+    assert p.on_key(mut s.t, p.area, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT).took() && p.color() == 0x1AFFFFFFu32
+    assert !p.on_key(mut s.t, NO, ovel.input.KEY_LEFT, 0u8).took()
+    p.field.set_content(mut s.t, "#abcdef")
+    assert p.on_key(mut s.t, p.field.box_id, ovel.input.KEY_ENTER, 0u8).took() && p.color() == 0xABCDEFFFu32
+    p.field.set_content(mut s.t, "#zz")
+    assert p.on_key(mut s.t, p.field.box_id, ovel.input.KEY_ENTER, 0u8).took() && p.color() == 0xABCDEFFFu32
+    assert p.on_press(mut s.t, p.ready[1], 0.0, 0.0) && p.color() == 0x123456FFu32
+    p.drag_to(mut s.t, ax, ay)
+    assert p.color() == 0x123456FFu32 && !p.on_press(mut s.t, p.sample, 0.0, 0.0)
+    let _ = s.frame()
+}
+
+test "rating: hover previews, a press sets, one on the last star clears" {
+    let s = stage()
+    let r = ovel.inputs.rating(mut s.t, 0u32, 0u16, ovel.visual.Theme.crimson(), 5.0, 5.0, 5u64, 2u64)
+    let _ = s.frame()
+    r.hover(mut s.t, r.stars[3])
+    assert r.lit == 4u64 && r.value == 2u64
+    // Two stars change color: two instances, no new mask.
+    assert s.frame() == 2u64
+    r.hover(mut s.t, NO)
+    assert r.lit == 2u64
+    assert r.on_click(mut s.t, r.stars[3]) && r.value == 4u64
+    assert r.on_click(mut s.t, r.stars[3]) && r.value == 0u64
+    assert !r.on_click(mut s.t, NO)
+    for (key, v) in [(ovel.input.KEY_LEFT, 0u64), (ovel.input.KEY_RIGHT, 1u64), (51u32, 3u64), (ovel.input.KEY_END, 5u64), (ovel.input.KEY_RIGHT, 5u64), (ovel.input.KEY_HOME, 0u64)] {
+        assert r.on_key(mut s.t, r.area, key) && r.value == v
+    }
+    assert !r.on_key(mut s.t, r.area, 57u32) && !r.on_key(mut s.t, NO, ovel.input.KEY_END)
+    let _ = s.frame()
+}
+
+test "toggle group: each choice turns on its own, arrows move the focus" {
+    let s = stage()
+    let g = ovel.inputs.toggle_group(mut s.t, 0u32, 0u16, ovel.visual.Theme.crimson(), ["B", "I", "U"], 5.0, 5.0)
+    let _ = s.frame()
+    let st = ovel.input.InputState.new()
+    assert g.on_click(mut s.t, g.items[0]) && g.on_click(mut s.t, g.items[2]) && !g.on_click(mut s.t, g.track)
+    assert g.on[0] && !g.on[1] && g.on[2]
+    assert !g.on_key(mut s.t, mut st, ovel.input.KEY_SPACE)
+    st.focus(g.items[0])
+    assert g.on_key(mut s.t, mut st, ovel.input.KEY_LEFT) && st.focused == g.items[2]
+    assert g.on_key(mut s.t, mut st, ovel.input.KEY_SPACE) && !g.on[2]
+    let _ = s.frame()
+}
+
+test "code field: typing, erasing and pasting" {
+    let s = stage()
+    let f = ovel.inputs.code_field(mut s.t, 0u32, 0u16, ovel.visual.Theme.crimson(), "00-AA", 5.0, 5.0)
+    f.show_focus(mut s.t, f.area)
+    let _ = s.frame()
+    assert !f.on_text(mut s.t, NO, "1")
+    // A letter does not fit a cell for a digit.
+    assert f.on_text(mut s.t, f.area, "x1") && f.code() == "1" && f.at == 1u64
+    assert f.on_text(mut s.t, f.area, "2b") && f.code() == "12B" && !f.is_whole()
+    assert f.on_text(mut s.t, f.area, "9") && f.is_whole() && f.at == 4u64
+    let _ = s.frame()
+    // Full: more is left out, and a whole code replaces it.
+    assert f.on_text(mut s.t, f.area, "7") && f.code() == "12B9"
+    assert f.on_text(mut s.t, f.area, " 34-cd\n") && f.code() == "34CD"
+    let back = ovel.input.KEY_BACKSPACE
+    assert f.on_key(mut s.t, f.area, back, 0u8).took() && f.code() == "34C" && f.at == 3u64
+    assert f.on_key(mut s.t, f.area, back, 0u8).took() && f.code() == "34" && f.at == 2u64
+    assert f.on_key(mut s.t, f.area, ovel.input.KEY_HOME, 0u8).took() && f.on_text(mut s.t, f.area, "5") && f.code() == "54"
+    assert f.on_key(mut s.t, f.area, 118u32, ovel.input.MOD_CTRL) is .Paste
+    assert f.on_key(mut s.t, f.area, ovel.input.KEY_TAB, 0u8) is .Ignored
+    assert f.on_click(mut s.t, f.cells[3]) && f.at == 3u64
+    let _ = s.frame()
+}
+
+test "rolling number: digits roll and rest, two instances a digit" {
+    let s = stage()
+    let n = ovel.motion.rolling_number(mut s.t, 0u32, 0u16, ovel.visual.Theme.crimson(), "199", 5.0, 5.0, 5u64)
+    let _ = s.frame()
+    n.set(mut s.t, "200", true)
+    let frames: u64 = 0u64
+    while n.tick(mut s.t, 0.016) {
+        frames = frames + 1u64
+        assert s.frame() <= 6u64 && frames < 200u64
+    }
+    assert frames > 5u64
+    let _ = s.frame()
+    assert !n.tick(mut s.t, 0.016) && s.frame() == 0u64
+    // At rest it looks like one that showed the value from the start.
+    for text in ["7", "12,345", "-3", ""] {
+        n.set(mut s.t, text, false)
+        let _ = n.tick(mut s.t, 0.05)
+        let _ = s.frame()
+        n.finish(mut s.t)
+        let _ = s.frame()
+        let o = stage()
+        let _ = ovel.motion.rolling_number(mut o.t, 0u32, 0u16, ovel.visual.Theme.crimson(), text, 5.0, 5.0, 5u64)
+        let _ = o.frame()
+        assert ovel.render.diff_pixels(s.fb, o.fb) == 0u64
+    }
+}
+
+test "carousel: buttons, keys and drags turn the pages without writing them" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let c = ovel.motion.carousel(mut s.t, 0u32, 0u16, theme, 3u64, 10.0, 10.0, 100.0, 60.0)
+    for i in 0..3u64 { let _ = s.t.add_node(c.view, ovel.core.KIND_BOX, c.layer, c.page_x(i), 10.0, 100.0, 60.0, 0x400000FFu32 << (i * 8u64).to_u32() | 255u32, 0u32) }
+    let _ = s.frame()
+    assert c.on_click(mut s.t, c.next) && c.page == 1u64
+    let _ = s.frame()
+    assert c.tick(mut s.t, 0.05)
+    assert s.frame() <= 3u64
+    while c.tick(mut s.t, 0.05) {}
+    let _ = s.frame()
+    assert c.offset == 100.0
+    // A short drag goes back, a long one turns the page, none leaves the ends.
+    for (dx, page) in [(-10.0f32, 1u64), (-40.0f32, 2u64), (-500.0f32, 2u64), (30.0f32, 1u64), (500.0f32, 0u64)] {
+        c.drag(mut s.t, dx)
+        let _ = s.frame()
+        c.drop(mut s.t)
+        while c.tick(mut s.t, 0.05) {}
+        assert c.page == page && c.offset == page.to_f32() * 100.0
+        let _ = s.frame()
+    }
+    assert c.on_click(mut s.t, c.back) && c.page == 0u64
+    assert c.on_click(mut s.t, c.pips[2]) && c.page == 2u64
+    assert c.on_key(mut s.t, c.view, ovel.input.KEY_HOME) && c.page == 0u64 && !c.on_key(mut s.t, NO, ovel.input.KEY_END)
+}
+
+test "hover card: waits, comes, stays under the pointer and goes" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let name = ovel.widgets.label(mut s.t, 0u32, 0u16, theme, "@ovel", 20.0, 20.0).node_id
+    let c = ovel.motion.hover_card(mut s.t, 0u16, theme, "OV", "Ovel", "A kit", "Follow", 150.0)
+    let _ = s.frame()
+    c.hover(name, name)
+    assert c.tick(mut s.t, 0.2) && !c.open
+    // Away too soon: nothing comes.
+    c.hover(0u32, name)
+    assert !c.tick(mut s.t, 1.0) && !c.open
+    c.hover(name, name)
+    let _ = c.tick(mut s.t, 0.6)
+    assert c.open
+    while c.tick(mut s.t, 0.05) { let _ = s.frame() }
+    let _ = s.frame()
+    let v = c.panel.to_u64()
+    assert s.t.x[v] == 20.0 && s.t.y[v] > 20.0
+    // From the name over to the card.
+    c.hover(0u32, name)
+    let _ = c.tick(mut s.t, 0.1)
+    c.hover(c.action, name)
+    assert !c.tick(mut s.t, 1.0) && c.open
+    c.hover(0u32, name)
+    while c.tick(mut s.t, 0.05) {}
+    assert !c.open && c.shown == 0.0
+    let _ = s.frame()
+}
+
+test "hover card: comes under its name when their layer is scrolled" {
+    let s = stage()
+    let theme = ovel.visual.Theme.crimson()
+    let view = ovel.widgets.scroll_view(mut s.t, 0u32, 0u16, theme, 320.0, 200.0)
+    let name = ovel.widgets.label(mut s.t, view.node_id, view.layer_id, theme, "@ovel", 20.0, 320.0).node_id
+    let inside = ovel.motion.hover_card(mut s.t, view.layer_id, theme, "OV", "Ovel", "A kit", "Follow", 150.0)
+    let over = ovel.motion.hover_card(mut s.t, 0u16, theme, "OV", "Ovel", "A kit", "Follow", 150.0)
+    s.t.scroll_layer(view.layer_id, 0.0, 300.0)
+    let bottom = 320.0 + s.t.h[name.to_u64()] + 3.0
+    inside.show(mut s.t, name)
+    over.show(mut s.t, name)
+    assert s.t.y[inside.panel.to_u64()] == bottom && s.t.y[over.panel.to_u64()] == bottom - 300.0
+    let _ = s.frame()
+}
+
+test "host: frames keep coming while the app is ticking" {
+    let h = ovel.host.HeadlessHost.new(ovel.host.WindowSpec { width: 20u32, height: 20u32, clear_rgba: 0u32, transparent_glass: false })
+    let _ = h.step_frame(0.0)
+    assert !h.needs_frame()
+    h.ticking = true
+    assert h.needs_frame() && h.step_frame(0.0).needs_next_frame && h.needs_frame()
+    h.ticking = false
+    assert !h.needs_frame()
+}
