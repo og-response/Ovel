@@ -97,7 +97,7 @@ test "dot columns: a column shows as many dots as it is high, behind one box" {
     let before = t.len()
     let d = ovel.glance.dot_columns(mut t, NO, 0u16, theme(), [0.0, 1.0, 0.5], 1u64, 2u64, 0.0, 0.0, 10.5, 35.0, BG)
     // The first, the marked and the last columns are a shape each.
-    assert t.len() == before + 6u64 && d.rows == 10u64
+    assert t.len() == before + 4u64 && d.rows == 10u64
     assert d.columns[0].shown == 1u64 && d.columns[1].shown == 10u64
     let dl = ovel.render.DrawList.new()
     let fb = ovel.render.FrameBuffer.new(21u32, 70u32, BG)
@@ -190,18 +190,21 @@ test "play button and round toggle: click and keys turn them, and they come to r
     assert steps < 90u64 && t.w[r.icon.to_u64()] == w && fill(t, r.node) == theme().accent && ink(t, r.icon) == theme().accent_ink()
 }
 
+/// The color of span `k` of a pulse line.
+fn span(t: ovel.core.Tree, p: ovel.player.PulseLine, k: u64) -> u32 { t.mark_at(t.marks_of(p.lines), k).color }
+
 test "pulse line: the newest is bright, the oldest is gone, and a gap stays one" {
     let t = ovel.core.Tree.new()
     let p = ovel.player.pulse_line(mut t, NO, 0u16, theme(), 20u64, 0.0, 2.0, 0.0, 0.0, 100.0, 30.0)
     p.push(mut t, 1.0)
-    for l in p.lines { assert fill(t, l) == 0u32 }
+    for k in 0..19u64 { assert span(t, p, k) == 0u32 }
     for _ in 0..24u64 { p.push(mut t, 1.0) }
     // The head is at value 4; the line to it is lit and the next one is cut.
-    assert p.next == 5u64 && fill(t, p.lines[3]) == theme().accent && fill(t, p.lines[4]) == 0u32
-    assert fill(t, p.lines[8]) != 0u32 && fill(t, p.lines[8]) != theme().accent
+    assert p.next == 5u64 && span(t, p, 3u64) == theme().accent && span(t, p, 4u64) == 0u32
+    assert span(t, p, 8u64) != 0u32 && span(t, p, 8u64) != theme().accent
     p.push(mut t, 0.0f32 / 0.0)
     p.push(mut t, 9.0)
-    assert fill(t, p.lines[4]) == 0u32 && fill(t, p.lines[5]) == 0u32
+    assert span(t, p, 4u64) == 0u32 && span(t, p, 5u64) == 0u32
     let dot = p.dot.to_u64()
     assert t.y[dot] >= 0.0 && t.y[dot] < 5.0
 }

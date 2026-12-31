@@ -24,6 +24,10 @@ pub const KIND_LINE_UP: u8 = 8u8
 pub const KIND_LETTER: u8 = 9u8
 /// The image from `set_image`, over the node's rect.
 pub const KIND_IMAGE: u8 = 10u8
+/// Many lines and plain boxes that move together, each in its own color:
+/// `Tree.add_marks`. A node for each would cost three times the memory and
+/// more than twice the time. It is only paint, as a line is.
+pub const KIND_MARKS: u8 = 11u8
 
 /// Node state bitflags (1 byte).
 pub const FLAG_DIRTY: u8 = 1u8
@@ -176,6 +180,11 @@ pub struct Tree {
     /// sizes: `set_text_size`. A node with none costs nothing here.
     sized: Vec<u32>
     sizes: Vec<f32>
+    /// The `KIND_MARKS` nodes, in id order, and what each draws.
+    marked: Vec<u32>
+    marks: Vec<MarkList>
+    /// Bumped by `end_marks`: no two lists that were drawn have the same number.
+    marks_gen: u64
     /// Bumped when a pose, or the rect of a posed node, changes.
     pose_gen: u64
     /// The glass nodes that blur what is behind them, in id order, and how far.
@@ -254,6 +263,9 @@ pub fn Tree.new() -> Tree {
         no_inks: Vec.new<Ink>()
         sized: Vec.new<u32>()
         sizes: Vec.new<f32>()
+        marked: Vec.new<u32>()
+        marks: Vec.new<MarkList>()
+        marks_gen: 0u64
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
@@ -306,6 +318,9 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         no_inks: Vec.new<Ink>()
         sized: Vec.new<u32>()
         sizes: Vec.new<f32>()
+        marked: Vec.new<u32>()
+        marks: Vec.new<MarkList>()
+        marks_gen: 0u64
         pose_gen: 0u64
         panes: Vec.new<u32>()
         blurs: Vec.new<f32>()
@@ -341,7 +356,13 @@ pub fn node_bytes() -> u64 {
 
 pub fn Tree.bytes_used(t: Tree) -> u64 {
     t.kinds.len() * node_bytes() + t.layers.len() * 24u64 + t.dirty_queue.len() * 4u64
-        + t.text_bytes.len() + t.text_spans.len() * 12u64 + t.order.len() * 8u64
+        + t.text_bytes.len() + t.text_spans.len() * 12u64 + t.order.len() * 8u64 + t.mark_bytes()
+}
+
+fn Tree.mark_bytes(t: Tree) -> u64 {
+    let sum = 0u64
+    for l in t.marks { sum = sum + 76u64 + l.list.len() * 24u64 + l.put.len() * 4u64 }
+    sum
 }
 
 /// Use `ui` for interface text and `mono` for nodes marked with
@@ -485,6 +506,98 @@ pub fn Tree.set_gradient(mut t: Tree, id: u32, from: u32, to: u32) {
 
 pub fn Tree.is_gradient(t: Tree, i: u64) -> bool {
     (t.flags[i] & FLAG_GRADIENT) != 0u8
+}
+
+/// One line or box of a `KIND_MARKS` node: `line_mark` and `box_mark`.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    /// The ends of a line, or a box's corner, width and height.
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    /// How thick a line is, or 0 or less for a box: its radius, negated.
+    size: f32
+    color: u32
+}
+
+struct MarkList {
+    gen: u64
+    list: Vec<Mark>
+    /// The marks put since `base` was their number, in the frame `frame`.
+    put: Vec<u32>
+    base: u64
+    frame: u64
+}
+
+/// A mark that draws nothing.
+pub const NO_MARK: Mark = Mark { a: 0.0, b: 0.0, c: 0.0, d: 0.0, size: 0.0, color: 0u32 }
+
+/// The line that `Tree.set_line` draws, as a mark.
+pub fn line_mark(ax: f32, ay: f32, bx: f32, by: f32, thick: f32, color: u32) -> Mark requires thick > 0.0 { Mark { a: ax, b: ay, c: bx, d: by, size: thick, color } }
+
+/// A plain box with round corners, as a mark.
+pub fn box_mark(x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) -> Mark requires radius >= 0.0 { Mark { a: x, b: y, c: w, d: h, size: -radius, color } }
+
+/// Add a node of `n` marks that draw nothing yet. All of them stay inside its
+/// rect: what is outside may be missing. To change them, take their list with
+/// `marks_of`, put each that changes with `put_mark`, and then `end_marks`:
+/// only the marks that differ are written and drawn again.
+pub fn Tree.add_marks(mut t: Tree, parent: u32, layer_id: u16, n: u64, x: f32, y: f32, w: f32, h: f32) -> u32 requires layer_id.to_u64() < t.layers.len() {
+    let id = t.add_node(parent, KIND_MARKS, layer_id, x, y, w, h, 0u32, 4294967295u32)
+    t.marked.push(id)
+    t.marks.push(MarkList { gen: 0u64, list: Vec.filled<Mark>(n, NO_MARK), put: Vec.new<u32>(), base: 0u64, frame: 0u64 })
+    id
+}
+
+/// Add a node of the marks in `list`, as large as they are.
+pub fn Tree.add_mark_list(mut t: Tree, parent: u32, layer_id: u16, list: [Mark]) -> u32 requires layer_id.to_u64() < t.layers.len() {
+    let (x0, y0, x1, y1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for k in 0..list.len() {
+        let m = list[k]
+        let edge = fmax(m.size, 0.0) + 1.0
+        let (ex, ey) = if m.size > 0.0 { (m.c, m.d) } else { (m.a + m.c, m.b + m.d) }
+        let first = k == 0u64
+        x0 = fmin(if first { m.a } else { x0 }, fmin(m.a, ex) - edge)
+        y0 = fmin(if first { m.b } else { y0 }, fmin(m.b, ey) - edge)
+        x1 = fmax(if first { m.a } else { x1 }, fmax(m.a, ex) + edge)
+        y1 = fmax(if first { m.b } else { y1 }, fmax(m.b, ey) + edge)
+    }
+    let id = t.add_marks(parent, layer_id, list.len(), x0, y0, x1 - x0, y1 - y0)
+    let at = t.marks_of(id)
+    for k in 0..list.len() { t.marks[at].list[k] = list[k] }
+    t.end_marks(id, at)
+    id
+}
+
+/// The list of `KIND_MARKS` node `id`, for `put_mark` and `mark_at`.
+pub fn Tree.marks_of(t: Tree, id: u32) -> u64 requires t.kinds[id.to_u64()] == KIND_MARKS {
+    let (lo, hi) = (0u64, t.marked.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if t.marked[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+@inline(always)
+pub fn Tree.put_mark(mut t: Tree, list: u64, k: u64, m: Mark) {
+    t.marks[list].list[k] = m
+    if t.marks[list].frame != t.frame_gen {
+        t.marks[list].frame = t.frame_gen
+        t.marks[list].base = t.marks[list].gen
+        t.marks[list].put.clear()
+    }
+    t.marks[list].put.push(k.to_u32())
+}
+
+pub fn Tree.mark_at(t: Tree, list: u64, k: u64) -> Mark { t.marks[list].list[k] }
+
+/// The marks of node `id`, whose list is `list`, are as they should be now.
+pub fn Tree.end_marks(mut t: Tree, id: u32, list: u64) {
+    t.marks_gen = t.marks_gen + 1u64
+    t.marks[list].gen = t.marks_gen
+    mark_dirty(mut t, id)
 }
 
 /// Make a `KIND_LINE` node the line from (`ax`, `ay`) to (`bx`, `by`),

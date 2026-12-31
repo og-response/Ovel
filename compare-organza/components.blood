@@ -263,7 +263,7 @@ fn time_drawn(name: str, one: bool) needs { std.sys.Stdio, std.sys.Fs } fails { 
 
 /// `--components`, or `--components-memory K` for component `K` alone: memory
 /// that an earlier one gave back would hide what a later one takes.
-/// `--component K` times those of the numbers given alone, from 28 on.
+/// `--component K` times those of the numbers given alone.
 pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     if has_flag("--components-memory") {
         for k in 0..PARTS_TIMED.len() {
@@ -272,18 +272,16 @@ pub fn time_components() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails 
         return
     }
     std.sys.Stdio.write_out("component  p50 ns  p95 ns  mean ns  instances/frame  allocations/frame  CPU drawing p50 ns\n")?
-    if has_flag("--component") {
-        for k in FIRST_LIVING..PARTS_TIMED.len() { if has_flag("$k") { time_living(k)? } }
-        return
-    }
+    let only = has_flag("--component")
     for k in 0..FIRST_LIVING {
+        if only && !has_flag("$k") { continue }
         // Cards in depth cost a little where a page scrolls, so they have a page of their own.
         let (t, u, v, w) = (part_stage(), part_stage(), part_stage(), part_stage())
         let (x, y, z, off) = (part_stage(), part_stage(), part_stage(), part_stage())
         let p = Parts { chart: a_chart(mut t, ovel.charts.MARK_LINE), bars: a_chart(mut t, ovel.charts.MARK_BARS), color: a_color(mut t), rating: a_rating(mut t), rolling: a_rolling(mut t), carousel: a_carousel(mut t), values: Vec.with_capacity<f32>(16u64), flow: a_flow(mut u), tilt: a_tilt(mut u), lens: a_lens(mut u), dock: a_dock(mut w), side: a_sidebar(mut w), chat: a_chat(mut v), editor: an_editor(mut x), changes: a_diff(mut y), moving: moving(mut z, mut off, k), texts: [some_code(20u64), some_code(19u64)] }
         if k > 17u64 { time_part(mut p, mut z, k)? } else if k > 15u64 { time_part(mut p, mut y, k)? } else if k > 13u64 { time_part(mut p, mut x, k)? } else if k < 6u64 { time_part(mut p, mut t, k)? } else if k == 11u64 || k == 12u64 { time_part(mut p, mut v, k)? } else if k > 8u64 { time_part(mut p, mut w, k)? } else { time_part(mut p, mut u, k)? }
     }
-    for k in FIRST_LIVING..PARTS_TIMED.len() { time_living(k)? }
+    for k in FIRST_LIVING..PARTS_TIMED.len() { if !only || has_flag("$k") { time_living(k)? } }
 }
 
 fn time_part(mut p: Parts, mut t: ovel.core.Tree, k: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
