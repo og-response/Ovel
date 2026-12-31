@@ -2928,6 +2928,20 @@ fn blend_rgba(dst: u32, src: u32, alpha: u32) -> u32 {
     ((rb + (((rb - PAIR_ONE) >> 8u32) & PAIR)) & 0xFF00FF00u32) | (((g + ((g - 1u32) >> 8u32)) & 0xFF00u32) << 8u32) | 255u32
 }
 
+/// `blend_rgba` on eight pixels, each at its own alpha.
+@inline(always)
+@overflow(wrap)
+fn blend_eight(dst: simd<u32, 8>, src: u32, alpha: simd<u32, 8>) -> simd<u32, 8> {
+    let (pair, one, by) = (std.simd.u32x8.splat(PAIR), std.simd.u32x8.splat(PAIR_ONE), std.simd.u32x8.splat(8u32))
+    let (byte, two) = (std.simd.u32x8.splat(255u32), std.simd.u32x8.splat(16u32))
+    let keep = byte - alpha
+    let rb = ((dst >> by) & pair) * keep + std.simd.u32x8.splat((src >> 8u32) & PAIR) * alpha + std.simd.u32x8.splat(PAIR_ONE * 128u32)
+    let g = ((dst >> two) & byte) * keep + std.simd.u32x8.splat((src >> 16u32) & 255u32) * alpha + std.simd.u32x8.splat(128u32)
+    let rb_out = (rb + (((rb - one) >> by) & pair)) & std.simd.u32x8.splat(0xFF00FF00u32)
+    let g_out = (g + ((g - std.simd.u32x8.splat(1u32)) >> by)) & std.simd.u32x8.splat(0xFF00u32)
+    rb_out | (g_out << by) | byte
+}
+
 /// `src` at `alpha` over a `dst` of alpha `da`, as inside a group's layer:
 /// straight alpha, so the layer composites like one rect.
 fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
@@ -2946,13 +2960,25 @@ fn blend_over(dst: u32, src: u32, alpha: u32, da: u32) -> u32 {
 // wherever it lands.
 
 /// `rgba` at `alpha` over each pixel of `row`. An opaque one overwrites; only
-/// a see-through one pays for blending.
+/// a see-through one pays for blending, and what lies under a fill is mostly
+/// one color, which blends once.
 fn fill_row(mut row: [u32], rgba: u32, alpha: u32) {
     if alpha == 255u32 {
         std.slice.fill(mut row, rgba)
         return
     }
-    for i in 0..row.len() { row[i] = blend_rgba(row[i], rgba, alpha) }
+    if row.len() == 0u64 { return }
+    let under = row[0u64]
+    let over = blend_rgba(under, rgba, alpha)
+    let (unders, overs) = (std.simd.u32x8.splat(under), std.simd.u32x8.splat(over))
+    let at: u64 = 0u64
+    while at + 8u64 <= row.len() {
+        let dst = std.simd.u32x8.load_slice(row, at)
+        let out = if std.simd.boolx8.all(dst == unders) { overs } else { blend_eight(dst, rgba, std.simd.u32x8.splat(alpha)) }
+        std.simd.u32x8.store_slice(out, mut row, at)
+        at = at + 8u64
+    }
+    for i in at..row.len() { row[i] = if row[i] == under { over } else { blend_rgba(row[i], rgba, alpha) } }
 }
 
 /// `ink` over `row`, each pixel as far as `cover` of 255 says, and all of it
@@ -2961,10 +2987,27 @@ fn cover_row(mut row: [u32], cover: [u8], ink: u32, alpha: u32) {
     for i in 0..std.num.min(row.len(), cover.len()) {
         let cov = cover[i].to_u32()
         if cov == 0u32 { continue }
-        let a = (alpha * cov + 127u32) / 255u32
-        row[i] = if a >= 255u32 { ink } else { blend_rgba(row[i], ink, a) }
+        row[i] = blend_rgba(row[i], ink, (alpha * cov + 127u32) / 255u32)
     }
 }
+
+/// `cover_row` for the eight pixels of `row` from `at` on, whose covers are
+/// the bytes of `word`, the lowest first. A pixel with no cover stays as it is.
+@inline(always)
+@overflow(wrap)
+fn cover_eight(mut row: [u32], at: u64, word: u64, ink: u32, alpha: u32) {
+    let (lo, hi) = ((word & 4294967295u64).to_u32(), (word >> 32u32).to_u32())
+    let bytes = std.simd.u32x8.from_array([lo, lo, lo, lo, hi, hi, hi, hi]) >> std.simd.u32x8.from_array([0u32, 8u32, 16u32, 24u32, 0u32, 8u32, 16u32, 24u32])
+    let cov = bytes & std.simd.u32x8.splat(255u32)
+    let v = cov * std.simd.u32x8.splat(alpha) + std.simd.u32x8.splat(127u32)
+    let a = (v + std.simd.u32x8.splat(1u32) + (v >> std.simd.u32x8.splat(8u32))) >> std.simd.u32x8.splat(8u32)
+    let dst = std.simd.u32x8.load_slice(row, at)
+    std.simd.u32x8.store_slice(std.simd.u32x8.select(cov == std.simd.u32x8.splat(0u32), dst, blend_eight(dst, ink, a)), mut row, at)
+}
+
+/// The lowest `n` bytes of a word, all of it from 8 on.
+@inline(always)
+fn low_bytes(n: u64) -> u64 { if n >= 8u64 { std.u64.MAX } else { (1u64 << (n * 8u64)) - 1u64 } }
 
 pub fn FrameBuffer.clear(mut fb: FrameBuffer, rgba: u32) {
     let n = fb.pixels.len()
@@ -3251,10 +3294,27 @@ pub fn FrameBuffer.draw_mask(mut fb: FrameBuffer, x: i32, y: i32, c: DrawCmd, at
     let ax = (c.glyph >> 16u32).to_u64()
     let ay = (c.glyph & 65535u32).to_u64()
     let n = (v.x1 - v.x0).to_u64()
-    for py in v.y0..v.y1 {
-        let to = py.to_u64() * stride + v.x0.to_u64()
-        let from = (ay + (py - y).to_u64()) * aw + ax + (v.x0 - x).to_u64()
-        cover_row(mut fb.pixels[to..to + n], atlas.pixels[from..from + n], c.color, alpha)
+    let h = (v.y1 - v.y0).to_u64()
+    let to = v.y0.to_u64() * stride + v.x0.to_u64()
+    let from = (ay + (v.y0 - y).to_u64()) * aw + ax + (v.x0 - x).to_u64()
+    // Eight pixels at a time, where the rows after the last one hold eight more.
+    let wide = (n + 7u64) & (std.u64.MAX - 7u64)
+    if to + (h - 1u64) * stride + wide > fb.pixels.len() || from + (h - 1u64) * aw + wide > atlas.pixels.len() {
+        for r in 0..h { cover_row(mut fb.pixels[to + r * stride..to + r * stride + n], atlas.pixels[from + r * aw..from + r * aw + n], c.color, alpha) }
+        return
+    }
+    let last = low_bytes(n + 8u64 - wide)
+    for r in 0..h { cover_words(mut fb.pixels[to + r * stride..to + r * stride + wide], atlas.pixels[from + r * aw..from + r * aw + wide], last, c.color, alpha) }
+}
+
+/// `cover_row` in whole words. Of the last one only the bytes in `last` count.
+fn cover_words(mut row: [u32], cover: [u8], last: u64, ink: u32, alpha: u32) {
+    let at: u64 = 0u64
+    while at + 8u64 <= cover.len() && at + 8u64 <= row.len() {
+        let word = std.bytes.load_u64_le(cover, at)
+        if at + 8u64 == cover.len() { word = word & last }
+        if word != 0u64 { cover_eight(mut row, at, word, ink, alpha) }
+        at = at + 8u64
     }
 }
 
