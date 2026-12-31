@@ -415,7 +415,8 @@ pub fn Tabs.on_key(mut g: Tabs, mut t: ovel.core.Tree, mut st: ovel.input.InputS
 /// through `on_text`, named keys with their modifiers through `on_key`, a
 /// press inside the box and the moves after it through `on_press` and
 /// `on_drag`, the wheel through `on_wheel`, and the text that an input
-/// method has not finished through `set_marked`.
+/// method has not finished through `set_marked`; `caret_at` tells the input
+/// method where to open its list.
 pub struct TextInput {
     box_id: u32
     /// Scroll layer inside the box.
@@ -699,6 +700,24 @@ pub fn TextInput.set_marked(mut ti: TextInput, mut t: ovel.core.Tree, focused: u
     ti.ed.set_marked(s, lo, hi)
     ti.after_edit(mut t)
     true
+}
+
+/// The caret on the screen: its left, top and height, kept inside the box, or
+/// `.None` without the focus. Give it to the host, whose input method opens
+/// its list there; while that converts a part of the text, the place is where
+/// the part starts.
+pub fn TextInput.caret_at(ti: TextInput, t: ovel.core.Tree) -> Option<(f32, f32, f32)> {
+    if !ti.focused { return .None }
+    let pos = if ti.ed.mark_len > 0u64 { std.num.min(ti.ed.cursor, ti.ed.anchor) } else { ti.ed.cursor }
+    let (cx, cy) = ti.cell(t, ti.line_of(pos), pos)
+    let v = t.layer_view(ti.layer)
+    let b = ti.box_id.to_u64()
+    let o = t.layer_view(t.layer_ids[b])
+    let h = t.h[ti.caret.to_u64()]
+    let (left, top) = (t.x[b] - o.dx, t.y[b] - o.dy)
+    let x = std.num.max(left, std.num.min(cx - v.dx, left + t.w[b]))
+    let y = std.num.max(top, std.num.min(cy - v.dy, top + t.h[b] - h))
+    .Some((x, y, h))
 }
 
 /// Ctrl or Cmd with a letter, and the older Insert and Delete keys.

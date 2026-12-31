@@ -1000,6 +1000,9 @@ test "controls: text that an input method has not finished shows, but is not in 
     assert ti.ed.anchor == 1u64 && ti.ed.cursor == 4u64 && t.shown(ti.sel_first)
     assert ti.on_key(mut t, id, 99u32, ovel.input.MOD_CTRL) == .Done && ti.ed.selected() == ""
     let _ = kit_frame(mut t, mut dl, mut fb)
+    // An input method's list opens where the part it converts starts.
+    let c = ti.caret.to_u64()
+    assert ti.caret_at(t) == .Some((t.x[ti.sel_first.to_u64()], t.y[c], t.h[c])) && t.x[c] > t.x[ti.sel_first.to_u64()]
     // Finished: one step in the history, over what was marked.
     assert ti.on_text(mut t, id, "日本") && ti.content() == "a日本b" && ti.ed.cursor == 7u64 && !t.shown(ti.mark_first)
     assert ti.undo(mut t) && ti.content() == "ab"
@@ -1098,4 +1101,32 @@ test "kit: accent strips and bars stay inside their rounded boxes" {
     let red = ovel.display.tone_color(theme, ovel.display.TONE_DANGER)
     assert fb.pixel_at(t.x[b].to_u32(), t.y[b].to_u32()) != red
     assert fb.pixel_at(t.x[b].to_u32(), (t.y[b] + t.h[b]).to_u32() - 1u32) != red
+}
+
+test "controls: the caret's place on the screen follows the scrolling and stays inside the box" {
+    let t = ovel.core.Tree.with_capacity(16u64)
+    let theme = ovel.visual.Theme.obsidian()
+    let view = ovel.widgets.scroll_view(mut t, ovel.core.NO_NODE, 0u16, theme, 200.0, 100.0)
+    let ti = ovel.controls.text_input(mut t, view.node_id, view.layer_id, theme, "Name", 10.0, 50.0, 60.0)
+    let b = ti.box_id.to_u64()
+    assert ti.caret_at(t) is .None
+    ti.show_focus(mut t, ti.box_id)
+    let .Some((x0, y0, h)) = ti.caret_at(t) else {
+        assert false
+        return
+    }
+    assert x0 == t.x[ti.caret.to_u64()] && y0 == t.y[ti.caret.to_u64()] && h == t.h[ti.caret.to_u64()]
+    // Far past the box: the text scrolls inside it, and the page under it.
+    assert ti.on_text(mut t, ti.box_id, "a text that is much longer than its box")
+    t.scroll_layer(view.layer_id, 5.0, 20.0)
+    let .Some((x1, y1, _)) = ti.caret_at(t) else {
+        assert false
+        return
+    }
+    assert y1 == y0 - 20.0 && x1 > x0 && x1 <= t.x[b] - 5.0 + t.w[b]
+    // Scrolled out of the box, the caret counts as at its edge.
+    t.scroll_layer(ti.layer, -t.layers[ti.layer.to_u64()].scroll_x, 0.0)
+    assert ti.caret_at(t) == .Some((t.x[b] - 5.0 + t.w[b], y1, h))
+    ti.show_focus(mut t, ovel.core.NO_NODE)
+    assert ti.caret_at(t) is .None
 }

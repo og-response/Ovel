@@ -26,6 +26,7 @@ pub extern service Native {
     fn title(s: [u8]) = "ovel_window_title"
     fn cursor(shape: i32) = "ovel_window_cursor"
     fn min_size(w: i32, h: i32) = "ovel_window_min_size"
+    fn caret(x: i32, y: i32, h: i32) = "ovel_window_caret"
     fn copy(s: [u8]) -> i32 = "ovel_window_copy"
     fn paste() -> i32 = "ovel_window_paste"
     fn paste_into(mut out: [u8]) = "ovel_window_paste_into"
@@ -53,7 +54,9 @@ const EV_THEME: i32 = 14i32
 const EV_WAKE: i32 = 15i32
 const EV_SCROLL: i32 = 16i32
 const EV_LOST: i32 = 17i32
+const EV_MARKED: i32 = 18i32
 const EVENT_INTS: u64 = 6u64
+const TEXT_ROOM: u64 = 4096u64
 
 const WAIT_EVENT: i32 = 0i32
 const WAIT_TICK: i32 = 1i32
@@ -86,6 +89,8 @@ pub struct WindowHost {
     /// The next `present` copies the whole frame, not only its damage.
     full: bool
     shown_cursor: ovel.host.CursorShape
+    /// The last `set_text_caret`, in pixels.
+    caret: Option<(i32, i32, i32)>
     last_ns: u64
     raw: Vec<i32>
     text: Vec<u8>
@@ -118,9 +123,10 @@ pub fn WindowHost.open_as(spec: ovel.host.WindowSpec, title: str, how: Opening) 
         focused: false
         full: true
         shown_cursor: .Default
+        caret: .None
         last_ns: std.perf.now_ns()
         raw: Vec.filled<i32>(128u64 * EVENT_INTS, 0i32)
-        text: Vec.filled<u8>(4096u64, 0u8)
+        text: Vec.filled<u8>(TEXT_ROOM, 0u8)
         rects: Vec.with_capacity<i32>(ovel.render.MAX_DAMAGE * 4u64)
     })
 }
@@ -192,6 +198,9 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         out.push(.Text(s))
     } else if kind == EV_IME {
         out.push(.ImeCommit(std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])))
+    } else if kind == EV_MARKED {
+        let text = std.text.from_utf8_lossy(w.text[a.to_u64()..(a + b).to_u64()])
+        out.push(.ImeMarked { text, lo: c.to_u64(), hi: d.to_u64() })
     } else if kind == EV_SCALE {
         let scale = a.to_f32() / 1000.0
         w.host.set_scale(scale)
@@ -258,6 +267,28 @@ pub fn WindowHost.set_cursor(mut w: WindowHost, shape: ovel.host.CursorShape) ne
     if w.shown_cursor == shape { return }
     w.shown_cursor = shape
     Native.cursor(match shape { .Default => 0i32, .Pointer => 1i32, .Text => 2i32, .ResizeEW => 3i32, .ResizeNS => 4i32 })
+}
+
+/// Where the caret of the text field with the focus is: its left, top and
+/// height, as `TextInput.caret_at` gives them. The input method opens its
+/// list of words there. With `.None` no field has the focus: text it has not
+/// finished is dropped, and the input method leaves the keys alone, so that
+/// Space presses a button in Japanese too. Set it before each frame; the same
+/// place again costs nothing. Until the first call the input method is on.
+pub fn WindowHost.set_text_caret(mut w: WindowHost, at: Option<(f32, f32, f32)>) needs { Native } {
+    let z = w.host.tree.zoom
+    let px = match at {
+        .Some((x, y, h)) => (px_of(x * z), px_of(y * z), std.num.max(px_of(h * z), 1i32))
+        .None => (0i32, 0i32, 0i32)
+    }
+    if w.caret == .Some(px) { return }
+    w.caret = .Some(px)
+    Native.caret(px.0, px.1, px.2)
+}
+
+/// Whole pixels, no farther out than the systems can say.
+fn px_of(v: f32) -> i32 {
+    std.num.max(-30000.0, std.num.min(v.round(), 30000.0)).to_i32()
 }
 
 /// The smallest content the user can drag the window to, in pixels on a

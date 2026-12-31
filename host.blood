@@ -39,7 +39,12 @@ pub enum Event {
     /// Typed text, after the layout, dead keys and Shift.
     Text(str)
     /// Text an input method finished, such as Japanese after its conversion.
+    /// It takes the place of what `ImeMarked` showed.
     ImeCommit(str)
+    /// Text an input method has not finished, in place of what the last of
+    /// these showed; empty when nothing is left of it. `[lo, hi)` is what the
+    /// input method selects in it, in bytes: see `TextInput.set_marked`.
+    ImeMarked { text: str, lo: u64, hi: u64 }
     /// The window's new size. The host's frame buffer already has it.
     Resize { width: f32, height: f32 }
     /// The window's screen has this scale now: 1 at 100%, 2 at 200%.

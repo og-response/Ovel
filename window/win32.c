@@ -21,6 +21,8 @@
 #define WM_APP_COPY (WM_APP + 3)
 #define WM_APP_PASTE (WM_APP + 4)
 #define WM_APP_COMMIT (WM_APP + 5)
+#define WM_APP_CARET (WM_APP + 6)
+#define WM_APP_MARK (WM_APP + 7)
 
 typedef struct {
     HWND hwnd;
@@ -38,6 +40,10 @@ typedef struct {
     int min_w, min_h;  // client size at 100%, 0 for none
     int tracking, buttons, last_x, last_y;
     WCHAR high;        // a UTF-16 high surrogate waiting for its pair
+    // The input method.
+    int marking;       // the app shows text it has not finished
+    int no_text;       // no text field has the focus, so it is off
+    RECT caret;        // the app's caret, empty until the app says
     uint8_t *paste;    // the clipboard's text between its two calls
     int paste_len;
 } Host;
@@ -60,17 +66,104 @@ static void push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d, int32
     ReleaseSRWLockExclusive(&lock);
 }
 
-// Queue text an input method finished.
-static void push_commit(const WCHAR *s, int n) {
-    int len = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL) : 0;
+// The bytes that `n` units of UTF-16 take in UTF-8.
+static int utf8_len(const WCHAR *s, int n) {
+    return n > 0 ? WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL) : 0;
+}
+
+static uint8_t *utf8_of(const WCHAR *s, int n, int len) {
     uint8_t *utf8 = len > 0 ? malloc((size_t)len) : NULL;
+    if (utf8) WideCharToMultiByte(CP_UTF8, 0, s, n, (char *)utf8, len, NULL, NULL);
+    return utf8;
+}
+
+// Queue text an input method finished. The app puts it where the unfinished
+// text was.
+static void push_commit(const WCHAR *s, int n) {
+    int len = utf8_len(s, n);
+    uint8_t *utf8 = utf8_of(s, n, len);
     if (!utf8) return;
-    WideCharToMultiByte(CP_UTF8, 0, s, n, (char *)utf8, len, NULL, NULL);
     AcquireSRWLockExclusive(&lock);
     queue_commit(utf8, len);
     SetEvent(H.signal);
     ReleaseSRWLockExclusive(&lock);
     free(utf8);
+    H.marking = 0;
+}
+
+// Queue the text an input method has not finished, of which it selects `lo`
+// to `hi`; `n` is 0 when none is left.
+static void push_marked(const WCHAR *s, int n, int lo, int hi) {
+    int len = utf8_len(s, n);
+    uint8_t *utf8 = utf8_of(s, n, len);
+    if (!utf8) len = 0;
+    if (!len && !H.marking) return;
+    H.marking = len > 0;
+    AcquireSRWLockExclusive(&lock);
+    queue_marked(utf8, len, utf8_len(s, lo), utf8_len(s, hi));
+    SetEvent(H.signal);
+    ReleaseSRWLockExclusive(&lock);
+    free(utf8);
+}
+
+// What the input method holds under `what`, to free with `free`; its bytes go to `len`.
+static void *ime_data(HIMC ime, DWORD what, int *len) {
+    LONG n = ImmGetCompositionStringW(ime, what, NULL, 0);
+    void *p = n > 0 ? malloc((size_t)n) : NULL;
+    if (p) n = ImmGetCompositionStringW(ime, what, p, (DWORD)n);
+    *len = p && n > 0 ? (int)n : 0;
+    return p;
+}
+
+// The input method finished a part of its text, or changed the rest.
+static void ime_text(HWND hwnd, LPARAM what) {
+    HIMC ime = ImmGetContext(hwnd);
+    if (!ime) return;
+    int n, marks;
+    if (what & GCS_RESULTSTR) {
+        WCHAR *s = ime_data(ime, GCS_RESULTSTR, &n);
+        push_commit(s, n / (int)sizeof(WCHAR));
+        free(s);
+    }
+    // With nothing named, the user gave the text up.
+    if (!what || (what & (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS))) {
+        WCHAR *s = ime_data(ime, GCS_COMPSTR, &n);
+        BYTE *mark = ime_data(ime, GCS_COMPATTR, &marks);
+        n /= (int)sizeof(WCHAR);
+        LONG at = ImmGetCompositionStringW(ime, GCS_CURSORPOS, NULL, 0);
+        int lo = 0, hi;
+        // The part it converts now, or else its caret.
+        while (lo < marks && mark[lo] != ATTR_TARGET_CONVERTED && mark[lo] != ATTR_TARGET_NOTCONVERTED) lo++;
+        for (hi = lo; hi < marks && (mark[hi] == ATTR_TARGET_CONVERTED || mark[hi] == ATTR_TARGET_NOTCONVERTED);) hi++;
+        if (lo == hi) lo = hi = at >= 0 ? LOWORD(at) : n;
+        push_marked(s, n, lo < n ? lo : n, hi < n ? hi : n);
+        free(mark);
+        free(s);
+    }
+    ImmReleaseContext(hwnd, ime);
+}
+
+// End the unfinished text: keep it as it is, or drop it.
+static void end_marked(HWND hwnd, int keep) {
+    if (!H.marking) return;
+    HIMC ime = ImmGetContext(hwnd);
+    if (ime) {
+        // Windows sends what this finishes before it returns.
+        ImmNotifyIME(ime, NI_COMPOSITIONSTR, keep ? CPS_COMPLETE : CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, ime);
+    }
+    push_marked(NULL, 0, 0, 0);
+}
+
+// Have the input method open its list at the caret, and not over its line.
+static void place_list(HWND hwnd) {
+    HIMC ime = H.caret.bottom > H.caret.top ? ImmGetContext(hwnd) : NULL;
+    if (!ime) return;
+    COMPOSITIONFORM text = {CFS_POINT, {H.caret.left, H.caret.top}, {0, 0, 0, 0}};
+    CANDIDATEFORM list = {0, CFS_EXCLUDE, {H.caret.left, H.caret.bottom}, H.caret};
+    ImmSetCompositionWindow(ime, &text);
+    ImmSetCandidateWindow(ime, &list);
+    ImmReleaseContext(hwnd, ime);
 }
 
 static int32_t mods(void) {
@@ -285,6 +378,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: {
         int b = msg == WM_LBUTTONDOWN ? 0 : msg == WM_RBUTTONDOWN ? 1 : 2;
+        // The press may move the caret, and the text belongs where it was.
+        end_marked(hwnd, 1);
         // Keep getting the pointer while a button is down, also outside the window.
         if (!H.buttons) SetCapture(hwnd);
         H.buttons |= 1 << b;
@@ -354,29 +449,25 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (cp >= 32 && cp != 127) push(EV_CHAR, cp, 0, 0, 0, 0);
         return 0;
     }
+    // The app draws the unfinished text, so Windows must not: it does if it
+    // gets one of these, and then sends the finished text again as characters.
+    case WM_IME_SETCONTEXT:
+        return DefWindowProcW(hwnd, msg, wp, lp & ~(LPARAM)ISC_SHOWUICOMPOSITIONWINDOW);
+    case WM_IME_STARTCOMPOSITION:
+        place_list(hwnd);
+        return 0;
     case WM_IME_COMPOSITION:
-        if (lp & GCS_RESULTSTR) {
-            HIMC ime = ImmGetContext(hwnd);
-            if (ime) {
-                LONG bytes = ImmGetCompositionStringW(ime, GCS_RESULTSTR, NULL, 0);
-                WCHAR *s = bytes > 0 ? malloc((size_t)bytes) : NULL;
-                if (s) {
-                    bytes = ImmGetCompositionStringW(ime, GCS_RESULTSTR, s, (DWORD)bytes);
-                    if (bytes > 0) push_commit(s, (int)(bytes / (LONG)sizeof(WCHAR)));
-                    free(s);
-                }
-                ImmReleaseContext(hwnd, ime);
-            }
-            // Without the result, Windows does not send it again as characters.
-            lp &= ~(LPARAM)GCS_RESULTSTR;
-            if (!lp) return 0;
-        }
-        return DefWindowProcW(hwnd, msg, wp, lp);
+        ime_text(hwnd, lp);
+        return 0;
+    case WM_IME_ENDCOMPOSITION:
+        push_marked(NULL, 0, 0, 0);
+        return 0;
     case WM_SETFOCUS:
         push(EV_FOCUS, 1, 0, 0, 0, 0);
         break;
     case WM_KILLFOCUS:
         H.high = 0;
+        end_marked(hwnd, 1);
         push(EV_FOCUS, 0, 0, 0, 0, 0);
         break;
     case WM_SETTINGCHANGE:
@@ -418,6 +509,21 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_COMMIT:
         push_commit((const WCHAR *)lp, (int)wp);
         return 0;
+    case WM_APP_MARK:
+        push_marked((const WCHAR *)lp, LOBYTE(wp), HIBYTE(wp), HIWORD(wp));
+        return 0;
+    // The caret's place in `lp`, and its height or 0 for no text field in `wp`.
+    case WM_APP_CARET: {
+        int off = wp == 0, x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        SetRect(&H.caret, x, y, x + 1, y + (int)wp);
+        if (off != H.no_text) {
+            if (off) end_marked(hwnd, 0);
+            ImmAssociateContextEx(hwnd, NULL, off ? 0 : IACE_DEFAULT);
+            H.no_text = off;
+        }
+        place_list(hwnd);
+        return 0;
+    }
     case WM_APP_QUIT:
         DestroyWindow(hwnd);
         return 0;
@@ -619,6 +725,12 @@ void ovel_window_min_size(int32_t w, int32_t h) {
     H.min_h = h;
 }
 
+// Where the app's text caret is, for the input method's list; a height of 0
+// when no text field has the focus, which turns the input method off.
+void ovel_window_caret(int32_t x, int32_t y, int32_t h) {
+    if (H.hwnd) PostMessageW(H.hwnd, WM_APP_CARET, (WPARAM)(h > 0 ? h : 0), MAKELPARAM(x, y));
+}
+
 int32_t ovel_window_copy(const uint8_t *s, size_t len) {
     if (!H.hwnd || len > 0x20000000) return 0;
     return (int32_t)SendMessageW(H.hwnd, WM_APP_COPY, (WPARAM)len, (LPARAM)s);
@@ -729,6 +841,13 @@ void ovel_window_fake(int32_t kind, int32_t a, int32_t b, int32_t c) {
         for (int i = 0; s && i < a; i++) { s[i * 2] = 0x65E5; s[i * 2 + 1] = 0x672C; }
         if (s) SendMessageW(w, WM_APP_COMMIT, (WPARAM)(a * 2), (LPARAM)s);
         free(s);
+        break;
+    }
+    // The same characters, unfinished, with `b` to `c` of them selected.
+    case EV_MARKED: {
+        WCHAR s[64];
+        for (int i = 0; i < 64; i++) s[i] = i % 2 ? 0x672C : 0x65E5;
+        SendMessageW(w, WM_APP_MARK, MAKEWPARAM(MAKEWORD(a * 2, b), c), (LPARAM)s);
         break;
     }
     // `a` is the scale in 1/1000; the window grows with it, as on a real change.
