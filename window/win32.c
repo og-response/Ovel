@@ -28,6 +28,7 @@
 #define WM_APP_CARET (WM_APP + 6)
 #define WM_APP_MARK (WM_APP + 7)
 #define WM_APP_ASK (WM_APP + 8)
+#define TIMER_QUIT 0x5155
 
 typedef struct {
     HWND hwnd;
@@ -376,6 +377,16 @@ static void ask_file(HWND hwnd, Ask *ask) {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+// The window that `owner` shows over itself, such as a box that says a file is not there.
+typedef struct { HWND owner; HWND *found; } Owned;
+
+static BOOL CALLBACK find_owned(HWND w, LPARAM lp) {
+    Owned *o = (Owned *)lp;
+    if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) != o->owner) return TRUE;
+    *o->found = w;
+    return FALSE;
+}
+
 static void free_ask(Ask *ask) {
     free(ask->title);
     free(ask->kinds);
@@ -602,11 +613,27 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND box = NULL;
             IFileOpenDialog_Close(H.dialog, HRESULT_FROM_WIN32(ERROR_CANCELLED));
             if (SUCCEEDED(IFileOpenDialog_QueryInterface(H.dialog, &IID_IOleWindow, (void **)&shown))) {
-                if (SUCCEEDED(IOleWindow_GetWindow(shown, &box)) && box) PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
+                if (SUCCEEDED(IOleWindow_GetWindow(shown, &box)) && box) {
+                    // A message box of the dialog's own disables it, so that one goes first.
+                    HWND top = NULL;
+                    Owned owned = {box, &top};
+                    EnumThreadWindows(GetCurrentThreadId(), find_owned, (LPARAM)&owned);
+                    if (top) PostMessageW(top, WM_CLOSE, 0, 0);
+                    else PostMessageW(box, WM_COMMAND, IDCANCEL, 0);
+                }
                 IOleWindow_Release(shown);
             }
+            // Ask again until the dialog is gone.
+            SetTimer(hwnd, TIMER_QUIT, 50, NULL);
         } else if (!H.asking) DestroyWindow(hwnd);
         return 0;
+    case WM_TIMER:
+        if (wp == TIMER_QUIT) {
+            KillTimer(hwnd, TIMER_QUIT);
+            PostMessageW(hwnd, WM_APP_QUIT, 0, 0);
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;

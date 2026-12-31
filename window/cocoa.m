@@ -673,6 +673,8 @@ void ovel_window_title(const uint8_t *s, size_t len) {
 void ovel_window_theme(int32_t theme) {
     if (!window) return;
     @autoreleasepool { window.appearance = theme ? [NSAppearance appearanceNamed:theme == 2 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua] : nil; }
+    // Going back to the system's theme may change nothing that AppKit tells about.
+    theme_changed();
 }
 
 // 0 arrow, 1 hand, 2 text, 3 left-right, 4 up-down.
