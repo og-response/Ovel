@@ -63,7 +63,7 @@ blood run ovel_gallery.main --release -- --window
 
 On Linux, building it needs the X11 headers (`libx11-dev` on Debian and Ubuntu), and the window's test needs a display: `xvfb-run -s "-screen 0 1280x1024x24 -noreset" blood test -k window:` gives it one. Without `-noreset` that server starts over when the test closes its first window, and may refuse the second.
 
-Every pull request is checked and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`), and each system opens the gallery in a window; its pictures are in the run's artifacts. The runners have no video card, so Direct3D 11 runs on WARP there, and a fault of one maker's driver does not show.
+Every pull request is checked and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`), and each system opens the gallery in a window; its pictures are in the run's artifacts. The runners have no video card, so Direct3D 11 runs on WARP there, and a fault of one maker's driver does not show. On a PC with a card, `OVEL_TEST_GPU=1 blood test -k win:` runs the same tests on it, and fails if Windows offers only its software rasterizer.
 
 `fonts/` holds Inter and JetBrains Mono, each under the SIL Open Font License (its text is next to the font). The tests and the gallery read them; the library does not.
 

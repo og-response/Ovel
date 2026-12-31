@@ -7,6 +7,7 @@ int32_t ovel_win_open(const uint8_t *title, size_t title_len, int32_t w, int32_t
     (void)title; (void)title_len; (void)w; (void)h; (void)flags;
     return -1;
 }
+int32_t ovel_win_adapter(uint8_t *name, size_t len, int32_t *software) { (void)name; (void)len; *software = 0; return -1; }
 int32_t ovel_win_dpi(void) { return 96; }
 void ovel_win_size(int32_t *w, int32_t *h) { *w = 0; *h = 0; }
 int32_t ovel_win_wait(int32_t mode, int32_t *out, size_t out_len) { (void)mode; (void)out; (void)out_len; return 0; }

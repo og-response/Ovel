@@ -10,6 +10,7 @@ namespace ovel_win
 /// The C side, in `ovel_win.c`.
 pub extern service Native {
     fn open(title: [u8], w: i32, h: i32, flags: i32) -> i32 = "ovel_win_open"
+    fn adapter(mut name: [u8], mut software: i32) -> i32 = "ovel_win_adapter"
     fn dpi() -> i32 = "ovel_win_dpi"
     fn size(mut w: i32, mut h: i32) = "ovel_win_size"
     fn wait(mode: i32, mut out: [i32]) -> i32 = "ovel_win_wait"
@@ -451,6 +452,25 @@ pub fn WinHost.read(h: WinHost) -> Vec<u32> needs { Native } {
     for _ in 0..(h.width * h.height).to_u64() { out.push(0u32) }
     if Native.read(mut out) != 0i32 { return Vec.new<u32>() }
     out
+}
+
+/// What the host draws on: the video card's name, and whether it is no card
+/// but a software rasterizer.
+@derive(Show)
+pub struct Adapter {
+    name: str
+    software: bool
+}
+
+/// `.None` when the system does not say.
+pub fn WinHost.adapter(h: WinHost) -> Option<Adapter> needs { Native } {
+    let _ = h
+    let raw = Vec.filled<u8>(512u64, 0u8)
+    let software: i32 = 0i32
+    let n = Native.adapter(mut raw, mut software)
+    if n < 0i32 { return .None }
+    let name = std.bytes.to_str(raw[0u64..n.to_u64()]) ?? "?"
+    .Some(Adapter { name, software: software != 0i32 })
 }
 
 /// What the process holds and has used, for a report.
