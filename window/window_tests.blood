@@ -297,6 +297,180 @@ fn drain(mut w: WindowHost) needs { Native } {
     while std.perf.now_ns() < end { let _ = w.poll(false) }
 }
 
+// What `Native.probe` answers for a point, as Windows names the places.
+const HIT_CLIENT: i32 = 1i32
+const HIT_CAPTION: i32 = 2i32
+const HIT_MINIMIZE: i32 = 8i32
+const HIT_MAXIMIZE: i32 = 9i32
+const HIT_LEFT: i32 = 10i32
+const HIT_RIGHT: i32 = 11i32
+const HIT_TOP: i32 = 12i32
+const HIT_TOP_LEFT: i32 = 13i32
+const HIT_TOP_RIGHT: i32 = 14i32
+const HIT_BOTTOM: i32 = 15i32
+const HIT_CLOSE: i32 = 20i32
+
+const FAKE_NC_MOVE: i32 = 101i32
+const FAKE_NC_DOWN: i32 = 102i32
+const FAKE_NC_DOUBLE: i32 = 103i32
+
+/// A bar 40 units high: a field in it, and the three buttons at its end.
+fn bar(width: f32) -> [FrameArea; 5] {
+    [
+        FrameArea { part: .Drag, x: 0.0, y: 0.0, w: width, h: 40.0 }
+        FrameArea { part: .Client, x: 40.0, y: 10.0, w: 60.0, h: 20.0 }
+        FrameArea { part: .Minimize, x: width - 120.0, y: 0.0, w: 40.0, h: 40.0 }
+        FrameArea { part: .Maximize, x: width - 80.0, y: 0.0, w: 40.0, h: 40.0 }
+        FrameArea { part: .Close, x: width - 40.0, y: 0.0, w: 40.0, h: 40.0 }
+    ]
+}
+
+/// The hit code at a point given in units.
+fn hit(w: WindowHost, x: f32, y: f32) -> i32 needs { Native } {
+    let s = w.host.tree.scale
+    Native.probe(0i32, fn_px(x, s), fn_px(y, s))
+}
+
+test "window: a frameless window has the app's bar, and the system's places" { provide { Native, std.sys.Host } { frameless_life(std.sys.Fs.exists("C:/Windows")?) } }
+
+fn frameless_life(windows: bool) needs { Native } {
+    let .Some(w) = WindowHost.open_frameless(spec(300u32, 200u32), "Frameless", .Hidden) else { assert false; return }
+    assert w.is_frameless() == windows && !w.is_maximized()
+    let _ = w.frame()
+    assert shows_frame(w)
+    if !windows { w.close(); return }
+    drain(mut w)
+    // All of the window is the app's: nothing above it, and the size asked for.
+    assert Native.probe(2i32, 0i32, 0i32) == 0i32
+    assert w.host.size() == (300.0, 200.0)
+    let s = w.host.tree.scale
+
+    // Without areas it is all the app's, but for the edges.
+    assert hit(w, 150.0, 20.0) == HIT_CLIENT
+    w.set_frame_areas(bar(300.0))
+    assert hit(w, 150.0, 20.0) == HIT_CAPTION
+    assert hit(w, 60.0, 20.0) == HIT_CLIENT
+    assert hit(w, 150.0, 100.0) == HIT_CLIENT
+    assert hit(w, 200.0, 20.0) == HIT_MINIMIZE
+    assert hit(w, 240.0, 20.0) == HIT_MAXIMIZE
+    assert hit(w, 280.0, 20.0) == HIT_CLOSE
+    // The edges: the top over the client, the others outside it.
+    assert Native.probe(0i32, fn_px(150.0, s), 1i32) == HIT_TOP
+    assert Native.probe(0i32, 1i32, 1i32) == HIT_TOP_LEFT
+    assert Native.probe(0i32, fn_px(300.0, s) - 1i32, 1i32) == HIT_TOP_RIGHT
+    assert Native.probe(0i32, -2i32, fn_px(100.0, s)) == HIT_LEFT
+    assert Native.probe(0i32, fn_px(300.0, s) + 1i32, fn_px(100.0, s)) == HIT_RIGHT
+    assert Native.probe(0i32, fn_px(150.0, s), fn_px(200.0, s) + 1i32) == HIT_BOTTOM
+
+    // The app hears the pointer on its buttons, and the close button closes.
+    let (px, py) = (fn_px(280.0, s), fn_px(20.0, s))
+    let (x, y) = (px.to_f32() / s, py.to_f32() / s)
+    Native.fake(FAKE_NC_MOVE, px, py, 0i32)
+    Native.fake(FAKE_NC_DOWN, px, py, 0i32)
+    Native.fake(EV_UP, px, py, 0i32)
+    let got = collect(mut w, 4u64)
+    assert got.len() == 4u64 && got[0u64] == .PointerMove { x, y }
+    assert pressed(got[1u64], x, y, .Left)
+    assert got[2u64] == .PointerUp { x, y, button: .Left, mods: 0u8 }
+    assert got[3u64] is .CloseRequest
+    // Let go elsewhere, it does nothing.
+    Native.fake(FAKE_NC_DOWN, px, py, 0i32)
+    Native.fake(EV_UP, fn_px(150.0, s), fn_px(100.0, s), 0i32)
+    let got = collect(mut w, 2u64)
+    drain(mut w)
+    assert got.len() == 2u64 && got[1u64] is .PointerUp
+    assert w.poll(false).is_empty()
+
+    // A least size and a denser screen keep the client the whole window.
+    w.set_min_size(200u32, 100u32)
+    Native.fake(EV_RESIZE, 50i32, 40i32, 0i32)
+    let least = collect(mut w, 1u64)
+    let .Resize { width, height } = least[least.len() - 1u64] else { assert false; return }
+    assert (width - 200.0).abs() < 1.0 && (height - 100.0).abs() < 1.0
+    Native.fake(EV_SCALE, (s * 2000.0).to_i32(), 0i32, 0i32)
+    let _ = collect(mut w, 2u64)
+    drain(mut w)
+    assert Native.probe(2i32, 0i32, 0i32) == 0i32
+    // The same areas in units are other pixels now.
+    w.set_frame_areas(bar(200.0))
+    assert hit(w, 180.0, 20.0) == HIT_CLOSE
+    w.close()
+
+    // The next window has the system's bar again.
+    let .Some(plain) = WindowHost.open_as(spec(300u32, 200u32), "Plain", .Hidden) else { assert false; return }
+    assert !plain.is_frameless() && Native.probe(2i32, 0i32, 0i32) > 0i32
+    plain.close()
+}
+
+/// Poll until `Maximized(on)` comes; at most 3 s.
+fn until_maximized(mut w: WindowHost, on: bool) -> bool needs { Native } {
+    let end = std.perf.now_ns() + 3000000000u64
+    while std.perf.now_ns() < end {
+        for e in w.poll(false) {
+            if e == .Maximized(on) { return true }
+        }
+    }
+    false
+}
+
+/// Poll until the window is minimized or is not; at most 3 s.
+fn until_minimized(mut w: WindowHost, on: bool) -> bool needs { Native } {
+    let end = std.perf.now_ns() + 3000000000u64
+    while std.perf.now_ns() < end {
+        let _ = w.poll(false)
+        if (Native.probe(3i32, 0i32, 0i32) != 0i32) == on { return true }
+    }
+    false
+}
+
+// The window comes onto the screen and takes the focus as it maximizes, so this
+// waits for OVEL_TEST_DIALOG=1 too.
+test "window: a frameless window maximizes and minimizes on the screen" { provide { std.sys.Host } { let windows = std.sys.Fs.exists("C:/Windows")?; provide { Native } { on_screen(windows) } } }
+
+fn on_screen(windows: bool) needs { Native, std.sys.Env } {
+    if std.sys.Env.var("OVEL_TEST_DIALOG") != .Some("1") || !windows { return }
+    let .Some(w) = WindowHost.open_frameless(spec(400u32, 300u32), "Frameless on screen", .Inactive) else { assert false; return }
+    w.set_frame_areas(bar(400.0))
+    let _ = w.frame()
+    drain(mut w)
+    let s = w.host.tree.scale
+    let (px, py) = (fn_px(340.0, s), fn_px(20.0, s))
+    Native.fake(FAKE_NC_DOWN, px, py, 0i32)
+    Native.fake(EV_UP, px, py, 0i32)
+    assert until_maximized(mut w, true) && w.is_maximized()
+    drain(mut w)
+    // Nothing of it is off the screen or under the taskbar, and its top is no edge.
+    assert Native.probe(1i32, 0i32, 0i32) == 0i32
+    let (mw, mh) = w.host.size()
+    assert mw > 400.0 && mh > 300.0
+    w.set_frame_areas(bar(mw))
+    assert hit(w, mw / 2.0, 0.0) == HIT_CAPTION && hit(w, mw - 1.0, 0.0) == HIT_CLOSE
+    w.toggle_maximize()
+    assert until_maximized(mut w, false) && !w.is_maximized()
+    drain(mut w)
+    assert w.host.size() == (400.0, 300.0)
+    // A double click on the bar is the system's own.
+    Native.fake(FAKE_NC_DOUBLE, fn_px(150.0, s), py, 0i32)
+    assert until_maximized(mut w, true)
+    w.restore()
+    assert until_maximized(mut w, false)
+    w.set_frame_areas(bar(400.0))
+    drain(mut w)
+    Native.fake(FAKE_NC_DOWN, fn_px(300.0, s), py, 0i32)
+    Native.fake(EV_UP, fn_px(300.0, s), py, 0i32)
+    assert until_minimized(mut w, true)
+    w.restore()
+    assert until_minimized(mut w, false)
+    w.close()
+
+    // Maximized from the start.
+    let .Some(big) = WindowHost.open_frameless(spec(400u32, 300u32), "Maximized", .Inactive) else { assert false; return }
+    big.toggle_maximize()
+    let _ = big.frame()
+    assert until_maximized(mut big, true)
+    big.close()
+}
+
 // Nothing here opens a program: each of these is refused.
 test "window: only web and mail addresses open, and only folders" {
     assert is_link("http://a.example") && is_link("HTTPS://a.example/x?y=1#z") && is_link("mailto:a@b.example")
