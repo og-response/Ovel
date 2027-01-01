@@ -811,9 +811,10 @@ priv fn scroller(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     t.set_radius(view, theme.radius)
     t.set_focusable(view, true)
     let inner = t.add_scroll_layer(view)
-    let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.surface_alt, theme.text)
+    let k = t.kit
+    let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 4.0 * k, y + k, 3.0 * k, k, theme.surface_alt, theme.text)
     t.set_radius(rail, 100.0)
-    let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, y + 1.0, 3.0, 1.0, theme.text_muted, theme.text)
+    let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0 * k, y + k, 3.0 * k, k, theme.text_muted, theme.text)
     t.set_radius(thumb, 100.0)
     t.set_visible(rail, false)
     Scroller { view, layer: inner, rail, thumb, content_h: 0.0, scroll: 0.0, aim: 0.0 }
@@ -828,19 +829,20 @@ priv fn Scroller.place(s: Scroller, mut t: ovel.core.Tree) {
     let v = s.view.to_u64()
     let m = s.max(t)
     t.set_visible(s.rail, m > 0.0)
-    let rh = std.num.max(t.h[v] - 2.0, 0.0)
-    let rx = t.x[v] + t.w[v] - 4.0
-    let ry = t.y[v] + 1.0
-    let _ = t.set_rect(s.rail, rx, ry, 3.0, rh)
+    let k = t.kit
+    let rh = std.num.max(t.h[v] - 2.0 * k, 0.0)
+    let rx = t.x[v] + t.w[v] - 4.0 * k
+    let ry = t.y[v] + k
+    let _ = t.set_rect(s.rail, rx, ry, 3.0 * k, rh)
     if m <= 0.0 { return }
-    let th = std.num.min(std.num.max((rh * t.h[v] / s.content_h).floor(), 6.0), rh)
-    let _ = t.set_rect(s.thumb, rx, (ry + (rh - th) * s.scroll / m).floor(), 3.0, th)
+    let th = std.num.min(std.num.max(t.kit_floor(rh * t.h[v] / s.content_h), 6.0 * k), rh)
+    let _ = t.set_rect(s.thumb, rx, t.kit_floor(ry + (rh - th) * s.scroll / m), 3.0 * k, th)
 }
 
 /// Move to offset `y`, kept inside the content. Returns whether it moved.
 priv fn Scroller.to(mut s: Scroller, mut t: ovel.core.Tree, y: f32) -> bool {
     s.aim = std.num.min(std.num.max(y, 0.0), s.max(t))
-    let px = s.aim.floor()
+    let px = t.kit_floor(s.aim)
     if px == s.scroll {
         s.place(mut t)
         return false
@@ -1428,7 +1430,7 @@ pub const CELL_MIN: f32 = 24.0
 
 /// `cell_h` is the height of a cell with its picture and label.
 pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, cols: u64, cell_h: f32, count: u64) -> VirtualGrid requires cols > 0u64 {
-    let ch = std.num.max(cell_h, CELL_MIN)
+    let ch = std.num.max(cell_h, CELL_MIN * t.kit)
     let g = VirtualGrid {
         bar: scroller(mut t, parent, layer, theme, theme.floor(), x, y, w, h)
         cells: Vec.new<u32>()
@@ -1454,7 +1456,7 @@ pub fn virtual_grid(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
     // Before the cells, so that they lie on it.
     g.halo = t.add_node(g.bar.view, ovel.core.KIND_BOX, g.bar.layer, x, y, 1.0, 1.0, theme.accent, theme.text)
     g.tint = t.add_node(g.halo, ovel.core.KIND_BOX, g.bar.layer, x, y, 1.0, 1.0, ovel.render.lerp_rgba(theme.bg, theme.tinting(), 40u32), theme.text)
-    t.set_radius(g.halo, theme.radius + 1.0)
+    t.set_radius(g.halo, theme.radius + t.kit)
     t.set_radius(g.tint, theme.radius)
     g.settle(mut t)
     g
@@ -1521,7 +1523,7 @@ priv fn VirtualGrid.grow(mut g: VirtualGrid, mut t: ovel.core.Tree) {
         g.plates.push(t.add_node(cell, ovel.core.KIND_BOX, inner, 0.0, 0.0, 1.0, 1.0, theme.surface_alt, theme.text))
         g.images.push(t.add_node(cell, ovel.core.KIND_IMAGE, inner, 0.0, 0.0, 1.0, 1.0, 0u32, 0xFFFFFFFFu32))
         // A button centers its text; it is only drawn here.
-        let lb = t.add_node(cell, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, 1.0, line(), 0u32, theme.text)
+        let lb = t.add_node(cell, ovel.core.KIND_BUTTON, inner, 0.0, 0.0, 1.0, line() * t.kit, 0u32, theme.text)
         t.set_focusable(lb, false)
         g.labels.push(lb)
         g.cells.push(cell)
@@ -1599,12 +1601,12 @@ priv fn VirtualGrid.place_ring(g: VirtualGrid, mut t: ovel.core.Tree) {
     }
     let v = g.bar.view.to_u64()
     let r = g.chosen / g.cols
-    let w = std.num.max(((t.w[v] - RAIL_W) / g.cols.to_f32()).floor(), 1.0)
+    let w = std.num.max(t.kit_floor((t.w[v] - RAIL_W * t.kit) / g.cols.to_f32()), 1.0)
     let h = g.row_h(r)
     let x = t.x[v] + (g.chosen % g.cols).to_f32() * w
     let y = t.y[v] + g.top(r)
     let _ = t.set_rect(g.halo, x, y, w, h)
-    let _ = t.set_rect(g.tint, x + 1.0, y + 1.0, std.num.max(w - 2.0, 0.0), std.num.max(h - 2.0, 0.0))
+    let _ = t.set_rect(g.tint, x + t.kit, y + t.kit, std.num.max(w - 2.0 * t.kit, 0.0), std.num.max(h - 2.0 * t.kit, 0.0))
     t.set_visible(g.halo, true)
 }
 
@@ -1612,7 +1614,7 @@ priv fn VirtualGrid.place_ring(g: VirtualGrid, mut t: ovel.core.Tree) {
 priv fn VirtualGrid.put(mut g: VirtualGrid, mut t: ovel.core.Tree, k: u64, item: u64) {
     let v = g.bar.view.to_u64()
     let r = item / g.cols
-    let w = std.num.max(((t.w[v] - RAIL_W) / g.cols.to_f32()).floor(), 1.0)
+    let w = std.num.max(t.kit_floor((t.w[v] - RAIL_W * t.kit) / g.cols.to_f32()), 1.0)
     let h = g.row_h(r)
     let x = t.x[v] + (item % g.cols).to_f32() * w
     let y = t.y[v] + g.top(r)
@@ -1633,11 +1635,12 @@ priv fn VirtualGrid.put(mut g: VirtualGrid, mut t: ovel.core.Tree, k: u64, item:
     }
     g.drop_cell(mut t, k)
     g.bound[k] = item
-    let (pw, ph) = (std.num.max(w - 2.0 * CELL_PAD, 1.0), std.num.max(h - 2.0 * CELL_PAD - line(), 1.0))
+    let (pad, label) = (CELL_PAD * t.kit, line() * t.kit)
+    let (pw, ph) = (std.num.max(w - 2.0 * pad, 1.0), std.num.max(h - 2.0 * pad - label, 1.0))
     let _ = t.set_rect(cell, x, y, w, h)
-    let _ = t.set_rect(g.plates[k], x + CELL_PAD, y + CELL_PAD, pw, ph)
-    let _ = t.set_rect(g.images[k], x + CELL_PAD, y + CELL_PAD, pw, ph)
-    let _ = t.set_rect(g.labels[k], x, y + h - CELL_PAD - line() + 1.0, w, line())
+    let _ = t.set_rect(g.plates[k], x + pad, y + pad, pw, ph)
+    let _ = t.set_rect(g.images[k], x + pad, y + pad, pw, ph)
+    let _ = t.set_rect(g.labels[k], x, y + h - pad - label + t.kit, w, label)
     t.set_visible(cell, true)
 }
 
@@ -1676,11 +1679,12 @@ pub fn VirtualGrid.image_of(g: VirtualGrid, item: u64) -> u32 {
 pub fn VirtualGrid.set_shape(g: VirtualGrid, mut t: ovel.core.Tree, item: u64, w: f32, h: f32) requires w > 0.0 && h > 0.0 {
     let .Some(k) = g.place_of(item) else { return }
     let c = g.cells[k].to_u64()
-    let (bw, bh) = (std.num.max(t.w[c] - 2.0 * CELL_PAD, 1.0), std.num.max(t.h[c] - 2.0 * CELL_PAD - line(), 1.0))
+    let pad = CELL_PAD * t.kit
+    let (bw, bh) = (std.num.max(t.w[c] - 2.0 * pad, 1.0), std.num.max(t.h[c] - 2.0 * pad - line() * t.kit, 1.0))
     let s = std.num.min(bw / w, bh / h)
-    let (pw, ph) = (std.num.max((w * s).floor(), 1.0), std.num.max((h * s).floor(), 1.0))
-    let x = t.x[c] + CELL_PAD + ((bw - pw) * 0.5).floor()
-    let y = t.y[c] + CELL_PAD + ((bh - ph) * 0.5).floor()
+    let (pw, ph) = (std.num.max(t.kit_floor(w * s), 1.0), std.num.max(t.kit_floor(h * s), 1.0))
+    let x = t.x[c] + pad + t.kit_floor((bw - pw) * 0.5)
+    let y = t.y[c] + pad + t.kit_floor((bh - ph) * 0.5)
     let _ = t.set_rect(g.plates[k], x, y, pw, ph)
     let _ = t.set_rect(g.images[k], x, y, pw, ph)
 }
@@ -1725,7 +1729,7 @@ pub fn VirtualGrid.set_row_heights(mut g: VirtualGrid, mut t: ovel.core.Tree, he
     let y: f32 = 0.0
     let n = std.num.min(heights.len(), g.rows())
     for r in 0..n {
-        let h = std.num.max(heights[r], CELL_MIN)
+        let h = std.num.max(heights[r], CELL_MIN * t.kit)
         g.tops.push(y)
         g.heights.push(h)
         g.min_h = std.num.min(g.min_h, h)

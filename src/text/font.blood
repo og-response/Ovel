@@ -152,6 +152,8 @@ pub const LINE_BOX: f32 = 11.0
 /// Metrics ending in `_px` are pixels, the others units.
 pub struct Font {
     face: Option<ovel.ttf.Face>
+    /// Units in one of the kit's measures, as `set_kit` gave it.
+    kit: f32 = 1.0
     /// Tried in order for a character `face` lacks.
     fallbacks: Vec<Fallback>
     /// Pixels per em, and pixels per font unit.
@@ -310,8 +312,16 @@ pub fn Font.set_zoom(mut f: Font, zoom: f32) {
     }
     f.line_h = f.line_px / zoom
     f.ink_h = f.ink_px / zoom
-    f.pad = std.f32.max((LINE_BOX - f.ink_h) * 0.5, 0.5)
+    f.pad = std.f32.max((LINE_BOX * f.kit - f.ink_h) * 0.5, 0.5 * f.kit)
     f.pad_px = f.pad * zoom
+}
+
+/// Size the box of a line for `units` units in a measure of the kit: see
+/// `Tree.set_kit_unit`. The bitmap font does not follow it.
+pub fn Font.set_kit(mut f: Font, units: f32) requires units > 0.0 {
+    if f.kit == units { return }
+    f.kit = units
+    f.set_zoom(f.zoom)
 }
 
 /// Top of line `li`'s band, in units below the top of its text node: the

@@ -448,22 +448,24 @@ pub struct ListPopup {
 
 pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rows: u64) -> ListPopup {
     let theme = theme.lifted()
-    let fh = rows.to_f32() * ROW_H + 4.0
+    let k = t.kit
+    let row_h = ROW_H * k
+    let fh = rows.to_f32() * row_h + 4.0 * k
     // Without an edge a wide shadow sets the popup apart, from under it.
-    let (reach, drop, soft): (f32, f32, f32) = if theme.bare { (9.0, 4.0, 18.0) } else { (SHADOW_W, SHADOW_DY, SHADOW_W) }
-    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 1.0 - reach, y - 1.0 - reach + drop, w + 2.0 + 2.0 * reach, fh + 2.0 * reach, theme.over_shadow(SHADOW_RGBA), theme.text)
+    let (reach, drop, soft): (f32, f32, f32) = if theme.bare { (9.0 * k, 4.0 * k, 18.0 * k) } else { (SHADOW_W * k, SHADOW_DY * k, SHADOW_W * k) }
+    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - k - reach, y - k - reach + drop, w + 2.0 * k + 2.0 * reach, fh + 2.0 * reach, theme.over_shadow(SHADOW_RGBA), theme.text)
     t.set_soft(shadow, soft)
     t.set_visible(shadow, false)
     // Words begin close to a row's left end: a full round would cut into them.
-    let round = if theme.bare { std.f32.min(theme.radius, ROW_ROUND) } else { theme.radius }
-    let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 1.0, y - 1.0, w + 2.0, fh, theme.surface, theme.text)
-    t.set_radius(frame, if theme.bare { round + 3.0 } else { round + 1.0 })
+    let round = if theme.bare { std.f32.min(theme.radius, ROW_ROUND * k) } else { theme.radius }
+    let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x - k, y - k, w + 2.0 * k, fh, theme.surface, theme.text)
+    t.set_radius(frame, if theme.bare { round + 3.0 * k } else { round + k })
     t.set_edge(frame, theme.edge())
-    let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * ROW_H + 2.0, 0u32, theme.text)
+    let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * row_h + 2.0 * k, 0u32, theme.text)
     let p = ListPopup { shadow, frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.hot(), open: false, reach, drop }
     for i in 0..rows {
-        let row = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0 + i.to_f32() * ROW_H, w - 2.0, ROW_H, 0u32, theme.text)
-        t.set_radius(row, std.num.max(round - 1.0, 0.0))
+        let row = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + k, y + k + i.to_f32() * row_h, w - 2.0 * k, row_h, 0u32, theme.text)
+        t.set_radius(row, std.num.max(round - k, 0.0))
         p.rows.push(row)
     }
     t.set_visible(frame, false)
@@ -496,10 +498,11 @@ pub fn ListPopup.show_rows(mut p: ListPopup, mut t: ovel.core.Tree, n: u64) {
     for i in 0..p.rows.len() { t.set_visible(p.rows[i], i < n) }
     let f = p.frame.to_u64()
     let panel = p.frame + 1u32
-    let h = std.num.max(n, 1u64).to_f32() * ROW_H
-    let _ = t.set_rect(p.frame, t.x[f], t.y[f], t.w[f], h + 4.0)
-    if p.shadow != NO_NODE { let _ = t.set_rect(p.shadow, t.x[f] - p.reach, t.y[f] - p.reach + p.drop, t.w[f] + 2.0 * p.reach, h + 4.0 + 2.0 * p.reach) }
-    let _ = t.set_rect(panel, t.x[f] + 1.0, t.y[f] + 1.0, t.w[f] - 2.0, h + 2.0)
+    let k = t.kit
+    let h = std.num.max(n, 1u64).to_f32() * ROW_H * k
+    let _ = t.set_rect(p.frame, t.x[f], t.y[f], t.w[f], h + 4.0 * k)
+    if p.shadow != NO_NODE { let _ = t.set_rect(p.shadow, t.x[f] - p.reach, t.y[f] - p.reach + p.drop, t.w[f] + 2.0 * p.reach, h + 4.0 * k + 2.0 * p.reach) }
+    let _ = t.set_rect(panel, t.x[f] + k, t.y[f] + k, t.w[f] - 2.0 * k, h + 2.0 * k)
     if p.hot >= n { p.set_hot(mut t, p.rows.len()) }
 }
 
@@ -628,6 +631,7 @@ const SHADOW_RGBA: u32 = 0x0000005Cu32
 pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: [str], shortcuts: [str], w: f32) -> Menu {
     let n = names.len()
     let popup = list_popup(mut t, NO_NODE, layer, theme, 0.0, 0.0, w, n)
+    let u = t.kit
     let m = Menu { popup, keys: Vec.with_capacity<u32>(n), seps: Vec.with_capacity<bool>(n), off: Vec.with_capacity<bool>(n), bad: Vec.with_capacity<bool>(n), w, ink: theme.text, muted: theme.text_muted, danger: theme.danger }
     for i in 0..n {
         let sep = names[i] == "-"
@@ -637,13 +641,13 @@ pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: 
         let row = m.popup.rows[i]
         if sep {
             t.set_text(row, "")
-            let _ = t.add_node(row, ovel.core.KIND_BOX, layer, 2.0, i.to_f32() * ROW_H + 6.0, w - 6.0, 1.0, theme.border, theme.text)
+            let _ = t.add_node(row, ovel.core.KIND_BOX, layer, 2.0 * u, (i.to_f32() * ROW_H + 6.0) * u, w - 6.0 * u, u, theme.border, theme.text)
         } else {
             t.set_text(row, names[i])
         }
         let k = if i < shortcuts.len() { shortcuts[i] } else { "" }
         let kw = ovel.widgets.text_width(t, k)
-        let kid = t.add_node(row, ovel.core.KIND_TEXT, layer, w - kw - 1.0, 1.0 + i.to_f32() * ROW_H, kw, ROW_H, 0u32, theme.text_muted)
+        let kid = t.add_node(row, ovel.core.KIND_TEXT, layer, w - kw - u, (1.0 + i.to_f32() * ROW_H) * u, kw, ROW_H * u, 0u32, theme.text_muted)
         t.set_text(kid, k)
         m.keys.push(kid)
     }
@@ -653,8 +657,8 @@ pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: 
 /// Open the menu with its top left corner at `(x, y)`.
 pub fn Menu.open_at(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32) {
     let f = m.popup.frame.to_u64()
-    let dx = x - 1.0 - t.x[f]
-    let dy = y - 1.0 - t.y[f]
+    let dx = x - t.kit - t.x[f]
+    let dy = y - t.kit - t.y[f]
     if dx != 0.0 || dy != 0.0 {
         // The shadow, the frame, the panel and every row with its parts are consecutive nodes.
         let last = m.keys[m.keys.len() - 1u64]
@@ -681,11 +685,13 @@ pub fn Menu.open_within(mut m: Menu, mut t: ovel.core.Tree, x: f32, y: f32, w: f
     let (ax0, ay0) = (std.f32.max(0.0, v.x0), std.f32.max(0.0, v.y0))
     let (ax1, ay1) = (std.f32.min(w, v.x1), std.f32.min(h, v.y1))
     let (fw, fh) = (t.w[f], t.h[f])
-    let fx = if x - 1.0 + fw > ax1 - MENU_MARGIN { x - fw } else { x - 1.0 }
-    let fy = if y - 1.0 + fh > ay1 - MENU_MARGIN { y - fh } else { y - 1.0 }
-    let cx = std.f32.max(ax0 + MENU_MARGIN, std.f32.min(fx, ax1 - MENU_MARGIN - fw))
-    let cy = std.f32.max(ay0 + MENU_MARGIN, std.f32.min(fy, ay1 - MENU_MARGIN - fh))
-    m.open_at(mut t, cx + 1.0 + v.dx, cy + 1.0 + v.dy)
+    let k = t.kit
+    let margin = MENU_MARGIN * k
+    let fx = if x - k + fw > ax1 - margin { x - fw } else { x - k }
+    let fy = if y - k + fh > ay1 - margin { y - fh } else { y - k }
+    let cx = std.f32.max(ax0 + margin, std.f32.min(fx, ax1 - margin - fw))
+    let cy = std.f32.max(ay0 + margin, std.f32.min(fy, ay1 - margin - fh))
+    m.open_at(mut t, cx + k + v.dx, cy + k + v.dy)
 }
 
 pub fn Menu.close(mut m: Menu, mut t: ovel.core.Tree) {

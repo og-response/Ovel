@@ -264,7 +264,7 @@ priv fn WindowHost.take(mut w: WindowHost, at: u64, mut out: Vec<ovel.host.Event
         out.push(.PointerUp { x, y, button: button_of(c), mods: d.to_u8() })
     } else if kind == EV_WHEEL {
         // 120ths of a line; a line of the kit is one of its rows.
-        let line = ovel.font.LINE_BOX / 120.0
+        let line = ovel.font.LINE_BOX * w.host.tree.kit / 120.0
         out.push(.Wheel { x, y, dx: c.to_f32() * line, dy: d.to_f32() * line, mods: e.to_u8() })
     } else if kind == EV_SCROLL {
         // A trackpad: the content goes as far as the fingers.

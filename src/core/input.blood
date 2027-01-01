@@ -262,7 +262,8 @@ pub fn InputState.pointer_leave(mut st: InputState) -> Moved {
 pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, py: f32, button: PointerButton, mods: u8, time_ms: u32) -> Option<u32> {
     if st.down && button != st.button { return .None }
     let hit = hit_test(t, px, py)
-    let near = (px - st.press_x).abs() <= MULTI_CLICK_DIST && (py - st.press_y).abs() <= MULTI_CLICK_DIST
+    let reach = MULTI_CLICK_DIST * t.kit
+    let near = (px - st.press_x).abs() <= reach && (py - st.press_y).abs() <= reach
     let again = st.clicks > 0u32 && button == st.button && near && since(st.press_ms, time_ms) <= MULTI_CLICK_MS.to_u64()
     st.clicks = if again && st.clicks < 1000u32 { st.clicks + 1u32 } else { 1u32 }
     st.button = button

@@ -577,7 +577,8 @@ pub fn text_area(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
 }
 
 priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, y: f32, w: f32, rows: u64) -> TextInput {
-    let h = t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0
+    let k = t.kit
+    let h = t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0 * k
     let lh = t.fonts[ovel.core.FONT_UI].line_h
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface_alt, theme.text)
     t.set_radius(box_id, theme.radius)
@@ -592,8 +593,8 @@ priv fn make_input(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let mark_first = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
     let mark_mid = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
     let mark_last = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y, 0.0, lh, mark, theme.text)
-    let text_id = t.add_node(box_id, ovel.core.KIND_TEXT, inner, x, y + 1.0, w, h - 1.0, 0u32, theme.text_muted)
-    let caret = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y + 2.0, 1.0, lh, theme.accent, theme.text)
+    let text_id = t.add_node(box_id, ovel.core.KIND_TEXT, inner, x, y + k, w, h - k, 0u32, theme.text_muted)
+    let caret = t.add_node(box_id, ovel.core.KIND_BOX, inner, x, y + 2.0 * k, k, lh, theme.accent, theme.text)
     for id in [sel_first, sel_mid, sel_last, mark_first, mark_mid, mark_last, caret] { t.set_visible(id, false) }
     let ed = ovel.text.TextEditor.new("")
     ed.single_line = rows == 1u64
@@ -635,7 +636,7 @@ pub fn TextInput.reflow(mut ti: TextInput, mut t: ovel.core.Tree) { ti.refresh(m
 pub fn TextInput.set_rows(mut ti: TextInput, mut t: ovel.core.Tree, rows: u64) requires rows > 0u64 && !ti.ed.single_line {
     let b = ti.box_id.to_u64()
     ti.rows = rows
-    if t.set_rect(ti.box_id, t.x[b], t.y[b], t.w[b], t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0) { ti.refresh(mut t) }
+    if t.set_rect(ti.box_id, t.x[b], t.y[b], t.w[b], t.fonts[ovel.core.FONT_UI].box_h(rows) + 2.0 * t.kit) { ti.refresh(mut t) }
 }
 
 /// The current text (allocates; `ed.text` holds the bytes).
@@ -704,7 +705,8 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     t.set_fg(ti.text_id, if empty { ti.muted } else { ti.ink })
     let b = ti.box_id.to_u64()
     let i = ti.text_id.to_u64()
-    let (left, room) = (t.x[b] + FIELD_PAD, t.w[b] - 2.0 * FIELD_PAD)
+    let k = t.kit
+    let (left, room) = (t.x[b] + FIELD_PAD * k, t.w[b] - 2.0 * FIELD_PAD * k)
     // One line grows sideways to fit its text; several wrap at the box.
     let fi = t.font_of(i)
     let tw = if ti.ed.single_line {
@@ -714,19 +716,19 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
         room
     }
     t.fonts[fi].wrap_into(ti.ed.text, t.fonts[fi].inner_w(tw), mut ti.lines)
-    let th = std.num.max(t.h[b] - 1.0, 2.0 * t.fonts[fi].pad + ti.line_count().to_f32() * t.fonts[fi].line_h)
-    let _ = t.set_rect(ti.text_id, left, t.y[b] + 1.0, tw, th)
+    let th = std.num.max(t.h[b] - k, 2.0 * t.fonts[fi].pad + ti.line_count().to_f32() * t.fonts[fi].line_h)
+    let _ = t.set_rect(ti.text_id, left, t.y[b] + k, tw, th)
 
     let li = ti.line_of(ti.ed.cursor)
     let (cx, cy) = ti.cell(t, li, ti.ed.cursor)
     if !(t.fonts[fi].face is .None) {
         // The middle of the caret is where the letters meet. At 100% a node
         // starts at the whole pixel before its place, not at the nearest one.
-        cx = cx - 0.5
-        if t.zoom == 1.0 { cx = cx.round() }
+        cx = cx - 0.5 * k
+        if t.cuts_to_pixels() { cx = cx.round() }
     }
     // As tall as a line of the text's font, which `set_fonts` may change.
-    let _ = t.set_rect(ti.caret, cx, cy, 1.0, t.fonts[fi].line_h)
+    let _ = t.set_rect(ti.caret, cx, cy, k, t.fonts[fi].line_h)
     t.set_visible(ti.caret, ti.focused)
     let (lo, hi) = (std.num.min(ti.ed.cursor, ti.ed.anchor), std.num.max(ti.ed.cursor, ti.ed.anchor))
     ti.place_range(mut t, ti.sel_first, ti.sel_mid, ti.sel_last, lo, hi)
@@ -736,12 +738,12 @@ priv fn TextInput.refresh(mut ti: TextInput, mut t: ovel.core.Tree) {
     let ly = t.layers[ti.layer.to_u64()]
     let ch = t.h[ti.caret.to_u64()]
     let nx = ly.scroll_x
-    if cx - 1.0 < left + nx { nx = cx - 1.0 - left }
-    if cx + 2.0 > left + room + nx { nx = cx + 2.0 - left - room }
+    if cx - k < left + nx { nx = cx - k - left }
+    if cx + 2.0 * k > left + room + nx { nx = cx + 2.0 * k - left - room }
     nx = std.num.max(0.0, std.num.min(nx, tw - room))
     let ny = ly.scroll_y
-    if cy - 2.0 < t.y[b] + ny { ny = cy - 2.0 - t.y[b] }
-    if cy + ch + 1.0 > t.y[b] + t.h[b] + ny { ny = cy + ch + 1.0 - t.y[b] - t.h[b] }
+    if cy - 2.0 * k < t.y[b] + ny { ny = cy - 2.0 * k - t.y[b] }
+    if cy + ch + k > t.y[b] + t.h[b] + ny { ny = cy + ch + k - t.y[b] - t.h[b] }
     ny = std.num.max(0.0, std.num.min(ny, t.y[i] + th - t.y[b] - t.h[b]))
     if nx != ly.scroll_x || ny != ly.scroll_y { t.scroll_layer(ti.layer, nx - ly.scroll_x, ny - ly.scroll_y) }
 }
@@ -1076,7 +1078,7 @@ pub fn tooltip(mut t: ovel.core.Tree, theme: ovel.visual.Theme) -> Tooltip {
     let (fill, ink) = theme.hint_pair()
     let id = t.add_node(NO_NODE, ovel.core.KIND_TEXT, 0u16, 0.0, 0.0, 1.0, h, fill, ink)
     // A full round would cut into the words, which begin at its very end.
-    t.set_radius(id, if theme.bare { std.f32.min(theme.radius, TIP_ROUND) } else { theme.radius })
+    t.set_radius(id, if theme.bare { std.f32.min(theme.radius, TIP_ROUND * t.kit) } else { theme.radius })
     t.set_visible(id, false)
     Tooltip { node: id }
 }
@@ -1087,7 +1089,7 @@ pub fn Tooltip.show(tip: Tooltip, mut t: ovel.core.Tree, anchor: u32, text: str)
     t.set_text(tip.node, text)
     let w = ovel.widgets.text_width(t, text)
     let h = t.fonts[ovel.core.FONT_UI].box_h(1u64)
-    let _ = t.set_rect(tip.node, r.x, r.y + r.h + 4.0, w, h)
+    let _ = t.set_rect(tip.node, r.x, r.y + r.h + 4.0 * t.kit, w, h)
     t.set_visible(tip.node, true)
 }
 
@@ -1128,10 +1130,11 @@ pub fn FocusRing.follow(fr: FocusRing, mut t: ovel.core.Tree, focused: u32) {
     let on = focused != NO_NODE && focused.to_u64() < t.len() && t.shown(focused) && t.opacity[focused.to_u64()] != 0.0
     let r = if on { screen_rect(t, focused) } else { ScreenRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0, seen: false } }
     if r.seen {
-        let round = std.f32.max(t.radius[focused.to_u64()] + RING_GAP, RING_RADIUS)
-        for (id, gap) in [(fr.outer, RING_GAP), (fr.inner, RING_GAP - 0.5)] {
+        let k = t.kit
+        let round = std.f32.max(t.radius[focused.to_u64()] + RING_GAP * k, RING_RADIUS * k)
+        for (id, gap) in [(fr.outer, RING_GAP * k), (fr.inner, (RING_GAP - 0.5) * k)] {
             let _ = t.set_rect(id, r.x - gap, r.y - gap, r.w + 2.0 * gap, r.h + 2.0 * gap)
-            t.set_radius(id, round + gap - RING_GAP)
+            t.set_radius(id, round + gap - RING_GAP * k)
         }
     }
     t.set_visible(fr.outer, r.seen)

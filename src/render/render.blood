@@ -737,7 +737,7 @@ pub fn DrawList.update_views(mut dl: DrawList, t: ovel.core.Tree) {
         let raw = t.layer_view_in(l, dl.raw_views)
         // Most views stay as they are, and then their pixels do.
         let same = l < dl.raw_views.len() && dl.raw_views[l] == raw && dl.raw_zoom == t.zoom && l < dl.prev_views.len()
-        let v = if same { dl.prev_views[l] } else { zoom_view(raw, t.zoom) }
+        let v = if same { dl.prev_views[l] } else { zoom_view(raw, t.zoom, t.cuts_to_pixels()) }
         if l < dl.raw_views.len() { dl.raw_views[l] = raw } else { dl.raw_views.push(raw) }
         if l >= dl.prev_views.len() {
             dl.damage_under(view_pixels(v).2)
@@ -829,8 +829,8 @@ fn PxView.cut(v: PxView, x: i32, y: i32, w: i32, h: i32) -> Clip {
 }
 
 /// A layer view in units, in pixels.
-fn zoom_view(v: ovel.core.LayerView, z: f32) -> ovel.core.LayerView {
-    if z == 1.0 { return v }
+fn zoom_view(v: ovel.core.LayerView, z: f32, cut: bool) -> ovel.core.LayerView {
+    if cut { return v }
     ovel.core.LayerView { dx: (v.dx * z).round(), dy: (v.dy * z).round(), x0: (v.x0 * z).round(), y0: (v.y0 * z).round(), x1: (v.x1 * z).round(), y1: (v.y1 * z).round() }
 }
 
@@ -839,12 +839,12 @@ fn px_rect(t: ovel.core.Tree, i: u64) -> (i32, i32, i32, i32) {
     let z = t.zoom
     if t.is_line(i) { return line_rect(t, i) }
     if t.kinds[i] == ovel.core.KIND_LETTER { return letter_rect(t, i) }
-    box_px(z, t.x[i], t.y[i], t.w[i], t.h[i])
+    box_px(z, t.cuts_to_pixels(), t.x[i], t.y[i], t.w[i], t.h[i])
 }
 
 @inline(always)
-fn box_px(z: f32, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
-    if z == 1.0 { return (x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()) }
+fn box_px(z: f32, cut: bool, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
+    if cut { return (x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32()) }
     let x0 = (x * z).round()
     let y0 = (y * z).round()
     let x1 = ((x + w) * z).round()
@@ -1497,7 +1497,7 @@ fn shape_of(t: ovel.core.Tree, i: u64, w: i32, h: i32) -> u32 {
     let px = std.num.min((std.f32.abs(v) * t.zoom).round().to_i32(), SHAPE_MAX)
     if v < 0.0 { return std.num.max(px, 0i32).cast_unsigned() }
     let r = std.num.max(std.num.min(px, std.num.min(w, h) / 2i32), 0i32)
-    let edge = if edged { std.num.clamp((0.5 * t.zoom).round().to_u32(), 1u32, 8u32) << SHAPE_EDGE_SHIFT } else { 0u32 }
+    let edge = if edged { std.num.clamp((0.5 * t.kit * t.zoom).round().to_u32(), 1u32, 8u32) << SHAPE_EDGE_SHIFT } else { 0u32 }
     edge | (r.cast_unsigned() << SHAPE_RADIUS_SHIFT) | lit
 }
 
@@ -1842,7 +1842,7 @@ fn DrawList.patch_plain(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
 
 /// Mark `m` as an instance, as a node of its own would be.
 @inline(always)
-fn mark_cmd(z: f32, m: ovel.core.Mark, a: f32, layer_id: u16, group: u32) -> DrawCmd {
+fn mark_cmd(z: f32, cut: bool, m: ovel.core.Mark, a: f32, layer_id: u16, group: u32) -> DrawCmd {
     let color = scale_alpha(m.color, a)
     let kind = if m.size > 0.0 { CMD_LINE } else { CMD_RECT }
     if (color & 255u32) == 0u32 { return empty_cmd(kind, layer_id) }
@@ -1854,7 +1854,7 @@ fn mark_cmd(z: f32, m: ovel.core.Mark, a: f32, layer_id: u16, group: u32) -> Dra
         let (glyph, end) = line_code(z, bx, by, bw, bh, m.size, (m.d < m.b) != (m.c < m.a), x, y, w, h)
         return DrawCmd { kind, layer_id, x, y, w, h, color, color_end: end, glyph, group }
     }
-    let (x, y, w, h) = box_px(z, m.a, m.b, m.c, m.d)
+    let (x, y, w, h) = box_px(z, cut, m.a, m.b, m.c, m.d)
     if w <= 0i32 || h <= 0i32 { return empty_cmd(kind, layer_id) }
     let r = std.num.min(std.num.min((-m.size * z).round().to_i32(), SHAPE_MAX), std.num.min(w, h) / 2i32)
     DrawCmd { kind, layer_id, x, y, w, h, color, color_end: 0u32, glyph: r.cast_unsigned() << SHAPE_RADIUS_SHIFT, group }
@@ -1863,7 +1863,7 @@ fn mark_cmd(z: f32, m: ovel.core.Mark, a: f32, layer_id: u16, group: u32) -> Dra
 /// The marks of node `i`, into `scratch`. One that shows nothing keeps its place.
 fn DrawList.emit_marks(mut dl: DrawList, t: ovel.core.Tree, i: u64) {
     let (a, group) = (dl.alpha[i], dl.tag_of(t, i))
-    for m in t.marks[t.marks_of(i.to_u32())].list { dl.scratch.push(mark_cmd(t.zoom, m, a, t.layer_ids[i], group)) }
+    for m in t.marks[t.marks_of(i.to_u32())].list { dl.scratch.push(mark_cmd(t.zoom, t.cuts_to_pixels(), m, a, t.layer_ids[i], group)) }
 }
 
 /// Two damaged areas become one when that adds at most this many pixels.
@@ -1904,7 +1904,7 @@ fn DrawList.patch_marks(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
     let per_x = 4.0 / std.num.max(rec.w, 1i32).to_f32()
     for j in 0..many {
         let k = if few { t.marks[list].put[j].to_u64() } else { j }
-        let c = mark_cmd(z, t.marks[list].list[k], a, rec.layer_id, rec.group)
+        let c = mark_cmd(z, t.cuts_to_pixels(), t.marks[list].list[k], a, rec.layer_id, rec.group)
         let was = dl.cmds[k0 + k]
         if c == was { continue }
         dl.cmds[k0 + k] = c
@@ -2594,7 +2594,7 @@ fn DrawList.emit_ttf_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u32,
     let sub_n = ovel.atlas.SUBPIXELS.to_f32()
     // Icons take a bitmap cell's room, centered on the line's ink box, and
     // are shapes a little larger. The room scales with the text's size.
-    let cell = std.f32.max(t.zoom.floor(), 1.0) * k
+    let cell = std.f32.max((t.zoom * t.kit).floor(), 1.0) * k
     let (iw, ih) = ((ovel.font.GLYPH_W.to_f32() * cell).round().to_i32(), (ovel.font.GLYPH_H.to_f32() * cell).round().to_i32())
     let icon_dy = ((ink_px - ih.to_f32()) * 0.5).round().to_i32()
     let icon_side = (ICON_SIDE * t.zoom * k).round().to_i32()
@@ -2820,7 +2820,7 @@ fn DrawList.emit_bitmap_text(mut dl: DrawList, t: ovel.core.Tree, i: u64, ink: u
     // zoom 1 the rect is cut to whole pixels first, as `px_rect` cuts the
     // node's own box, so text sits where it always did.
     let z = t.zoom
-    let unit = z == 1.0
+    let unit = t.cuts_to_pixels()
     let cell = std.f32.max(z.floor(), 1.0).to_i32() * m
     let x0 = if unit { t.x[i].to_i32().to_f32() } else { t.x[i] }
     let y0 = if unit { t.y[i].to_i32().to_f32() } else { t.y[i] }

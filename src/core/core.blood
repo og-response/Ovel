@@ -206,6 +206,8 @@ pub struct Tree {
     /// Pixels per kit unit: `unit_px * scale`. Layout, hit-testing and the kit work in
     /// units; the renderer draws node rects `zoom` times larger and text at its own pixel size.
     zoom: f32
+    /// Units in one of the kit's own measures, as `set_kit_unit` gave it.
+    kit: f32
     /// Pixels per kit unit on a 100% screen, as `set_zoom` gave it.
     unit_px: f32
     /// The screen's scale: 1 at 100%, 2 on a screen twice as dense.
@@ -280,6 +282,7 @@ pub fn Tree.new() -> Tree {
         zoom: 1.0
         unit_px: 1.0
         scale: 1.0
+        kit: 1.0
     }
 }
 
@@ -335,6 +338,7 @@ pub fn Tree.with_capacity(n: u64) -> Tree {
         zoom: 1.0
         unit_px: 1.0
         scale: 1.0
+        kit: 1.0
     }
 }
 
@@ -369,6 +373,8 @@ fn Tree.mark_bytes(t: Tree) -> u64 {
 /// `set_mono`. Set them before building: the kit sizes boxes from them.
 /// Make them at their size on a 100% screen; the tree's scale does the rest.
 pub fn Tree.set_fonts(mut t: Tree, move ui: ovel.font.Font, move mono: ovel.font.Font) {
+    ui.set_kit(t.kit)
+    mono.set_kit(t.kit)
     ui.set_scale(t.scale)
     mono.set_scale(t.scale)
     ui.set_zoom(t.zoom)
@@ -382,6 +388,8 @@ pub fn Tree.set_fonts(mut t: Tree, move ui: ovel.font.Font, move mono: ovel.font
 /// and for headings, and `title`, larger, for the first line of a page.
 /// Call this after `set_fonts`. Without it both are the UI font.
 pub fn Tree.set_heading_fonts(mut t: Tree, move strong: ovel.font.Font, move title: ovel.font.Font) {
+    strong.set_kit(t.kit)
+    title.set_kit(t.kit)
     strong.set_scale(t.scale)
     title.set_scale(t.scale)
     strong.set_zoom(t.zoom)
@@ -405,6 +413,27 @@ pub fn Tree.set_zoom(mut t: Tree, zoom: f32) requires zoom > 0.0 {
     t.fit_fonts()
 }
 
+/// Take each of the kit's own measures as `units` units: the height of a
+/// line box, the insets and caret of a text field, the rows of a menu, the
+/// rail of a grid, edges, the focus ring, the reach of a drag and of a double
+/// click, and a notch of the wheel. 1 is the size the kit was drawn for, at
+/// two pixels a unit. An app whose unit is a pixel (`set_zoom(1.0)`) takes 2
+/// and its kit widgets keep their size on screen. Set it before building the
+/// tree. Text boxes, buttons, text fields, the tooltip, the focus ring, menus
+/// and the grid follow it; the other widgets and the bitmap font do not yet.
+/// A theme's `radius` stays in units.
+pub fn Tree.set_kit_unit(mut t: Tree, units: f32) requires units > 0.0 {
+    t.kit = units
+    t.fit_fonts()
+}
+
+/// `v` cut to a whole number of the kit's units.
+pub fn Tree.kit_floor(t: Tree, v: f32) -> f32 { (v / t.kit).floor() * t.kit }
+
+/// Rects are cut to whole pixels, not rounded: a unit is a pixel, and the
+/// kit was drawn for one.
+pub fn Tree.cuts_to_pixels(t: Tree) -> bool { t.zoom == 1.0 && t.kit == 1.0 }
+
 /// Draw for a screen of `scale`: 1 at 100%, 1.5 at 150%. Rects and text get
 /// `scale` times more pixels, with glyphs rasterized at that size, and keep
 /// their size in units, so nothing built before has to be laid out again.
@@ -419,6 +448,7 @@ fn Tree.fit_fonts(mut t: Tree) {
     let zoom = t.unit_px * scale
     t.zoom = zoom
     for f in mut t.fonts {
+        f.set_kit(t.kit)
         f.set_scale(scale)
         f.set_zoom(zoom)
     }
