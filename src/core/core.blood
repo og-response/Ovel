@@ -872,6 +872,37 @@ pub fn Tree.paint_after(mut t: Tree, from: u32, after: u32) requires after < fro
     t.order_gen = t.order_gen + 1u64
 }
 
+/// Paint the nodes `ids` in this order, in the places that they have among all
+/// nodes now: a card that comes to the front of a pile, or one pile in another
+/// order. Where nodes are new, `paint_after` is less to write. The ids stay,
+/// and what goes by them, as Tab does. Give a node after its parent. The whole
+/// view is drawn again, and when they are in this order already, nothing.
+pub fn Tree.restack(mut t: Tree, ids: [u32]) {
+    let places = Vec.with_capacity<u64>(ids.len())
+    let moved = false
+    for id in ids {
+        let at = t.place_of(id)
+        if places.len() > 0u64 && at < places[places.len() - 1u64] { moved = true }
+        places.push(at)
+    }
+    if !moved { return }
+    if t.order.len() == 0u64 {
+        let n = t.len()
+        t.order.reserve(n)
+        t.place.reserve(n)
+        for i in 0..n {
+            t.order.push(i.to_u32())
+            t.place.push(i.to_u32())
+        }
+    }
+    places.sort()
+    for k in 0..ids.len() {
+        t.order[places[k]] = ids[k]
+        t.place[ids[k].to_u64()] = places[k].to_u32()
+    }
+    t.order_gen = t.order_gen + 1u64
+}
+
 /// The node that is painted `k`-th, from the back.
 pub fn Tree.painted(t: Tree, k: u64) -> u64 {
     if t.order.len() == 0u64 { k } else { t.order[k].to_u64() }

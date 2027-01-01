@@ -1,0 +1,891 @@
+// The editor of formatted text in rich.blood: first its text, then its look.
+namespace ovel.rich_tests
+
+const NO: u32 = 4294967295u32
+
+fn doc(markdown: str) -> ovel.rich.RichText { ovel.rich.rich_text(markdown) }
+
+fn at(block: u64, at: u64) -> ovel.rich.Spot { ovel.rich.Spot { block, at } }
+
+fn select(mut d: ovel.rich.RichText, a: ovel.rich.Spot, b: ovel.rich.Spot) {
+    d.go(a, false)
+    d.go(b, true)
+}
+
+fn text_of(d: ovel.rich.RichText, i: u64) -> str { std.text.from_utf8_lossy(d.blocks[i].text) }
+
+/// One key after another, as a keyboard sends them.
+fn type_all(mut d: ovel.rich.RichText, s: str) {
+    let b: [u8] = s
+    let i = 0u64
+    while i < b.len() {
+        let j = ovel.text.next_char(b, i)
+        let one = std.text.from_utf8_lossy(b[i..j])
+        d.type_text(one)
+        i = j
+    }
+}
+
+/// Bytes with a cut character come back with something else in its place.
+fn is_utf8(s: [u8]) -> bool {
+    let b: [u8] = std.text.from_utf8_lossy(s)
+    b == s
+}
+
+/// What the text says does not hold, or "".
+fn fault(d: ovel.rich.RichText) -> str {
+    let counts = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    if d.blocks.len() == 0u64 { return "no block" }
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        if !is_utf8(b.text) { return "block ${i}: a character is cut" }
+        for c in b.text { if c == 13u8 || c == 127u8 || (c < 32u8 && !(b.kind == ovel.rich.CODE_BLOCK && (c == 10u8 || c == 9u8))) { return "block ${i}: byte ${c}" } }
+        if b.kind == ovel.rich.DIVIDER && b.text.len() > 0u64 { return "block ${i}: text on a divider" }
+        if b.kind == ovel.rich.CODE_BLOCK && b.spans.len() > 0u64 { return "block ${i}: spans in code" }
+        if b.kind == ovel.rich.HEADING && (b.level == 0u8 || b.level > 6u8) { return "block ${i}: level of a heading" }
+        if b.kind != ovel.rich.HEADING && b.level > 0u8 && (!ovel.rich.is_list(b.kind) || b.level > ovel.rich.DEEPEST) { return "block ${i}: level" }
+        if b.ticked && b.kind != ovel.rich.CHECK { return "block ${i}: ticked" }
+        let end = 0u32
+        for k in 0..b.spans.len() {
+            let s = b.spans[k]
+            if s.lo < end || s.hi <= s.lo || s.hi.to_u64() > b.text.len() { return "block ${i}: span ${k} is out of order" }
+            if s.style == 0u8 && s.link == 0u32 { return "block ${i}: span ${k} says nothing" }
+            if k > 0u64 && s.lo == end && b.spans[k - 1u64].style == s.style && b.spans[k - 1u64].link == s.link { return "block ${i}: span ${k} repeats" }
+            if s.link.to_u64() >= d.words.len() { return "block ${i}: span ${k} leads nowhere" }
+            for p in [s.lo.to_u64(), s.hi.to_u64()] { if p < b.text.len() && !ovel.text.starts_char(b.text[p]) { return "block ${i}: span ${k} cuts a character" } }
+            end = s.hi
+        }
+        let level = b.level.to_u64()
+        if !ovel.rich.is_list(b.kind) { for k in 0u64..7u64 { counts[k] = 0u32 } } else {
+            counts[level] = if b.kind == ovel.rich.NUMBER { counts[level] + 1u32 } else { 0u32 }
+            for k in level + 1u64..7u64 { counts[k] = 0u32 }
+        }
+        if b.num != (if b.kind == ovel.rich.NUMBER { counts[level] } else { 0u32 }) { return "block ${i}: number ${b.num}" }
+    }
+    for p in [d.cursor, d.anchor] {
+        if p.block >= d.blocks.len() || p.at > d.blocks[p.block].text.len() { return "the caret is outside" }
+        let b = d.blocks[p.block].text
+        if p.at < b.len() && !ovel.text.starts_char(b[p.at]) { return "the caret is in a character" }
+    }
+    let held = 0u64
+    for s in d.steps { held = held + s.size }
+    if held != d.held { return "the history holds ${held} and counts ${d.held}" }
+    ""
+}
+
+@derive(Copy)
+struct Dice { s: u64 }
+
+fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.s = std.u64.wrapping_add(std.u64.wrapping_mul(d.s, 6364136223846793005u64), 1442695040888963407u64)
+    (d.s >> 33u64) % n
+}
+
+fn Dice.spot(mut d: Dice, t: ovel.rich.RichText) -> ovel.rich.Spot {
+    let i = d.roll(t.blocks.len())
+    // Often inside of a character, which the text has to mend.
+    at(i, d.roll(t.blocks[i].text.len() + 2u64))
+}
+
+/// Keep what the text is after each step: `was[n]` is for `n` steps.
+fn note(mut t: ovel.rich.RichText, mut was: Vec<Vec<ovel.rich.Block>>) {
+    if t.mark_len > 0u64 { return }
+    was.truncate(t.done)
+    // A call that made two steps, such as one that writes under a divider, is
+    // seen here only after both: what was between them is what undo says.
+    while was.len() < t.done {
+        let back = t.done - was.len()
+        for _ in 0..back { assert t.undo() }
+        was.push(t.blocks.clone())
+        for _ in 0..back { assert t.redo() }
+    }
+    was.push(t.blocks.clone())
+}
+
+fn type_noted(mut t: ovel.rich.RichText, s: str, mut was: Vec<Vec<ovel.rich.Block>>) {
+    let (kind, many) = (t.blocks[t.cursor.block].kind, t.blocks.len())
+    t.type_text(s)
+    // A short form came after a letter that joined the step before it.
+    if t.done > 0u64 && (t.blocks[t.cursor.block].kind != kind || t.blocks.len() != many) { was.truncate(t.done - 1u64) }
+    note(mut t, mut was)
+}
+
+/// Any one edit, as any key, button or paste makes it.
+fn any_edit(mut t: ovel.rich.RichText, mut d: Dice, mut was: Vec<Vec<ovel.rich.Block>>) {
+    let words = ["a", " ", "w", "é", "жук", "漢", "🙂", "*", "`", "_", "[", "<", "\\", "#", "&", "-", "1", ".", ">", "~", "ab cd", "x\ty", "q\u{7f}", "one\ntwo", "\r\n"]
+    let forms = ["# ", "## ", "- ", "1. ", "[] ", "> ", "```", "---", "[x] "]
+    let pages = ["**bold** and *thin*", "- a\n  - b\n    1. c\n\ntext", "# Head\n\n> quote\n\n```\nlet a = 1\n  b\n```", "---", "[site](https://example.com/a) tail", "1. one\n2. two\n\n---", "- [x] done\n- [ ] open"]
+    let k = d.roll(40u64)
+    if k < 8u64 {
+        let p = d.spot(t)
+        t.go(p, false)
+    } else if k < 12u64 {
+        let p = d.spot(t)
+        t.go(p, true)
+    } else if k < 20u64 {
+        for _ in 0u64..1u64 + d.roll(4u64) { type_noted(mut t, words[d.roll(words.len())], mut was) }
+    } else if k < 22u64 {
+        let i = d.roll(t.blocks.len())
+        t.go(at(i, 0u64), false)
+        let form: [u8] = forms[d.roll(forms.len())]
+        for c in form { type_noted(mut t, std.text.from_utf8_lossy([c]), mut was) }
+    } else if k < 24u64 {
+        t.new_line()
+    } else if k < 26u64 {
+        for _ in 0u64..1u64 + d.roll(5u64) {
+            t.backspace()
+            note(mut t, mut was)
+        }
+    } else if k < 27u64 {
+        for _ in 0u64..1u64 + d.roll(5u64) {
+            t.delete_forward()
+            note(mut t, mut was)
+        }
+    } else if k < 30u64 {
+        t.toggle([ovel.rich.BOLD, ovel.rich.ITALIC, ovel.rich.UNDERLINE, ovel.rich.STRIKE, ovel.rich.CODE][d.roll(5u64)])
+    } else if k < 31u64 {
+        t.set_link(["https://example.com/b", "", "a b(c)", "mailto:x@example.com"][d.roll(4u64)])
+    } else if k < 33u64 {
+        t.set_kind(d.roll(7u64).to_u8(), 1u8 + d.roll(3u64).to_u8())
+    } else if k < 34u64 {
+        let deeper = d.roll(3u64) > 0u64
+        t.shift_code(deeper)
+        note(mut t, mut was)
+        let _ = t.indent(deeper)
+    } else if k < 35u64 {
+        let i = d.roll(t.blocks.len())
+        t.tick_box(i)
+    } else if k < 36u64 {
+        t.insert_divider()
+    } else if k < 37u64 {
+        t.insert_markdown(pages[d.roll(pages.len())])
+    } else if k < 38u64 {
+        t.insert_plain("plain é\n\nlines\tof 漢 text\r\nend")
+    } else if k < 39u64 {
+        t.set_marked("にほ", d.roll(7u64), d.roll(7u64))
+        if d.roll(2u64) == 0u64 {
+            t.clear_marked()
+            type_noted(mut t, "日本", mut was)
+        }
+    } else {
+        for _ in 0u64..1u64 + d.roll(4u64) { let _ = t.undo() }
+        if d.roll(2u64) == 0u64 { let _ = t.redo() }
+    }
+    note(mut t, mut was)
+}
+
+test "rich text: thousands of edits keep the text sound, and undo and redo bring back each exact state" {
+    let d = Dice { s: 20270102u64 }
+    let edits = 0u64
+    for round in 0u64..60u64 {
+        let t = doc(["", "# Title\n\nSome **bold** text with a [link](https://example.com).\n\n- one\n  - two\n- three\n\n1. a\n2. b", "> quote é\n\n```rust\nfn main() {\n}\n```\n\n---\n\n- [ ] task"][round % 3u64])
+        let was = Vec.new<Vec<ovel.rich.Block>>()
+        was.push(t.blocks.clone())
+        for _ in 0u64..120u64 {
+            any_edit(mut t, mut d, mut was)
+            edits = edits + 1u64
+            assert fault(t) == ""
+            assert (t.mark_len > 0u64 || was.len() == t.done + 1u64)
+        }
+        t.clear_marked()
+        note(mut t, mut was)
+        assert t.blocks == was[t.done] && t.steps.len() < ovel.rich.MAX_STEPS
+        let n = t.done
+        for k in 0..n {
+            assert t.undo()
+            assert t.blocks == was[n - 1u64 - k]
+            assert fault(t) == ""
+        }
+        assert !t.undo()
+        for k in 0..n {
+            assert t.redo()
+            assert t.blocks == was[k + 1u64]
+            assert fault(t) == ""
+        }
+        while t.redo() { assert fault(t) == "" }
+    }
+    assert edits == 7200u64
+}
+
+/// The words of a text without spaces at the ends of blocks, and without empty paragraphs and quotes, which Markdown cannot hold.
+fn plain(d: ovel.rich.RichText) -> str {
+    let out = Vec.new<u8>()
+    for b in d.blocks {
+        let (lo, hi) = (0u64, b.text.len())
+        if b.kind != ovel.rich.CODE_BLOCK {
+            while lo < hi && b.text[lo] == 32u8 { lo = lo + 1u64 }
+            while hi > lo && b.text[hi - 1u64] == 32u8 { hi = hi - 1u64 }
+        }
+        if (b.kind == ovel.rich.PARAGRAPH || b.kind == ovel.rich.QUOTE) && lo == hi { continue }
+        out.push_str("${b.kind} ${b.ticked} ")
+        for i in lo..hi { out.push(b.text[i]) }
+        out.push_str("\n|")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "rich text: what it writes as Markdown it reads back as the same text" {
+    let d = Dice { s: 77u64 }
+    for round in 0u64..400u64 {
+        let t = doc("Start\n\n- item")
+        let was = Vec.new<Vec<ovel.rich.Block>>()
+        was.push(t.blocks.clone())
+        for _ in 0u64..25u64 { any_edit(mut t, mut d, mut was) }
+        t.clear_marked()
+        let md = t.markdown()
+        let back = doc(md)
+        assert fault(back) == ""
+        let again = back.markdown()
+        assert plain(back) == plain(t)
+        assert again == md
+    }
+}
+
+fn kinds(d: ovel.rich.RichText) -> str {
+    let out = Vec.new<u8>()
+    for b in d.blocks { out.push("PHBNCQ`-".byte(b.kind.to_u64())) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "rich text: the short forms at a line's start, each of them a step of its own" {
+    for (typed, want, level) in [("# a", "H", 1u8), ("## a", "H", 2u8), ("- a", "B", 0u8), ("* a", "B", 0u8), ("1. a", "N", 0u8), ("[] a", "C", 0u8), ("> a", "Q", 0u8), ("```a", "`", 0u8)] {
+        let d = doc("")
+        type_all(mut d, typed)
+        assert kinds(d) == want
+        assert d.blocks[0].level == level && text_of(d, 0u64) == "a"
+        // Back to what was typed, for one who meant the letters.
+        assert d.undo() && d.undo()
+        assert kinds(d) == "P" && !text_of(d, 0u64).is_empty()
+    }
+    let d = doc("")
+    type_all(mut d, "---")
+    assert kinds(d) == "-P" && d.cursor == at(1u64, 0u64)
+    // Not inside of a line, and not in code.
+    let e = doc("")
+    type_all(mut e, "a - b # c")
+    assert kinds(e) == "P"
+    let f = doc("```\n\n```")
+    type_all(mut f, "# a")
+    assert kinds(f) == "`" && text_of(f, 0u64) == "# a"
+    // An item that begins with a box becomes a task.
+    let g = doc("- one")
+    g.go(at(0u64, 0u64), false)
+    type_all(mut g, "[x] ")
+    assert kinds(g) == "C" && g.blocks[0].ticked && text_of(g, 0u64) == "one"
+}
+
+test "rich text: Enter, Backspace and Delete at the ends of blocks" {
+    let d = doc("# Head\n\n- one\n- two\n\ntail")
+    // After a heading comes text; in front of one too.
+    d.go(at(0u64, 4u64), false)
+    d.new_line()
+    assert kinds(d) == "HPBBP" && d.cursor == at(1u64, 0u64)
+    d.backspace()
+    assert kinds(d) == "HBBP" && d.cursor == at(0u64, 4u64)
+    d.go(at(0u64, 0u64), false)
+    d.new_line()
+    assert kinds(d) == "PHBBP" && text_of(d, 1u64) == "Head"
+    assert d.undo()
+    d.go(at(0u64, 2u64), false)
+    d.new_line()
+    assert kinds(d) == "HHBBP" && text_of(d, 1u64) == "ad"
+    assert d.undo()
+    // An item splits; an empty one leaves the list.
+    d.go(at(2u64, 3u64), false)
+    d.new_line()
+    assert kinds(d) == "HBBBP"
+    assert d.indent(true) && d.blocks[3].level == 1u8
+    d.new_line()
+    assert kinds(d) == "HBBBP" && d.blocks[3].level == 0u8
+    d.new_line()
+    assert kinds(d) == "HBBPP"
+    // Backspace makes an item a paragraph first, and joins it then.
+    d.go(at(1u64, 0u64), false)
+    d.backspace()
+    assert kinds(d) == "HPBPP"
+    d.backspace()
+    assert kinds(d) == "HBPP" && text_of(d, 0u64) == "Headone" && d.cursor == at(0u64, 4u64)
+    d.go(at(0u64, 7u64), false)
+    d.delete_forward()
+    assert kinds(d) == "HPP" && text_of(d, 0u64) == "Headonetwo"
+    // Code takes line breaks, keeps how far a line stands in, and is left by an empty last line.
+    let c = doc("```\n  a\n```")
+    c.go(at(0u64, 3u64), false)
+    c.new_line()
+    assert text_of(c, 0u64) == "  a\n  "
+    c.backspace()
+    c.backspace()
+    c.new_line()
+    assert kinds(c) == "`P" && text_of(c, 0u64) == "  a"
+    c.backspace()
+    assert kinds(c) == "`" && c.cursor == at(0u64, 3u64)
+    // A line between blocks goes with one key.
+    let e = doc("a\n\n---\n\nb")
+    e.go(at(2u64, 0u64), false)
+    e.backspace()
+    assert kinds(e) == "PP"
+    assert e.undo()
+    e.go(at(0u64, 1u64), false)
+    e.delete_forward()
+    assert kinds(e) == "PP" && e.cursor == at(0u64, 1u64)
+}
+
+test "rich text: undo takes typed words back one by one" {
+    let d = doc("")
+    type_all(mut d, "one two three")
+    assert d.done == 3u64
+    assert d.undo() && text_of(d, 0u64) == "one two "
+    assert d.undo() && text_of(d, 0u64) == "one "
+    assert d.redo() && text_of(d, 0u64) == "one two "
+    type_all(mut d, "x")
+    assert !d.redo() && text_of(d, 0u64) == "one two x"
+    d.backspace()
+    d.backspace()
+    assert d.undo() && text_of(d, 0u64) == "one two x"
+    // A caret that moved ends the word.
+    d.go(at(0u64, 0u64), false)
+    type_all(mut d, "a")
+    d.go(at(0u64, 1u64), false)
+    type_all(mut d, "b")
+    assert d.undo() && text_of(d, 0u64) == "aone two x"
+}
+
+test "rich text: styles and links over a selection, at the caret and at their ends" {
+    let d = doc("one two\n\nthree")
+    select(mut d, at(0u64, 4u64), at(1u64, 2u64))
+    d.toggle(ovel.rich.BOLD)
+    assert d.markdown() == "one **two**\n\n**th**ree\n"
+    // All of it has the style now, so the next one takes it.
+    assert d.style_here() == ovel.rich.BOLD
+    select(mut d, at(0u64, 0u64), at(0u64, 7u64))
+    assert d.style_here() == 0u8
+    d.toggle(ovel.rich.BOLD)
+    assert d.markdown() == "**one two**\n\n**th**ree\n"
+    d.toggle(ovel.rich.BOLD)
+    assert d.markdown() == "one two\n\n**th**ree\n"
+    // What is typed has the style of the letter before it, until it is told another.
+    d.go(at(1u64, 2u64), false)
+    type_all(mut d, "x")
+    d.toggle(ovel.rich.BOLD)
+    type_all(mut d, "y")
+    assert d.markdown() == "one two\n\n**thx**yree\n"
+    // A link ends where it ends.
+    select(mut d, at(0u64, 4u64), at(0u64, 7u64))
+    d.set_link("https://example.com/a b")
+    assert d.markdown() == "one [two](https://example.com/a%20b)\n\n**thx**yree\n"
+    d.go(at(0u64, 7u64), false)
+    type_all(mut d, "!")
+    assert d.link_at(at(0u64, 5u64)) == "https://example.com/a%20b" && d.link_at(at(0u64, 1u64)) == "" && d.link_at(at(0u64, 8u64)) == ""
+    d.go(at(0u64, 5u64), false)
+    d.set_link("")
+    assert d.markdown() == "one two!\n\n**thx**yree\n" && d.cursor == at(0u64, 5u64)
+    d.go(at(0u64, 0u64), false)
+    d.set_link("https://example.com")
+    assert d.markdown() == "[https://example.com](https://example.com)one two!\n\n**thx**yree\n"
+    assert d.undo() && d.markdown() == "one two!\n\n**thx**yree\n"
+}
+
+test "rich text: blocks change their kind, and lists count again" {
+    let d = doc("1. a\n2. b\n3. c")
+    assert d.blocks[2].num == 3u32
+    d.go(at(1u64, 0u64), false)
+    d.set_kind(ovel.rich.PARAGRAPH, 0u8)
+    assert kinds(d) == "NPN" && d.blocks[2].num == 1u32
+    assert d.undo() && d.blocks[2].num == 3u32
+    // An item goes in under the one before it, and no deeper.
+    assert d.indent(true) && d.indent(true)
+    assert d.blocks[1].level == 1u8 && d.blocks[1].num == 1u32 && d.blocks[2].num == 2u32
+    d.select_all()
+    d.set_kind(ovel.rich.CODE_BLOCK, 0u8)
+    assert kinds(d) == "`" && text_of(d, 0u64) == "a\nb\nc" && d.anchor == at(0u64, 0u64) && d.cursor == at(0u64, 5u64)
+    d.set_kind(ovel.rich.CHECK, 0u8)
+    assert kinds(d) == "CCC" && d.cursor == at(2u64, 1u64)
+    d.tick_box(1u64)
+    assert d.markdown() == "- [ ] a\n- [x] b\n- [ ] c\n"
+    d.tick_box(99u64)
+    // A selection that ends at the start of a block is not for that one.
+    select(mut d, at(0u64, 0u64), at(1u64, 0u64))
+    d.set_kind(ovel.rich.QUOTE, 0u8)
+    assert kinds(d) == "QCC"
+}
+
+test "rich text: Markdown of every kind is read, and what has no block here stays as it is written" {
+    let src = "Head\n====\n\n### Small #\n\nA line\nand more &amp; <https://example.com> ![pic](a.png \"t\")\n\n- one\n  - two\n\n    lazy\n- [X] done\n\n> q1\n> q2\n>\n> q3\n\n***\n\n~~~js\n```\n~~~\n\n| a | b |\n| - | - |\n| 1 | 2 |\n"
+    let d = doc(src)
+    assert kinds(d) == "HHPBBPCQQ-``"
+    assert d.markdown() == "# Head\n\n### Small\n\nA line and more & [https://example.com](https://example.com) ![pic](a.png)\n\n- one\n  - two\n\nlazy\n\n- [x] done\n\n> q1 q2\n>\n> q3\n\n---\n\n````js\n```\n````\n\n```\n| a | b |\n| - | - |\n| 1 | 2 |\n```\n"
+    // Marks that are letters, and letters that would be marks.
+    for (s, want) in [("2 * 3 * 4", "2 \\* 3 \\* 4"), ("a_b_c", "a_b_c"), ("**open", "\\*\\*open"), ("***both***", "***both***"), ("<u>low</u>", "<u>low</u>"), ("`` a`b ``", "``a`b``"), ("1986\\. A year", "1986\\. A year"), ("x ~~gone~~", "x ~~gone~~")] {
+        assert doc(s).markdown() == "${want}\n"
+    }
+    // The ends of a file, and what is no text at all.
+    for s in ["", "\n\n", "```", "- ", ">", "#", "[", "[a](", "**", "&", "<", "\\", "`", "    ", "- [ ]", "1.", "\r\n\r\n", "| a |\n| - |"] {
+        let e = doc(s)
+        assert fault(e) == "" && e.markdown() == doc(e.markdown()).markdown()
+    }
+}
+
+test "rich text: copied as plain text and as Markdown, and pasted" {
+    let d = doc("Some **bold** text\n\n1. one\n   - two\n- [x] three")
+    select(mut d, at(0u64, 5u64), at(0u64, 9u64))
+    assert d.selected_text() == "bold" && d.selected_markdown() == "**bold**\n"
+    d.select_all()
+    assert d.selected_text() == "Some bold text\n1. one\n  - two\n[x] three"
+    assert d.selected_markdown() == d.markdown()
+    d.go(at(0u64, 9u64), false)
+    assert d.selected_text() == "" && d.selected_markdown() == ""
+    d.insert_markdown(" and *thin*")
+    assert d.blocks.len() == 4u64 && text_of(d, 0u64) == "Some boldand thin text"
+    assert d.undo()
+    // More blocks than one split the line that they go in.
+    d.insert_markdown("# A\n\n- b")
+    assert kinds(d) == "PBNBC" && text_of(d, 0u64) == "Some boldA" && text_of(d, 1u64) == "b text" && d.cursor == at(1u64, 1u64)
+    assert d.undo()
+    d.go(at(1u64, 3u64), false)
+    d.insert_plain("\r\nfour\n\nfive")
+    assert kinds(d) == "PNNBC" && d.blocks[2].num == 2u32 && text_of(d, 1u64) == "onefour"
+}
+
+test "rich text: what an input method has not finished is in no step and in no Markdown" {
+    let d = doc("ab")
+    d.go(at(0u64, 1u64), false)
+    d.set_marked("にほ", 3u64, 6u64)
+    assert text_of(d, 0u64) == "aにほb" && d.anchor == at(0u64, 4u64) && d.cursor == at(0u64, 7u64) && d.markdown() == "ab\n"
+    d.set_marked("日本", 6u64, 6u64)
+    assert text_of(d, 0u64) == "a日本b" && d.done == 0u64
+    // A press behind it means the letter that is there when it has gone.
+    d.go(at(0u64, 8u64), false)
+    assert text_of(d, 0u64) == "ab" && d.cursor == at(0u64, 2u64)
+    d.set_marked("x", 99u64, 99u64)
+    d.type_text("日本")
+    assert text_of(d, 0u64) == "ab日本" && d.done == 1u64
+    assert d.undo() && text_of(d, 0u64) == "ab" && !d.undo()
+}
+
+test "rich text: the history keeps to its limits and its last step" {
+    let d = doc("")
+    for i in 0u64..ovel.rich.MAX_STEPS + 50u64 {
+        d.go(at(0u64, 0u64), false)
+        d.type_text("a")
+    }
+    assert d.steps.len() == ovel.rich.MAX_STEPS
+    let big = Vec.filled<u8>(ovel.rich.MAX_HELD, 65u8)
+    d.insert_plain(std.text.from_utf8_lossy(big))
+    d.go(at(0u64, 0u64), false)
+    d.type_text("b")
+    assert d.steps.len() == 1u64 && fault(d) == ""
+    assert d.undo() && d.blocks[0].text.len() == ovel.rich.MAX_HELD + ovel.rich.MAX_STEPS + 50u64
+}
+
+// ------------------------------------------------------------------ the editor
+
+fn font(name: str, size: f32) -> ovel.font.Font needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/$name", mut data) catch { _ => { assert false; return ovel.font.Font.bitmap() } }
+    ovel.font.Font.from_ttf(data.into_vec(), size) ?? ovel.font.Font.bitmap()
+}
+
+/// A tree with real fonts at twice the size, as on a dense screen.
+fn tree() -> ovel.core.Tree needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(font("Inter-Regular.ttf", 14.0), font("JetBrainsMonoNL-Regular.ttf", 14.0))
+    t.set_heading_fonts(font("Inter-SemiBold.ttf", 14.0), font("Inter-SemiBold.ttf", 24.0))
+    t.set_zoom(2.0)
+    t
+}
+
+fn editor(mut t: ovel.core.Tree, markdown: str) -> ovel.rich.RichEditor { ovel.rich.rich_editor(mut t, NO, 0u16, ovel.visual.Theme.graphite(), "Write", markdown, 10.0, 10.0, 260.0, 150.0) }
+
+fn focus(mut e: ovel.rich.RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    st.focus(e.view)
+    e.show_focus(mut t, st.focused)
+}
+
+/// Let all that moves come to rest.
+fn settle(mut e: ovel.rich.RichEditor, mut t: ovel.core.Tree) {
+    for _ in 0u64..60u64 { let _ = e.tick(mut t, 0.02) }
+    let (_, _) = t.commit_frame()
+}
+
+/// Press and release at a screen point, as a host passes it on.
+fn press(mut e: ovel.rich.RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, x: f32, y: f32, mods: u8, at_ms: u32) {
+    let _ = st.pointer_down(t, x, y, .Left, mods, at_ms)
+    let _ = e.on_press(mut t, mut st, x, y)
+    let node = st.pressed
+    let _ = st.pointer_up(t, x, y, .Left)
+    e.on_drop(mut t)
+    let _ = e.on_click(mut t, mut st, node)
+}
+
+/// The middle of the left edge of place `p`, on the screen.
+fn point_of(mut e: ovel.rich.RichEditor, t: ovel.core.Tree, p: ovel.rich.Spot) -> (f32, f32) {
+    let r = e.row_of(p)
+    let (v, o) = (e.view.to_u64(), t.layer_view(e.layer))
+    (t.x[v] + e.x_in(t, p.block, r, p.at) - o.dx, t.y[v] + e.row_top(p.block, r) + 0.5 * e.laid[p.block].pitch - o.dy)
+}
+
+fn tool(e: ovel.rich.RichEditor, act: u8, above: bool) -> ovel.rich.Tool {
+    for k in e.tools { if k.act == act && k.above == above { return k } }
+    e.tools[0]
+}
+
+fn visible(t: ovel.core.Tree) -> u64 {
+    let n = 0u64
+    for i in 0..t.len() { if t.shown(i.to_u32()) { n = n + 1u64 } }
+    n
+}
+
+/// What a screen shows: each letter node in view with its place, in order.
+fn screen(e: ovel.rich.RichEditor, t: ovel.core.Tree) -> str {
+    let out = Vec.new<u8>()
+    for s in e.shown {
+        out.push_str("${s.block}/${s.row % 100000u64}:")
+        for id in s.texts { out.push_str(" '${t.text_str(id)}' ${t.x[id.to_u64()]},${t.y[id.to_u64()]}") }
+        for x in s.extras { out.push_str(" [${x.0}] ${t.x[x.1.to_u64()]},${t.y[x.1.to_u64()]},${t.w[x.1.to_u64()]},${t.h[x.1.to_u64()]},${t.bg[x.1.to_u64()]}") }
+        out.push_str("\n|")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const LONG: str = "# A heading\n\nA line of **bold words** and `some code` that goes on for so long that it has to be broken into rows, with a [link](https://example.com) 漢字 in it and *more* of ~~it~~, and then a few words that are as plain as any, up to a third row of them.\n\n- one\n  1. two\n- [ ] three\n\n> said\n\n```rust\nfn main() {\n\tlet a = 1;\n}\n```\n\n---\n\nend"
+
+test "rich editor: rows fit the width, leave out no byte, and each place is found again where it is drawn" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, LONG)
+    for i in 0..e.laid.len() {
+        let at = 0u64
+        let b = e.doc.blocks[i].clone()
+        for r in 0..e.laid[i].rows.len() {
+            let row = e.laid[i].rows[r]
+            assert row.lo == at && row.hi >= row.lo && row.next >= row.hi
+            at = row.next
+            // The space that a row is broken at may hang over the edge.
+            let end = if row.hi > row.lo && b.text[row.hi - 1u64] == 32u8 { row.hi - 1u64 } else { row.hi }
+            assert e.x_in(t, i, r, end) <= 260.0 - ovel.rich.SIDE + 0.6
+            let p = row.lo
+            let before = -1.0f32
+            while p < row.hi {
+                let x = e.x_in(t, i, r, p)
+                assert x > before
+                before = x
+                assert e.at_x(t, i, r, x + 0.05) == p
+                p = ovel.text.next_char(b.text, p)
+            }
+        }
+        assert at == b.text.len()
+    }
+    assert e.laid[1].rows.len() >= 3u64
+    // One word that is longer than a row is broken, and so is a row of wide letters.
+    e.set_markdown(mut t, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww x")
+    assert e.laid[0].rows.len() >= 2u64
+} }
+
+test "rich editor: an edit lays out its block alone and moves those below, and what is shown is what a new editor shows" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, LONG)
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    settle(mut e, mut t)
+    let was = e.lays
+    e.doc.go(at(1u64, 3u64), false)
+    assert e.on_text(mut t, e.view, "x")
+    assert e.lays == was + 1u64
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8)
+    assert e.lays == was + 3u64
+    // A caret that moves lays out nothing.
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_SHIFT)
+    assert e.lays == was + 3u64
+    let d = Dice { s: 5u64 }
+    let none = Vec.new<Vec<ovel.rich.Block>>()
+    for round in 0u64..150u64 {
+        any_edit(mut e.doc, mut d, mut none)
+        none.clear()
+        e.refresh(mut t, round % 3u64 != 0u64)
+        let u = tree()
+        let f = editor(mut u, "")
+        f.doc.blocks = e.doc.blocks.clone()
+        f.doc.words = e.doc.words.clone()
+        f.doc.touch(0u64, f.doc.blocks.len())
+        f.doc.tail = 0u64
+        f.refresh(mut u, false)
+        f.scroll_to(mut u, t.layers[e.layer.to_u64()].scroll_y)
+        assert e.laid.len() == f.laid.len()
+        // A divider with the caret in it is lit, here as there.
+        f.doc.cursor = e.doc.cursor
+        f.doc.anchor = e.doc.anchor
+        f.focused = e.focused
+        f.refresh(mut u, false)
+        assert screen(e, t) == screen(f, u)
+    }
+} }
+
+test "rich editor: at rest it writes nothing, and a letter writes little" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, LONG)
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    settle(mut e, mut t)
+    assert !e.tick(mut t, 0.016) && t.dirty_len() == 0u64
+    e.refresh(mut t, true)
+    assert t.dirty_len() == 0u64
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_END, 0u8)
+    settle(mut e, mut t)
+    // The letters, the caret, and Undo, which has something to take back now.
+    let _ = e.on_text(mut t, e.view, "s")
+    assert t.dirty_len() <= 3u64
+    settle(mut e, mut t)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_LEFT, 0u8)
+    assert t.dirty_len() == 1u64
+    settle(mut e, mut t)
+    assert !e.tick(mut t, 1.0)
+} }
+
+test "rich editor: only what is in view has nodes, in a text of thousands of blocks" { provide { std.sys.Host } {
+    let t = tree()
+    let big = Vec.new<u8>()
+    for i in 0u64..3000u64 { big.push_str("- item **${i}** of `many`\n") }
+    let e = editor(mut t, std.text.from_utf8_lossy(big))
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    let (n, seen) = (t.len(), visible(t))
+    assert seen < 120u64 && n < 300u64
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_END, ovel.input.MOD_CTRL)
+    assert e.doc.cursor.block == 2999u64 && e.shown[e.shown.len() - 1u64].block == 2999u64
+    assert visible(t) <= seen + 20u64 && t.len() < 300u64
+    let was = e.lays
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_HOME, ovel.input.MOD_CTRL)
+    let _ = e.on_text(mut t, e.view, "a")
+    assert e.lays == was + 1u64
+    // The wheel moves the text, leaves the caret, and ends at the ends.
+    assert e.on_wheel(mut t, ovel.input.Wheel { layer: e.layer, view: e.view, dx: 0.0, dy: 500.0 })
+    assert e.doc.cursor == at(0u64, 1u64) && e.shown[0].block > 20u64
+    assert !e.on_wheel(mut t, ovel.input.Wheel { layer: e.layer, view: e.view, dx: 0.0, dy: 0.0f32 / 0.0 })
+    assert e.on_wheel(mut t, ovel.input.Wheel { layer: e.layer, view: e.view, dx: 0.0, dy: 1.0e12 })
+    assert !e.on_wheel(mut t, ovel.input.Wheel { layer: e.layer, view: e.view, dx: 0.0, dy: 5.0 })
+    // One tall block has nodes for its rows in view only.
+    let code = Vec.new<u8>()
+    code.push_str("```\n")
+    for i in 0u64..4000u64 { code.push_str("line ${i}\n") }
+    e.set_markdown(mut t, std.text.from_utf8_lossy(code))
+    assert e.doc.blocks.len() == 1u64 && e.laid[0].rows.len() == 4000u64 && visible(t) < 120u64
+} }
+
+test "rich editor: the pointer puts the caret, takes words and blocks, drags and ticks" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, LONG)
+    let st = ovel.input.InputState.new()
+    let (x, y) = point_of(mut e, t, at(1u64, 12u64))
+    press(mut e, mut t, mut st, x, y, 0u8, 1000u32)
+    assert st.focused == e.view && e.doc.cursor == at(1u64, 12u64) && e.doc.anchor == e.doc.cursor
+    press(mut e, mut t, mut st, x, y, 0u8, 1100u32)
+    assert e.doc.selected_text() == "bold"
+    press(mut e, mut t, mut st, x, y, 0u8, 1200u32)
+    assert e.doc.anchor == at(1u64, 0u64) && e.doc.cursor.at == e.doc.blocks[1].text.len()
+    // With Shift up to the press; the other end stays.
+    press(mut e, mut t, mut st, x, y, 0u8, 9000u32)
+    let (x2, y2) = point_of(mut e, t, at(2u64, 2u64))
+    press(mut e, mut t, mut st, x2, y2, ovel.input.MOD_SHIFT, 12000u32)
+    assert e.doc.anchor == at(1u64, 12u64) && e.doc.cursor == at(2u64, 2u64)
+    // A drag selects, from a word on whole words.
+    let (x3, y3) = point_of(mut e, t, at(0u64, 3u64))
+    let _ = st.pointer_down(t, x3, y3, .Left, 0u8, 20000u32)
+    assert e.on_press(mut t, mut st, x3, y3)
+    e.on_drag(mut t, x3 + 1000.0, y3)
+    assert e.doc.selected_text() == "eading" || e.doc.cursor == at(0u64, 9u64)
+    // Past the lower edge the text comes up, again and again.
+    e.on_drag(mut t, x3, 166.0)
+    let sc = t.layers[e.layer.to_u64()].scroll_y
+    for _ in 0u64..40u64 { assert e.tick(mut t, 0.05) }
+    assert t.layers[e.layer.to_u64()].scroll_y > sc && e.doc.cursor.block == e.doc.blocks.len() - 1u64
+    let _ = st.pointer_up(t, x3, 166.0, .Left)
+    e.on_drop(mut t)
+    settle(mut e, mut t)
+    assert !e.tick(mut t, 0.05)
+    // The box of a task, and a link with Ctrl.
+    e.doc.go(at(5u64, 0u64), false)
+    e.refresh(mut t, true)
+    let (bx, by) = point_of(mut e, t, at(4u64, 0u64))
+    press(mut e, mut t, mut st, bx - 8.0, by, 0u8, 30000u32)
+    assert e.doc.blocks[4].ticked && e.doc.cursor == at(5u64, 0u64) && e.take_changed() && !e.take_changed()
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_HOME, ovel.input.MOD_CTRL)
+    let link = 0u64
+    for s in e.doc.blocks[1].spans { if s.link != 0u32 { link = s.lo.to_u64() + 1u64 } }
+    let (lx, ly) = point_of(mut e, t, at(1u64, link))
+    press(mut e, mut t, mut st, lx, ly, ovel.input.MOD_CTRL, 40000u32)
+    assert e.take_opened() == .Some("https://example.com") && e.take_opened() is .None
+} }
+
+test "rich editor: the arrows go by what is seen, over rows, blocks and letters of other sizes" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, LONG)
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_CTRL)
+    let x = e.x_in(t, 0u64, 0u64, e.doc.cursor.at)
+    let row = 0u64
+    for l in e.laid { row = row + l.rows.len() }
+    for _ in 1u64..row {
+        let was = e.doc.cursor
+        let _ = e.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8)
+        assert ovel.rich.is_before(was, e.doc.cursor)
+        // The caret stays in view.
+        let c = e.caret.to_u64()
+        let top = t.y[e.view.to_u64()] + t.layers[e.layer.to_u64()].scroll_y
+        assert t.y[c] >= top && t.y[c] + t.h[c] <= top + t.h[e.view.to_u64()]
+    }
+    assert e.doc.cursor.block == e.doc.blocks.len() - 1u64
+    for _ in 1u64..row { let _ = e.on_key(mut t, mut st, ovel.input.KEY_UP, 0u8) }
+    assert e.doc.cursor.block == 0u64 && std.f32.abs(e.x_in(t, 0u64, 0u64, e.doc.cursor.at) - x) < 0.1
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_UP, 0u8)
+    assert e.doc.cursor == at(0u64, 0u64)
+    // Home and End are for the row that is seen.
+    let second = e.laid[1].rows[1]
+    e.doc.go(at(1u64, second.lo + 4u64), false)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_HOME, 0u8)
+    assert e.doc.cursor.at == second.lo
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_END, ovel.input.MOD_SHIFT)
+    assert e.row_of(e.doc.cursor) == 1u64 && e.doc.cursor.at == second.hi - 1u64 && e.doc.anchor.at == second.lo
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_PAGE_DOWN, 0u8)
+    assert e.doc.cursor.block > 1u64
+    // A word goes with Ctrl; at the start of a block only the block changes.
+    e.doc.go(at(1u64, 6u64), false)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_BACKSPACE, ovel.input.MOD_CTRL)
+    assert text_of(e.doc, 1u64).starts_with("A  of") || text_of(e.doc, 1u64).starts_with("A of")
+    // AltGr types; it is no shortcut.
+    assert e.on_key(mut t, mut st, 98u32, ovel.input.MOD_CTRL | ovel.input.MOD_ALT) is .Ignored
+} }
+
+test "rich editor: keys and tools give formats, and the tools are lit where the caret stands" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, "one two\n\nthree")
+    let st = ovel.input.InputState.new()
+    assert !tool(e, ovel.rich.A_BOLD, false).on
+    focus(mut e, mut t, mut st)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT)
+    let _ = e.on_key(mut t, mut st, 98u32, ovel.input.MOD_CTRL)
+    assert e.markdown().starts_with("**one**") && tool(e, ovel.rich.A_BOLD, false).on && tool(e, ovel.rich.A_BOLD, true).on
+    let _ = e.on_key(mut t, mut st, 49u32, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT)
+    assert kinds(e.doc) == "HP" && tool(e, ovel.rich.A_LARGE, false).on && !tool(e, ovel.rich.A_SMALL, false).on
+    // The bar is over the selection, and not in the way of a drag.
+    settle(mut e, mut t)
+    assert t.shown(e.float) && t.shown(tool(e, ovel.rich.A_ITALIC, true).node) && !t.shown(tool(e, ovel.rich.A_APPLY, true).node)
+    let b = tool(e, ovel.rich.A_ITALIC, true).node.to_u64()
+    press(mut e, mut t, mut st, t.x[b] + 5.0, t.y[b] + 5.0, 0u8, 1000u32)
+    assert st.focused == e.view && e.markdown().starts_with("# ***one***")
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8)
+    settle(mut e, mut t)
+    assert !t.shown(e.float)
+    // The toolbar with the keyboard: one stop for Tab, arrows, and Space.
+    let first = e.tools[0].node
+    let stops = 0u64
+    for k in e.tools { if t.can_focus(k.node) { stops = stops + 1u64 } }
+    assert stops == 1u64 && t.can_focus(first)
+    st.focus(first)
+    e.show_focus(mut t, first)
+    assert !t.shown(e.caret)
+    assert e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8).took() && st.focused == e.tools[1].node && !t.can_focus(first)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_END, 0u8)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8)
+    assert st.focused == first
+    for _ in 0u64..8u64 { let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) }
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_SPACE, 0u8)
+    assert kinds(e.doc) == "BP" && tool(e, ovel.rich.A_BULLET, false).on
+    // Once more takes it back.
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8)
+    assert kinds(e.doc) == "PP"
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8)
+    assert st.focused == e.view && e.undo(mut t) && kinds(e.doc) == "BP" && e.redo(mut t)
+    // Tab leaves a paragraph, and moves an item until Escape.
+    assert e.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8) is .Ignored
+    e.set_markdown(mut t, "- a\n- b")
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_END, ovel.input.MOD_CTRL)
+    assert e.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8).took() && e.markdown() == "- a\n  - b\n"
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8)
+    assert e.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8) is .Ignored
+    // Every tool has keys.
+    for (key, want) in [(49u32, "H"), (50u32, "H"), (51u32, "Q"), (52u32, "`"), (55u32, "N"), (56u32, "B"), (57u32, "C"), (48u32, "P"), (53u32, "P-P")] {
+        e.set_markdown(mut t, "a")
+        if key == 48u32 { e.set_markdown(mut t, "- a") }
+        assert e.on_key(mut t, mut st, key, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT).took()
+        assert kinds(e.doc) == want
+    }
+    // In code it moves lines.
+    e.set_markdown(mut t, "```\na\nb\n```")
+    let _ = e.on_key(mut t, mut st, 97u32, ovel.input.MOD_CTRL)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8)
+    assert text_of(e.doc, 0u64) == "    a\n    b"
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_TAB, ovel.input.MOD_SHIFT)
+    assert text_of(e.doc, 0u64) == "a\nb" && e.doc.selected_text() == "a\nb"
+} }
+
+test "rich editor: an address is asked for over the selection, and given or not" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, "see the map")
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_CTRL | ovel.input.MOD_SHIFT)
+    let _ = e.on_key(mut t, mut st, 107u32, ovel.input.MOD_CTRL)
+    assert st.focused == e.field.box_id && e.linking && t.shown(e.field.box_id) == false
+    settle(mut e, mut t)
+    assert t.shown(e.field.box_id) && e.caret_at(t) is .Some(_)
+    assert e.on_text(mut t, st.focused, "https://example.com/map")
+    assert e.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8).took()
+    assert st.focused == e.view && !e.linking && e.markdown().starts_with("[see](https://example.com/map)")
+    // At the link it says where that leads; Escape leaves it so, and the cross takes it away.
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_LEFT, 0u8)
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8)
+    let _ = e.on_key(mut t, mut st, 107u32, ovel.input.MOD_CTRL)
+    assert e.field.content() == "https://example.com/map"
+    let _ = e.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8)
+    assert e.markdown().starts_with("[see](https://example.com/map)") && st.focused == e.view
+    let _ = e.on_key(mut t, mut st, 107u32, ovel.input.MOD_CTRL)
+    settle(mut e, mut t)
+    let c = tool(e, ovel.rich.A_UNLINK, true).node.to_u64()
+    press(mut e, mut t, mut st, t.x[c] + 5.0, t.y[c] + 5.0, 0u8, 1000u32)
+    assert e.markdown() == "see the map\n" && st.focused == e.view
+    // The focus that goes elsewhere takes the question with it.
+    let _ = e.on_key(mut t, mut st, 107u32, ovel.input.MOD_CTRL)
+    e.show_focus(mut t, NO)
+    assert !e.linking && e.caret_at(t) is .None
+} }
+
+test "rich editor: copied text comes back with its formats, and text from elsewhere as it is" { provide { std.sys.Host } {
+    let t = tree()
+    let e = editor(mut t, "a **b** c\n\n- d")
+    let st = ovel.input.InputState.new()
+    focus(mut e, mut t, mut st)
+    assert e.on_key(mut t, mut st, 99u32, ovel.input.MOD_CTRL) is .Done
+    let _ = e.on_key(mut t, mut st, 97u32, ovel.input.MOD_CTRL)
+    let got = e.on_key(mut t, mut st, 120u32, ovel.input.MOD_CTRL)
+    assert got is .Cut(_) && e.markdown() == "" && t.shown(e.hint)
+    assert e.on_key(mut t, mut st, 118u32, ovel.input.MOD_CTRL) is .Paste
+    assert e.on_paste(mut t, e.view, "a b c\n- d") && e.markdown() == "a **b** c\n\n- d\n" && !t.shown(e.hint)
+    assert e.on_paste(mut t, e.view, "x *y*\nz") && e.markdown() == "a **b** c\n\n- dx \\*y\\*\n- z\n"
+    assert !e.on_paste(mut t, NO, "no") && !e.on_text(mut t, NO, "no")
+    // Unfinished text goes with the focus.
+    assert e.set_marked(mut t, e.view, "にほ", 0u64, 6u64) && t.shown(e.mark)
+    e.show_focus(mut t, NO)
+    assert !t.shown(e.mark) && e.markdown() == "a **b** c\n\n- dx \\*y\\*\n- z\n"
+} }
+
+test "rich editor: no size, no font and no text breaks it" { provide { std.sys.Host } {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    for (w, h) in [(0.0f32, 0.0f32), (-50.0, 1.0e5), (0.0f32 / 0.0, 0.0f32 / 0.0), (40.0, 30.0), (4000.0, 60.0)] {
+        let e = ovel.rich.rich_editor(mut t, NO, 0u16, ovel.visual.Theme.daylight(), "", LONG, 0.0, 0.0, w, h)
+        focus(mut e, mut t, mut st)
+        for key in [ovel.input.KEY_DOWN, ovel.input.KEY_END, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_ENTER, ovel.input.KEY_UP, ovel.input.KEY_DELETE] { let _ = e.on_key(mut t, mut st, key, 0u8) }
+        e.on_drag(mut t, 0.0f32 / 0.0, -1.0e9)
+        let _ = e.tick(mut t, 0.1)
+        e.resize(mut t, 5.0, 5.0, 200.0, 100.0)
+        assert fault(e.doc) == "" && e.shown.len() > 0u64
+    }
+    // Other fonts and another zoom are laid out anew.
+    let u = tree()
+    let e = editor(mut u, LONG)
+    let n = e.lays
+    u.set_zoom(3.0)
+    e.refresh(mut u, false)
+    assert e.lays == n + e.laid.len()
+} }

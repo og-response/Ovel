@@ -1,0 +1,1913 @@
+/// Ovel Board — work laid out to be moved by hand: a board of columns whose
+/// cards are lifted and carried from one to another, and a chart of tasks as
+/// bars over the days. Both are told where the pointer is and say what the
+/// user did with `take_move` and `take_change`; the keys do all that the
+/// pointer does.
+///
+/// Input: both take a press, which gives them the pointer, the drags that
+/// follow it and the drop. `cancel` is for when the system takes the pointer away:
+///
+///     let _ = b.on_press(mut t, mut st, hit)
+///     b.on_drag(mut t, drag); b.on_drop(mut t, mut st, drag); b.cancel(mut t)
+///
+/// The chart's `on_drop` takes no `st`: a bar keeps its node and the focus.
+namespace ovel.board
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// No card, no column and no task.
+pub const NONE: u64 = 18446744073709551615u64
+const GLIDE_S: f32 = 0.24
+/// A tick longer than this moves what is held at an edge no further.
+const LONGEST_S: f32 = 0.05
+
+/// Not a number becomes 0.
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * clamp01(k) + 0.5).to_u32()) }
+
+/// Scrolls go by whole pixels, so that no text is blurred.
+fn whole(t: ovel.core.Tree, v: f32) -> f32 { (v * t.zoom).round() / t.zoom }
+
+/// What the pointer at `at` scrolls by in a second, in a view from `lo` to
+/// `hi`: nothing in its middle, and the more the nearer it is to an end.
+fn pull(at: f32, lo: f32, hi: f32) -> f32 {
+    let near = std.f32.min(EDGE, 0.3 * (hi - lo))
+    if near <= 0.0 { return 0.0 }
+    PULL * (clamp01((at - hi + near) / near) - clamp01((lo + near - at) / near))
+}
+
+const EDGE: f32 = 16.0
+const PULL: f32 = 190.0
+
+/// A bar that shows where a view is in its content. It is only paint.
+fn add_thumb(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, 2.0, 2.0, mix(theme.surface, theme.text, 0.3), theme.text)
+    t.set_radius(id, 100.0)
+    t.set_paint_only(id, true)
+    t.set_visible(id, false)
+    id
+}
+
+/// Where a thumb begins on a rail as long as `view`, and how long it is.
+fn thumb_at(view: f32, content: f32, scroll: f32) -> (f32, f32) {
+    let long = std.f32.min(std.f32.max(view * view / content, 8.0), view)
+    ((view - long) * clamp01(scroll / (content - view)), long)
+}
+
+fn put_in(mut v: Vec<u64>, at: u64, x: u64) {
+    v.push(x)
+    let k = v.len() - 1u64
+    while k > at {
+        v[k] = v[k - 1u64]
+        k = k - 1u64
+    }
+    v[k] = x
+}
+
+fn take_out(mut v: Vec<u64>, at: u64) {
+    for k in at + 1u64..v.len() { v[k - 1u64] = v[k] }
+    v.truncate(v.len() - 1u64)
+}
+
+/// The first `n` characters of `s`.
+fn first_of(s: str, n: u64) -> str {
+    let b: [u8] = s
+    let (i, seen) = (0u64, 0u64)
+    while i < b.len() {
+        if ovel.text.starts_char(b[i]) {
+            if seen == n { break }
+            seen = seen + 1u64
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..i])
+}
+
+// ------------------------------------------------------------------ cards
+
+/// More columns than these are left out: each one scrolls in a layer.
+pub const MOST_COLUMNS: u64 = 200u64
+/// A column is not narrower than this: the board scrolls sideways instead.
+const COLUMN_LEAST: f32 = 84.0
+const COLUMN_GAP: f32 = 6.0
+/// The row with the title of a column.
+const COLUMN_HEAD: f32 = 17.0
+/// Between the edge of a column and its cards, and between two cards.
+const INSET: f32 = 4.0
+/// Cards that go on below are cut this near to the lower edge of a column.
+const COLUMN_FOOT: f32 = 2.0
+const CARD_GAP: f32 = 4.0
+const CARD_PAD: f32 = 4.0
+const FOOT_H: f32 = 11.0
+const TAG_K: f32 = 0.84
+const FACE_K: f32 = 0.66
+/// How a card that is held stands: larger, and a little turned.
+const LIFT_SCALE: f32 = 0.035
+const LIFT_TURN: f32 = 1.6
+
+/// What a card shows. The tag and the face are left out while empty.
+pub struct Note {
+    title: str
+    tag: str = ""
+    /// The color of the tag, and of the face with the initials; 0 for a quiet one.
+    color: u32 = 0u32
+    face: str = ""
+    face_color: u32 = 0u32
+}
+
+/// The user moved card `card` from column `from` to place `index` of column `to`.
+@derive(Copy, Eq, Show)
+pub struct CardMove {
+    card: u64
+    from: u64
+    to: u64
+    index: u64
+}
+
+struct Card {
+    note: Note
+    /// The title as it fits, over one line or two.
+    shown: str
+    high: f32
+    /// `NONE` once it is removed.
+    column: u64
+    slot: u64
+}
+
+/// The nodes that a card is made of.
+@derive(Copy)
+struct Paper {
+    cell: u32
+    title: u32
+    tag: u32
+    face: u32
+}
+
+/// A paper of a column: it shows one card, and later another.
+@derive(Copy)
+struct Slot {
+    paper: Paper
+    card: u64
+    /// Its top, from that of the first card, and how much of it is there.
+    at: ovel.motion.Glide
+    there: ovel.motion.Glide
+}
+
+struct Column {
+    tray: u32
+    count: u32
+    view: u32
+    layer: u16
+    /// The place that a card will take.
+    hole: u32
+    thumb: u32
+    x: f32
+    slots: Vec<Slot>
+    /// The cards from the top. The one that is held is not among them.
+    order: Vec<u64>
+    tall: f32
+    scroll: ovel.motion.Glide
+    /// The scroll that its layer has.
+    scrolled: f32
+}
+
+@derive(Copy, Eq)
+struct Seat {
+    column: u64
+    index: u64
+}
+
+/// The card that is held.
+@derive(Copy)
+struct Held {
+    card: u64
+    from: Seat
+    to: Seat
+    by_keys: bool
+    /// The paper that the pointer went down on, where on it, and where it is.
+    node: u32
+    grab_x: f32
+    grab_y: f32
+    px: f32
+    py: f32
+}
+
+/// Columns of cards that the user moves. See `board`.
+pub struct Board {
+    node: u32
+    layer: u16
+    /// What the columns are in, which scrolls sideways.
+    inner: u16
+    columns: Vec<Column>
+    cards: Vec<Card>
+    /// The one card that Tab stops at.
+    current: u64
+    held: Option<Held>
+    /// The card that was let go and is on its way to its place.
+    landing: u64
+    moves: Vec<CardMove>
+    /// The card in the air, over everything: a group with a shadow and a paper.
+    air: u32
+    shade: u32
+    paper: Paper
+    at_x: f32
+    at_y: f32
+    from_x: f32
+    from_y: f32
+    way: ovel.motion.Glide
+    lift: ovel.motion.Glide
+    hole_in: u64
+    hole_y: ovel.motion.Glide
+    wide: f32
+    across: ovel.motion.Glide
+    scrolled: f32
+    top: f32
+    view_h: f32
+    theme: ovel.visual.Theme
+}
+
+/// A board with a column for each of `titles` in a box `w` x `h`. `add` puts
+/// the cards on it, and `finish` ends their way in, for those of the start.
+pub fn board(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, titles: [str], x: f32, y: f32, w: f32, h: f32) -> Board {
+    let n = std.num.min(titles.len(), MOST_COLUMNS)
+    let node = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, theme.text)
+    let inner = t.add_scroll_layer(node)
+    let wide = if n == 0u64 { w } else { std.f32.max((w + COLUMN_GAP) / n.to_f32() - COLUMN_GAP, std.f32.min(COLUMN_LEAST, std.f32.max(w, 2.0 * INSET + 1.0))) }
+    let top = y + COLUMN_HEAD
+    let view_h = std.f32.max(h - COLUMN_HEAD - COLUMN_FOOT, 1.0)
+    let corner = std.f32.min(theme.card_corner(5.0), 8.0)
+    let ground = if theme.bare { mix(theme.bg, theme.text, 0.045) } else { mix(theme.bg, theme.surface, 0.5) }
+    let columns = Vec.with_capacity<Column>(n)
+    for i in 0..n {
+        let cx = x + i.to_f32() * (wide + COLUMN_GAP)
+        let tray = ovel.widgets.sheet(mut t, node, inner, theme, cx, y, wide, h, corner + INSET * 0.5, ground).node_id
+        let f = ovel.core.FONT_STRONG
+        let name = ovel.widgets.label_in(mut t, tray, inner, theme, f, clipped(t, f, titles[i], wide - 26.0), cx + INSET, y)
+        let high = t.h[name.node_id.to_u64()]
+        t.move_to(name.node_id, cx + INSET + 1.0, y + (0.5 * (COLUMN_HEAD - high)).round() + 0.5)
+        let count = ovel.widgets.label(mut t, tray, inner, theme, "0", cx + INSET + t.w[name.node_id.to_u64()], y).node_id
+        t.move_to(count, t.x[count.to_u64()], y + (0.5 * (COLUMN_HEAD - t.h[count.to_u64()])).round() + 0.5)
+        t.set_fg(count, theme.text_muted)
+        let view = t.add_node(tray, ovel.core.KIND_SCROLL, inner, cx, top, wide, view_h, 0u32, theme.text)
+        let own = t.add_scroll_layer(view)
+        let hole = t.add_node(view, ovel.core.KIND_BOX, own, cx + INSET, top, wide - 2.0 * INSET, 0.0, faded(theme.accent, 0.16), theme.text)
+        t.set_radius(hole, corner)
+        t.set_visible(hole, false)
+        let thumb = add_thumb(mut t, view, inner, theme)
+        columns.push(Column { tray, count, view, layer: own, hole, thumb, x: cx, slots: Vec.new<Slot>(), order: Vec.new<u64>(), tall: 0.0, scroll: ovel.motion.glide(0.0, GLIDE_S), scrolled: 0.0 })
+    }
+    let air = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, wide - 2.0 * INSET, 1.0, 0u32, theme.text)
+    t.set_radius(air, corner)
+    t.set_visible(air, false)
+    let shade = ovel.widgets.shadow(mut t, air, layer, ovel.visual.Theme { shadow: theme.over_shadow(if theme.shadow == 0u32 { 0x00000070u32 } else { theme.shadow }), ..theme }, x, y, wide, 1.0)
+    let paper = new_paper(mut t, air, layer, theme, corner)
+    // In a dark look a shadow is not enough: what is nearer is lighter.
+    t.set_bg(paper.cell, if theme.is_dark() { mix(theme.over(theme.surface), theme.text, 0.05) } else { theme.over(theme.surface) })
+    for id in [air, paper.cell, paper.title, paper.tag, paper.face] { t.set_paint_only(id, true) }
+    Board {
+        node
+        layer
+        inner
+        columns
+        cards: Vec.new<Card>()
+        current: NONE
+        held: .None
+        landing: NONE
+        moves: Vec.new<CardMove>()
+        air
+        shade
+        paper
+        at_x: x
+        at_y: y
+        from_x: x
+        from_y: y
+        way: ovel.motion.glide(1.0, GLIDE_S)
+        lift: ovel.motion.glide(0.0, GLIDE_S)
+        hole_in: NONE
+        hole_y: ovel.motion.glide(0.0, GLIDE_S)
+        wide
+        across: ovel.motion.glide(0.0, GLIDE_S)
+        scrolled: 0.0
+        top
+        view_h
+        theme
+    }
+}
+
+/// `s` in font `f`, cut so that it is no wider than `w`.
+fn clipped(t: ovel.core.Tree, f: u64, s: str, w: f32) -> str {
+    // `ellipsized` measures the font of the interface, which is a little narrower.
+    let k = std.f32.max(ovel.widgets.face_width(t, f, s) / std.f32.max(ovel.widgets.text_width(t, s), 1.0), 1.0)
+    ovel.widgets.ellipsized(t, s, w / k)
+}
+
+fn new_paper(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, corner: f32) -> Paper {
+    let cell = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, 1.0, 1.0, theme.surface, theme.text)
+    t.set_radius(cell, corner)
+    t.set_edge(cell, theme.edge())
+    let title = t.add_node(cell, ovel.core.KIND_TEXT, layer, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
+    let tag = t.add_node(cell, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
+    let face = t.add_node(cell, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, 1.0, 1.0, 0u32, theme.text)
+    for (id, k) in [(tag, TAG_K), (face, FACE_K)] {
+        t.set_focusable(id, false)
+        t.set_radius(id, 100.0)
+        t.set_text_size(id, k)
+    }
+    Paper { cell, title, tag, face }
+}
+
+/// Show a card on paper `p`, with its corner at (`x`, `y`).
+fn Board.dress(b: Board, mut t: ovel.core.Tree, p: Paper, card: u64, x: f32, y: f32) {
+    let theme = b.theme
+    let w = b.wide - 2.0 * INSET
+    let c = b.cards[card]
+    let note = c.note
+    let _ = t.set_rect(p.cell, x, y, w, c.high)
+    t.set_text(p.title, c.shown)
+    let foot = if note.tag == "" && note.face == "" { 0.0 } else { FOOT_H + 2.0 }
+    let _ = t.set_rect(p.title, x + CARD_PAD - 1.0, y + CARD_PAD - 1.0, w - 2.0 * CARD_PAD + 2.0, c.high - 2.0 * CARD_PAD + 2.0 - foot)
+    let low = y + c.high - CARD_PAD - FOOT_H
+    let room = w - 2.0 * CARD_PAD - (if note.face == "" { 0.0 } else { FOOT_H + 3.0 })
+    t.set_visible(p.tag, note.tag != "")
+    if note.tag != "" {
+        let color = if note.color == 0u32 { theme.text_muted } else { note.color }
+        let word = ovel.widgets.ellipsized(t, note.tag, std.f32.max(room - 6.0, 0.0) / TAG_K)
+        let _ = t.set_rect(p.tag, x + CARD_PAD, low, std.f32.min(ovel.widgets.sized_width(t, word, TAG_K) + 6.0, std.f32.max(room, 0.0)), FOOT_H)
+        t.set_text(p.tag, word)
+        t.set_bg(p.tag, mix(theme.surface, color, 0.17))
+        t.set_fg(p.tag, mix(theme.text, color, 0.4))
+    }
+    t.set_visible(p.face, note.face != "")
+    if note.face != "" {
+        let color = if note.face_color == 0u32 { mix(theme.surface, theme.text, 0.16) } else { note.face_color }
+        let _ = t.set_rect(p.face, x + w - CARD_PAD - FOOT_H, low, FOOT_H, FOOT_H)
+        t.set_text(p.face, first_of(note.face, 2u64))
+        t.set_bg(p.face, color)
+        t.set_fg(p.face, theme.ink_on(color))
+    }
+}
+
+/// Move a paper and all that is on it.
+fn Paper.move_to(p: Paper, mut t: ovel.core.Tree, x: f32, y: f32) {
+    let i = p.cell.to_u64()
+    let (dx, dy) = (x - t.x[i], y - t.y[i])
+    if dx == 0.0 && dy == 0.0 { return }
+    for id in [p.cell, p.title, p.tag, p.face] { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) }
+}
+
+/// A title over two lines at most, and how many it takes.
+fn Board.fit_title(b: Board, t: ovel.core.Tree, s: str) -> (str, u64) {
+    let w = b.wide - 2.0 * INSET - 2.0 * CARD_PAD + 2.0
+    let flat = Vec.with_capacity<u8>(s.len())
+    let src: [u8] = s
+    for c in src { flat.push(if c < 32u8 { 32u8 } else { c }) }
+    let lines = Vec.new<ovel.text.WrapLine>()
+    let f = t.fonts[ovel.core.FONT_UI]
+    f.wrap_into(flat, std.f32.max(f.inner_w(w), 1.0), mut lines)
+    if lines.len() <= 2u64 { return (std.text.from_utf8_lossy(flat), std.num.max(lines.len(), 1u64)) }
+    let one = lines[0]
+    // What is past the end of the second line does not matter: a part that is a little longer will do.
+    let from = lines[1].start.to_u64()
+    let to = std.num.min(lines[2].start.to_u64() + 16u64, flat.len())
+    while to < flat.len() && !ovel.text.starts_char(flat[to]) { to = to + 1u64 }
+    let head = std.text.from_utf8_lossy(flat[one.start.to_u64()..(one.start + one.len).to_u64()])
+    let rest = std.text.from_utf8_lossy(flat[from..to])
+    let more = ovel.widgets.ellipsized(t, if to < flat.len() { "${rest}\u{2026}" } else { rest }, w)
+    ("${head}\n${more}", 2u64)
+}
+
+fn Board.slot_of(b: Board, card: u64) -> Slot { b.columns[b.cards[card].column].slots[b.cards[card].slot] }
+
+/// The node of a card, for the app to put a menu at. It is another one after
+/// the card went to another column; `NO_NODE` for a card that is no more.
+pub fn Board.node_of(b: Board, card: u64) -> u32 {
+    if !b.has(card) { NO_NODE } else { b.slot_of(card).paper.cell }
+}
+
+fn Board.has(b: Board, card: u64) -> bool { card < b.cards.len() && b.cards[card].column != NONE }
+
+/// The card that `node` is a part of, or `NONE`.
+pub fn Board.card_at(b: Board, t: ovel.core.Tree, node: u32) -> u64 {
+    if node == NO_NODE { return NONE }
+    for c in b.columns {
+        if !ovel.cards.is_in(t, node, c.view) { continue }
+        for s in c.slots { if s.card != NONE && ovel.cards.is_in(t, node, s.paper.cell) { return s.card } }
+    }
+    NONE
+}
+
+/// The cards of a column from the top. One that is held is in none.
+pub fn Board.cards_in(b: Board, column: u64) -> [u64] requires column < b.columns.len() { b.columns[column].order }
+
+/// The column and the place in it that a card has, or has left while it is held.
+pub fn Board.place_of(b: Board, card: u64) -> Option<(u64, u64)> {
+    if !b.has(card) { return .None }
+    if b.held is .Some(h) && h.card == card { return .Some((h.from.column, h.from.index)) }
+    let c = b.cards[card].column
+    let order = b.columns[c].order
+    for i in 0..order.len() { if order[i] == card { return .Some((c, i)) } }
+    .None
+}
+
+/// The card that is held, or `NONE`.
+pub fn Board.held_card(b: Board) -> u64 { if b.held is .Some(h) { h.card } else { NONE } }
+
+// ------------------------------------------------------------------ where the cards are
+
+/// A paper of column `c` for `card`, dressed.
+fn Board.seat(mut b: Board, mut t: ovel.core.Tree, c: u64, card: u64) -> u64 {
+    let k = b.columns[c].slots.len()
+    for i in 0..k {
+        let s = b.columns[c].slots[i]
+        if s.card == NONE && s.there.rests() {
+            k = i
+            break
+        }
+    }
+    if k == b.columns[c].slots.len() {
+        // A few at a time: each time the order of what is painted is made anew.
+        let from = t.len().to_u32()
+        let (view, layer) = (b.columns[c].view, b.columns[c].layer)
+        let after = if k > 0u64 { b.columns[c].slots[k - 1u64].paper.face } else { b.columns[c].hole }
+        for _ in 0..k / 2u64 + 1u64 {
+            let paper = new_paper(mut t, view, layer, b.theme, t.radius[b.air.to_u64()])
+            t.set_visible(paper.cell, false)
+            b.columns[c].slots.push(Slot { paper, card: NONE, at: ovel.motion.glide(0.0, GLIDE_S), there: ovel.motion.glide(0.0, GLIDE_S) })
+        }
+        t.paint_after(from, after)
+    }
+    let s = b.columns[c].slots[k]
+    s.card = card
+    s.there.jump(1.0)
+    b.columns[c].slots[k] = s
+    b.cards[card].column = c
+    b.cards[card].slot = k
+    t.set_opacity(s.paper.cell, 1.0)
+    t.set_visible(s.paper.cell, true)
+    t.set_focusable(s.paper.cell, card == b.current)
+    b.dress(mut t, s.paper, card, b.columns[c].x + INSET, b.top + s.at.at)
+    k
+}
+
+/// Have slot `k` of column `c` show no card.
+fn Board.vacate(mut b: Board, mut t: ovel.core.Tree, c: u64, k: u64) {
+    let s = b.columns[c].slots[k]
+    s.card = NONE
+    s.there.jump(0.0)
+    b.columns[c].slots[k] = s
+    t.set_visible(s.paper.cell, false)
+    t.set_focusable(s.paper.cell, false)
+}
+
+/// The top of place `i` in column `c`, as if no card was held.
+fn Board.top_of(b: Board, c: u64, i: u64) -> f32 {
+    let y: f32 = 0.0
+    for k in 0..i { y = y + b.cards[b.columns[c].order[k]].high + CARD_GAP }
+    y
+}
+
+/// Send the cards of column `c` to where they belong, with a gap for the one
+/// that is held.
+fn Board.lay(mut b: Board, mut t: ovel.core.Tree, c: u64) {
+    let y: f32 = 0.0
+    let n = b.columns[c].order.len()
+    let gap = NONE
+    if b.held is .Some(h) && h.to.column == c { gap = h.to.index }
+    let (above, below) = (b.columns[c].scrolled - b.view_h, b.columns[c].scrolled + 2.0 * b.view_h)
+    for i in 0..n + 1u64 {
+        if i == gap {
+            if b.hole_in == c { b.hole_y.go(y) } else { b.show_hole(mut t, c, y) }
+            y = y + b.cards[b.held_card()].high + CARD_GAP
+        }
+        if i == n { break }
+        let card = b.columns[c].order[i]
+        let high = b.cards[card].high
+        let k = b.cards[card].slot
+        let s = b.columns[c].slots[k]
+        // Far from the view nobody sees the way.
+        let far = (s.at.at + high < above && y + high < above) || (s.at.at > below && y > below)
+        if far { s.at.jump(y) } else { s.at.go(y) }
+        b.columns[c].slots[k] = s
+        if far { s.paper.move_to(mut t, b.columns[c].x + INSET, b.top + y) }
+        y = y + high + CARD_GAP
+    }
+    b.columns[c].tall = std.f32.max(y - CARD_GAP + INSET - COLUMN_FOOT, 0.0)
+    let most = b.most(c)
+    if b.columns[c].scroll.goal > most { b.columns[c].scroll.go(most) }
+    b.stand_thumb(mut t, c)
+}
+
+fn Board.show_hole(mut b: Board, mut t: ovel.core.Tree, c: u64, y: f32) {
+    if b.hole_in != NONE { t.set_visible(b.columns[b.hole_in].hole, false) }
+    b.hole_in = c
+    if c == NONE { return }
+    b.hole_y.jump(y)
+    b.stand_hole(mut t)
+    t.set_visible(b.columns[c].hole, true)
+}
+
+fn Board.stand_hole(b: Board, mut t: ovel.core.Tree) {
+    let c = b.columns[b.hole_in]
+    let _ = t.set_rect(c.hole, c.x + INSET, b.top + b.hole_y.at, b.wide - 2.0 * INSET, t.h[b.air.to_u64()])
+}
+
+/// The farthest that column `c` scrolls.
+fn Board.most(b: Board, c: u64) -> f32 { std.f32.max(b.columns[c].tall - b.view_h, 0.0) }
+
+fn Board.most_across(b: Board, t: ovel.core.Tree) -> f32 {
+    std.f32.max(b.columns.len().to_f32() * (b.wide + COLUMN_GAP) - COLUMN_GAP - t.w[b.node.to_u64()], 0.0)
+}
+
+fn Board.stand_thumb(b: Board, mut t: ovel.core.Tree, c: u64) {
+    let q = b.columns[c]
+    let on = b.most(c) > 0.0
+    t.set_visible(q.thumb, on)
+    if !on { return }
+    let (at, long) = thumb_at(b.view_h, q.tall, q.scrolled)
+    let _ = t.set_rect(q.thumb, q.x + b.wide - 3.0, b.top + at, 2.0, long)
+}
+
+/// Give the layers the scroll that they should have.
+fn Board.roll(mut b: Board, mut t: ovel.core.Tree, c: u64) {
+    let to = whole(t, b.columns[c].scroll.at)
+    let was = b.columns[c].scrolled
+    if to == was { return }
+    t.scroll_layer(b.columns[c].layer, 0.0, to - was)
+    b.columns[c].scrolled = to
+    b.stand_thumb(mut t, c)
+}
+
+fn Board.roll_across(mut b: Board, mut t: ovel.core.Tree) {
+    let to = whole(t, b.across.at)
+    if to == b.scrolled { return }
+    t.scroll_layer(b.inner, to - b.scrolled, 0.0)
+    b.scrolled = to
+}
+
+/// Scroll so that `high` units from `y` on show in column `c`, and the column too.
+fn Board.reveal(mut b: Board, t: ovel.core.Tree, c: u64, y: f32, high: f32) {
+    let to = std.f32.min(b.columns[c].scroll.goal, y)
+    to = std.f32.max(to, std.f32.min(y + high + INSET - COLUMN_FOOT - b.view_h, y))
+    b.columns[c].scroll.go(std.f32.clamp(to, 0.0, std.f32.max(b.most(c), 0.0)))
+    let n = b.node.to_u64()
+    let left = b.columns[c].x - t.x[n]
+    let side = std.f32.max(std.f32.min(b.across.goal, left), std.f32.min(left + b.wide - t.w[n], left))
+    b.across.go(std.f32.clamp(side, 0.0, b.most_across(t)))
+}
+
+/// Scroll to a card.
+pub fn Board.show_card(mut b: Board, t: ovel.core.Tree, card: u64) {
+    if b.held is .Some(_) { return }
+    if b.place_of(card) is .Some((c, i)) { b.reveal(t, c, b.top_of(c, i), b.cards[card].high) }
+}
+
+// ------------------------------------------------------------------ cards come and go
+
+/// Put a card at place `index` of a column, or at its end when it has fewer.
+/// Returns its number, which no other card gets later.
+pub fn Board.add(mut b: Board, mut t: ovel.core.Tree, column: u64, index: u64, move note: Note) -> u64 requires column < b.columns.len() {
+    let card = b.cards.len()
+    let (shown, lines) = b.fit_title(t, note.title)
+    let foot = if note.tag == "" && note.face == "" { 0.0 } else { FOOT_H + 2.0 }
+    let high = (ovel.widgets.text_height(t, lines) + 2.0 * CARD_PAD - 2.0 + foot).ceil()
+    b.cards.push(Card { note, shown, high, column, slot: 0u64 })
+    let i = std.num.min(index, b.columns[column].order.len())
+    b.shift(column, i, true)
+    put_in(mut b.columns[column].order, i, card)
+    if b.current == NONE { b.current = card }
+    let k = b.seat(mut t, column, card)
+    let s = b.columns[column].slots[k]
+    s.at.jump(b.top_of(column, i))
+    s.there.jump(0.0)
+    s.there.go(1.0)
+    b.columns[column].slots[k] = s
+    t.set_opacity(s.paper.cell, 0.0)
+    s.paper.move_to(mut t, b.columns[column].x + INSET, b.top + s.at.at)
+    b.lay(mut t, column)
+    b.tell_count(mut t, column)
+    card
+}
+
+/// Places of the held card at or after `at` go one on, or one back.
+fn Board.shift(mut b: Board, column: u64, at: u64, more: bool) {
+    let .Some(h) = b.held else { return }
+    for from in [true, false] {
+        let s = if from { h.from } else { h.to }
+        if s.column != column || s.index < at || (s.index == at && !more) { continue }
+        let to = Seat { column, index: if more { s.index + 1u64 } else { s.index - 1u64 } }
+        h = if from { Held { from: to, ..h } } else { Held { to, ..h } }
+    }
+    b.held = .Some(h)
+}
+
+/// Take a card away. False when there is none of that number.
+pub fn Board.remove(mut b: Board, mut t: ovel.core.Tree, card: u64) -> bool {
+    if !b.has(card) { return false }
+    if b.held_card() == card { b.cancel(mut t) }
+    if b.landing == card { b.land(mut t) }
+    let .Some((c, i)) = b.place_of(card) else { return false }
+    take_out(mut b.columns[c].order, i)
+    b.shift(c, i, false)
+    if b.current == card {
+        let order = b.columns[c].order
+        let next = if i < order.len() { order[i] } else if i > 0u64 { order[i - 1u64] } else { b.any_card() }
+        b.choose(mut t, next)
+    }
+    let k = b.cards[card].slot
+    let s = b.columns[c].slots[k]
+    s.card = NONE
+    s.there.go(0.0)
+    b.columns[c].slots[k] = s
+    b.cards[card] = Card { note: Note { title: "" }, shown: "", high: 0.0, column: NONE, slot: 0u64 }
+    b.lay(mut t, c)
+    b.tell_count(mut t, c)
+    true
+}
+
+fn Board.any_card(b: Board) -> u64 {
+    for c in b.columns { if c.order.len() > 0u64 { return c.order[0] } }
+    NONE
+}
+
+/// The number beside the title of a column.
+fn Board.tell_count(b: Board, mut t: ovel.core.Tree, c: u64) {
+    let id = b.columns[c].count
+    let s = "${b.columns[c].order.len()}"
+    let i = id.to_u64()
+    let _ = t.set_rect(id, t.x[i], t.y[i], ovel.widgets.text_width(t, s), t.h[i])
+    t.set_text(id, s)
+}
+
+/// Move a card by call, as to undo what the user did: it goes the way
+/// that one put down by hand goes, and `take_move` says nothing of it.
+pub fn Board.move_card(mut b: Board, mut t: ovel.core.Tree, card: u64, column: u64, index: u64) -> bool {
+    if column >= b.columns.len() || !b.has(card) { return false }
+    b.cancel(mut t)
+    b.raise(mut t, card, true)
+    b.carry(mut t, Seat { column, index: std.num.min(index, b.columns[column].order.len()) })
+    b.put_down(mut t, false)
+    true
+}
+
+/// What the user moved, the first of it first; `.None` when there is no more.
+pub fn Board.take_move(mut b: Board) -> Option<CardMove> {
+    if b.moves.len() == 0u64 { return .None }
+    let m = b.moves[0]
+    for k in 1..b.moves.len() { b.moves[k - 1u64] = b.moves[k] }
+    b.moves.truncate(b.moves.len() - 1u64)
+    .Some(m)
+}
+
+// ------------------------------------------------------------------ one card in the air
+
+/// Make `card` the one that Tab stops at.
+fn Board.choose(mut b: Board, mut t: ovel.core.Tree, card: u64) {
+    if card == b.current { return }
+    if b.has(b.current) { t.set_focusable(b.slot_of(b.current).paper.cell, false) }
+    b.current = card
+    if b.has(card) { t.set_focusable(b.slot_of(card).paper.cell, true) }
+}
+
+/// Where the top left corner of `y` in column `c` is on the board's own layer.
+fn Board.out(b: Board, c: u64, y: f32) -> (f32, f32) { (b.columns[c].x + INSET - b.scrolled, b.top + y - b.columns[c].scrolled) }
+
+/// Lift a card out of its column.
+fn Board.raise(mut b: Board, mut t: ovel.core.Tree, card: u64, by_keys: bool) {
+    b.land(mut t)
+    let .Some((c, i)) = b.place_of(card) else { return }
+    let s = b.slot_of(card)
+    let (x, y) = b.out(c, s.at.at)
+    b.at_x = x
+    b.at_y = y
+    b.from_x = x
+    b.from_y = y
+    b.way.jump(1.0)
+    let _ = t.set_rect(b.air, x, y, b.wide - 2.0 * INSET, b.cards[card].high)
+    b.dress(mut t, b.paper, card, x, y)
+    t.set_visible(s.paper.cell, false)
+    t.set_visible(b.air, true)
+    b.lift.jump(0.0)
+    b.lift.go(1.0)
+    b.choose(mut t, card)
+    take_out(mut b.columns[c].order, i)
+    let seat = Seat { column: c, index: i }
+    b.held = .Some(Held { card, from: seat, to: seat, by_keys, node: s.paper.cell, grab_x: 0.0, grab_y: 0.0, px: x, py: y })
+    b.lay(mut t, c)
+    b.stand_air(mut t)
+}
+
+/// Have the gap for the held card at `to`.
+fn Board.carry(mut b: Board, mut t: ovel.core.Tree, to: Seat) {
+    let .Some(h) = b.held else { return }
+    if h.to == to { return }
+    b.held = .Some(Held { to, ..h })
+    if h.by_keys { b.set_out() }
+    b.lay(mut t, h.to.column)
+    if to.column != h.to.column { b.lay(mut t, to.column) }
+    if h.by_keys { b.reveal(t, to.column, b.top_of(to.column, to.index), b.cards[h.card].high) }
+}
+
+/// The card in the air leaves for its place from where it is.
+fn Board.set_out(mut b: Board) {
+    b.from_x = b.at_x
+    b.from_y = b.at_y
+    b.way.jump(0.0)
+    b.way.go(1.0)
+}
+
+/// Put the held card into the gap.
+fn Board.put_down(mut b: Board, mut t: ovel.core.Tree, tell: bool) {
+    let .Some(h) = b.held else { return }
+    b.held = .None
+    let to = h.to
+    let old = b.cards[h.card].slot
+    let y = b.top_of(to.column, to.index)
+    put_in(mut b.columns[to.column].order, to.index, h.card)
+    if to.column != h.from.column {
+        b.vacate(mut t, h.from.column, old)
+        let _ = b.seat(mut t, to.column, h.card)
+    }
+    let k = b.cards[h.card].slot
+    let s = b.columns[to.column].slots[k]
+    s.at.jump(y)
+    b.columns[to.column].slots[k] = s
+    s.paper.move_to(mut t, b.columns[to.column].x + INSET, b.top + y)
+    // It shows when the one in the air has come down on it.
+    t.set_visible(s.paper.cell, false)
+    b.landing = h.card
+    b.set_out()
+    b.lift.go(0.0)
+    for c in [h.from.column, to.column] {
+        b.lay(mut t, c)
+        b.tell_count(mut t, c)
+    }
+    b.reveal(t, to.column, y, b.cards[h.card].high)
+    if tell && to != h.from { b.moves.push(CardMove { card: h.card, from: h.from.column, to: to.column, index: to.index }) }
+}
+
+/// The card in the air is down: show the one in the column.
+fn Board.land(mut b: Board, mut t: ovel.core.Tree) {
+    if b.landing == NONE { return }
+    t.set_visible(b.slot_of(b.landing).paper.cell, true)
+    t.set_visible(b.air, false)
+    b.show_hole(mut t, NONE, 0.0)
+    b.landing = NONE
+    b.way.jump(1.0)
+    b.lift.jump(0.0)
+}
+
+/// Put the held card back where it was, as on Escape.
+pub fn Board.cancel(mut b: Board, mut t: ovel.core.Tree) {
+    let .Some(h) = b.held else { return }
+    b.carry(mut t, h.from)
+    b.put_down(mut t, false)
+}
+
+fn Board.stand_air(b: Board, mut t: ovel.core.Tree) {
+    let k = b.lift.at
+    let high = t.h[b.air.to_u64()]
+    t.move_to(b.air, b.at_x, b.at_y)
+    b.paper.move_to(mut t, b.at_x, b.at_y)
+    ovel.widgets.place_shadow(mut t, b.shade, b.at_x, b.at_y, b.wide - 2.0 * INSET, high)
+    t.set_opacity(b.shade, k)
+    t.set_pose(b.air, ovel.depth.Pose { turn_z: LIFT_TURN * k, scale: 1.0 + LIFT_SCALE * k, dy: -1.5 * k, room: 12.0 })
+}
+
+/// The place in the board that a card in the air is over.
+fn Board.aim(b: Board) -> Seat {
+    let n = b.columns.len()
+    let along = (b.at_x + 0.5 * b.wide - INSET + b.scrolled - b.columns[0].x + 0.5 * COLUMN_GAP) / (b.wide + COLUMN_GAP)
+    let c = if along > 0.0 { std.num.min(std.f32.min(along, 1000.0).to_u64(), n - 1u64) } else { 0u64 }
+    Seat { column: c, index: b.nearest(c, b.at_y - b.top + b.columns[c].scrolled) }
+}
+
+/// The place in column `c` whose top is nearest to `y`. The gap does not
+/// count, so it never runs away from the card.
+fn Board.nearest(b: Board, c: u64, y: f32) -> u64 {
+    let (best, off, top) = (0u64, std.f32.abs(y), 0.0f32)
+    let order = b.columns[c].order
+    for i in 0..order.len() {
+        top = top + b.cards[order[i]].high + CARD_GAP
+        if std.f32.abs(y - top) < off {
+            off = std.f32.abs(y - top)
+            best = i + 1u64
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ the pointer and the keys
+
+/// A button went down on `hit`. On a card it takes the focus and the
+/// pointer, which lifts it once it goes a little way. True for a card.
+pub fn Board.on_press(mut b: Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, hit: u32) -> bool {
+    b.cancel(mut t)
+    let card = b.card_at(t, hit)
+    if card == NONE { return false }
+    b.land(mut t)
+    b.choose(mut t, card)
+    let cell = b.slot_of(card).paper.cell
+    st.focus(cell)
+    if st.button == .Left { st.capture(cell, ovel.input.DRAG_START) }
+    true
+}
+
+/// False when the drag is of nothing here.
+pub fn Board.on_drag(mut b: Board, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    let v = t.layer_view(b.layer)
+    if b.held is .None {
+        let card = b.card_at(t, e.node)
+        if card == NONE { return false }
+        b.raise(mut t, card, false)
+        if b.held is .Some(h) { b.held = .Some(Held { grab_x: e.x0 + v.dx - b.at_x, grab_y: e.y0 + v.dy - b.at_y, ..h }) }
+    }
+    let .Some(h) = b.held else { return false }
+    if h.by_keys || h.node != e.node { return false }
+    b.held = .Some(Held { px: e.x + v.dx, py: e.y + v.dy, ..h })
+    b.follow(mut t)
+    true
+}
+
+/// Have the held card under the pointer, and the gap under the card.
+fn Board.follow(mut b: Board, mut t: ovel.core.Tree) {
+    let .Some(h) = b.held else { return }
+    b.at_x = h.px - h.grab_x
+    b.at_y = h.py - h.grab_y
+    b.stand_air(mut t)
+    b.carry(mut t, b.aim())
+}
+
+/// The pointer let go: the card goes into the gap.
+pub fn Board.on_drop(mut b: Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, e: ovel.input.Drag) -> bool {
+    if !b.on_drag(mut t, e) { return false }
+    b.put_down(mut t, true)
+    st.focus(b.node_of(b.landing))
+    true
+}
+
+/// A turn of the wheel over the board or a column. Returns whether it moved.
+pub fn Board.on_wheel(mut b: Board, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    let own = w.layer == b.inner
+    let moved = false
+    for c in 0..b.columns.len() {
+        if b.columns[c].layer != w.layer { continue }
+        own = true
+        let to = b.columns[c].scroll.goal + w.dy
+        b.columns[c].scroll.jump(std.f32.clamp(if to == to { to } else { 0.0 }, 0.0, b.most(c)))
+        let was = b.columns[c].scrolled
+        b.roll(mut t, c)
+        moved = b.columns[c].scrolled != was
+    }
+    if own && w.dx != 0.0 && w.dx == w.dx {
+        let was = b.scrolled
+        b.across.jump(std.f32.clamp(b.across.goal + w.dx, 0.0, b.most_across(t)))
+        b.roll_across(mut t)
+        moved = moved || b.scrolled != was
+    }
+    moved
+}
+
+/// The arrows, Home and End go to another card, and Space lifts it. Then the
+/// same keys carry it, Space or Enter puts it down and Escape puts it back.
+pub fn Board.on_key(mut b: Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if b.held is .Some(h) {
+        if key == ovel.input.KEY_ESCAPE {
+            if !h.by_keys { let _ = st.cancel_drag(t) }
+            b.cancel(mut t)
+            st.focus(b.node_of(h.card))
+            return true
+        }
+        // The pointer has it: no other key may take it away.
+        if !h.by_keys { return true }
+        if key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER {
+            b.put_down(mut t, true)
+            st.focus(b.node_of(h.card))
+            return true
+        }
+        b.carry_by(mut t, h, key)
+        // Tab stays here too: the card has to be put down first.
+        return true
+    }
+    if st.focused == NO_NODE || !ovel.cards.is_in(t, st.focused, b.node) { return false }
+    let there = b.card_at(t, st.focused)
+    if there != NONE { b.choose(mut t, there) }
+    if !b.has(b.current) { return false }
+    if key == ovel.input.KEY_SPACE {
+        b.raise(mut t, b.current, true)
+        t.set_focusable(b.air, true)
+        st.focus(b.air)
+        return true
+    }
+    let .Some(to) = b.beside(b.current, key) else { return false }
+    b.choose(mut t, to)
+    b.show_card(t, to)
+    st.focus(b.node_of(to))
+    true
+}
+
+fn Board.carry_by(mut b: Board, mut t: ovel.core.Tree, h: Held, key: u32) {
+    let (c, i) = (h.to.column, h.to.index)
+    if key == ovel.input.KEY_UP && i > 0u64 { b.carry(mut t, Seat { column: c, index: i - 1u64 }) }
+    if key == ovel.input.KEY_DOWN && i < b.columns[c].order.len() { b.carry(mut t, Seat { column: c, index: i + 1u64 }) }
+    if key == ovel.input.KEY_HOME { b.carry(mut t, Seat { column: c, index: 0u64 }) }
+    if key == ovel.input.KEY_END { b.carry(mut t, Seat { column: c, index: b.columns[c].order.len() }) }
+    let to = if key == ovel.input.KEY_LEFT && c > 0u64 { c - 1u64 } else if key == ovel.input.KEY_RIGHT && c + 1u64 < b.columns.len() { c + 1u64 } else { return }
+    b.carry(mut t, Seat { column: to, index: b.nearest(to, b.top_of(c, i)) })
+}
+
+/// The card that `key` goes to from `card`; `.None` for keys that go nowhere.
+fn Board.beside(b: Board, card: u64, key: u32) -> Option<u64> {
+    let .Some((c, i)) = b.place_of(card) else { return .None }
+    let order = b.columns[c].order
+    if key == ovel.input.KEY_UP { return .Some(order[if i > 0u64 { i - 1u64 } else { 0u64 }]) }
+    if key == ovel.input.KEY_DOWN { return .Some(order[std.num.min(i + 1u64, order.len() - 1u64)]) }
+    if key == ovel.input.KEY_HOME { return .Some(order[0]) }
+    if key == ovel.input.KEY_END { return .Some(order[order.len() - 1u64]) }
+    if key != ovel.input.KEY_LEFT && key != ovel.input.KEY_RIGHT { return .None }
+    let k = c
+    // A column with no cards has none to go to.
+    while if key == ovel.input.KEY_LEFT { k > 0u64 } else { k + 1u64 < b.columns.len() } {
+        k = if key == ovel.input.KEY_LEFT { k - 1u64 } else { k + 1u64 }
+        let n = b.columns[k].order.len()
+        if n > 0u64 { return .Some(b.columns[k].order[std.num.min(b.nearest(k, b.top_of(c, i)), n - 1u64)]) }
+    }
+    .Some(card)
+}
+
+/// Let the cards answer the pointer through `touch`. Call again after cards
+/// were added or moved: a column has more papers then.
+pub fn Board.add_touch(b: Board, t: ovel.core.Tree, mut touch: ovel.motion.Touch) {
+    for c in b.columns { for s in c.slots { touch.add(t, s.paper.cell) } }
+}
+
+// ------------------------------------------------------------------ time
+
+/// Let `dt_s` pass. True while something moves, or scrolls under a card that
+/// is held at an edge.
+pub fn Board.tick(mut b: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = b.pull_edges(mut t, dt_s)
+    if !b.across.rests() {
+        moves = b.across.step(dt_s) || moves
+        b.roll_across(mut t)
+    }
+    for c in 0..b.columns.len() {
+        if !b.columns[c].scroll.rests() {
+            moves = b.columns[c].scroll.step(dt_s) || moves
+            b.roll(mut t, c)
+        }
+        for k in 0..b.columns[c].slots.len() {
+            let s = b.columns[c].slots[k]
+            if s.at.rests() && s.there.rests() { continue }
+            if !s.at.rests() {
+                moves = s.at.step(dt_s) || moves
+                s.paper.move_to(mut t, b.columns[c].x + INSET, b.top + s.at.at)
+            }
+            if !s.there.rests() {
+                moves = s.there.step(dt_s) || moves
+                t.set_opacity(s.paper.cell, s.there.at)
+                if s.card == NONE && s.there.rests() { t.set_visible(s.paper.cell, false) }
+            }
+            b.columns[c].slots[k] = s
+        }
+    }
+    if b.hole_in != NONE && !b.hole_y.rests() {
+        moves = b.hole_y.step(dt_s) || moves
+        b.stand_hole(mut t)
+    }
+    b.fly(mut t, dt_s) || moves
+}
+
+/// The card in the air on its way: up, along with the gap, or down.
+fn Board.fly(mut b: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if b.held is .None && b.landing == NONE { return false }
+    let rises = b.lift.step(dt_s)
+    let goes = b.way.step(dt_s)
+    let to = NONE
+    let y: f32 = 0.0
+    if b.held is .Some(h) {
+        if h.by_keys {
+            to = h.to.column
+            y = b.top_of(to, h.to.index)
+        }
+    } else {
+        to = b.cards[b.landing].column
+        y = b.slot_of(b.landing).at.goal
+    }
+    if to != NONE {
+        // The place may scroll meanwhile.
+        let (x, y) = b.out(to, y)
+        b.at_x = b.from_x + (x - b.from_x) * b.way.at
+        b.at_y = b.from_y + (y - b.from_y) * b.way.at
+    }
+    b.stand_air(mut t)
+    if b.landing != NONE && !rises && !goes { b.land(mut t) }
+    rises || goes
+}
+
+/// Scroll what the pointer holds a card at the edge of.
+fn Board.pull_edges(mut b: Board, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let .Some(h) = b.held else { return false }
+    if h.by_keys { return false }
+    let n = b.node.to_u64()
+    let dt = std.f32.min(dt_s, LONGEST_S)
+    let c = h.to.column
+    let down = std.f32.clamp(b.columns[c].scroll.goal + pull(h.py, b.top, b.top + b.view_h) * dt, 0.0, b.most(c))
+    let side = std.f32.clamp(b.across.goal + pull(h.px, t.x[n], t.x[n] + t.w[n]) * dt, 0.0, b.most_across(t))
+    if down == b.columns[c].scroll.goal && side == b.across.goal { return false }
+    b.columns[c].scroll.jump(down)
+    b.across.jump(side)
+    b.roll(mut t, c)
+    b.roll_across(mut t)
+    b.carry(mut t, b.aim())
+    true
+}
+
+/// Have all that moves at its end at once.
+pub fn Board.finish(mut b: Board, mut t: ovel.core.Tree) {
+    // The pointer may hold a card at an edge, which has no end.
+    for _ in 0..3u64 { if !b.tick(mut t, 10.0) { break } }
+}
+
+// ------------------------------------------------------------------ tasks over the days
+
+/// A chart has this many days at most, ten years of them, and shows at least
+/// `LEAST_SPAN` and at most `MOST_SPAN` of them side by side.
+pub const MOST_DAYS: u64 = 3660u64
+pub const LEAST_SPAN: f32 = 3.0
+pub const MOST_SPAN: f32 = 366.0
+/// The height of a row, and of the head with the months and the days.
+pub const ROW_H: f32 = 16.0
+pub const CHART_HEAD: f32 = 27.0
+/// What is under the rows: the bar of the scroll, and the round corners.
+const CHART_FOOT: f32 = 7.0
+const MONTH_H: f32 = 13.0
+const BAR_IN: f32 = 3.0
+const SNAP_S: f32 = 0.14
+/// How long the days of a bar stay beside it after a key moved it.
+const TOLD_S: f32 = 1.4
+const HINT_GAP: f32 = 1.5
+/// The lines and boxes that a link is made of.
+const LINK_MARKS: u64 = 6u64
+const MONTH_LABELS: u64 = 15u64
+
+/// What a hand takes of a bar: all of it, or the end that it stretches.
+pub const PART_ALL: u8 = 0u8
+pub const PART_START: u8 = 1u8
+pub const PART_END: u8 = 2u8
+
+/// A task from day `from` to day `to`, both of them in it. Day 0 is the first
+/// one of the chart.
+@derive(Copy, Eq, Show)
+pub struct Task {
+    from: i32
+    to: i32
+    /// How much of it is done, from 0 to 1.
+    done: f32 = 0.0
+    /// 0 for the color of the theme.
+    color: u32 = 0u32
+}
+
+/// The user gave task `task` other days.
+@derive(Copy, Eq, Show)
+pub struct TaskChange {
+    task: u64
+    from: i32
+    to: i32
+}
+
+@derive(Copy)
+struct Bar {
+    cell: u32
+    fill: u32
+    task: Task
+    /// Where it begins and where it ends, on their way, in days.
+    from: ovel.motion.Glide
+    to: ovel.motion.Glide
+}
+
+@derive(Copy)
+struct Month {
+    start: i32
+    year: u32
+    month: u32
+}
+
+/// A label of the head, and the day that it shows; -1 for none.
+@derive(Copy)
+struct Dated {
+    node: u32
+    day: i32
+}
+
+/// The bar that the pointer holds.
+@derive(Copy)
+struct Grip {
+    bar: u64
+    part: u8
+    /// The days it had, where the pointer took it, and how far that was scrolled.
+    was: Task
+    x0: f32
+    scroll0: f32
+    x: f32
+    moved: bool
+}
+
+/// Tasks as bars over the days. See `gantt`.
+pub struct Gantt {
+    node: u32
+    layer: u16
+    head: u32
+    body: u32
+    side: u32
+    head_layer: u16
+    body_layer: u16
+    side_layer: u16
+    bars: Vec<Bar>
+    links: Vec<(u64, u64)>
+    months: Vec<Month>
+    labels: Vec<Dated>
+    names: Vec<Dated>
+    days: i32
+    /// Monday 0 to Sunday 6: what day 0 is.
+    first_weekday: i32
+    today: i32
+    weekends: u32
+    weekend_from: i32
+    lines: u32
+    line: u32
+    pill: u32
+    knobs: (u32, u32)
+    hint: u32
+    hint_s: f32
+    /// The part of the bar that the hint is beside.
+    hint_part: u8
+    thumbs: (u32, u32)
+    /// How many days are side by side.
+    span: ovel.motion.Glide
+    /// The day that stays in the middle while that changes.
+    middle: f32
+    across: ovel.motion.Glide
+    along: ovel.motion.Glide
+    scrolled: (f32, f32)
+    current: u64
+    over: u64
+    grip: Option<Grip>
+    changes: Vec<TaskChange>
+    /// A day number and what is free around it.
+    number_w: f32
+    theme: ovel.visual.Theme
+}
+
+/// A chart of `days` days from `first` on, a year, a month and a day, in a
+/// box `w` x `h`. Each of `tasks` has a row, with its name in the `side` units
+/// at the left. A link (a, b) goes from the end of task a to the start of task
+/// b; one of a task that there is not is left out. Day `today` has a line; one
+/// outside the chart has none. `span` days are side by side.
+pub fn gantt(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, first: (u32, u32, u32), days: u64, today: i32, names: [str], tasks: [Task], links: [(u64, u64)], x: f32, y: f32, w: f32, h: f32, side: f32, span: f32) -> Gantt requires names.len() == tasks.len() && first.1 >= 1u32 && first.1 <= 12u32 && first.2 >= 1u32 && first.2 <= 31u32 && first.0 >= 1u32 && first.0 <= 9999u32 {
+    let n = tasks.len()
+    let count = std.num.clamp(days, 1u64, MOST_DAYS).to_i32()
+    let corner = std.f32.min(theme.card_corner(theme.radius), 8.0)
+    let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, y, w, h, corner, theme.surface).node_id
+    let names_w = std.f32.clamp(if side == side { side } else { 0.0 }, 0.0, 0.6 * w)
+    let (left, top) = (x + names_w, y + CHART_HEAD)
+    let (bw, bh) = (std.f32.max(w - names_w - 0.5, 1.0), std.f32.max(h - CHART_HEAD - CHART_FOOT, 1.0))
+    let side_view = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, top, names_w, bh, 0u32, theme.text)
+    let side_layer = t.add_scroll_layer(side_view)
+    let head = t.add_node(node, ovel.core.KIND_SCROLL, layer, left, y, bw, CHART_HEAD, 0u32, theme.text)
+    let head_layer = t.add_scroll_layer(head)
+    let body = t.add_node(node, ovel.core.KIND_SCROLL, layer, left, top, bw, bh, 0u32, theme.text)
+    let body_layer = t.add_scroll_layer(body)
+    let rule = mix(theme.surface, theme.text, 0.1)
+    for at in [top - 0.5, top + bh] { let _ = t.add_node(node, ovel.core.KIND_BOX, layer, x, at, w, 0.5, rule, theme.text) }
+    let _ = t.add_node(node, ovel.core.KIND_BOX, layer, left - 0.5, y, 0.5, CHART_HEAD + bh, rule, theme.text)
+    let tall = std.f32.max(n.to_f32() * ROW_H, bh)
+    let shown = clean_span(span, count)
+    let weekends = t.add_marks(body, body_layer, (MOST_SPAN / 7.0).to_u64() + 3u64, left, top, bw, tall)
+    let kept = Vec.new<(u64, u64)>()
+    for (a, b) in links { if a < n && b < n && a != b { kept.push((a, b)) } }
+    let lines = t.add_marks(body, body_layer, kept.len() * LINK_MARKS, left, top, bw, tall)
+    let bars = Vec.with_capacity<Bar>(n)
+    let line_h = ovel.widgets.text_height(t, 1u64)
+    for i in 0..n {
+        let row = top + i.to_f32() * ROW_H
+        let name = ovel.widgets.label(mut t, side_view, side_layer, theme, ovel.widgets.ellipsized(t, names[i], names_w - 9.0), x + 5.0, row + (0.5 * (ROW_H - line_h)).round()).node_id
+        t.set_paint_only(name, true)
+        let cell = t.add_node(body, ovel.core.KIND_BOX, body_layer, left, row + BAR_IN, 1.0, ROW_H - 2.0 * BAR_IN, 0u32, theme.text)
+        let fill = t.add_node(cell, ovel.core.KIND_BOX, body_layer, left, row + BAR_IN, 1.0, ROW_H - 2.0 * BAR_IN, 0u32, theme.text)
+        for id in [cell, fill] { t.set_radius(id, BAR_R) }
+        t.set_sheen(fill, theme.sheen)
+        t.set_focusable(cell, i == 0u64)
+        let task = clean_task(tasks[i], count)
+        bars.push(Bar { cell, fill, task, from: ovel.motion.glide(task.from.to_f32(), SNAP_S), to: ovel.motion.glide(task.to.to_f32() + 1.0, SNAP_S) })
+    }
+    let line = t.add_node(body, ovel.core.KIND_BOX, body_layer, left, top, 1.0, tall, theme.accent, theme.text)
+    t.set_paint_only(line, true)
+    let pill = t.add_node(head, ovel.core.KIND_BOX, head_layer, left, y, 1.0, 1.0, theme.accent, theme.text)
+    t.set_radius(pill, 100.0)
+    let knobs = (knob(mut t, body, body_layer, theme), knob(mut t, body, body_layer, theme))
+    let hint = t.add_node(body, ovel.core.KIND_BUTTON, body_layer, left, top, 1.0, 12.0, theme.hint_pair().0, theme.hint_pair().1)
+    t.set_radius(hint, 4.0)
+    for id in [hint, pill] { t.set_visible(id, false) }
+    t.set_focusable(hint, false)
+    t.set_paint_only(hint, true)
+    let number_w = ovel.widgets.text_width(t, "30")
+    let labels = Vec.new<Dated>()
+    // One for each that fits, and for those half in view.
+    for _ in 0..(bw / number_w).to_u64() + 3u64 { labels.push(Dated { node: ovel.widgets.label(mut t, head, head_layer, theme, "", left, y + MONTH_H - 1.0).node_id, day: -1i32 }) }
+    let months = Vec.with_capacity<Dated>(MONTH_LABELS)
+    for _ in 0..MONTH_LABELS { months.push(Dated { node: ovel.widgets.label_in(mut t, head, head_layer, theme, ovel.core.FONT_STRONG, "", left, y + 1.0).node_id, day: -1i32 }) }
+    for d in labels { t.set_visible(d.node, false) }
+    for d in months { t.set_visible(d.node, false) }
+    let thumbs = (add_thumb(mut t, node, layer, theme), add_thumb(mut t, node, layer, theme))
+    let g = Gantt {
+        node
+        layer
+        head
+        body
+        side: side_view
+        head_layer
+        body_layer
+        side_layer
+        bars
+        links: kept
+        months: months_from(first, count)
+        labels
+        names: months
+        days: count
+        first_weekday: ovel.pickers.weekday(first.0, first.1, first.2).to_i32()
+        today: if today >= 0i32 && today < count { today } else { -1i32 }
+        weekends
+        weekend_from: -1000i32
+        lines
+        line
+        pill
+        knobs
+        hint
+        hint_s: 0.0
+        hint_part: PART_ALL
+        thumbs
+        span: ovel.motion.glide(shown, GLIDE_S)
+        middle: 0.0
+        across: ovel.motion.glide(0.0, GLIDE_S)
+        along: ovel.motion.glide(0.0, GLIDE_S)
+        scrolled: (0.0, 0.0)
+        current: if n > 0u64 { 0u64 } else { NONE }
+        over: NONE
+        grip: .None
+        changes: Vec.new<TaskChange>()
+        number_w
+        theme
+    }
+    g.place_all(mut t)
+    g
+}
+
+const BAR_R: f32 = 3.5
+
+/// The mark at an end of a bar that says that it can be stretched.
+fn knob(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, 1.5, 5.0, 0u32, theme.text)
+    t.set_radius(id, 100.0)
+    t.set_paint_only(id, true)
+    t.set_visible(id, false)
+    id
+}
+
+fn clean_span(span: f32, days: i32) -> f32 { std.f32.min(std.f32.clamp(if span == span { span } else { 14.0 }, LEAST_SPAN, MOST_SPAN), days.to_f32()) }
+
+fn clean_task(k: Task, days: i32) -> Task {
+    let from = std.num.clamp(k.from, 0i32, days - 1i32)
+    Task { from, to: std.num.clamp(k.to, from, days - 1i32), done: clamp01(k.done), color: k.color }
+}
+
+/// The months that the chart touches, each with the day that it starts on.
+fn months_from(first: (u32, u32, u32), days: i32) -> Vec<Month> {
+    let out = Vec.new<Month>()
+    let (year, month, day) = first
+    let start = 1i32 - std.num.min(day, ovel.pickers.days_in_month(year, month)).to_i32()
+    while start < days {
+        out.push(Month { start, year, month })
+        start = start + ovel.pickers.days_in_month(year, month).to_i32()
+        month = month + 1u32
+        if month == 13u32 {
+            month = 1u32
+            year = year + 1u32
+        }
+    }
+    out
+}
+
+/// The place in `months` of the one that `day` is in.
+fn Gantt.month_of(g: Gantt, day: i32) -> u64 {
+    let (lo, hi) = (0u64, g.months.len())
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if g.months[mid].start <= day { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The year, month and day of a day of the chart; one outside it counts as
+/// the nearest in it.
+pub fn Gantt.date(g: Gantt, day: i32) -> (u32, u32, u32) {
+    let d = std.num.clamp(day, 0i32, g.days - 1i32)
+    let m = g.months[g.month_of(d)]
+    (m.year, m.month, (d - m.start + 1i32).to_u32())
+}
+
+/// The days of a task as they are now, also while the pointer holds it.
+pub fn Gantt.task(g: Gantt, i: u64) -> Task requires i < g.bars.len() { g.bars[i].task }
+
+/// The node of a task's bar, for the app to put a menu at.
+pub fn Gantt.bar_node(g: Gantt, i: u64) -> u32 requires i < g.bars.len() { g.bars[i].cell }
+
+/// The task whose bar `node` is, or `NONE`.
+pub fn Gantt.task_at(g: Gantt, node: u32) -> u64 {
+    for i in 0..g.bars.len() { if g.bars[i].cell == node || g.bars[i].fill == node { return i } }
+    NONE
+}
+
+/// How wide a day is.
+fn Gantt.pitch(g: Gantt, t: ovel.core.Tree) -> f32 { t.w[g.body.to_u64()] / g.span.at }
+
+/// Where day `d` begins.
+fn Gantt.x_of(g: Gantt, t: ovel.core.Tree, d: f32) -> f32 { t.x[g.body.to_u64()] + d * g.pitch(t) }
+
+fn Gantt.row_y(g: Gantt, t: ovel.core.Tree, i: u64) -> f32 { t.y[g.body.to_u64()] + i.to_f32() * ROW_H }
+
+fn Gantt.most(g: Gantt, t: ovel.core.Tree) -> (f32, f32) {
+    let b = g.body.to_u64()
+    (std.f32.max(g.days.to_f32() * g.pitch(t) - t.w[b], 0.0), std.f32.max(g.bars.len().to_f32() * ROW_H - t.h[b], 0.0))
+}
+
+// ------------------------------------------------------------------ what it draws
+
+/// Put everything where the days are now, as after a change of their width.
+fn Gantt.place_all(mut g: Gantt, mut t: ovel.core.Tree) {
+    let b = g.body.to_u64()
+    let pitch = g.pitch(t)
+    let wide = std.f32.max(g.days.to_f32() * pitch, t.w[b])
+    for id in [g.weekends, g.lines] { let _ = t.set_rect(id, t.x[b], t.y[b], wide, t.h[id.to_u64()]) }
+    for i in 0..g.bars.len() { g.stand(mut t, i) }
+    let list = t.marks_of(g.lines)
+    for k in 0..g.links.len() { g.draw_link(mut t, list, k) }
+    t.end_marks(g.lines, list)
+    t.set_visible(g.line, g.today >= 0i32)
+    let _ = t.set_rect(g.line, g.x_of(t, g.today.to_f32() + 0.5) - 0.375, t.y[b], 0.75, t.h[g.line.to_u64()])
+    g.roll(mut t, true)
+}
+
+/// A bar where its days are.
+fn Gantt.stand(g: Gantt, mut t: ovel.core.Tree, i: u64) {
+    let b = g.bars[i]
+    let (x, w) = g.bar_rect(t, i)
+    let y = g.row_y(t, i) + BAR_IN
+    let high = ROW_H - 2.0 * BAR_IN
+    let color = if b.task.color == 0u32 { g.theme.level() } else { b.task.color }
+    let _ = t.set_rect(b.cell, x, y, w, high)
+    t.set_bg(b.cell, mix(g.theme.surface, color, 0.3))
+    t.set_visible(b.fill, b.task.done > 0.0)
+    let _ = t.set_rect(b.fill, x, y, w * b.task.done, high)
+    t.set_bg(b.fill, color)
+}
+
+fn Gantt.bar_rect(g: Gantt, t: ovel.core.Tree, i: u64) -> (f32, f32) {
+    let b = g.bars[i]
+    // Bars of two days in a row do not touch.
+    let free = std.f32.min(1.0, 0.15 * g.pitch(t))
+    let x = g.x_of(t, b.from.at) + free
+    (x, std.f32.max(g.x_of(t, b.to.at) - free - x, 1.5))
+}
+
+/// A link goes out of the end of one bar and comes down, or up, on the start
+/// of the other. One that starts before the first ends takes a way around.
+fn Gantt.draw_link(g: Gantt, mut t: ovel.core.Tree, list: u64, k: u64) {
+    let (a, b) = g.links[k]
+    let ((ax, aw), (bx, bw)) = (g.bar_rect(t, a), g.bar_rect(t, b))
+    let half = 0.5 * ROW_H
+    let down: f32 = if b > a { 1.0 } else { -1.0 }
+    let x0 = ax + aw
+    let y0 = g.row_y(t, a) + half
+    let x1 = bx + std.f32.min(4.0, 0.5 * bw)
+    let y1 = g.row_y(t, b) + half - down * (half - BAR_IN + 0.5)
+    let ink = mix(g.theme.surface, g.theme.text_muted, 0.75)
+    let at = k * LINK_MARKS
+    let thick: f32 = 0.75
+    if x1 >= x0 + 0.5 {
+        t.put_mark(list, at, ovel.core.line_mark(x0, y0, x1, y0, thick, ink))
+        t.put_mark(list, at + 1u64, ovel.core.line_mark(x1, y0, x1, y1, thick, ink))
+        for j in 2..4u64 { t.put_mark(list, at + j, ovel.core.NO_MARK) }
+    } else {
+        // Between the row before the one it goes to and that one.
+        let (out, mid) = (x0 + 3.5, y1 - down * 4.0)
+        t.put_mark(list, at, ovel.core.line_mark(x0, y0, out, y0, thick, ink))
+        t.put_mark(list, at + 1u64, ovel.core.line_mark(out, y0, out, mid, thick, ink))
+        t.put_mark(list, at + 2u64, ovel.core.line_mark(out, mid, x1, mid, thick, ink))
+        t.put_mark(list, at + 3u64, ovel.core.line_mark(x1, mid, x1, y1, thick, ink))
+    }
+    t.put_mark(list, at + 4u64, ovel.core.line_mark(x1 - 1.75, y1 - down * 2.0, x1, y1, thick, ink))
+    t.put_mark(list, at + 5u64, ovel.core.line_mark(x1 + 1.75, y1 - down * 2.0, x1, y1, thick, ink))
+}
+
+/// The links of task `i` again.
+fn Gantt.draw_links_of(g: Gantt, mut t: ovel.core.Tree, i: u64) {
+    let any = false
+    for (a, b) in g.links { any = any || a == i || b == i }
+    if !any { return }
+    let list = t.marks_of(g.lines)
+    for k in 0..g.links.len() { if g.links[k].0 == i || g.links[k].1 == i { g.draw_link(mut t, list, k) } }
+    t.end_marks(g.lines, list)
+}
+
+/// Give the layers the scroll that they should have, and the head the days
+/// that came into view. With `all` what is there is put in its place too.
+fn Gantt.roll(mut g: Gantt, mut t: ovel.core.Tree, all: bool) {
+    let (sx, sy) = (whole(t, g.across.at), whole(t, g.along.at))
+    let (dx, dy) = (sx - g.scrolled.0, sy - g.scrolled.1)
+    if dx == 0.0 && dy == 0.0 && !all { return }
+    g.scrolled = (sx, sy)
+    if dx != 0.0 || dy != 0.0 { t.scroll_layer(g.body_layer, dx, dy) }
+    if dy != 0.0 { t.scroll_layer(g.side_layer, 0.0, dy) }
+    if dx != 0.0 { t.scroll_layer(g.head_layer, dx, 0.0) }
+    if dx != 0.0 || all {
+        g.date_days(mut t, all)
+        g.date_months(mut t)
+        g.shade_weekends(mut t, all)
+    }
+    g.stand_thumbs(mut t)
+}
+
+fn Gantt.stand_thumbs(g: Gantt, mut t: ovel.core.Tree) {
+    let b = g.body.to_u64()
+    let (x, y, w, h) = (t.x[b], t.y[b], t.w[b], t.h[b])
+    let (mx, my) = g.most(t)
+    t.set_visible(g.thumbs.0, mx > 0.5)
+    t.set_visible(g.thumbs.1, my > 0.5)
+    if mx > 0.5 {
+        let (at, long) = thumb_at(w - 6.0, mx + w - 6.0, g.scrolled.0)
+        let _ = t.set_rect(g.thumbs.0, x + 3.0 + at, y + h + 2.5, long, 2.0)
+    }
+    if my > 0.5 {
+        let (at, long) = thumb_at(h - 6.0, my + h - 6.0, g.scrolled.1)
+        let _ = t.set_rect(g.thumbs.1, x + w - 3.0, y + 3.0 + at, 2.0, long)
+    }
+}
+
+/// How many days there are from one number in the head to the next: 1, a
+/// week, or 0 when not even the Mondays have room.
+fn Gantt.number_step(g: Gantt, t: ovel.core.Tree) -> i32 {
+    let pitch = g.pitch(t)
+    if pitch >= g.number_w { 1i32 } else if 7.0 * pitch >= g.number_w { 7i32 } else { 0i32 }
+}
+
+/// The numbers of the days in view. A label keeps its day while that is in view.
+fn Gantt.date_days(mut g: Gantt, mut t: ovel.core.Tree, all: bool) {
+    let step = g.number_step(t)
+    let pitch = g.pitch(t)
+    let w = t.w[g.body.to_u64()]
+    let n = g.labels.len()
+    // The first one in view is number `k0` of those that there are, from day `base` on.
+    let base = if step == 7i32 { (7i32 - g.first_weekday) % 7i32 } else { 0i32 }
+    let each = std.num.max(step, 1i32).to_f32()
+    let k0 = std.f32.max((g.scrolled.0 / pitch - base.to_f32() - 1.0) / each, 0.0).floor().to_u64()
+    let end = ((g.scrolled.0 + w) / pitch).ceil().to_i32()
+    for j in 0..n {
+        let k = k0 + (j + n - k0 % n) % n
+        let day = base + k.to_i32() * std.num.max(step, 1i32)
+        if step == 0i32 || day >= g.days || day > end { day = -1i32 }
+        let d = g.labels[j]
+        if d.day == day && !all { continue }
+        g.labels[j] = Dated { day, ..d }
+        t.set_visible(d.node, day >= 0i32)
+        if day < 0i32 { continue }
+        let text = "${g.date(day).2}"
+        let tw = ovel.widgets.text_width(t, text)
+        let i = d.node.to_u64()
+        // At the ends of the chart a number wider than its day stays inside.
+        let x = std.f32.max(std.f32.min(g.x_of(t, day.to_f32() + 0.5) - 0.5 * tw, g.x_of(t, g.days.to_f32()) - tw), t.x[g.body.to_u64()])
+        let _ = t.set_rect(d.node, x, t.y[i], tw, t.h[i])
+        t.set_text(d.node, text)
+        let rests = (g.first_weekday + day) % 7i32 >= 5i32
+        t.set_fg(d.node, if day == g.today { g.theme.accent_ink() } else if rests && step == 1i32 { mix(g.theme.surface, g.theme.text_muted, 0.72) } else { g.theme.text_muted })
+    }
+    if !all { return }
+    // Today has its number on the accent, or a dot where no number would be.
+    t.set_visible(g.pill, g.today >= 0i32)
+    let (cx, y) = (g.x_of(t, g.today.to_f32() + 0.5), t.y[g.head.to_u64()])
+    let numbered = step == 1i32 || (step == 7i32 && (g.first_weekday + g.today) % 7i32 == 0i32)
+    if numbered {
+        let high = ovel.widgets.text_height(t, 1u64) - 1.0
+        let wide = std.f32.max(high, std.f32.min(g.number_w, pitch * each - 1.0))
+        let _ = t.set_rect(g.pill, cx - 0.5 * wide, y + MONTH_H - 0.5, wide, high)
+    } else {
+        let _ = t.set_rect(g.pill, cx - 1.5, y + CHART_HEAD - 4.5, 3.0, 3.0)
+    }
+}
+
+/// The names of the months in view. That of the first one stays at the left
+/// edge until the next one pushes it away.
+fn Gantt.date_months(mut g: Gantt, mut t: ovel.core.Tree) {
+    let f = ovel.core.FONT_STRONG
+    let b = g.body.to_u64()
+    let (lo, hi) = (t.x[b] + g.scrolled.0, t.x[b] + g.scrolled.0 + t.w[b])
+    // Where a month is too narrow for its name, every other one has it, or every
+    // third or sixth or only January: always the same ones, wherever the chart is.
+    let least = (ovel.widgets.face_width(t, f, "May") + 4.0) / (28.0 * g.pitch(t))
+    let every = if least <= 1.0 { 1u32 } else if least <= 2.0 { 2u32 } else if least <= 3.0 { 3u32 } else if least <= 6.0 { 6u32 } else { 12u32 }
+    let m0 = g.month_of((g.scrolled.0 / g.pitch(t)).floor().to_i32())
+    for j in 0..MONTH_LABELS {
+        let d = g.names[j]
+        let m = m0 + j
+        let (on, from) = (m < g.months.len(), 0.0f32)
+        if on {
+            from = g.x_of(t, std.num.max(g.months[m].start, 0i32).to_f32())
+            on = from < hi
+        }
+        if on {
+            let it = g.months[m]
+            let end = g.x_of(t, if m + 1u64 < g.months.len() { g.months[m + 1u64].start } else { g.days }.to_f32())
+            let name = ovel.pickers.month_name(it.month)
+            let text = "$name ${it.year}"
+            let wide = ovel.widgets.face_width(t, f, text)
+            if wide + 6.0 > end - from {
+                text = first_of(name, 3u64)
+                wide = ovel.widgets.face_width(t, f, text)
+            }
+            on = if every == 1u32 { wide <= end - from } else { (it.month - 1u32) % every == 0u32 }
+            if on {
+                let i = d.node.to_u64()
+                let x = if every == 1u32 { std.f32.min(std.f32.max(from, lo) + 3.0, std.f32.max(end - wide - 1.0, from)) } else { from + 1.0 }
+                t.set_text(d.node, text)
+                let _ = t.set_rect(d.node, x, t.y[i], wide, t.h[i])
+            }
+        }
+        t.set_visible(d.node, on)
+    }
+}
+
+fn Gantt.shade_weekends(mut g: Gantt, mut t: ovel.core.Tree, all: bool) {
+    let pitch = g.pitch(t)
+    // Days narrower than this would make stripes of them.
+    t.set_visible(g.weekends, pitch >= 1.0)
+    let week = ((g.scrolled.0 / pitch - (5i32 - g.first_weekday).to_f32() - 2.0) / 7.0).floor().to_i32()
+    if week == g.weekend_from && !all { return }
+    g.weekend_from = week
+    let list = t.marks_of(g.weekends)
+    let n = (MOST_SPAN / 7.0).to_u64() + 3u64
+    let y = t.y[g.body.to_u64()]
+    let high = t.h[g.weekends.to_u64()]
+    let shade = mix(g.theme.surface, g.theme.text, 0.05)
+    for k in 0..n {
+        let sat = 5i32 - g.first_weekday + 7i32 * (week + k.to_i32())
+        let (a, z) = (std.num.max(sat, 0i32), std.num.min(sat + 2i32, g.days))
+        t.put_mark(list, k, if a >= z { ovel.core.NO_MARK } else { ovel.core.box_mark(g.x_of(t, a.to_f32()), y, (z - a).to_f32() * pitch, high, 0.0, shade) })
+    }
+    t.end_marks(g.weekends, list)
+}
+
+/// The marks at the ends of the bar under the pointer, or the one that is held.
+fn Gantt.stand_knobs(g: Gantt, mut t: ovel.core.Tree) {
+    let i = if g.grip is .Some(h) { h.bar } else { g.over }
+    let (x, w) = if i == NONE { (0.0f32, 0.0f32) } else { g.bar_rect(t, i) }
+    for id in [g.knobs.0, g.knobs.1] { t.set_visible(id, w >= 10.0) }
+    if w < 10.0 { return }
+    let b = g.bars[i]
+    let color = if b.task.color == 0u32 { g.theme.level() } else { b.task.color }
+    let y = g.row_y(t, i) + 0.5 * ROW_H - 2.5
+    for (id, at) in [(g.knobs.0, 2.0f32), (g.knobs.1, w - 3.5)] {
+        t.move_to(id, x + at, y)
+        let under = if at + 1.0 < w * b.task.done { color } else { mix(g.theme.surface, color, 0.3) }
+        t.set_bg(id, faded(g.theme.ink_on(under), 0.7))
+    }
+}
+
+/// The days of task `i` in words, beside the part of its bar that moves and
+/// clear of the bar: over it, or under it where there is no room above, or
+/// where only the row above has a bar in the way.
+fn Gantt.stand_hint(g: Gantt, mut t: ovel.core.Tree, i: u64) {
+    let b = g.bars[i]
+    let (from, to) = (g.day_name(b.task.from), g.day_name(b.task.to))
+    let text = if b.task.from == b.task.to { from } else { "$from \u{2013} $to" }
+    let wide = ovel.widgets.text_width(t, text) + 6.0
+    let high = ovel.widgets.text_height(t, 1u64) + 1.0
+    let (x, w) = g.bar_rect(t, i)
+    let v = g.body.to_u64()
+    let (lo, hi) = (t.x[v] + g.scrolled.0 + 1.0, t.x[v] + g.scrolled.0 + t.w[v] - 1.0)
+    // The middle is that of what is in view of the bar.
+    let near = if g.hint_part == PART_START { x } else if g.hint_part == PART_END { x + w } else { 0.5 * (std.f32.max(x, lo) + std.f32.min(x + w, hi)) }
+    let left = std.f32.max(std.f32.min(near - 0.5 * wide, hi - wide), lo)
+    let row = g.row_y(t, i)
+    let (over, under) = (row + BAR_IN - HINT_GAP - high, row + ROW_H - BAR_IN + HINT_GAP)
+    let fits_over = over >= t.y[v] + g.scrolled.1
+    let fits_under = under + high <= t.y[v] + g.scrolled.1 + t.h[v]
+    let taken_over = i > 0u64 && g.bar_meets(t, i - 1u64, left, wide)
+    let taken_under = i + 1u64 < g.bars.len() && g.bar_meets(t, i + 1u64, left, wide)
+    let down = !fits_over || (fits_under && taken_over && !taken_under)
+    let _ = t.set_rect(g.hint, left, if down { under } else { over }, wide, high)
+    t.set_text(g.hint, text)
+    t.set_visible(g.hint, true)
+}
+
+/// The bar of task `i` has a part between `x` and `x + w`.
+fn Gantt.bar_meets(g: Gantt, t: ovel.core.Tree, i: u64, x: f32, w: f32) -> bool {
+    let (bx, bw) = g.bar_rect(t, i)
+    bx < x + w && bx + bw > x
+}
+
+fn Gantt.day_name(g: Gantt, day: i32) -> str {
+    let (_, m, d) = g.date(day)
+    "$d ${first_of(ovel.pickers.month_name(m), 3u64)}"
+}
+
+// ------------------------------------------------------------------ other days
+
+/// Give a task other days, another color or another part done. Its bar glides there.
+pub fn Gantt.set_task(mut g: Gantt, mut t: ovel.core.Tree, i: u64, task: Task) requires i < g.bars.len() {
+    if g.grip is .Some(h) && h.bar == i { g.let_go(mut t) }
+    g.put(clean_task(task, g.days), i)
+    g.stand(mut t, i)
+    g.stand_knobs(mut t)
+}
+
+fn Gantt.put(mut g: Gantt, task: Task, i: u64) {
+    let b = g.bars[i]
+    b.task = task
+    b.from.go(task.from.to_f32())
+    b.to.go(task.to.to_f32() + 1.0)
+    g.bars[i] = b
+}
+
+/// What the user changed, the first of it first; `.None` when there is no more.
+pub fn Gantt.take_change(mut g: Gantt) -> Option<TaskChange> {
+    if g.changes.len() == 0u64 { return .None }
+    let c = g.changes[0]
+    for k in 1..g.changes.len() { g.changes[k - 1u64] = g.changes[k] }
+    g.changes.truncate(g.changes.len() - 1u64)
+    .Some(c)
+}
+
+/// `was` with its `part` `by` days later. A task stays in the chart and keeps
+/// at least a day.
+fn Gantt.stretched(g: Gantt, was: Task, part: u8, by: i32) -> Task {
+    if part == PART_START { return Task { from: std.num.clamp(was.from + by, 0i32, was.to), ..was } }
+    if part == PART_END { return Task { to: std.num.clamp(was.to + by, was.from, g.days - 1i32), ..was } }
+    let d = std.num.clamp(by, -was.from, g.days - 1i32 - was.to)
+    Task { from: was.from + d, to: was.to + d, ..was }
+}
+
+/// Show `days` days side by side: the day in the middle stays there.
+pub fn Gantt.zoom(mut g: Gantt, t: ovel.core.Tree, days: f32) {
+    let to = clean_span(days, g.days)
+    if g.span.rests() { g.middle = (g.across.at + 0.5 * t.w[g.body.to_u64()]) / g.pitch(t) }
+    // A scroll on its way would end at a place of the old width.
+    g.across.jump(g.across.at)
+    g.span.go(to)
+}
+
+/// Scroll so that `day` is in the middle.
+pub fn Gantt.show_day(mut g: Gantt, t: ovel.core.Tree, day: i32) {
+    let d = std.num.clamp(day, 0i32, g.days - 1i32).to_f32() + 0.5
+    if !g.span.rests() {
+        g.middle = d
+        return
+    }
+    g.across.go(std.f32.clamp(d * g.pitch(t) - 0.5 * t.w[g.body.to_u64()], 0.0, g.most(t).0))
+}
+
+/// Scroll a bar into view: of a long one the end that `part` names.
+fn Gantt.reveal(mut g: Gantt, t: ovel.core.Tree, i: u64, part: u8) {
+    let v = g.body.to_u64()
+    let (mx, my) = g.most(t)
+    let y = i.to_f32() * ROW_H
+    g.along.go(std.f32.clamp(std.f32.max(std.f32.min(g.along.goal, y), y + ROW_H - t.h[v]), 0.0, my))
+    if !g.span.rests() { return }
+    let (pitch, k) = (g.pitch(t), g.bars[i].task)
+    let (a, z) = (k.from.to_f32() * pitch - 4.0, (k.to + 1i32).to_f32() * pitch + 4.0)
+    let to = if part == PART_END { std.f32.max(std.f32.min(g.across.goal, z - 8.0), z - t.w[v]) } else { std.f32.min(std.f32.max(g.across.goal, z - t.w[v]), a) }
+    g.across.go(std.f32.clamp(to, 0.0, mx))
+}
+
+// ------------------------------------------------------------------ the pointer and the keys
+
+/// What a press at `px` on `node` takes: `.None` off the bars. For the shape
+/// of the pointer, which says by it that an end stretches.
+pub fn Gantt.part_at(g: Gantt, t: ovel.core.Tree, node: u32, px: f32) -> Option<u8> {
+    let i = g.task_at(node)
+    if i == NONE { return .None }
+    let (x, w) = g.bar_rect(t, i)
+    let at = px + t.layer_view(g.body_layer).dx - x
+    let end = std.f32.min(5.0, 0.25 * w)
+    .Some(if at < end { PART_START } else if at > w - end { PART_END } else { PART_ALL })
+}
+
+/// The pointer is over `node`: a bar there shows its ends.
+pub fn Gantt.on_hover(mut g: Gantt, mut t: ovel.core.Tree, node: u32) {
+    let i = g.task_at(node)
+    if i == g.over { return }
+    g.over = i
+    g.stand_knobs(mut t)
+}
+
+/// A button went down on `hit`. A bar takes the focus and the pointer, and
+/// so does the ground, which a drag scrolls. False when it is not on the chart.
+pub fn Gantt.on_press(mut g: Gantt, mut t: ovel.core.Tree, mut st: ovel.input.InputState, hit: u32) -> bool {
+    g.cancel(mut t)
+    g.let_go(mut t)
+    if g.part_at(t, hit, st.press_x) is .Some(part) {
+        let i = g.task_at(hit)
+        g.choose(mut t, i)
+        let cell = g.bars[i].cell
+        st.focus(cell)
+        if st.button == .Left {
+            st.capture(cell, 2.0)
+            g.grip = .Some(Grip { bar: i, part, was: g.bars[i].task, x0: st.press_x, scroll0: g.across.at, x: st.press_x, moved: false })
+        }
+        return true
+    }
+    if hit != g.body && hit != g.head && hit != g.side { return false }
+    if st.button == .Left { st.capture(hit, ovel.input.DRAG_START) }
+    true
+}
+
+/// False when the drag is of nothing here.
+pub fn Gantt.on_drag(mut g: Gantt, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    if e.node == g.body || e.node == g.head || e.node == g.side {
+        let _ = g.scroll_by(mut t, if e.node == g.side { 0.0 } else { -e.dx }, if e.node == g.head { 0.0 } else { -e.dy })
+        return true
+    }
+    let .Some(h) = g.grip else { return false }
+    if g.bars[h.bar].cell != e.node { return false }
+    g.grip = .Some(Grip { x: e.x, moved: true, ..h })
+    g.follow(mut t)
+    true
+}
+
+/// Give the bar that is held the whole days that the pointer has it at.
+fn Gantt.follow(mut g: Gantt, mut t: ovel.core.Tree) {
+    let .Some(h) = g.grip else { return }
+    let far = (h.x - h.x0 + g.across.at - h.scroll0) / g.pitch(t)
+    let by = std.f32.clamp(if far == far { far } else { 0.0 }, -1.0e6, 1.0e6).round().to_i32()
+    g.put(g.stretched(h.was, h.part, by), h.bar)
+    g.stand_knobs(mut t)
+    g.hint_part = h.part
+    g.stand_hint(mut t, h.bar)
+}
+
+/// The pointer let go: the app is told when the bar has other days now.
+pub fn Gantt.on_drop(mut g: Gantt, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    if !g.on_drag(mut t, e) { return false }
+    if g.grip is .Some(h) {
+        let k = g.bars[h.bar].task
+        if k != h.was { g.changes.push(TaskChange { task: h.bar, from: k.from, to: k.to }) }
+        g.let_go(mut t)
+    }
+    true
+}
+
+fn Gantt.let_go(mut g: Gantt, mut t: ovel.core.Tree) {
+    g.grip = .None
+    g.hint_s = 0.0
+    t.set_visible(g.hint, false)
+    g.stand_knobs(mut t)
+}
+
+/// Give the bar that is held its days back, as on Escape.
+pub fn Gantt.cancel(mut g: Gantt, mut t: ovel.core.Tree) {
+    let .Some(h) = g.grip else { return }
+    if h.moved { g.put(h.was, h.bar) }
+    g.let_go(mut t)
+}
+
+/// Scroll by so much, as far as it goes. Returns whether it moved.
+pub fn Gantt.scroll_by(mut g: Gantt, mut t: ovel.core.Tree, dx: f32, dy: f32) -> bool {
+    let (mx, my) = g.most(t)
+    let was = g.scrolled
+    // While the days change their width the chart holds its middle.
+    if dx == dx && g.span.rests() { g.across.jump(std.f32.clamp(g.across.goal + dx, 0.0, mx)) }
+    if dy == dy { g.along.jump(std.f32.clamp(g.along.goal + dy, 0.0, my)) }
+    g.roll(mut t, false)
+    g.scrolled.0 != was.0 || g.scrolled.1 != was.1
+}
+
+/// A turn of the wheel over the chart. Returns whether it moved.
+pub fn Gantt.on_wheel(mut g: Gantt, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != g.body_layer && w.layer != g.head_layer && w.layer != g.side_layer { return false }
+    g.scroll_by(mut t, w.dx, w.dy)
+}
+
+/// Make task `i` the one that Tab stops at.
+fn Gantt.choose(mut g: Gantt, mut t: ovel.core.Tree, i: u64) {
+    if i == g.current { return }
+    t.set_focusable(g.bars[g.current].cell, false)
+    t.set_focusable(g.bars[i].cell, true)
+    g.current = i
+}
+
+/// On a bar: Up, Down, Home and End go to another one; Left and Right move it
+/// by a day, with Shift they stretch its end and with Alt its start. Page Up
+/// and Page Down scroll sideways, and + and - zoom. Escape ends a drag.
+pub fn Gantt.on_key(mut g: Gantt, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    if g.grip is .Some(_) {
+        if key != ovel.input.KEY_ESCAPE { return true }
+        let _ = st.cancel_drag(t)
+        g.cancel(mut t)
+        return true
+    }
+    let i = g.task_at(st.focused)
+    if i == NONE { return false }
+    if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
+        let part = if mods == ovel.input.MOD_SHIFT { PART_END } else if mods == ovel.input.MOD_ALT { PART_START } else if mods == 0u8 { PART_ALL } else { return false }
+        let was = g.bars[i].task
+        let k = g.stretched(was, part, if key == ovel.input.KEY_LEFT { -1i32 } else { 1i32 })
+        if k != was {
+            g.put(k, i)
+            g.changes.push(TaskChange { task: i, from: k.from, to: k.to })
+        }
+        g.reveal(t, i, part)
+        g.hint_part = part
+        g.stand_hint(mut t, i)
+        g.hint_s = TOLD_S
+        return true
+    }
+    let page = 0.8 * t.w[g.body.to_u64()]
+    if key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN {
+        if g.span.rests() { g.across.go(std.f32.clamp(g.across.goal + (if key == ovel.input.KEY_PAGE_UP { -page } else { page }), 0.0, g.most(t).0)) }
+        return true
+    }
+    // The equals sign is the plus of most keyboards without Shift.
+    if key == PLUS || key == EQUALS || key == MINUS {
+        g.zoom(t, if key == MINUS { g.span.goal * 1.5 } else { g.span.goal / 1.5 })
+        return true
+    }
+    if mods != 0u8 { return false }
+    let last = g.bars.len() - 1u64
+    let to = if key == ovel.input.KEY_UP { if i > 0u64 { i - 1u64 } else { 0u64 } } else if key == ovel.input.KEY_DOWN { std.num.min(i + 1u64, last) } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { last } else { return false }
+    g.let_go(mut t)
+    g.choose(mut t, to)
+    g.reveal(t, to, PART_ALL)
+    st.focus(g.bars[to].cell)
+    true
+}
+
+const PLUS: u32 = 43u32
+const MINUS: u32 = 45u32
+const EQUALS: u32 = 61u32
+
+// ------------------------------------------------------------------ time
+
+/// Let `dt_s` pass. True while something moves, or scrolls under a bar that
+/// is held at an edge.
+pub fn Gantt.tick(mut g: Gantt, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = g.pull_edges(mut t, dt_s)
+    let zooms = !g.span.rests()
+    for i in 0..g.bars.len() {
+        let b = g.bars[i]
+        if b.from.rests() && b.to.rests() { continue }
+        let (x, y) = (b.from.step(dt_s), b.to.step(dt_s))
+        moves = moves || x || y
+        g.bars[i] = b
+        if zooms { continue }
+        g.stand(mut t, i)
+        g.draw_links_of(mut t, i)
+        if g.over == i || (g.grip is .Some(h) && h.bar == i) { g.stand_knobs(mut t) }
+    }
+    if zooms {
+        moves = g.span.step(dt_s) || moves
+        g.across.jump(std.f32.clamp(g.middle * g.pitch(t) - 0.5 * t.w[g.body.to_u64()], 0.0, g.most(t).0))
+        g.place_all(mut t)
+        g.stand_knobs(mut t)
+    }
+    if !g.across.rests() || !g.along.rests() {
+        let (x, y) = (g.across.step(dt_s), g.along.step(dt_s))
+        moves = moves || x || y
+        g.roll(mut t, false)
+    }
+    if g.hint_s > 0.0 {
+        g.hint_s = std.f32.max(g.hint_s - dt_s, 0.0)
+        if g.hint_s == 0.0 { t.set_visible(g.hint, false) }
+    }
+    // It goes along with its bar, and stays in view when the days scroll.
+    if g.grip is .Some(h) && h.moved { g.stand_hint(mut t, h.bar) } else if g.hint_s > 0.0 { g.stand_hint(mut t, g.current) }
+    moves || g.hint_s > 0.0
+}
+
+/// Scroll the days under a bar that the pointer holds at a side of the chart.
+fn Gantt.pull_edges(mut g: Gantt, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let .Some(h) = g.grip else { return false }
+    if !h.moved || !g.span.rests() { return false }
+    let v = g.body.to_u64()
+    let left = t.x[v] - t.layer_view(g.layer).dx
+    let to = std.f32.clamp(g.across.at + pull(h.x, left, left + t.w[v]) * std.f32.min(dt_s, LONGEST_S), 0.0, g.most(t).0)
+    if to == g.across.at { return false }
+    g.across.jump(to)
+    g.roll(mut t, false)
+    g.follow(mut t)
+    true
+}
+
+/// Have all that moves at its end at once.
+pub fn Gantt.finish(mut g: Gantt, mut t: ovel.core.Tree) {
+    for _ in 0..3u64 { if !g.tick(mut t, 10.0) { break } }
+}

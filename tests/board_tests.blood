@@ -1,0 +1,443 @@
+// The board of cards and the chart of tasks in board.blood.
+namespace ovel.board_tests
+
+const NO: u32 = 4294967295u32
+const NONE: u64 = 18446744073709551615u64
+const ESC: u32 = ovel.input.KEY_ESCAPE
+const SPACE: u32 = ovel.input.KEY_SPACE
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn note(s: str) -> ovel.board.Note { ovel.board.Note { title: s.clone() } }
+
+/// Three columns of 100 units with `n` cards in the first and one in the second.
+fn filled(mut t: ovel.core.Tree, n: u64) -> ovel.board.Board {
+    let b = ovel.board.board(mut t, NO, 0u16, theme(), ["To do", "Doing", "Done"], 0.0, 0.0, 312.0, 160.0)
+    for i in 0..n { let _ = b.add(mut t, 0u64, 99u64, note("Card $i")) }
+    let _ = b.add(mut t, 1u64, 0u64, ovel.board.Note { title: "Other", tag: "Tag", face: "AB" })
+    b.finish(mut t)
+    b
+}
+
+fn seen(t: ovel.core.Tree, id: u32) -> (f32, f32) {
+    let v = t.layer_view(t.layer_ids[id.to_u64()])
+    (t.x[id.to_u64()] - v.dx, t.y[id.to_u64()] - v.dy)
+}
+
+/// Press on the card's corner, 5 units in, and begin to drag to there.
+fn grab(mut b: ovel.board.Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, card: u64, x: f32, y: f32) {
+    let (cx, cy) = seen(t, b.node_of(card))
+    let hit = st.pointer_down(t, cx + 5.0, cy + 5.0, .Left, 0u8, 0u32).unwrap_or(NO)
+    assert b.on_press(mut t, mut st, hit)
+    assert st.focused == b.node_of(card)
+    move_to(mut b, mut t, mut st, x + 5.0, y + 5.0)
+}
+
+fn move_to(mut b: ovel.board.Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState, x: f32, y: f32) {
+    match st.pointer_move(t, x, y) {
+        .DragStart(d) => { assert b.on_drag(mut t, d) }
+        .Drag(d) => { assert b.on_drag(mut t, d) }
+        _ => { assert false }
+    }
+}
+
+fn drop_it(mut b: ovel.board.Board, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    match st.pointer_up(t, st.last_x, st.last_y, .Left) {
+        .Drop(d) => { assert b.on_drop(mut t, mut st, d) }
+        _ => { assert false }
+    }
+}
+
+test "board: a card is carried to another column, the others make room, and the app is told" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 4u64)
+    let other = b.cards_in(1u64)[0]
+    let rest = seen(t, b.node_of(other))
+    let first = b.cards_in(0u64)[0]
+    let second = seen(t, b.node_of(1u64))
+    grab(mut b, mut t, mut st, first, 108.0, 18.0)
+    assert b.held_card() == first && !t.shown(b.node_of(first)) && t.shown(b.air)
+    assert b.place_of(first) is .Some((0, 0))
+    b.finish(mut t)
+    // The one under it in its old column closed up, the one in the new column went down.
+    assert seen(t, b.node_of(1u64)).1 < second.1 && seen(t, b.node_of(other)).1 > rest.1
+    assert b.take_move() is .None
+    drop_it(mut b, mut t, mut st)
+    assert b.held_card() == NONE && b.cards_in(1u64).len() == 2u64 && b.cards_in(1u64)[0] == first
+    assert b.take_move() is .Some(m) && m == ovel.board.CardMove { card: first, from: 0u64, to: 1u64, index: 0u64 }
+    assert b.take_move() is .None
+    // On its way the card in the air shows, and after it the one in the column.
+    assert t.shown(b.air) && st.focused == b.node_of(first)
+    b.finish(mut t)
+    assert !t.shown(b.air) && t.shown(b.node_of(first)) && t.can_focus(b.node_of(first))
+    assert seen(t, b.node_of(first)) == rest
+    assert t.text_str(b.columns[0].count) == "3" && t.text_str(b.columns[1].count) == "2"
+}
+
+test "board: Escape puts a card back, and at rest nothing is written" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 3u64)
+    let was = seen(t, b.node_of(1u64))
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    grab(mut b, mut t, mut st, 1u64, 210.0, 60.0)
+    assert b.on_key(mut t, mut st, ESC)
+    assert b.held_card() == NONE && !st.dragging && b.tick(mut t, 0.016)
+    b.finish(mut t)
+    assert b.place_of(1u64) is .Some((0, 1)) && seen(t, b.node_of(1u64)) == was && b.take_move() is .None
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    // A card that is let go where it was is not a move.
+    grab(mut b, mut t, mut st, 1u64, was.0 + 6.0, was.1)
+    drop_it(mut b, mut t, mut st)
+    assert b.take_move() is .None
+}
+
+test "board: a move writes only the cards that it touches" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 5u64)
+    grab(mut b, mut t, mut st, 4u64, 210.0, 30.0)
+    b.finish(mut t)
+    let _ = written(mut t)
+    move_to(mut b, mut t, mut st, 217.0, 36.0)
+    // The box in the air, its shadow and the four nodes of its paper.
+    assert written(mut t) <= 6u64 && !b.tick(mut t, 0.016) && written(mut t) <= 6u64
+    assert b.held_card() == 4u64
+}
+
+test "board: the keys do what the pointer does" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 3u64)
+    assert !b.on_key(mut t, mut st, SPACE)
+    st.focus(b.node_of(0u64))
+    assert b.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == b.node_of(1u64)
+    assert !t.can_focus(b.node_of(0u64)) && t.can_focus(b.node_of(1u64))
+    assert b.on_key(mut t, mut st, ovel.input.KEY_END) && st.focused == b.node_of(2u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && st.focused == b.node_of(3u64)
+    // The last column is empty: the focus has nowhere to go there, a card has.
+    assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && st.focused == b.node_of(3u64)
+    assert b.on_key(mut t, mut st, SPACE) && b.held_card() == 3u64 && t.shown(st.focused)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    b.finish(mut t)
+    assert b.on_key(mut t, mut st, ESC) && b.take_move() is .None && b.place_of(3u64) is .Some((1, 0))
+    b.finish(mut t)
+    assert st.focused == b.node_of(3u64) && t.can_focus(st.focused)
+    assert b.on_key(mut t, mut st, SPACE) && b.on_key(mut t, mut st, ovel.input.KEY_LEFT)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_END) && b.on_key(mut t, mut st, ovel.input.KEY_UP)
+    // Tab does not leave a card in the air.
+    assert b.on_key(mut t, mut st, ovel.input.KEY_TAB) && b.held_card() == 3u64
+    assert b.on_key(mut t, mut st, SPACE)
+    assert b.take_move() is .Some(m) && m == ovel.board.CardMove { card: 3u64, from: 1u64, to: 0u64, index: 2u64 }
+    b.finish(mut t)
+    assert st.focused == b.node_of(3u64) && b.cards_in(0u64)[3] == 2u64 && !b.on_key(mut t, mut st, 97u32)
+}
+
+test "board: a full column scrolls, also under a card that is held at its edge" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 30u64)
+    let layer = b.columns[0].layer
+    let view = b.columns[0].view
+    assert b.on_wheel(mut t, ovel.input.Wheel { layer, view, dx: 0.0, dy: 50.0 })
+    assert t.layers[layer.to_u64()].scroll_y == 50.0
+    assert !b.on_wheel(mut t, ovel.input.Wheel { layer: 0u16, view, dx: 0.0, dy: 50.0 })
+    assert b.on_wheel(mut t, ovel.input.Wheel { layer, view, dx: 0.0, dy: -900.0 }) && t.layers[layer.to_u64()].scroll_y == 0.0
+    assert !b.on_wheel(mut t, ovel.input.Wheel { layer, view, dx: 0.0, dy: -1.0 })
+    grab(mut b, mut t, mut st, 0u64, 4.0, 150.0)
+    for _ in 0..30u64 { assert b.tick(mut t, 0.03) }
+    assert t.layers[layer.to_u64()].scroll_y > 60.0
+    for _ in 0..400u64 { let _ = b.tick(mut t, 0.05) }
+    // At the end it stops, and no frame is asked for.
+    assert !b.tick(mut t, 0.05)
+    drop_it(mut b, mut t, mut st)
+    b.finish(mut t)
+    assert b.place_of(0u64) is .Some((0, i)) && i >= 28u64
+    // Keys bring a card that is out of view into it.
+    assert b.on_key(mut t, mut st, ovel.input.KEY_HOME)
+    b.finish(mut t)
+    assert t.layers[layer.to_u64()].scroll_y == 0.0
+}
+
+test "board: many columns scroll sideways" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = ovel.board.board(mut t, NO, 0u16, theme(), ["a", "b", "c", "d", "e", "f"], 0.0, 0.0, 200.0, 100.0)
+    for c in 0..6u64 { let _ = b.add(mut t, c, 0u64, note("x")) }
+    b.finish(mut t)
+    st.focus(b.node_of(0u64))
+    for _ in 0..5u64 { assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT) }
+    b.finish(mut t)
+    let (x, _) = seen(t, b.node_of(5u64))
+    assert x >= 0.0 && x < 200.0
+    assert b.on_wheel(mut t, ovel.input.Wheel { layer: b.inner, view: b.node, dx: -1000.0, dy: 0.0 }) && seen(t, b.node_of(0u64)).0 == 4.0
+}
+
+test "board: cards come and go by call, also while one is held" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let b = filled(mut t, 4u64)
+    let nodes = t.len()
+    grab(mut b, mut t, mut st, 2u64, 4.0, seen(t, b.node_of(2u64)).1 + 6.0)
+    let new = b.add(mut t, 0u64, 0u64, note("New"))
+    assert b.place_of(2u64) is .Some((0, 3)) && b.remove(mut t, 0u64) && b.remove(mut t, 1u64)
+    assert b.place_of(2u64) is .Some((0, 1))
+    assert b.on_key(mut t, mut st, ESC)
+    b.finish(mut t)
+    assert b.cards_in(0u64).len() == 3u64 && b.cards_in(0u64)[0] == new && b.cards_in(0u64)[1] == 2u64
+    assert !b.remove(mut t, 0u64) && !b.remove(mut t, 999u64) && b.node_of(0u64) == NO && b.place_of(0u64) is .None
+    // The one that is held can go too.
+    grab(mut b, mut t, mut st, 2u64, 210.0, 50.0)
+    assert b.remove(mut t, 2u64) && b.held_card() == NONE
+    b.finish(mut t)
+    assert !t.shown(b.air) && b.cards_in(0u64).len() == 2u64
+    // Papers that are free are used again.
+    for _ in 0..40u64 {
+        let c = b.add(mut t, 0u64, 0u64, note("Again"))
+        b.finish(mut t)
+        let _ = b.remove(mut t, c)
+        b.finish(mut t)
+    }
+    assert t.len() <= nodes + 16u64
+    assert b.move_card(mut t, new, 2u64, 50u64) && b.take_move() is .None && !b.move_card(mut t, new, 3u64, 0u64) && !b.move_card(mut t, 0u64, 0u64, 0u64)
+    b.finish(mut t)
+    assert b.place_of(new) is .Some((2, 0)) && t.shown(b.node_of(new))
+}
+
+test "board: wrong and empty input is safe" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let none = ovel.board.board(mut t, NO, 0u16, theme(), [], 0.0, 0.0, 100.0, 50.0)
+    assert !none.tick(mut t, 0.1) && !none.on_key(mut t, mut st, SPACE) && !none.on_press(mut t, mut st, none.node)
+    let b = ovel.board.board(mut t, NO, 0u16, theme(), ["Ein sehr langer Name f\u{00FC}r eine Spalte"], 0.0, 0.0, 90.0, 60.0)
+    let long = b.add(mut t, 0u64, NONE, ovel.board.Note { title: "\u{0414}\u{043B}\u{0438}\u{043D}\u{043D}\u{043E}\u{0435}\u{0414}\u{043B}\u{0438}\u{043D}\u{043D}\u{043E}\u{0435}\u{0414}\u{043B}\u{0438}\u{043D}\u{043D}\u{043E}\u{0435}\u{0414}\u{043B}\u{0438}\u{043D}\u{043D}\u{043E}\u{0435} \u{0441}\u{043B}\u{043E}\u{0432}\u{043E}\nand\tmore of it than two lines hold", tag: "\u{0414}\u{043B}\u{0438}\u{043D}\u{043D}\u{0430}\u{044F} \u{043C}\u{0435}\u{0442}\u{043A}\u{0430} here", face: "\u{0410}\u{0411}\u{0412}\u{0413}" })
+    let p = b.slot_of(long).paper
+    let _ = std.bytes.validate_utf8(t.text(p.title))?
+    let _ = std.bytes.validate_utf8(t.text(p.tag))?
+    assert t.text_str(p.face) == "\u{0410}\u{0411}"
+    let w = t.w[p.title.to_u64()]
+    assert ovel.widgets.wrapped_lines(t, t.text(p.title), w) == 2u64
+    let _ = b.add(mut t, 0u64, 0u64, note(""))
+    b.finish(mut t)
+    let nan: f32 = 0.0 / 0.0
+    let _ = b.on_wheel(mut t, ovel.input.Wheel { layer: b.columns[0].layer, view: b.columns[0].view, dx: nan, dy: nan })
+    assert b.columns[0].scrolled == 0.0
+    // Far outside the window a card still has a place.
+    grab(mut b, mut t, mut st, long, 1.0e7, -1.0e7)
+    drop_it(mut b, mut t, mut st)
+    assert b.place_of(long) is .Some((0, 0))
+}
+
+// ------------------------------------------------------------------ the chart
+
+fn task(from: i32, to: i32) -> ovel.board.Task { ovel.board.Task { from, to, done: 0.5 } }
+
+/// 60 days from Monday, 1 March 2027, on: ten units a day, 20 of them in view.
+fn chart(mut t: ovel.core.Tree) -> ovel.board.Gantt {
+    let names = ["One", "Two", "Three"]
+    ovel.board.gantt(mut t, NO, 0u16, theme(), (2027u32, 3u32, 1u32), 60u64, 4i32, names, [task(1i32, 3i32), task(4i32, 9i32), task(2i32, 2i32)], [(0u64, 1u64), (1u64, 2u64), (1u64, 1u64), (0u64, 9u64)], 0.0, 0.0, 250.5, 120.0, 50.0, 20.0)
+}
+
+/// Press at `part` of 1 along bar `i`, and go `days` days from there.
+fn pull_bar(mut g: ovel.board.Gantt, mut t: ovel.core.Tree, mut st: ovel.input.InputState, i: u64, part: f32, days: f32) {
+    let id = g.bar_node(i)
+    let (x, y) = seen(t, id)
+    let px = x + part * t.w[id.to_u64()]
+    let hit = st.pointer_down(t, px, y + 4.0, .Left, 0u8, 0u32).unwrap_or(NO)
+    assert g.on_press(mut t, mut st, hit)
+    match st.pointer_move(t, px + 10.0 * days, y + 4.0) {
+        .DragStart(d) => { assert g.on_drag(mut t, d) }
+        _ => { assert false }
+    }
+}
+
+fn let_go(mut g: ovel.board.Gantt, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    match st.pointer_up(t, st.last_x, st.last_y, .Left) {
+        .Drop(d) => { assert g.on_drop(mut t, d) }
+        _ => { assert false }
+    }
+}
+
+test "chart: a bar moves and stretches in whole days, and the app is told" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let g = chart(mut t)
+    assert g.links.len() == 2u64
+    pull_bar(mut g, mut t, mut st, 1u64, 0.5, 2.3)
+    assert g.task(1u64).from == 6i32 && g.task(1u64).to == 11i32 && t.shown(g.hint) && t.text_str(g.hint) == "7 Mar \u{2013} 12 Mar"
+    assert g.take_change() is .None
+    let_go(mut g, mut t, mut st)
+    assert g.take_change() is .Some(c) && c == ovel.board.TaskChange { task: 1u64, from: 6i32, to: 11i32 } && g.take_change() is .None
+    g.finish(mut t)
+    assert !t.shown(g.hint) && seen(t, g.bar_node(1u64)).0 == 111.0
+    pull_bar(mut g, mut t, mut st, 1u64, 0.98, -3.0)
+    let_go(mut g, mut t, mut st)
+    assert g.task(1u64).from == 6i32 && g.task(1u64).to == 8i32
+    g.finish(mut t)
+    // An end does not pass the other one.
+    pull_bar(mut g, mut t, mut st, 1u64, 0.02, 9.0)
+    assert g.task(1u64).from == 8i32 && g.task(1u64).to == 8i32
+    assert g.on_key(mut t, mut st, ESC, 0u8) && !st.dragging && g.task(1u64).from == 6i32
+    // Nor does a bar leave the chart.
+    pull_bar(mut g, mut t, mut st, 0u64, 0.5, -30.0)
+    assert g.task(0u64).from == 0i32 && g.task(0u64).to == 2i32
+}
+
+/// The days beside bar `i` are in view and touch no part of the bar.
+fn hint_is_clear(g: ovel.board.Gantt, t: ovel.core.Tree, i: u64) {
+    let (x, y) = seen(t, g.hint)
+    let (w, h) = (t.w[g.hint.to_u64()], t.h[g.hint.to_u64()])
+    let (_, by) = seen(t, g.bar_node(i))
+    let v = g.body.to_u64()
+    assert t.shown(g.hint) && (y + h <= by || y >= by + t.h[g.bar_node(i).to_u64()])
+    assert x >= t.x[v] && x + w <= t.x[v] + t.w[v] && y >= t.y[v] && y + h <= t.y[v] + t.h[v]
+}
+
+test "chart: the days beside a held bar are clear of it, near the part that moves" {
+    for i in 0..3u64 {
+        for (part, days) in [(0.02f32, 1.0f32), (0.5, 1.0), (0.98, 1.0), (0.5, -9.0), (0.5, 14.0)] {
+            let t = ovel.core.Tree.new()
+            let st = ovel.input.InputState.new()
+            let g = chart(mut t)
+            pull_bar(mut g, mut t, mut st, i, part, days)
+            hint_is_clear(g, t, i)
+            for _ in 0..12u64 {
+                let _ = g.tick(mut t, 0.016)
+                hint_is_clear(g, t, i)
+            }
+        }
+    }
+    // Far from the sides its middle is at the end that is held.
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let g = chart(mut t)
+    pull_bar(mut g, mut t, mut st, 1u64, 0.98, 2.0)
+    g.finish(mut t)
+    let (bar, hint) = (g.bar_node(1u64).to_u64(), g.hint.to_u64())
+    assert std.f32.abs(t.x[hint] + 0.5 * t.w[hint] - t.x[bar] - t.w[bar]) < 0.1
+}
+
+test "chart: the days scroll under a bar that is held at a side" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let g = chart(mut t)
+    // The middle of the bar goes from 120 to 245, and the chart ends at 250.
+    pull_bar(mut g, mut t, mut st, 1u64, 0.5, 12.5)
+    let was = g.task(1u64)
+    for _ in 0..20u64 {
+        assert g.tick(mut t, 0.03)
+        hint_is_clear(g, t, 1u64)
+    }
+    assert g.scrolled.0 > 40.0 && g.task(1u64).from > was.from + 3i32 && g.task(1u64).to - g.task(1u64).from == 5i32
+    for _ in 0..200u64 { let _ = g.tick(mut t, 0.05) }
+    // At the last day it stops, and no frame is asked for.
+    assert !g.tick(mut t, 0.05) && g.scrolled.0 == 400.0 && g.task(1u64).to == 59i32
+    hint_is_clear(g, t, 1u64)
+    let_go(mut g, mut t, mut st)
+    assert g.take_change() is .Some(c) && c.to == 59i32 && !t.shown(g.hint)
+    g.finish(mut t)
+    // Back at the other side, with Escape on the way.
+    let far = g.scrolled.0
+    pull_bar(mut g, mut t, mut st, 1u64, 0.5, -16.5)
+    for _ in 0..20u64 { assert g.tick(mut t, 0.03) }
+    assert g.scrolled.0 < far - 40.0
+    assert g.on_key(mut t, mut st, ESC, 0u8) && g.task(1u64).to == 59i32 && g.take_change() is .None && !t.shown(g.hint)
+}
+
+test "chart: the keys move, stretch, zoom and go to other bars" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let g = chart(mut t)
+    assert !g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8)
+    st.focus(g.bar_node(0u64))
+    assert g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) && g.take_change() is .Some(a) && a.from == 2i32 && a.to == 4i32
+    assert g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_SHIFT) && g.take_change() is .Some(b) && b.from == 2i32 && b.to == 5i32
+    assert g.on_key(mut t, mut st, ovel.input.KEY_LEFT, ovel.input.MOD_ALT) && g.take_change() is .Some(c) && c.from == 1i32 && c.to == 5i32
+    assert g.on_key(mut t, mut st, ovel.input.KEY_END, 0u8) && st.focused == g.bar_node(2u64) && t.can_focus(st.focused) && !t.can_focus(g.bar_node(0u64))
+    // A day is the least, and that is no change.
+    assert g.on_key(mut t, mut st, ovel.input.KEY_LEFT, ovel.input.MOD_SHIFT) && g.take_change() is .None
+    for _ in 0..40u64 { let _ = g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) }
+    g.finish(mut t)
+    let (x, _) = seen(t, g.bar_node(2u64))
+    assert x >= 50.0 && x < 240.0 && g.task(2u64).from == 42i32
+    assert g.on_key(mut t, mut st, 45u32, 0u8) && g.tick(mut t, 0.016)
+    g.finish(mut t)
+    assert g.span.at == 30.0
+}
+
+test "chart: at rest nothing is written, and a bar that moves writes few nodes" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let g = chart(mut t)
+    g.finish(mut t)
+    let _ = written(mut t)
+    assert !g.tick(mut t, 0.016) && written(mut t) == 0u64
+    st.focus(g.bar_node(2u64))
+    assert g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) && g.tick(mut t, 0.016)
+    // The bar and its part done, the links and the days beside it.
+    assert written(mut t) <= 4u64
+    for _ in 0..200u64 { let _ = g.tick(mut t, 0.016) }
+    let _ = written(mut t)
+    assert !g.tick(mut t, 0.016) && written(mut t) == 0u64
+    // A small scroll moves layers and hardly a label.
+    assert g.scroll_by(mut t, 3.0, 0.0) && written(mut t) <= 6u64
+}
+
+test "chart: the head has the right days, at each width and scroll" {
+    let t = ovel.core.Tree.new()
+    let g = ovel.board.gantt(mut t, NO, 0u16, theme(), (2027u32, 12u32, 30u32), 900u64, 2i32, ["a"], [task(0i32, 1i32)], [], 0.0, 0.0, 250.5, 90.0, 50.0, 10.0)
+    assert g.date(0i32) == (2027u32, 12u32, 30u32) && g.date(2i32) == (2028u32, 1u32, 1u32) && g.date(61i32) == (2028u32, 2u32, 29u32) && g.date(62i32) == (2028u32, 3u32, 1u32)
+    for (span, day) in [(10.0f32, 400i32), (30.0, 61), (90.0, 700), (366.0, 450), (5.0, 899), (10.0, 0)] {
+        g.zoom(t, span)
+        g.finish(mut t)
+        g.show_day(t, day)
+        g.finish(mut t)
+        let pitch = 200.0 / g.span.at
+        let shown = 0u64
+        for d in g.labels {
+            if !t.shown(d.node) { continue }
+            shown = shown + 1u64
+            assert t.text_str(d.node) == "${g.date(d.day).2}"
+            let middle = seen(t, d.node).0 + 0.5 * t.w[d.node.to_u64()]
+            let at = 50.0 + (d.day.to_f32() + 0.5) * pitch - g.scrolled.0
+            assert std.f32.abs(middle - at) < 0.1 || d.day == 0i32 || d.day == 899i32
+        }
+        // Each day in view has its label, or each Monday, or none has.
+        if span <= 10.0 { assert shown.to_f32() >= span - 1.0 }
+        if span == 366.0 { assert shown == 0u64 }
+        let months = 0u64
+        for d in g.names { if t.shown(d.node) { months = months + 1u64 } }
+        assert months >= 1u64
+    }
+}
+
+test "chart: wrong and empty input is safe" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let nan: f32 = 0.0 / 0.0
+    let none = ovel.board.gantt(mut t, NO, 0u16, theme(), (2027u32, 2u32, 31u32), 0u64, -5i32, [], [], [], 0.0, 0.0, 100.0, 60.0, nan, nan)
+    none.zoom(t, nan)
+    none.finish(mut t)
+    assert !none.tick(mut t, 0.1) && !none.on_key(mut t, mut st, SPACE, 0u8) && !t.shown(none.line) && none.date(0i32) == (2027u32, 2u32, 28u32)
+    let odd = [ovel.board.Task { from: -2147483648i32, to: 2147483647i32, done: nan }, ovel.board.Task { from: 30i32, to: 3i32, done: 1.0e9 }]
+    let g = ovel.board.gantt(mut t, NO, 0u16, theme(), (2027u32, 2u32, 1u32), NONE, 2147483647i32, ["a very long name that does not fit", "b"], odd, [(1u64, 0u64)], 0.0, 0.0, 200.0, 50.0, 60.0, 1.0e30)
+    assert g.task(0u64).from == 0i32 && g.task(0u64).to == 3659i32 && g.task(0u64).done == 0.0
+    assert g.task(1u64).from == 30i32 && g.task(1u64).to == 30i32 && g.task(1u64).done == 1.0
+    assert g.span.at == ovel.board.MOST_SPAN
+    assert !g.scroll_by(mut t, nan, nan) && g.scroll_by(mut t, 1.0e30, 0.0)
+    g.set_task(mut t, 0u64, task(9i32, -4i32))
+    g.finish(mut t)
+    assert g.task(0u64).from == 9i32 && g.task(0u64).to == 9i32
+    st.focus(g.bar_node(0u64))
+    assert g.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) && g.task(0u64).from == 10i32
+}

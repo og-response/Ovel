@@ -1,0 +1,511 @@
+namespace ovel.nodes_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+fn plug(name: str, kind: u64) -> ovel.nodes.Plug { ovel.nodes.Plug { name: name.clone(), kind } }
+
+fn editor(mut t: ovel.core.Tree) -> ovel.nodes.NodeEditor {
+    ovel.nodes.node_editor(mut t, NO, 0u16, theme(), [0x5C9DFFFFu32, 0xE0A04AFF], 10.0, 20.0, 400.0, 300.0)
+}
+
+/// Three cards in a row, each with an input and an output of kind 0; the
+/// last one has an input of kind 1 too.
+fn three(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor) -> (u32, u32, u32) {
+    let a = e.add(mut t, ovel.icons.STAR, 0u32, "One", [plug("in", 0u64)], [plug("out", 0u64)], 10.0, 10.0)
+    let b = e.add(mut t, ovel.icons.STAR, 0u32, "Two", [plug("in", 0u64)], [plug("out", 0u64)], 140.0, 10.0)
+    let c = e.add(mut t, ovel.icons.STAR, 0u32, "Three", [plug("in", 0u64), plug("text", 1u64)], [plug("out", 0u64)], 270.0, 10.0)
+    (a, b, c)
+}
+
+/// Where an input or output is in the window.
+fn spot(t: ovel.core.Tree, e: ovel.nodes.NodeEditor, card: u32, i: u64, out: bool) -> (f32, f32) {
+    let c = card.to_u64()
+    let d = (if out { e.cards[c].outs[i].dot } else { e.cards[c].ins[i].dot }).to_u64()
+    let v = t.layer_view(t.layer_ids[d])
+    (t.x[d] + 0.5 * t.w[d] - v.dx, t.y[d] + 0.5 * t.h[d] - v.dy)
+}
+
+fn press(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor, mut st: ovel.input.InputState, at: (f32, f32), mods: u8) {
+    let hit = st.pointer_down(t, at.0, at.1, .Left, mods, 0u32) ?? NO
+    if e.on_press(mut t, hit, at.0, at.1, mods) is .Some(h) { st.capture(h.0, h.1) }
+}
+
+fn move_to(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor, mut st: ovel.input.InputState, at: (f32, f32)) -> bool {
+    match st.pointer_move(t, at.0, at.1) {
+        .DragStart(d) => e.on_drag(mut t, d),
+        .Drag(d) => e.on_drag(mut t, d),
+        _ => false,
+    }
+}
+
+fn release(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor, mut st: ovel.input.InputState, at: (f32, f32)) -> bool {
+    match st.pointer_up(t, at.0, at.1, .Left) {
+        .Drop(d) => e.on_drop(mut t, d),
+        .Click(n) => e.on_click(mut t, n),
+        .Nothing => false,
+    }
+}
+
+fn drag(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor, mut st: ovel.input.InputState, from: (f32, f32), to: (f32, f32), mods: u8) {
+    press(mut t, mut e, mut st, from, mods)
+    let _ = move_to(mut t, mut e, mut st, (0.5 * (from.0 + to.0), 0.5 * (from.1 + to.1)))
+    let _ = move_to(mut t, mut e, mut st, to)
+    let _ = release(mut t, mut e, mut st, to)
+}
+
+fn settle(mut t: ovel.core.Tree, mut e: ovel.nodes.NodeEditor) { for _ in 0..60u64 { let _ = e.tick(mut t, 0.016) } }
+
+fn told(mut e: ovel.nodes.NodeEditor) -> Vec<ovel.nodes.Change> {
+    let out = Vec.new<ovel.nodes.Change>()
+    while e.next_change() is .Some(c) { out.push(c) }
+    out
+}
+
+test "nodes: links are checked by kind and for a circle" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, c) = three(mut t, mut e)
+    assert e.link(mut t, a, 0u64, b, 0u64) == .Fits && e.link(mut t, b, 0u64, c, 0u64) == .Fits
+    assert e.check(a, 0u64, c, 1u64) == .WrongKind && e.check(c, 0u64, a, 0u64) == .Circle && e.check(a, 0u64, a, 0u64) == .Circle
+    assert e.check(a, 1u64, b, 0u64) == .Nowhere && e.check(a, 0u64, 77u32, 0u64) == .Nowhere && e.check(NO, 0u64, a, 0u64) == .Nowhere
+    assert e.link(mut t, c, 0u64, a, 0u64) == .Circle && e.count() == (3u64, 2u64)
+    e.set_rule(0u64, 1u64, true)
+    assert e.check(a, 0u64, c, 1u64) == .Fits
+    e.set_rule(0u64, 1u64, false)
+    e.set_rule(0u64, 0u64, false)
+    assert e.check(a, 0u64, c, 1u64) == .WrongKind && e.check(a, 0u64, c, 0u64) == .WrongKind
+    // An input takes one link, and the same one again changes nothing.
+    e.set_rule(0u64, 0u64, true)
+    assert e.link(mut t, a, 0u64, c, 0u64) == .Fits && e.source(c, 0u64) == .Some((a, 0u64)) && e.count() == (3u64, 2u64)
+    let _ = written(mut t)
+    assert e.link(mut t, a, 0u64, c, 0u64) == .Fits && written(mut t) == 0u64
+    assert e.unlink(mut t, c, 0u64) && !e.unlink(mut t, c, 0u64) && e.source(c, 0u64) is .None
+    // What the app does itself it is not told.
+    assert told(mut e).len() == 0u64
+}
+
+test "nodes: to move a card writes it, its links and the map alone" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, c) = three(mut t, mut e)
+    let _ = e.link(mut t, a, 0u64, b, 0u64)
+    let _ = e.link(mut t, b, 0u64, c, 0u64)
+    let _ = written(mut t)
+    e.move_card(mut t, a, 20.0, 60.0)
+    let other = e.cards[c.to_u64()].root
+    for id in t.dirty_queue {
+        assert e.card_of(t, id) == a || id == e.wires[0].node || id == e.map_marks || id == e.map_frame
+        assert id != other && id != e.wires[1].node
+    }
+    assert written(mut t) <= 18u64
+    // The end of the link is where the output is now.
+    let list = t.marks_of(e.wires[0].node)
+    let first = t.mark_at(list, 0u64)
+    assert near(first.a, 20.0 + ovel.nodes.CARD_W) && near(first.b, 60.0 + ovel.nodes.HEAD_H + 5.0)
+    e.move_card(mut t, a, 20.0, 60.0)
+    assert written(mut t) == 0u64 && !e.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "nodes: a drag moves all that is chosen, and the app is told once" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, b, c) = three(mut t, mut e)
+    press(mut t, mut e, mut st, (60.0, 40.0), 0u8)
+    assert st.focused == e.view && release(mut t, mut e, mut st, (60.0, 40.0)) && e.chosen() == [a]
+    press(mut t, mut e, mut st, (190.0, 40.0), ovel.input.MOD_SHIFT)
+    let _ = release(mut t, mut e, mut st, (190.0, 40.0))
+    assert e.chosen() == [a, b]
+    let _ = told(mut e)
+    drag(mut t, mut e, mut st, (190.0, 40.0), (200.0, 70.0), 0u8)
+    assert e.place(a) == (20.0, 40.0) && e.place(b) == (150.0, 40.0) && e.place(c) == (270.0, 10.0)
+    assert told(mut e) == [.Moved { card: a, x: 20.0, y: 40.0 }, .Moved { card: b, x: 150.0, y: 40.0 }]
+    // Escape in the middle puts them back.
+    press(mut t, mut e, mut st, (190.0, 70.0), 0u8)
+    assert move_to(mut t, mut e, mut st, (250.0, 150.0)) && e.place(a) != (20.0, 40.0)
+    assert e.on_key(mut t, e.view, ovel.input.KEY_ESCAPE, 0u8) && e.place(a) == (20.0, 40.0) && told(mut e).len() == 0u64
+    let _ = st.cancel_drag(t)
+    // A click on one of several leaves that one.
+    press(mut t, mut e, mut st, (70.0, 70.0), 0u8)
+    let _ = release(mut t, mut e, mut st, (70.0, 70.0))
+    assert e.chosen() == [a]
+}
+
+test "nodes: the ground moves the view and writes no card" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, _, _) = three(mut t, mut e)
+    let _ = written(mut t)
+    let was = spot(t, e, a, 0u64, true)
+    drag(mut t, mut e, mut st, (200.0, 200.0), (233.0, 180.0), 0u8)
+    let now = spot(t, e, a, 0u64, true)
+    assert near(now.0 - was.0, 33.0) && near(now.1 - was.1, -20.0) && e.place(a) == (10.0, 10.0)
+    // The frame on the map is all that is written.
+    assert written(mut t) <= 1u64
+}
+
+test "nodes: a frame chooses what it touches" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, b, _) = three(mut t, mut e)
+    press(mut t, mut e, mut st, (15.0, 130.0), ovel.input.MOD_SHIFT)
+    assert move_to(mut t, mut e, mut st, (170.0, 35.0)) && e.chosen() == [a, b] && t.shown(e.frame)
+    assert move_to(mut t, mut e, mut st, (50.0, 35.0)) && e.chosen() == [a]
+    assert release(mut t, mut e, mut st, (50.0, 35.0)) && !t.shown(e.frame) && told(mut e) == [.Chosen]
+}
+
+test "nodes: a line from an output links, is refused, and is taken out again" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, b, c) = three(mut t, mut e)
+    drag(mut t, mut e, mut st, spot(t, e, a, 0u64, true), spot(t, e, b, 0u64, false), 0u8)
+    assert told(mut e) == [.Linked { from: a, output: 0u64, to: b, input: 0u64 }] && e.source(b, 0u64) == .Some((a, 0u64))
+    // Let go on the card, it goes to the input that takes it.
+    drag(mut t, mut e, mut st, spot(t, e, b, 0u64, true), (320.0, 50.0), 0u8)
+    assert told(mut e) == [.Linked { from: b, output: 0u64, to: c, input: 0u64 }]
+    // Another kind: it is shown while it is held, and goes back.
+    let to = spot(t, e, c, 1u64, false)
+    press(mut t, mut e, mut st, spot(t, e, a, 0u64, true), 0u8)
+    assert move_to(mut t, mut e, mut st, to) && t.shown(e.chip) && t.text_str(e.chip) == "Another kind"
+    assert t.mark_at(t.marks_of(e.loose), 0u64).color == theme().danger
+    assert release(mut t, mut e, mut st, to) && e.tick(mut t, 0.016)
+    settle(mut t, mut e)
+    assert !t.shown(e.loose) && !t.shown(e.chip) && !e.tick(mut t, 0.016)
+    assert told(mut e) == [.Refused { from: a, output: 0u64, to: c, input: 1u64, why: .WrongKind }]
+    // A circle.
+    drag(mut t, mut e, mut st, spot(t, e, c, 0u64, true), spot(t, e, a, 0u64, false), 0u8)
+    assert told(mut e) == [.Refused { from: c, output: 0u64, to: a, input: 0u64, why: .Circle }] && e.count() == (3u64, 2u64)
+    settle(mut t, mut e)
+    // From an input one takes the link out: back in, to another input, or away.
+    let end = spot(t, e, b, 0u64, false)
+    drag(mut t, mut e, mut st, end, (end.0 + 1.0, end.1 + 5.0), 0u8)
+    assert told(mut e).len() == 0u64 && t.shown(e.wires[0].node)
+    drag(mut t, mut e, mut st, end, spot(t, e, c, 0u64, false), 0u8)
+    assert told(mut e) == [.Unlinked { from: a, output: 0u64, to: b, input: 0u64 }, .Unlinked { from: b, output: 0u64, to: c, input: 0u64 }, .Linked { from: a, output: 0u64, to: c, input: 0u64 }]
+    drag(mut t, mut e, mut st, spot(t, e, c, 0u64, false), (200.0, 250.0), 0u8)
+    assert told(mut e) == [.Unlinked { from: a, output: 0u64, to: c, input: 0u64 }] && e.count() == (3u64, 0u64)
+}
+
+test "nodes: a link is chosen by a click and cut by Delete, a card goes with its links" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, b, c) = three(mut t, mut e)
+    let _ = e.link(mut t, a, 0u64, b, 0u64)
+    let _ = e.link(mut t, b, 0u64, c, 0u64)
+    let (p, q) = (spot(t, e, a, 0u64, true), spot(t, e, b, 0u64, false))
+    let mid = (0.5 * (p.0 + q.0), p.1 + 2.0)
+    press(mut t, mut e, mut st, mid, 0u8)
+    assert release(mut t, mut e, mut st, mid) && e.wires[0].chosen && !e.wires[1].chosen
+    let _ = told(mut e)
+    assert e.on_key(mut t, e.view, ovel.input.KEY_DELETE, 0u8)
+    assert told(mut e) == [.Unlinked { from: a, output: 0u64, to: b, input: 0u64 }] && e.cards[a.to_u64()].outs[0].links == 0u64
+    assert !e.on_key(mut t, e.view, ovel.input.KEY_DELETE, 0u8)
+    e.choose_only(mut t, b)
+    assert e.on_key(mut t, e.view, ovel.input.KEY_DELETE, 0u8)
+    assert told(mut e) == [.Unlinked { from: b, output: 0u64, to: c, input: 0u64 }, .Removed { card: b }]
+    assert !e.has(b) && e.count() == (2u64, 0u64) && !t.shown(e.cards[b.to_u64()].root)
+    // The next card of that shape takes its nodes, and is as new.
+    let n = t.len()
+    let d = e.add(mut t, ovel.icons.HEART, 0u32, "Four", [plug("in", 1u64)], [plug("out", 1u64)], 0.0, 100.0)
+    assert d == b && t.len() == n && t.text_str(e.cards[d.to_u64()].title) == "Four" && e.state(d) == ovel.nodes.WAITING && e.chosen().len() == 0u64
+}
+
+test "nodes: the wheel zooms around the pointer, and all fits in" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let e = editor(mut t)
+    let (a, _, c) = three(mut t, mut e)
+    let p = spot(t, e, a, 0u64, true)
+    assert e.on_wheel(mut t, p.0, p.1, 0.0, -48.0, 0u8) && e.tick(mut t, 0.05)
+    let mid = spot(t, e, a, 0u64, true)
+    assert e.k > 1.0 && std.f32.abs(mid.0 - p.0) < 0.6 && std.f32.abs(mid.1 - p.1) < 0.6
+    settle(mut t, mut e)
+    let end = spot(t, e, a, 0u64, true)
+    assert e.k == e.at().0 && e.k > 1.4 && std.f32.abs(end.0 - p.0) < 0.6 && !e.tick(mut t, 0.016)
+    for _ in 0..40u64 { let _ = e.on_wheel(mut t, p.0, p.1, 0.0, 500.0, 0u8) }
+    settle(mut t, mut e)
+    assert e.k == 0.25 && !t.shown(e.cards[0].line)
+    for _ in 0..40u64 { let _ = e.on_wheel(mut t, p.0, p.1, 0.0, -500.0, 0u8) }
+    settle(mut t, mut e)
+    assert e.k == 2.5 && t.shown(e.cards[0].line)
+    assert !e.on_wheel(mut t, 5.0, 5.0, 0.0, 10.0, 0u8)
+    e.move_card(mut t, c, 900.0, 700.0)
+    e.fit(mut t, false)
+    for card in [a, c] {
+        let i = e.cards[card.to_u64()].root.to_u64()
+        let v = t.layer_view(e.plane)
+        assert t.x[i] - v.dx >= 10.0 && t.x[i] + t.w[i] - v.dx <= 410.0 && t.y[i] - v.dy >= 20.0 && t.y[i] + t.h[i] - v.dy <= 320.0
+    }
+    assert e.at() == (e.k, e.px, e.py) && e.k < 0.5
+}
+
+test "nodes: the map and the bar move the view" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let _ = three(mut t, mut e)
+    let m = e.map.to_u64()
+    let (x, y) = (t.x[m] + 0.5 * t.w[m], t.y[m] + 0.5 * t.h[m])
+    drag(mut t, mut e, mut st, (x + 9.0, y), (x, y), 0u8)
+    let b = e.bounds() ?? (-9.0e9f32, 0.0f32, 0.0f32, 0.0f32)
+    let p = e.on_plane(t, 210.0, 170.0)
+    assert std.f32.abs(p.0 - b.0 - 0.5 * b.2) < 1.0 && std.f32.abs(p.1 - b.1 - 0.5 * b.3) < 1.0
+    let plus = e.bar_marks[1].to_u64()
+    press(mut t, mut e, mut st, (t.x[plus] + 3.0, t.y[plus] + 3.0), 0u8)
+    assert release(mut t, mut e, mut st, (t.x[plus] + 3.0, t.y[plus] + 3.0))
+    settle(mut t, mut e)
+    assert near(e.k, 1.25) && t.text_str(e.percent) == "125%"
+}
+
+test "nodes: all of it goes by the keys" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, c) = three(mut t, mut e)
+    let v = e.view
+    assert t.can_focus(v) && !e.on_key(mut t, NO, ovel.input.KEY_RIGHT, 0u8)
+    // The first arrow takes the card that it stands at.
+    assert e.on_key(mut t, v, ovel.input.KEY_RIGHT, 0u8) && e.chosen() == [a]
+    assert e.on_key(mut t, v, ovel.input.KEY_RIGHT, 0u8) && e.chosen() == [b]
+    assert e.on_key(mut t, v, ovel.input.KEY_RIGHT, ovel.input.MOD_CTRL) && e.chosen() == [b, c]
+    assert e.on_key(mut t, v, ovel.input.KEY_DOWN, ovel.input.MOD_SHIFT) && e.place(b) == (140.0, 16.0) && e.place(c) == (270.0, 16.0)
+    assert e.on_key(mut t, v, ovel.input.KEY_HOME, 0u8) && e.chosen() == [a]
+    let _ = told(mut e)
+    // A link: start, go to the next input, make it.
+    assert e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8) && t.shown(e.loose)
+    assert e.pull is .Some(p) && p.to == b
+    assert e.on_key(mut t, v, ovel.input.KEY_RIGHT, 0u8) && e.pull is .Some(q) && q.to == c
+    assert e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8) && e.pull is .None
+    assert told(mut e) == [.Chosen, .Linked { from: a, output: 0u64, to: c, input: 0u64 }] || e.source(c, 0u64) == .Some((a, 0u64))
+    // The same way again cuts it.
+    let _ = e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_LEFT, 0u8)
+    let _ = e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8)
+    assert e.count() == (3u64, 0u64)
+    // Escape leaves it, and then the choice.
+    let _ = e.on_key(mut t, v, ovel.input.KEY_ENTER, 0u8)
+    assert e.on_key(mut t, v, ovel.input.KEY_ESCAPE, 0u8) && e.pull is .None && e.count() == (3u64, 0u64)
+    assert e.on_key(mut t, v, ovel.input.KEY_ESCAPE, 0u8) && e.chosen().len() == 0u64 && !e.on_key(mut t, v, ovel.input.KEY_ESCAPE, 0u8)
+    assert e.on_key(mut t, v, 97u32, ovel.input.MOD_CTRL) && e.chosen().len() == 3u64
+    assert e.on_key(mut t, v, 43u32, 0u8) && e.at().0 == 1.25 && e.on_key(mut t, v, 48u32, 0u8) && e.at().0 <= 1.0
+    assert !e.on_key(mut t, v, 120u32, 0u8)
+}
+
+test "nodes: a light runs to a card that works, and rest writes nothing" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, c) = three(mut t, mut e)
+    let _ = e.link(mut t, a, 0u64, b, 0u64)
+    let _ = e.link(mut t, b, 0u64, c, 0u64)
+    e.set_state(mut t, b, ovel.nodes.RUNNING, "")
+    assert t.text_str(e.cards[b.to_u64()].line) == "Running" && e.wires[0].at == 0.0 && e.wires[1].at < 0.0
+    let _ = written(mut t)
+    assert e.tick(mut t, 0.1)
+    // The mark of the card and its link.
+    assert written(mut t) == 2u64 && e.wires[0].at > 0.0
+    let list = t.marks_of(e.wires[0].node)
+    assert t.mark_at(list, 48u64) != ovel.core.NO_MARK
+    for _ in 0..100u64 { assert e.tick(mut t, 0.05) && e.wires[0].at <= 1.3 }
+    e.set_state(mut t, b, ovel.nodes.FAILED, "No room")
+    assert t.mark_at(list, 48u64) == ovel.core.NO_MARK && e.state(b) == ovel.nodes.FAILED
+    let _ = written(mut t)
+    assert !e.tick(mut t, 0.1) && written(mut t) == 0u64
+}
+
+test "nodes: wrong numbers, long words and too many cards do no harm" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let nan: f32 = 0.0 / 0.0
+    assert e.bounds() is .None && !t.shown(e.map)
+    e.fit(mut t, true)
+    settle(mut t, mut e)
+    let long = "Очень длинное название\nкоторое никак не помещается в карточке"
+    let many = Vec.new<ovel.nodes.Plug>()
+    for _ in 0..40u64 { many.push(plug(long, 99u64)) }
+    let a = e.add(mut t, 7u32, 0u32, long, many, [], nan, 1.0e30)
+    let c = e.cards[a.to_u64()]
+    assert e.place(a) == (0.0, 100000.0) && c.ins.len() == ovel.nodes.MOST_PLUGS
+    let s = t.text_str(c.title)
+    assert s.len() > 0u64 && s.len() < long.len() && s.ends_with("\u{2026}")
+    e.move_card(mut t, a, nan, nan)
+    e.move_card(mut t, 9999u32, 1.0, 1.0)
+    e.remove(mut t, 9999u32)
+    e.zoom_to(mut t, nan, 1.0, 1.0, false)
+    e.zoom_to(mut t, -4.0, 100.0, 100.0, false)
+    assert e.k == 0.25 && e.on_wheel(mut t, 100.0, 100.0, nan, nan, 0u8) && !e.tick(mut t, nan)
+    let empty = e.add(mut t, ovel.icons.STAR, 0u32, "", [], [], 0.0, 0.0)
+    e.choose_only(mut t, empty)
+    assert !e.on_key(mut t, e.view, ovel.input.KEY_ENTER, 0u8)
+    let n = 2u64
+    while e.add(mut t, ovel.icons.STAR, 0u32, "x", [], [], n.to_f32(), 0.0) != NO { n = n + 1u64 }
+    assert n == ovel.nodes.MOST_CARDS && e.count().0 == n
+    e.resize(mut t, 0.0, 0.0, 3000.0, 2000.0)
+    e.resize(mut t, 0.0, 0.0, 4.0, 3.0)
+    assert e.shown_dots > 0u64
+}
+
+test "nodes: cards that come later lie under what was over the editor" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let menu = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 30.0, 50.0, 50.0, 0xFFFFFFFFu32, 0u32)
+    let (a, b, _) = three(mut t, mut e)
+    let _ = e.link(mut t, a, 0u64, b, 0u64)
+    assert ovel.input.hit_test(t, 30.0, 40.0) == menu
+    assert t.place_of(e.wires[0].node) < t.place_of(e.cards[0].root) && t.place_of(e.cards[2].root) < t.place_of(e.map)
+}
+
+/// The card that a hit finds at a point of the window.
+fn seen_at(t: ovel.core.Tree, e: ovel.nodes.NodeEditor, x: f32, y: f32) -> u32 { e.card_of(t, ovel.input.hit_test(t, x, y)) }
+
+test "nodes: what is held or chosen comes over the others, and a hit finds it" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let menu = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 380.0, 290.0, 10.0, 10.0, 0xFFFFFFFFu32, 0u32)
+    let (a, b, c) = three(mut t, mut e)
+    for card in [a, b, c] { e.move_card(mut t, card, 100.0 + 10.0 * card.to_f32(), 50.0) }
+    let (x, y) = (160.0f32, 80.0f32)
+    assert seen_at(t, e, x, y) == c
+    // The part of the first card that sticks out at the left.
+    press(mut t, mut e, mut st, (115.0, 80.0), 0u8)
+    assert seen_at(t, e, x, y) == a
+    assert move_to(mut t, mut e, mut st, (125.0, 80.0)) && release(mut t, mut e, mut st, (125.0, 80.0)) && seen_at(t, e, x, y) == a
+    // It stays there when it is not chosen any more, and once more costs nothing.
+    e.choose_only(mut t, NO)
+    assert seen_at(t, e, x, y) == a
+    let gen = t.order_gen
+    e.choose_only(mut t, a)
+    assert t.order_gen == gen
+    e.choose_only(mut t, b)
+    assert seen_at(t, e, x, y) == b && t.place_of(e.cards[a.to_u64()].root) > t.place_of(e.cards[c.to_u64()].root)
+    // Two together keep their order: c was under a.
+    e.choose_only(mut t, c)
+    assert e.on_key(mut t, e.view, 97u32, ovel.input.MOD_CTRL) && seen_at(t, e, x, y) == c
+    // Each place has one node, a node is painted after its parent, and what was over the editor still is.
+    for k in 0..t.len() {
+        let id = t.painted(k).to_u32()
+        assert t.place_of(id) == k
+        let p = t.parents[id.to_u64()]
+        assert p == NO || t.place_of(p) < k
+    }
+    assert ovel.input.hit_test(t, 385.0, 295.0) == menu && t.place_of(e.cards[c.to_u64()].last) < t.place_of(e.map)
+    // A card that is added later comes on top, also in the nodes of one that went.
+    e.choose_only(mut t, a)
+    e.remove(mut t, b)
+    let d = e.add(mut t, ovel.icons.STAR, 0u32, "Four", [plug("in", 0u64)], [plug("out", 0u64)], 110.0, 50.0)
+    assert d == b && seen_at(t, e, x, y) == d
+}
+
+test "nodes: the draw list follows a card that comes up" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, _) = three(mut t, mut e)
+    e.move_card(mut t, b, 60.0, 20.0)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(420u32, 330u32, 0u32)
+    let shot = ovel.render.FrameBuffer.new(420u32, 330u32, 0u32)
+    for card in [b, a, b] {
+        e.choose_only(mut t, card)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, 0u32)
+        // The same picture as one that is drawn from nothing.
+        let fresh = ovel.render.DrawList.new()
+        let _ = fresh.sync(t)
+        let _ = ovel.render.repaint(mut fresh, mut shot, 0u32)
+        for (x, y) in [(75u32, 50u32), (71u32, 60u32), (100u32, 45u32), (110u32, 70u32)] { assert fb.pixel_at(x, y) == shot.pixel_at(x, y) }
+        // The ring of the card on top is whole where the two lie over each other.
+        let at = if card == a { (112u32, 55u32) } else { (69u32, 55u32) }
+        assert fb.pixel_at(at.0, at.1) == theme().accent
+    }
+}
+
+test "nodes: the view goes on while a card or a line is held near its edge" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let st = ovel.input.InputState.new()
+    let (a, _, c) = three(mut t, mut e)
+    press(mut t, mut e, mut st, (60.0, 40.0), 0u8)
+    assert move_to(mut t, mut e, mut st, (200.0, 200.0)) && !e.tick(mut t, 0.1) && e.at() == (1.0, 0.0, 0.0)
+    assert move_to(mut t, mut e, mut st, (405.0, 200.0))
+    let was = e.place(a)
+    for _ in 0..10u64 { assert e.tick(mut t, 0.05) }
+    let now = e.place(a)
+    assert e.at().1 < -50.0 && e.at().2 == 0.0 && now.1 == was.1
+    // The card went as far as the view did, so it is still under the hand.
+    assert near(now.0 - was.0, -e.at().1)
+    assert move_to(mut t, mut e, mut st, (300.0, 200.0)) && !e.tick(mut t, 0.05)
+    let _ = release(mut t, mut e, mut st, (300.0, 200.0))
+    assert told(mut e) == [.Chosen, .Moved { card: a, x: e.place(a).0, y: e.place(a).1 }] && !e.tick(mut t, 0.05)
+    // Escape puts the card back though the view is elsewhere now.
+    let (x, y) = e.place(a)
+    press(mut t, mut e, mut st, (300.0, 200.0), 0u8)
+    let _ = move_to(mut t, mut e, mut st, (300.0, 900.0))
+    assert e.tick(mut t, 0.1) && e.tick(mut t, 0.1) && e.at().2 < -40.0
+    assert e.on_key(mut t, e.view, ovel.input.KEY_ESCAPE, 0u8) && e.place(a) == (x, y) && !e.tick(mut t, 0.1)
+    let _ = st.pointer_lost(t)
+    // A line: its end stays under the hand, and its start at the card.
+    e.zoom_to(mut t, 2.0, 10.0, 20.0, false)
+    e.reveal(mut t, c)
+    settle(mut t, mut e)
+    press(mut t, mut e, mut st, spot(t, e, c, 0u64, true), 0u8)
+    let _ = move_to(mut t, mut e, mut st, (12.0, 22.0))
+    let before = e.at()
+    for _ in 0..4u64 { assert e.tick(mut t, 0.05) }
+    assert e.at().1 > before.1 + 20.0 && e.at().2 > before.2 + 20.0
+    let p = e.on_plane(t, 12.0, 22.0)
+    assert e.pull is .Some(q) && near(q.x, p.0) && near(q.y, p.1)
+    e.cancel(mut t)
+    // The ground that is held follows the hand alone.
+    press(mut t, mut e, mut st, (200.0, 310.0), 0u8)
+    let _ = move_to(mut t, mut e, mut st, (200.0, 319.0))
+    assert !e.tick(mut t, 0.1)
+}
+
+test "nodes: a zoom lays out what is near the view, and the rest when it comes near" {
+    let t = ovel.core.Tree.new()
+    let e = editor(mut t)
+    let (a, b, _) = three(mut t, mut e)
+    let far = e.add(mut t, ovel.icons.STAR, 0u32, "Far", [plug("in", 0u64)], [plug("out", 0u64)], 3000.0, 10.0)
+    let _ = e.link(mut t, a, 0u64, b, 0u64)
+    let _ = e.link(mut t, b, 0u64, far, 0u64)
+    e.set_state(mut t, far, ovel.nodes.RUNNING, "")
+    e.zoom_to(mut t, 2.0, 10.0, 20.0, false)
+    let root = e.cards[far.to_u64()].root
+    assert !t.shown(root) && t.shown(e.cards[a.to_u64()].root) && t.shown(e.wires[0].node) && !t.shown(e.wires[1].node)
+    let _ = written(mut t)
+    e.zoom_to(mut t, 2.1, 10.0, 20.0, false)
+    for id in t.dirty_queue { assert e.card_of(t, id) != far }
+    // The map shows it all the same, and a way there lays it out.
+    assert t.mark_at(t.marks_of(e.map_marks), far.to_u64()) != ovel.core.NO_MARK
+    e.reveal(mut t, far)
+    settle(mut t, mut e)
+    assert t.shown(root) && near(t.w[root.to_u64()], 2.1 * ovel.nodes.CARD_W)
+    let (x, y) = spot(t, e, far, 0u64, false)
+    assert seen_at(t, e, x + 20.0, y) == far
+    // Back at a zoom that it had before, a card that waited is there again.
+    for k in [2.0f32, 1.0, 2.0, 2.1] { e.zoom_to(mut t, k, 210.0, 170.0, false) }
+    e.reveal(mut t, a)
+    settle(mut t, mut e)
+    for c in e.cards { assert t.shown(c.root) == (c.k == e.k) }
+    assert t.shown(e.cards[a.to_u64()].root)
+    e.reveal(mut t, far)
+    settle(mut t, mut e)
+    // What is moved from far away is laid out where it goes.
+    e.move_card(mut t, a, 2960.0, 60.0)
+    assert t.shown(e.cards[a.to_u64()].root) && near(t.w[e.cards[a.to_u64()].root.to_u64()], 2.1 * ovel.nodes.CARD_W)
+}

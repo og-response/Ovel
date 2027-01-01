@@ -1,0 +1,766 @@
+// The sheet of cells and the table of plans of grid.blood.
+namespace ovel.grid_tests
+
+const NO: u32 = 4294967295u32
+const SHIFT: u8 = 1u8
+const CTRL: u8 = 2u8
+const ALT: u8 = 4u8
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn font(name: str) -> ovel.font.Font needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/$name", mut data) catch { _ => { assert false; return ovel.font.Font.bitmap() } }
+    ovel.font.Font.from_ttf(data.into_vec(), 15.0) ?? ovel.font.Font.bitmap()
+}
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn rest(mut t: ovel.core.Tree, mut s: ovel.grid.Sheet) {
+    let n: u64 = 0u64
+    while s.tick(mut t, 0.02) && n < 1000u64 { n = n + 1u64 }
+    assert n < 1000u64
+}
+
+/// A sheet at (0, 0), 200 x 120, with the focus.
+fn made(mut t: ovel.core.Tree, mut st: ovel.input.InputState, spec: ovel.grid.SheetSpec) -> ovel.grid.Sheet {
+    let s = ovel.grid.sheet(mut t, NO, 0u16, theme(), spec, 0.0, 0.0, 200.0, 120.0)
+    st.focus(s.node)
+    s.show_focus(mut t, mut st)
+    s
+}
+
+fn book(text: str) -> ovel.grid.Book {
+    let t = ovel.core.Tree.new()
+    let s = ovel.grid.sheet(mut t, NO, 0u16, theme(), .{ rows: 100u64, cols: 26u64 }, 0.0, 0.0, 200.0, 120.0)
+    s.load(mut t, 0u64, 0u64, text)
+    let ovel.grid.Sheet { book, .. } = move s
+    book
+}
+
+/// What one formula in D1 comes to beside 1, 2, 3 and a word in A1 to A4.
+fn result(f: str) -> str { book("1\t\t\t$f\n2\n3\nword").shown(0u64, 3u64) }
+
+fn key(mut t: ovel.core.Tree, mut st: ovel.input.InputState, mut s: ovel.grid.Sheet, k: u32, mods: u8) { assert s.on_key(mut t, mut st, k, mods) == .Done }
+
+fn typed(mut t: ovel.core.Tree, mut st: ovel.input.InputState, mut s: ovel.grid.Sheet, text: str) {
+    assert s.on_text(mut t, mut st, text)
+    key(mut t, mut st, mut s, ovel.input.KEY_ENTER, 0u8)
+}
+
+/// The middle of a cell on the screen, when nothing is scrolled.
+fn middle(s: ovel.grid.Sheet, r: u64, c: u64) -> (f32, f32) {
+    (s.x + s.side + 0.5 * (s.lefts[c] + s.lefts[c + 1u64]), s.y + 1.0 + (2.5 + r.to_f32()) * s.row_h)
+}
+
+fn press(mut t: ovel.core.Tree, mut st: ovel.input.InputState, mut s: ovel.grid.Sheet, at: (f32, f32), mods: u8, ms: u32) {
+    let _ = st.pointer_down(t, at.0, at.1, .Left, mods, ms)
+    assert s.on_press(mut t, mut st)
+}
+
+fn release(mut t: ovel.core.Tree, mut st: ovel.input.InputState, mut s: ovel.grid.Sheet) {
+    let _ = st.pointer_up(t, st.last_x, st.last_y, .Left)
+    s.on_release(mut t)
+}
+
+/// Every place shows its row and column as it would when written afresh, and
+/// every cell in view has a place.
+fn agrees(t: ovel.core.Tree, s: ovel.grid.Sheet) -> bool {
+    let (ox, oy) = (s.x + s.side, s.y + 2.0 * s.row_h + 1.0)
+    for i in 0..s.row_at.len() {
+        for k in 0..s.col_at.len() {
+            let (r, c) = (s.row_at[i], s.col_at[k])
+            let id = s.cells[i * s.col_at.len() + k]
+            let want = s.book.shown(r, c)
+            let has = t.text_str(id)
+            // What is too long for its cell is cut, and says so.
+            if has != want && !has.ends_with("\u{2026}") && !has.ends_with("...") && has != "###" && has != "#" { return false }
+            if want.is_empty() { continue }
+            let j = id.to_u64()
+            let left = ox + s.lefts[c]
+            if t.x[j] < left || t.x[j] + t.w[j] > ox + s.lefts[c + 1u64] + 0.01 || t.y[j] != oy + r.to_f32() * s.row_h + 1.0 { return false }
+        }
+    }
+    let y = oy + s.still_rows.to_f32() * s.row_h
+    let bottom = t.y[s.panes[3].to_u64()] + t.h[s.panes[3].to_u64()]
+    while y < bottom {
+        let r = ((y - oy + s.scroll.1) / s.row_h).to_u64()
+        if !s.row_at.contains(r) { return false }
+        y = y + s.row_h
+    }
+    let x = ox + s.lefts[s.still_cols]
+    let right = t.x[s.panes[3].to_u64()] + t.w[s.panes[3].to_u64()]
+    while x < right {
+        let c: u64 = 0u64
+        while s.lefts[c + 1u64] <= x - ox + s.scroll.0 { c = c + 1u64 }
+        if !s.col_at.contains(c) { return false }
+        x = x + 4.0
+    }
+    true
+}
+
+test "names of cells and columns" {
+    assert ovel.grid.col_name(0u64) == "A" && ovel.grid.col_name(25u64) == "Z" && ovel.grid.col_name(26u64) == "AA" && ovel.grid.col_name(701u64) == "ZZ"
+    assert ovel.grid.cell_name(11u64, 27u64) == "AB12"
+}
+
+test "formulas: signs, order, brackets, cells and functions" {
+    for (f, want) in [("=1+2*3", "7"), ("=(1+2)*3", "9"), ("= 8 / 4 / 2", "1"), ("=2-3-4", "-5"), ("=-A2+-3", "-5"), ("=--2", "2"), ("=1e3+.5", "1000.5"), ("=0.1+0.2", "0.3"),
+        ("=A1+a2*$$A$$3", "7"), ("=B1", "0"), ("=SUM(A1:A3)", "6"), ("=sum(A3:A1, 4)", "10"), ("=AVERAGE(A1:A4)", "2"), ("=MIN(A1:A3)", "1"), ("=MAX(A1;A2;7-A3)", "4"), ("=COUNT(A1:B9)", "3"),
+        ("=MIN(B1:B9)", "0"), ("=SUM(A1:A2)*SUM(A3)", "9"), ("=SUM(A1:A4)", "6"), ("=10/3", "3.3333333333"), ("=MAX(-4, -9)", "-4")] {
+        assert result(f) == want
+    }
+}
+
+test "formulas: what is wrong has a short mark" {
+    for (f, want) in [("=1+", "#ERR"), ("=)", "#ERR"), ("=(1", "#ERR"), ("=1 2", "#ERR"), ("=SUM(", "#ERR"), ("=SUM()", "#ERR"), ("=SUM(A1:)", "#ERR"), ("=A1:A3", "#ERR"), ("=FOO(1)", "#ERR"), ("=\"a\"", "#ERR"), ("=é", "#ERR"),
+        ("=1/0", "#DIV"), ("=1/B1", "#DIV"), ("=AVERAGE(B1:B2)", "#DIV"), ("=-A4", "#TEXT"), ("=A1+A4", "#TEXT"), ("=A101", "#REF"), ("=AA1", "#REF"), ("=SUM(A1:ZZ9999999999)", "#REF"), ("=#REF+1", "#REF"),
+        ("=1e300*1e300", "#NUM"), ("=D1", "#LOOP"), ("=SUM(A1:D9)", "#LOOP"), ("=COUNT(D1)", "#LOOP"), ("=C1/0+A4", "#DIV")] {
+        assert result(f) == want
+    }
+    assert result("=") == "="
+}
+
+test "formulas: brackets without end neither hang nor trap" {
+    let deep = "="
+    for _ in 0..5000u64 { deep.push("(") }
+    assert result(deep) == "#ERR"
+    let calls = "="
+    for _ in 0..5000u64 { calls.push("SUM(") }
+    assert result(calls) == "#ERR"
+    let signs = "="
+    for _ in 0..5001u64 { signs.push("-") }
+    assert result("${signs}1") == "-1"
+    let fine = "="
+    for _ in 0..40u64 { fine.push("(") }
+    fine.push("7")
+    for _ in 0..40u64 { fine.push(")") }
+    assert result(fine) == "7"
+}
+
+test "numbers as text" {
+    for (v, want) in [(0.0f64, "0"), (-0.0, "0"), (1.5, "1.5"), (-2.25, "-2.25"), (1234567.0, "1234567"), (0.00000035, "0.00000035"), (1.0e20, "1e20"), (-2.5e-12, "-2.5e-12"), (9.99999999e22, "1e23"), (123456789012.125, "123456789012.125")] {
+        assert ovel.grid.number_text(v, 10u64) == want
+    }
+    assert ovel.grid.number_text(2.345, 1u64) == "2.3" && ovel.grid.number_text(-0.04, 1u64) == "0" && ovel.grid.number_text(1.999, 2u64) == "2"
+    assert ovel.grid.number_text(0.0 / 0.0, 2u64) == "#NUM"
+}
+
+test "what depends on a cell is worked out again, in the right order" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    // C1 needs B1, which needs A1; D1 needs all of them.
+    s.load(mut t, 0u64, 0u64, "1\t=A1*2\t=B1+A1\t=SUM(A1:C1)")
+    assert s.book.shown(0u64, 3u64) == "6"
+    s.set(mut t, 0u64, 0u64, "5")
+    assert s.book.shown(0u64, 1u64) == "10" && s.book.shown(0u64, 2u64) == "15" && s.book.shown(0u64, 3u64) == "30"
+    // A circle, and one that only looks into it; then it is broken up.
+    s.load(mut t, 1u64, 0u64, "=B2\t=C2\t=A2\t=A2+1\t=A1")
+    for c in 0..4u64 { assert s.book.shown(1u64, c) == "#LOOP" }
+    assert s.book.shown(1u64, 4u64) == "5"
+    s.set(mut t, 1u64, 2u64, "4")
+    assert s.book.shown(1u64, 0u64) == "4" && s.book.shown(1u64, 3u64) == "5"
+    // Emptying one that others name, and one that is a formula.
+    s.set(mut t, 1u64, 2u64, "")
+    assert s.book.shown(1u64, 0u64) == "0"
+    s.set(mut t, 0u64, 1u64, "")
+    assert s.book.shown(0u64, 2u64) == "5" && s.book.shown(0u64, 3u64) == "10"
+}
+
+test "a formula that only names a cell with text gives that text" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "lamp\t= $$A$$1 \t=B1\t=SUM(A1:C1)\t=C1+1\t=COUNT(A1:C1)")
+    assert s.book.shown(0u64, 1u64) == "lamp" && s.book.shown(0u64, 2u64) == "lamp" && s.book.shown(0u64, 3u64) == "0"
+    assert s.book.shown(0u64, 4u64) == "#TEXT" && s.book.shown(0u64, 5u64) == "0" && t.text_str(s.cells[2]) == "lamp"
+    // It stands at the left as text does, and follows the cell.
+    assert t.x[s.cells[2].to_u64()] == s.side + s.lefts[2] + 1.0
+    s.set(mut t, 0u64, 0u64, "shelf")
+    assert s.book.shown(0u64, 2u64) == "shelf" && t.text_str(s.cells[2]) == "shelf"
+    s.set(mut t, 0u64, 0u64, "7")
+    assert s.book.shown(0u64, 2u64) == "7" && s.book.shown(0u64, 4u64) == "8"
+    s.set(mut t, 0u64, 0u64, "=C1")
+    assert s.book.shown(0u64, 2u64) == "#LOOP"
+    s.set(mut t, 0u64, 0u64, "")
+    assert s.book.shown(0u64, 2u64) == "0"
+}
+
+test "commas between thousands are part of a number, and stay as typed" {
+    for (typed, want) in [("1,000", "1000"), ("-12,345,678.5", "-12345678.5"), ("999,999", "999999"), (" +1,000 ", "1000")] {
+        let b = book("$typed\t=A1*1")
+        assert b.shown(0u64, 0u64) == typed && b.shown(0u64, 1u64) == want
+    }
+    for typed in ["1,00", "1,0000", "1000,000", "0,123", "1,000,", ",100", "1,,000", "1,000,00", "1,000e3", "1,000 x"] {
+        assert book("$typed\t=A1*1").shown(0u64, 1u64) == "#TEXT"
+    }
+    // In a formula a comma still stands between two things.
+    assert result("=SUM(1,000)") == "1"
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.set(mut t, 0u64, 0u64, "1,000")
+    let id = s.cells[0].to_u64()
+    assert t.text_str(s.cells[0]) == "1,000" && std.f32.abs(t.x[id] + t.w[id] - (s.side + s.lefts[1]) + 1.0) < 0.01
+}
+
+test "a chain through every row, and a column of sums, are worked out at once" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 5000u64, cols: 100u64 })
+    let lines = Vec.new<str>()
+    lines.push("1\t=SUM(A1:A5000)")
+    for r in 1..5000u64 { lines.push("=A$r+1") }
+    s.load(mut t, 0u64, 0u64, std.text.join(lines, "\n"))
+    assert s.book.shown(4999u64, 0u64) == "5000" && s.book.shown(0u64, 1u64) == "12502500"
+    s.set(mut t, 0u64, 0u64, "11")
+    assert s.book.shown(4999u64, 0u64) == "5010" && s.book.shown(0u64, 1u64) == "12552500"
+    // The last makes it a circle.
+    s.set(mut t, 0u64, 0u64, "=A5000")
+    assert s.book.shown(0u64, 0u64) == "#LOOP" && s.book.shown(0u64, 1u64) == "#LOOP"
+}
+
+test "ten thousand rows by a hundred columns have nodes for a screenful" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 10000u64, cols: 100u64, frozen_rows: 1u64, frozen_cols: 1u64 })
+    let n = t.len()
+    assert n < 200u64
+    for k in 0..200u64 { s.load(mut t, k * 50u64, k % 100u64, "$k\tw$k") }
+    assert agrees(t, s)
+    for (x, y) in [(37.5f32, 11.0f32), (500.0, 9000.0), (1.0e9, 1.0e9), (1200.0, 40000.0), (0.0, 0.0)] {
+        let _ = s.scroll_to(mut t, x, y)
+        assert agrees(t, s)
+    }
+    // A place more for a column of which only a part shows, and no more.
+    assert t.len() <= n + 12u64
+    // The last cell is all in view at the far end.
+    s.choose(mut t, 9999u64, 99u64)
+    assert s.row_at.contains(9999u64) && s.col_at.contains(99u64) && !s.scroll_to(mut t, 1.0e9, 1.0e9)
+}
+
+test "a scroll by a row writes that row, and one inside a row writes the thumb" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 10000u64 })
+    let lines = Vec.new<str>()
+    for r in 0..40u64 { lines.push("$r\t$r\t$r") }
+    s.load(mut t, 0u64, 0u64, std.text.join(lines, "\n"))
+    rest(mut t, mut s)
+    let _ = written(mut t)
+    assert s.scroll_to(mut t, 0.0, 1.0)
+    assert written(mut t) <= 1u64
+    assert s.scroll_to(mut t, 0.0, s.row_h)
+    // A number, a line, its cells, the thumb and the frame that stays.
+    assert written(mut t) <= 3u64 + s.col_at.len()
+    assert !s.scroll_to(mut t, 0.0, s.row_h) && !s.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "a change writes the cells that differ, and rest writes nothing" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "1\t2\t=A1+B1\nx\ty\tz")
+    rest(mut t, mut s)
+    let _ = written(mut t)
+    s.set(mut t, 0u64, 1u64, "3")
+    assert s.book.shown(0u64, 2u64) == "4" && written(mut t) == 2u64
+    s.set(mut t, 0u64, 1u64, "3")
+    assert written(mut t) == 0u64
+    s.choose(mut t, 0u64, 1u64)
+    assert s.tick(mut t, 0.016)
+    rest(mut t, mut s)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "numbers stand at the right, and lose decimals before they are cut" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "12\tword\t=1/3\t1234567890123")
+    let n = s.col_at.len()
+    let (a, b) = (s.cells[0].to_u64(), s.cells[1].to_u64())
+    assert std.f32.abs(t.x[a] + t.w[a] - (s.side + s.lefts[1]) + 1.0) < 0.01 && t.x[b] == s.side + s.lefts[1] + 1.0
+    assert t.text_str(s.cells[2]) == "0.33" || t.text_str(s.cells[2]) == "0.333"
+    assert t.text_str(s.cells[3]) == "###"
+    s.set_width(mut t, 3u64, 120.0)
+    assert t.text_str(s.cells[3]) == "1234567890123" && s.heads.len() >= n
+    s.set_width(mut t, 1u64, 12.0)
+    assert s.width(1u64) == 12.0
+    s.set_width(mut t, 1u64, -5.0)
+    s.set_width(mut t, 1u64, 0.0 / 0.0)
+    assert s.width(1u64) == ovel.grid.COL_MIN
+    s.set_width(mut t, 1u64, 1.0e12)
+    assert s.width(1u64) == ovel.grid.COL_MAX
+}
+
+test "narrow columns make the ring longer, and the field stays above the cells" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ cols: 60u64, frozen_cols: 1u64 })
+    let had = s.heads.len()
+    for c in 0..40u64 {
+        s.set(mut t, 0u64, c, "$c")
+        s.set_width(mut t, c, 14.0)
+    }
+    assert s.heads.len() > had && agrees(t, s)
+    let _ = s.scroll_to(mut t, 200.0, 0.0)
+    assert agrees(t, s)
+    for id in s.cells { assert t.place_of(id) < t.place_of(s.field.box_id) }
+    for id in s.heads { assert t.place_of(id) < t.place_of(s.tints[0]) }
+}
+
+test "keys: arrows, Shift, Ctrl, Home, End and the page keys" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "1\t2\t3\n4\n5\n\n6")
+    key(mut t, mut st, mut s, ovel.input.KEY_LEFT, 0u8)
+    assert s.at == (0u64, 0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, 0u8)
+    key(mut t, mut st, mut s, ovel.input.KEY_RIGHT, 0u8)
+    assert s.at == (1u64, 1u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, SHIFT)
+    key(mut t, mut st, mut s, ovel.input.KEY_RIGHT, SHIFT)
+    assert s.chosen() == ovel.grid.Area { r0: 1u64, c0: 1u64, r1: 2u64, c1: 2u64 } && s.at == (1u64, 1u64)
+    assert t.text_str(s.name) == "B2:C3"
+    key(mut t, mut st, mut s, ovel.input.KEY_HOME, CTRL)
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, CTRL)
+    assert s.at == (2u64, 0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, CTRL)
+    assert s.at == (4u64, 0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, CTRL)
+    assert s.at == (999u64, 0u64) && s.scroll.1 > 0.0
+    key(mut t, mut st, mut s, ovel.input.KEY_END, CTRL)
+    assert s.at == (4u64, 2u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_HOME, CTRL)
+    key(mut t, mut st, mut s, ovel.input.KEY_END, 0u8)
+    assert s.at == (0u64, 2u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_PAGE_DOWN, 0u8)
+    assert s.at.0 > 3u64 && s.at.1 == 2u64
+    key(mut t, mut st, mut s, ovel.input.KEY_PAGE_UP, 0u8)
+    assert s.at == (0u64, 2u64)
+    key(mut t, mut st, mut s, 97u32, CTRL)
+    assert s.chosen().cells() == 26000u64 && t.text_str(s.name) == "All"
+    let w = s.width(0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_RIGHT, ALT)
+    assert s.width(0u64) == w + 4.0
+    // Without the focus a key is for others.
+    st.focus(NO)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8) == .Ignored
+}
+
+test "writing: by a letter, Enter and F2, and Tab, Enter and Escape after it" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 4u64, cols: 3u64 })
+    assert s.on_text(mut t, mut st, "4") && s.writing && st.focused == s.field.box_id
+    assert s.on_text(mut t, mut st, "2") && t.text_str(s.content) == "42" && s.book.text(0u64, 0u64) == ""
+    key(mut t, mut st, mut s, ovel.input.KEY_TAB, 0u8)
+    assert s.book.text(0u64, 0u64) == "42" && s.at == (0u64, 1u64) && !s.writing && st.focused == s.node
+    // After Tab, Enter goes below where the row began.
+    typed(mut t, mut st, mut s, "=A1/2")
+    assert s.book.shown(0u64, 1u64) == "21"
+    assert s.at == (1u64, 0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_UP, 0u8)
+    key(mut t, mut st, mut s, ovel.input.KEY_F1 + 1u32, 0u8)
+    assert s.writing && s.field.content() == "42"
+    // The caret moves now, as no letter began it.
+    key(mut t, mut st, mut s, ovel.input.KEY_LEFT, 0u8)
+    assert s.writing && s.on_text(mut t, mut st, "0") && s.field.content() == "402"
+    key(mut t, mut st, mut s, ovel.input.KEY_ESCAPE, 0u8)
+    assert !s.writing && s.book.text(0u64, 0u64) == "42" && s.at == (0u64, 0u64)
+    // An arrow leaves what a letter began.
+    assert s.on_text(mut t, mut st, "7")
+    key(mut t, mut st, mut s, ovel.input.KEY_DOWN, 0u8)
+    assert s.book.text(0u64, 0u64) == "7" && s.at == (1u64, 0u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_ENTER, 0u8)
+    assert s.writing
+    key(mut t, mut st, mut s, ovel.input.KEY_ENTER, SHIFT)
+    assert s.at == (0u64, 0u64)
+    // Tab goes on in the next row, and leaves the sheet at its end.
+    for _ in 0..11u64 { key(mut t, mut st, mut s, ovel.input.KEY_TAB, 0u8) }
+    assert s.at == (3u64, 2u64) && s.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8) == .Ignored
+    // The focus elsewhere keeps what was written.
+    assert s.on_text(mut t, mut st, "end")
+    st.focus(NO)
+    s.show_focus(mut t, mut st)
+    assert !s.writing && s.book.text(3u64, 2u64) == "end" && st.focused == NO
+}
+
+test "Delete empties what is chosen, and undo and redo go back and forth" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "1\t2\t=SUM(A1:B2)\n3\t4")
+    s.extend(mut t, 1u64, 1u64)
+    key(mut t, mut st, mut s, ovel.input.KEY_DELETE, 0u8)
+    assert s.book.shown(0u64, 2u64) == "0" && s.book.text(1u64, 1u64) == ""
+    assert s.take_changed() == .Some(ovel.grid.Area { r0: 0u64, c0: 0u64, r1: 1u64, c1: 1u64 }) && s.take_changed() is .None
+    s.choose(mut t, 0u64, 0u64)
+    typed(mut t, mut st, mut s, "9")
+    key(mut t, mut st, mut s, 122u32, CTRL)
+    assert s.book.text(0u64, 0u64) == "" && s.at == (0u64, 0u64)
+    key(mut t, mut st, mut s, 122u32, CTRL)
+    assert s.book.shown(0u64, 2u64) == "10" && !s.undo(mut t)
+    key(mut t, mut st, mut s, 121u32, CTRL)
+    key(mut t, mut st, mut s, 90u32, CTRL | SHIFT)
+    assert s.book.shown(0u64, 2u64) == "9" && !s.redo(mut t)
+    // A new change takes the place of what was undone.
+    assert s.undo(mut t)
+    s.choose(mut t, 0u64, 0u64)
+    typed(mut t, mut st, mut s, "5")
+    assert !s.redo(mut t) && s.steps.len() == 2u64
+    // What is as it was is no step.
+    s.choose(mut t, 0u64, 0u64)
+    typed(mut t, mut st, mut s, "5")
+    assert s.steps.len() == 2u64
+    for k in 0..400u64 {
+        s.choose(mut t, 5u64, 5u64)
+        typed(mut t, mut st, mut s, "k$k")
+    }
+    assert s.steps.len() == 200u64 && s.done == 200u64 && s.held == 200u64
+}
+
+test "copy and paste: tabs, breaks, quotes, formulas that move along" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    s.load(mut t, 0u64, 0u64, "1\t=A1*2\t=$$A$$1+A2\n2\t\t\"\"\"q\"\"\"")
+    s.extend(mut t, 1u64, 2u64)
+    let text = s.chosen_text()
+    assert s.copy_text() == text
+    assert text == "1\t2\t3\n2\t\t\"\"\"q\"\"\""
+    s.choose(mut t, 4u64, 0u64)
+    assert s.paste(mut t, mut st, text.replace("\n", "\r\n"))
+    assert s.book.text(4u64, 1u64) == "=A5*2" && s.book.text(4u64, 2u64) == "=$$A$$1+A6" && s.book.text(5u64, 2u64) == "\"q\""
+    assert s.chosen() == ovel.grid.Area { r0: 4u64, c0: 0u64, r1: 5u64, c1: 2u64 }
+    // From another app it is only text.
+    s.choose(mut t, 8u64, 0u64)
+    assert s.paste(mut t, mut st, "a\tb\r\n\"two\nlines\"\t\r\n") && s.book.text(8u64, 1u64) == "b" && s.book.text(9u64, 0u64) == "two lines"
+    assert s.chosen().r1 == 9u64
+    // One cell fills all that are chosen, each formula with its own cells.
+    s.choose(mut t, 0u64, 1u64)
+    let one = s.copy_text()
+    s.choose(mut t, 1u64, 1u64)
+    s.extend(mut t, 3u64, 1u64)
+    assert s.paste(mut t, mut st, one) && s.book.text(3u64, 1u64) == "=A4*2" && s.book.shown(1u64, 1u64) == "4"
+    // One that would name a cell before the first has none.
+    s.choose(mut t, 0u64, 1u64)
+    let _ = s.copy_text()
+    s.choose(mut t, 0u64, 0u64)
+    assert s.paste(mut t, mut st, "2") && s.book.text(0u64, 0u64) == "=#REF*2" && s.book.shown(0u64, 0u64) == "#REF"
+    assert s.undo(mut t)
+    // What is cut keeps its cells.
+    s.choose(mut t, 0u64, 1u64)
+    assert s.on_key(mut t, mut st, 120u32, CTRL) == .Cut("2") && s.book.text(0u64, 1u64) == ""
+    s.choose(mut t, 6u64, 6u64)
+    assert s.paste(mut t, mut st, "2") && s.book.text(6u64, 6u64) == "=A1*2"
+    // What reaches past the sheet is left out.
+    s.choose(mut t, 999u64, 25u64)
+    assert s.paste(mut t, mut st, "x\ty\nz") && s.book.text(999u64, 25u64) == "x" && s.at == s.to
+    assert !s.paste(mut t, mut st, "")
+    s.choose(mut t, 500u64, 0u64)
+    assert s.copy_text() == "" && s.on_key(mut t, mut st, 99u32, CTRL) == .Done && s.on_key(mut t, mut st, 118u32, CTRL) == .Paste
+}
+
+test "the pointer: a cell, a range, whole columns and rows, and all" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{})
+    press(mut t, mut st, mut s, middle(s, 1u64, 1u64), 0u8, 0u32)
+    assert s.at == (1u64, 1u64)
+    let (x, y) = middle(s, 3u64, 2u64)
+    assert st.pointer_move(t, x, y) is .DragStart(_)
+    s.on_drag(mut t, x, y)
+    assert s.chosen() == ovel.grid.Area { r0: 1u64, c0: 1u64, r1: 3u64, c1: 2u64 }
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, middle(s, 0u64, 0u64), SHIFT, 2000u32)
+    assert s.chosen() == ovel.grid.Area { r0: 0u64, c0: 0u64, r1: 1u64, c1: 1u64 } && s.at == (1u64, 1u64)
+    release(mut t, mut st, mut s)
+    let (cx, _) = middle(s, 0u64, 1u64)
+    press(mut t, mut st, mut s, (cx, 1.5 * s.row_h), 0u8, 4000u32)
+    assert t.text_str(s.name) == "B:B" && s.chosen().cells() == 1000u64 && s.scroll == (0.0, 0.0)
+    s.on_drag(mut t, cx + 40.0, 1.5 * s.row_h)
+    assert t.text_str(s.name) == "B:C"
+    release(mut t, mut st, mut s)
+    let (_, ry) = middle(s, 2u64, 0u64)
+    press(mut t, mut st, mut s, (3.0, ry), 0u8, 6000u32)
+    assert t.text_str(s.name) == "3:3" && s.chosen().cells() == 26u64
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, (3.0, 1.5 * s.row_h), 0u8, 8000u32)
+    assert t.text_str(s.name) == "All"
+    release(mut t, mut st, mut s)
+    // Twice on a cell writes in it, and a press elsewhere keeps that.
+    press(mut t, mut st, mut s, middle(s, 1u64, 0u64), 0u8, 10000u32)
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, middle(s, 1u64, 0u64), 0u8, 10100u32)
+    release(mut t, mut st, mut s)
+    assert s.writing && s.on_text(mut t, mut st, "w")
+    press(mut t, mut st, mut s, middle(s, 1u64, 0u64), 0u8, 12000u32)
+    assert s.writing
+    s.on_drag(mut t, 0.0, 0.0)
+    assert s.field.ed.selected() == "w"
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, middle(s, 3u64, 1u64), 0u8, 14000u32)
+    assert !s.writing && s.book.text(1u64, 0u64) == "w" && s.at == (3u64, 1u64) && st.focused == s.node
+    release(mut t, mut st, mut s)
+    // A press outside is for others.
+    let _ = st.pointer_down(t, 500.0, 500.0, .Left, 0u8, 16000u32)
+    assert !s.on_press(mut t, mut st)
+}
+
+test "the pointer: column edges, thumbs, and a drag past the edge scrolls" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 500u64, cols: 50u64, frozen_cols: 1u64 })
+    s.load(mut t, 0u64, 0u64, "a\tb\tc\td\nlong word here")
+    let edge = s.side + s.lefts[1]
+    assert s.on_hover(mut t, edge - 1.0, 1.5 * s.row_h) == .ResizeEW && t.shown(s.edge)
+    assert s.on_hover(mut t, edge - 10.0, 1.5 * s.row_h) == .Default && !t.shown(s.edge)
+    press(mut t, mut st, mut s, (edge - 1.0, 1.5 * s.row_h), 0u8, 0u32)
+    s.on_drag(mut t, edge + 9.0, 50.0)
+    assert s.width(0u64) == 50.0 && s.lefts[2] == 90.0 && agrees(t, s)
+    release(mut t, mut st, mut s)
+    assert !t.shown(s.edge)
+    let edge = s.side + s.lefts[1]
+    press(mut t, mut st, mut s, (edge, 1.5 * s.row_h), 0u8, 5000u32)
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, (edge, 1.5 * s.row_h), 0u8, 5100u32)
+    release(mut t, mut st, mut s)
+    assert s.width(0u64) > 80.0 && agrees(t, s)
+    s.set_width(mut t, 0u64, 30.0)
+    // A frozen column leaves room for those that scroll.
+    s.set_width(mut t, 0u64, 290.0)
+    assert t.w[s.panes[1].to_u64()] >= 29.9
+    s.set_width(mut t, 0u64, 30.0)
+    let (ty, bottom) = (t.y[s.down.to_u64()] + 2.0, 118.0f32)
+    press(mut t, mut st, mut s, (198.0, ty), 0u8, 9000u32)
+    assert s.scroll == (0.0, 0.0)
+    s.on_drag(mut t, 198.0, 500.0)
+    assert s.row_at.contains(499u64) && agrees(t, s)
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, (150.0, bottom), 0u8, 12000u32)
+    assert s.scroll.0 > 0.0 && agrees(t, s)
+    release(mut t, mut st, mut s)
+    let _ = s.scroll_to(mut t, 0.0, 0.0)
+    press(mut t, mut st, mut s, middle(s, 1u64, 1u64), 0u8, 15000u32)
+    s.on_drag(mut t, 100.0, 160.0)
+    for _ in 0..30u64 { assert s.tick(mut t, 0.016) }
+    assert s.scroll.1 > 100.0 && s.to.0 > 12u64 && s.at == (1u64, 1u64) && agrees(t, s)
+    release(mut t, mut st, mut s)
+    rest(mut t, mut s)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "frozen rows and columns stay, and a cell under them is brought out" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 300u64, cols: 40u64, frozen_rows: 2u64, frozen_cols: 1u64 })
+    s.load(mut t, 0u64, 0u64, "a\tb\tc\n1\t2\t3")
+    let _ = s.scroll_to(mut t, 200.0, 300.0)
+    let v = t.layer_view(s.layers[4])
+    assert v.dx == 0.0 && v.dy == 0.0 && agrees(t, s)
+    // A press on what is frozen takes that, and one beside it what scrolled there.
+    press(mut t, mut st, mut s, middle(s, 1u64, 0u64), 0u8, 0u32)
+    assert s.at == (1u64, 0u64) && s.scroll == (200.0, 300.0)
+    release(mut t, mut st, mut s)
+    press(mut t, mut st, mut s, middle(s, 3u64, 1u64), 0u8, 3000u32)
+    assert s.at.0 > 20u64 && s.at.1 == 6u64
+    release(mut t, mut st, mut s)
+    s.choose(mut t, 2u64, 1u64)
+    assert s.scroll == (0.0, 0.0)
+    // More than fits is not frozen.
+    let many = ovel.grid.sheet(mut t, NO, 0u16, theme(), .{ rows: 300u64, cols: 40u64, frozen_rows: 299u64, frozen_cols: 39u64 }, 0.0, 0.0, 200.0, 120.0)
+    assert many.still_rows < 9u64 && many.still_cols < 5u64 && agrees(t, many)
+}
+
+test "the wheel scrolls until the end, also while a cell is written in" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ rows: 30u64 })
+    assert s.on_text(mut t, mut st, "abc")
+    assert !s.on_wheel(mut t, ovel.input.Wheel { layer: s.layers[7], view: s.panes[3], dx: 0.0, dy: -5.0 })
+    assert s.on_wheel(mut t, ovel.input.Wheel { layer: s.layers[7], view: s.panes[3], dx: 0.0, dy: 100.0 })
+    assert s.writing && !t.shown(s.field.box_id)
+    assert s.on_wheel(mut t, ovel.input.Wheel { layer: s.layers[7], view: s.panes[3], dx: 0.0, dy: 1.0e6 })
+    assert !s.on_wheel(mut t, ovel.input.Wheel { layer: s.layers[7], view: s.panes[3], dx: 0.0, dy: 1.0 })
+    // A letter more brings the cell back.
+    assert s.on_text(mut t, mut st, "d") && t.shown(s.field.box_id) && s.scroll == (0.0, 0.0) && s.field.content() == "abcd"
+}
+
+test "hostile input: no size, long and broken text, places outside" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = ovel.grid.sheet(mut t, NO, 0u16, theme(), .{ rows: 0u64, cols: 0u64, col_w: 0.0 / 0.0 }, 0.0, 0.0, 0.0, 0.0)
+    assert s.book.rows == 1u64 && s.book.cols == 1u64
+    st.focus(s.node)
+    assert s.on_text(mut t, mut st, "x")
+    s.finish(mut t, mut st, true)
+    s.place(mut t, 5.0, 5.0, 200.0, 120.0)
+    assert s.book.text(0u64, 0u64) == "x" && agrees(t, s)
+    let big = ovel.grid.sheet(mut t, NO, 0u16, theme(), .{ rows: 1000000000u64, cols: 1000000000u64, col_w: -4.0 }, 0.0, 0.0, 200.0, 120.0)
+    assert big.book.rows == ovel.grid.MOST_ROWS && big.book.cols == ovel.grid.MOST_COLS
+    big.choose(mut t, std.u64.MAX, std.u64.MAX)
+    assert agrees(t, big) && t.text_str(big.name).starts_with("ZZ1000")
+    let long = ""
+    for _ in 0..3000u64 { long.push("длинно") }
+    big.set(mut t, 99999u64, 701u64, long)
+    for id in big.cells { assert t.text_str(id).len() < 100u64 }
+    assert big.book.text(99999u64, 701u64) == long
+    assert !big.scroll_to(mut t, 0.0 / 0.0, 0.0)
+    big.on_drag(mut t, 0.0 / 0.0, 0.0)
+    big.set(mut t, 0u64, 0u64, "a\tb\nc\u{0}")
+    assert big.book.text(0u64, 0u64) == "a b c "
+    big.load(mut t, 99999u64, 701u64, "1\t2\n3")
+    assert big.book.text(99999u64, 701u64) == "1"
+}
+
+test "a sheet that moves and grows shows the same cells" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let s = made(mut t, mut st, .{ frozen_rows: 1u64 })
+    let lines = Vec.new<str>()
+    for r in 0..60u64 { lines.push("$r\t${r + 1u64}\t${r + 2u64}\t$r\t$r\t$r") }
+    s.load(mut t, 0u64, 0u64, std.text.join(lines, "\n"))
+    let _ = s.scroll_to(mut t, 20.0, 200.0)
+    s.place(mut t, 30.0, 20.0, 300.0, 240.0)
+    assert agrees(t, s)
+    s.place(mut t, 30.0, 20.0, 90.0, 60.0)
+    assert agrees(t, s)
+    rest(mut t, mut s)
+    let _ = written(mut t)
+    s.place(mut t, 30.0, 20.0, 90.0, 60.0)
+    assert written(mut t) == 0u64
+}
+
+// ------------------------------------------------------------------ prices
+
+fn plan(name: str, month: str, year: str, lines: u64) -> ovel.grid.Plan {
+    let l = Vec.new<ovel.grid.PlanLine>()
+    for i in 0..lines { l.push(ovel.grid.PlanLine { text: "Line $i", has: i % 2u64 == 0u64 }) }
+    ovel.grid.Plan { name: name.clone(), note: "For some", month: month.clone(), year: year.clone(), lines: l, button: "Take" }
+}
+
+fn three() -> Vec<ovel.grid.Plan> {
+    let v = Vec.new<ovel.grid.Plan>()
+    v.push(plan("Small", "$$0", "$$0", 3u64))
+    v.push(plan("Middle", "$$18", "$$180", 4u64))
+    v.push(plan("Large", "$$46", "$$40", 30u64))
+    v
+}
+
+/// The characters that a price shows, when it rests.
+fn figure(t: ovel.core.Tree, n: ovel.motion.RollingNumber) -> str {
+    let out = Vec.new<u8>()
+    let k = n.cells.len()
+    while k > 0u64 {
+        k = k - 1u64
+        if n.cells[k].code == 0u32 { continue }
+        for b in t.text(n.cells[k].a) { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "prices: the switch rolls them, and rest writes nothing" {
+    let t = ovel.core.Tree.new()
+    let p = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), three(), 1u64, 0.0, 0.0, 300.0, 160.0)
+    assert figure(t, p.plans[1].price) == "$$18" && !p.yearly() && t.text_str(p.plans[1].per) == "a month"
+    let _ = written(mut t)
+    assert !p.tick(mut t, 0.016) && written(mut t) == 0u64
+    assert p.on_click(mut t, p.period.segs[1]) == .Period && p.yearly()
+    assert p.on_click(mut t, p.period.segs[1]) == .Nothing
+    assert p.tick(mut t, 0.1) && t.text_str(p.plans[1].per) == "a year"
+    // One that costs less rolls down.
+    assert p.plans[1].price.cells[0].to >= p.plans[1].price.cells[0].from && p.plans[2].price.cells[0].to < p.plans[2].price.cells[0].from
+    for _ in 0..60u64 { let _ = p.tick(mut t, 0.016) }
+    assert figure(t, p.plans[1].price) == "$$180" && figure(t, p.plans[2].price) == "$$40" && figure(t, p.plans[0].price) == "$$0"
+    let _ = written(mut t)
+    assert !p.tick(mut t, 0.016) && written(mut t) == 0u64
+    p.set_yearly(mut t, false)
+    for _ in 0..60u64 { let _ = p.tick(mut t, 0.016) }
+    assert figure(t, p.plans[2].price) == "$$46"
+}
+
+/// The characters of a resting price stand where those of one text would.
+fn natural(t: ovel.core.Tree, n: ovel.motion.RollingNumber, text: str) -> bool {
+    let b: [u8] = text
+    let f = t.face(ovel.core.FONT_STRONG)
+    let size = n.set.size * n.shrunk
+    for i in 0..b.len() {
+        let id = n.cells[b.len() - 1u64 - i].a.to_u64()
+        let kern = if i > 0u64 { t.fonts[f].kern_px(b[i - 1u64].to_u32(), b[i].to_u32()) / t.fonts[f].zoom } else { 0.0 }
+        if std.f32.abs(t.x[id] - n.x - (t.fonts[f].x_at(b, 0u64, i) + kern) * size) > 0.01 || t.fg[id] != theme().text { return false }
+    }
+    true
+}
+
+test "prices: at rest the figures have their own widths, and nothing jumps on the way" { provide { std.sys.Host } { rolls_evenly() } }
+
+fn rolls_evenly() needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    t.set_fonts(font("Inter-Regular.ttf"), font("JetBrainsMonoNL-Regular.ttf"))
+    t.set_heading_fonts(font("Inter-SemiBold.ttf"), font("Inter-SemiBold.ttf"))
+    let p = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), three(), 1u64, 0.0, 0.0, 300.0, 160.0)
+    assert natural(t, p.plans[1].price, "$$18") && natural(t, p.plans[2].price, "$$46")
+    for yearly in [true, false] {
+        p.set_yearly(mut t, yearly)
+        let was = Vec.new<f32>()
+        for c in p.plans[1].price.cells { was.push(t.x[c.a.to_u64()]) }
+        while p.tick(mut t, 0.004) {
+            for k in 0..was.len() {
+                let x = t.x[p.plans[1].price.cells[k].a.to_u64()]
+                // In four thousandths of a second, a tenth of a figure at most.
+                assert std.f32.abs(x - was[k]) < 0.1 * p.plans[1].price.digit_w * p.plans[1].price.set.size
+                was[k] = x
+            }
+        }
+        for k in 0..was.len() { assert std.f32.abs(t.x[p.plans[1].price.cells[k].a.to_u64()] - was[k]) < 0.1 }
+        assert natural(t, p.plans[1].price, if yearly { "$$180" } else { "$$18" })
+    }
+    // Turned back halfway, it goes on from where it is.
+    p.set_yearly(mut t, true)
+    for _ in 0..10u64 { let _ = p.tick(mut t, 0.016) }
+    let x = t.x[p.plans[1].price.cells[0].a.to_u64()]
+    p.set_yearly(mut t, false)
+    assert t.x[p.plans[1].price.cells[0].a.to_u64()] == x
+}
+
+test "prices: the lines of all plans are level, also of the one that stands out" {
+    let t = ovel.core.Tree.new()
+    let plans = Vec.new<ovel.grid.Plan>()
+    for _ in 0..3u64 { plans.push(plan("Name", "$$1", "$$2", 3u64)) }
+    let p = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), plans, 1u64, 0.0, 0.0, 300.0, 160.0)
+    for k in [0u64, 2u64] {
+        for (i, j) in [(p.plans[1].button, p.plans[k].button), (p.plans[1].per, p.plans[k].per), (p.plans[1].price.view, p.plans[k].price.view)] { assert t.y[i.to_u64()] == t.y[j.to_u64()] }
+    }
+    for want in ["Name", "Line 0", "Line 2"] {
+        let ys = Vec.new<f32>()
+        for i in 0..t.len() { if t.text_str(i.to_u32()) == want { ys.push(t.y[i]) } }
+        assert ys.len() == 3u64 && ys[0] == ys[1] && ys[1] == ys[2]
+    }
+    let tall = t.parents[p.plans[1].button.to_u64()].to_u64()
+    let other = t.parents[p.plans[0].button.to_u64()].to_u64()
+    assert t.y[tall] < t.y[other] && t.y[tall] + t.h[tall] > t.y[other] + t.h[other]
+}
+
+test "prices: the app is told which plan, by the pointer and by the keys" {
+    let (t, st) = (ovel.core.Tree.new(), ovel.input.InputState.new())
+    let p = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), three(), 1u64, 0.0, 0.0, 300.0, 160.0)
+    assert p.on_click(mut t, p.plans[2].button) == .Plan(2u64) && p.on_click(mut t, p.node) == .Nothing
+    assert t.can_focus(p.plans[2].button) && !t.can_focus(p.plans[1].button)
+    st.focus(p.plans[2].button)
+    assert p.on_key(mut t, mut st, ovel.input.KEY_RIGHT) == .Nothing && st.focused == p.plans[0].button
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) == .Plan(0u64)
+    assert p.on_key(mut t, mut st, ovel.input.KEY_LEFT) == .Nothing && p.on_key(mut t, mut st, ovel.input.KEY_SPACE) == .Plan(2u64)
+    st.focus(p.period.segs[0])
+    assert p.on_key(mut t, mut st, ovel.input.KEY_RIGHT) == .Period && p.yearly() && st.focused == p.period.segs[1]
+    st.focus(NO)
+    assert p.on_key(mut t, mut st, ovel.input.KEY_ENTER) == .Nothing
+}
+
+test "prices: no plans, too many, long words and little room" {
+    let t = ovel.core.Tree.new()
+    let none = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), Vec.new<ovel.grid.Plan>(), 0u64, 0.0, 0.0, 300.0, 160.0)
+    assert none.plans.len() == 0u64 && !none.tick(mut t, 0.1)
+    let many = Vec.new<ovel.grid.Plan>()
+    for _ in 0..9u64 { many.push(plan("Ein sehr langer Name für einen Plan", "1.234.567.890,00 €", "", 9u64)) }
+    let p = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), many, 9u64, 0.0, 0.0, 300.0, 160.0)
+    assert p.plans.len() == 4u64
+    let from = t.len()
+    p.set_yearly(mut t, true)
+    while p.tick(mut t, 0.05) {}
+    assert figure(t, p.plans[0].price) == "" && t.len() == from
+    // All of it stays inside, but for the shadows.
+    for i in p.node.to_u64()..t.len() { assert t.radius[i] < 0.0 || (t.x[i] >= -0.01 && t.x[i] + t.w[i] <= 300.01) }
+    let _ = ovel.grid.price_table(mut t, NO, 0u16, theme(), ovel.grid.PriceWords.english(), three(), 0u64, 0.0, 0.0, 0.0, 0.0)
+}

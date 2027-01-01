@@ -1,0 +1,2563 @@
+/// Ovel Grid — a sheet of cells that works things out, and a table of plans
+/// with prices. The sheet keeps only the cells that hold something, and has
+/// nodes for those in view alone: ten thousand rows cost as much as twenty.
+namespace ovel.grid
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+// ------------------------------------------------------------------ what the cells hold
+
+/// As large as a sheet gets: columns A to ZZ.
+pub const MOST_ROWS: u64 = 100000u64
+pub const MOST_COLS: u64 = 702u64
+/// A cell's key is its row over its column.
+const COL_BITS: u32 = 10u32
+const COL_MASK: u64 = 1023u64
+
+/// Why a formula has no number. `mark_of` is what its cell shows then.
+pub const WRONG_FORMULA: u8 = 1u8
+/// It needs its own result.
+pub const WRONG_CIRCLE: u8 = 2u8
+/// It names a cell that is not in the sheet.
+pub const WRONG_PLACE: u8 = 3u8
+/// It divides by zero.
+pub const WRONG_ZERO: u8 = 4u8
+/// It counts with a cell that holds a text.
+pub const WRONG_TEXT: u8 = 5u8
+/// Its result is too large for a number.
+pub const WRONG_SIZE: u8 = 6u8
+
+/// What a cell comes to.
+@derive(Copy, Show)
+pub enum Value {
+    Empty,
+    Number(f64),
+    Text,
+    Wrong(u8),
+}
+
+/// The short mark of a wrong formula.
+pub fn mark_of(wrong: u8) -> str {
+    if wrong == WRONG_CIRCLE { "#LOOP" } else if wrong == WRONG_PLACE { "#REF" } else if wrong == WRONG_ZERO { "#DIV" } else if wrong == WRONG_TEXT { "#TEXT" } else if wrong == WRONG_SIZE { "#NUM" } else { "#ERR" }
+}
+
+fn key_of(r: u64, c: u64) -> u64 { r << COL_BITS | c }
+
+fn row_of(key: u64) -> u64 { key >> COL_BITS }
+
+fn col_of(key: u64) -> u64 { key & COL_MASK }
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn is_letter(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+/// Byte `i` of `b`; 0 past its end.
+fn byte_at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+
+fn past_spaces(b: [u8], i: u64) -> u64 {
+    let j = i
+    while byte_at(b, j) == 32u8 { j = j + 1u64 }
+    j
+}
+
+fn push_col(mut out: Vec<u8>, c: u64) {
+    if c >= 26u64 { push_col(mut out, c / 26u64 - 1u64) }
+    out.push(65u8 + (c % 26u64).to_u8())
+}
+
+/// The letters of column `c`: A for 0, AA for 26.
+pub fn col_name(c: u64) -> str {
+    let out = Vec.with_capacity<u8>(3u64)
+    push_col(mut out, std.num.min(c, MOST_COLS - 1u64))
+    std.text.from_utf8_lossy(out)
+}
+
+/// A cell's name: B3 for row 2 and column 1.
+pub fn cell_name(r: u64, c: u64) -> str { "${col_name(c)}${r + 1u64}" }
+
+/// Cells from one corner to the other, both in it.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    r0: u64
+    c0: u64
+    r1: u64
+    c1: u64
+}
+
+fn area_of(a: (u64, u64), b: (u64, u64)) -> Area {
+    Area { r0: std.num.min(a.0, b.0), c0: std.num.min(a.1, b.1), r1: std.num.max(a.0, b.0), c1: std.num.max(a.1, b.1) }
+}
+
+pub fn Area.holds(a: Area, r: u64, c: u64) -> bool { r >= a.r0 && r <= a.r1 && c >= a.c0 && c <= a.c1 }
+
+pub fn Area.cells(a: Area) -> u64 { (a.r1 - a.r0 + 1u64) * (a.c1 - a.c0 + 1u64) }
+
+fn Area.with(a: Area, b: Area) -> Area {
+    Area { r0: std.num.min(a.r0, b.r0), c0: std.num.min(a.c0, b.c0), r1: std.num.max(a.r1, b.r1), c1: std.num.max(a.c1, b.c1) }
+}
+
+/// A cell's name in a formula, and which byte comes after it.
+@derive(Copy)
+struct Named {
+    r: u64
+    c: u64
+    /// A `$` before it: a copy of the formula keeps it.
+    still_r: bool
+    still_c: bool
+    end: u64
+}
+
+/// The cell that is named at byte `i`, if one is.
+fn named_at(b: [u8], i: u64) -> Option<Named> {
+    let j = i
+    let still_c = byte_at(b, j) == 36u8
+    if still_c { j = j + 1u64 }
+    let (c, letters) = (0u64, 0u64)
+    while is_letter(byte_at(b, j)) {
+        if letters == 3u64 { return .None }
+        c = c * 26u64 + ((b[j] & 223u8) - 64u8).to_u64()
+        letters = letters + 1u64
+        j = j + 1u64
+    }
+    if letters == 0u64 { return .None }
+    let still_r = byte_at(b, j) == 36u8
+    if still_r { j = j + 1u64 }
+    let (r, digits) = (0u64, 0u64)
+    while is_digit(byte_at(b, j)) {
+        // What is this long is past the last row anyway.
+        if digits < 9u64 { r = r * 10u64 + (b[j] - 48u8).to_u64() }
+        digits = digits + 1u64
+        j = j + 1u64
+    }
+    if digits == 0u64 || r == 0u64 || is_letter(byte_at(b, j)) || byte_at(b, j) == 40u8 { return .None }
+    .Some(Named { r: r - 1u64, c: c - 1u64, still_r, still_c, end: j })
+}
+
+/// Where the number that starts at byte `i` ends; `i` when none does.
+fn number_end(b: [u8], i: u64) -> u64 {
+    let j = i
+    let digits: u64 = 0u64
+    while is_digit(byte_at(b, j)) {
+        j = j + 1u64
+        digits = digits + 1u64
+    }
+    if byte_at(b, j) == 46u8 {
+        j = j + 1u64
+        while is_digit(byte_at(b, j)) {
+            j = j + 1u64
+            digits = digits + 1u64
+        }
+    }
+    if digits == 0u64 { return i }
+    if (byte_at(b, j) & 223u8) != 69u8 { return j }
+    let e = j + 1u64
+    if byte_at(b, e) == 43u8 || byte_at(b, e) == 45u8 { e = e + 1u64 }
+    if !is_digit(byte_at(b, e)) { return j }
+    while is_digit(byte_at(b, e)) { e = e + 1u64 }
+    e
+}
+
+/// The number in bytes `[lo, hi)`, which `number_end` found.
+fn read_number(b: [u8], lo: u64, hi: u64) -> f64 {
+    let s = std.text.from_utf8_lossy(b[lo..hi])
+    try { std.num.parse_f64(s)? } catch { _ => std.f64.NAN }
+}
+
+/// Where a number with commas between its thousands ends, such as `1,000.5`;
+/// `i` when none starts there or a comma is not where it belongs.
+fn grouped_end(b: [u8], i: u64) -> u64 {
+    let j = i
+    while is_digit(byte_at(b, j)) && j < i + 4u64 { j = j + 1u64 }
+    if j == i || j > i + 3u64 || b[i] == 48u8 || byte_at(b, j) != 44u8 { return i }
+    while byte_at(b, j) == 44u8 {
+        for k in 1u64..4u64 { if !is_digit(byte_at(b, j + k)) { return i } }
+        j = j + 4u64
+    }
+    if is_digit(byte_at(b, j)) { return i }
+    if byte_at(b, j) == 46u8 {
+        j = j + 1u64
+        while is_digit(byte_at(b, j)) { j = j + 1u64 }
+    }
+    j
+}
+
+/// What a text that is no formula comes to: a number when all of it is one.
+fn plain_value(s: str) -> Value {
+    let b: [u8] = s
+    let lo = past_spaces(b, 0u64)
+    let first = lo
+    if byte_at(b, lo) == 45u8 || byte_at(b, lo) == 43u8 { first = lo + 1u64 }
+    let grouped = grouped_end(b, first)
+    let hi = if grouped > first { grouped } else { number_end(b, first) }
+    if hi == first || past_spaces(b, hi) != b.len() { return .Text }
+    let bare = Vec.with_capacity<u8>(hi - first)
+    for c in b[first..hi] { if c != 44u8 { bare.push(c) } }
+    let v = read_number(bare, 0u64, bare.len())
+    if !std.f64.is_finite(v) { return .Text }
+    .Number(if byte_at(b, lo) == 45u8 { -v } else { v })
+}
+
+/// Every area that formula `b` names, one cell being an area too.
+fn areas_in(b: [u8], mut out: Vec<Area>) {
+    let i: u64 = 0u64
+    while i < b.len() {
+        if is_digit(b[i]) || b[i] == 46u8 {
+            i = std.num.max(number_end(b, i), i + 1u64)
+        } else if is_letter(b[i]) || b[i] == 36u8 {
+            let .Some(a) = named_at(b, i) else {
+                i = i + 1u64
+                while is_letter(byte_at(b, i)) || is_digit(byte_at(b, i)) { i = i + 1u64 }
+                continue
+            }
+            i = a.end
+            let to = a
+            if byte_at(b, i) == 58u8 && named_at(b, i + 1u64) is .Some(z) {
+                to = z
+                i = z.end
+            }
+            out.push(area_of((a.r, a.c), (to.r, to.c)))
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+/// Formula `b` as it reads `dr` rows down and `dc` columns to the right of
+/// where it was: the cells that it names move along, but for those with a `$`.
+fn moved_formula(b: [u8], dr: i64, dc: i64, rows: u64, cols: u64) -> str {
+    let out = Vec.with_capacity<u8>(b.len() + 8u64)
+    let i: u64 = 0u64
+    while i < b.len() {
+        let end = i + 1u64
+        if is_digit(b[i]) || b[i] == 46u8 {
+            end = std.num.max(number_end(b, i), end)
+        } else if is_letter(b[i]) || b[i] == 36u8 {
+            if named_at(b, i) is .Some(a) {
+                let r = a.r.to_i64() + (if a.still_r { 0i64 } else { dr })
+                let c = a.c.to_i64() + (if a.still_c { 0i64 } else { dc })
+                if r < 0i64 || c < 0i64 || r >= rows.to_i64() || c >= cols.to_i64() {
+                    let lost: [u8] = "#REF"
+                    for x in lost { out.push(x) }
+                } else {
+                    if a.still_c { out.push(36u8) }
+                    push_col(mut out, c.to_u64())
+                    if a.still_r { out.push(36u8) }
+                    let n: [u8] = "${r + 1i64}"
+                    for x in n { out.push(x) }
+                }
+                i = a.end
+                continue
+            }
+            while is_letter(byte_at(b, end)) || is_digit(byte_at(b, end)) { end = end + 1u64 }
+        }
+        while i < end {
+            out.push(b[i])
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+const POWERS: [f64; 11] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0]
+/// Decimals that a result has at most: past them 0.1 + 0.2 is no longer 0.3.
+const DECIMALS: u64 = 10u64
+
+/// `v`, not below 0, with at most `most` decimals and no zeros at their end.
+fn plain_digits(v: f64, most: u64) -> str {
+    let d = std.num.min(most, DECIMALS)
+    // A float holds fifteen digits.
+    while d > 0u64 && v * POWERS[d] >= 1.0e15 { d = d - 1u64 }
+    let n = (v * POWERS[d] + 0.5).floor().to_u64()
+    let unit = POWERS[d].to_u64()
+    let (whole, part) = (n / unit, n % unit)
+    if part == 0u64 { return "$whole" }
+    while part % 10u64 == 0u64 {
+        part = part / 10u64
+        d = d - 1u64
+    }
+    let digits = "$part"
+    let zeros = ""
+    while zeros.len() + digits.len() < d { zeros.push("0") }
+    "$whole.$zeros$digits"
+}
+
+/// A number as a cell shows it, with at most `most` decimals. Very large and
+/// very small ones get an exponent.
+pub fn number_text(v: f64, most: u64) -> str {
+    if !std.f64.is_finite(v) { return mark_of(WRONG_SIZE) }
+    let a = std.f64.abs(v)
+    let sign = if v < 0.0 { "-" } else { "" }
+    if a == 0.0 { return "0" }
+    if a < 1.0e15 && a >= 1.0e-9 {
+        let s = plain_digits(a, most)
+        return if s == "0" { s } else { "$sign$s" }
+    }
+    let e: i64 = 0i64
+    while a >= 10.0 {
+        a = a / 10.0
+        e = e + 1i64
+    }
+    while a < 1.0 {
+        a = a * 10.0
+        e = e - 1i64
+    }
+    // What rounds up to ten is one of the next power.
+    if a >= 9.9999995 {
+        a = 1.0
+        e = e + 1i64
+    }
+    "$sign${plain_digits(a, std.num.min(most, 6u64))}e$e"
+}
+
+/// The decimals that a result is shown with: four, or as many as a small one
+/// needs for three digits of its own.
+fn usual_decimals(v: f64) -> u64 {
+    let d: u64 = 4u64
+    while d < DECIMALS && v != 0.0 && std.f64.abs(v) * POWERS[d] < 100.0 { d = d + 1u64 }
+    d
+}
+
+/// A cell that holds something.
+struct Entry {
+    key: u64
+    /// As it was typed.
+    text: str
+    formula: bool
+    value: Value
+    /// The text that a formula gives when it only names a cell with one.
+    said: str
+    /// It is to be worked out again, and how many of those that it needs are
+    /// still to come.
+    stale: bool
+    waits: u64
+}
+
+/// The cells of a sheet and how they depend on each other.
+pub struct Book {
+    rows: u64
+    cols: u64
+    at: Map<u64, u32>
+    entries: Vec<Entry>
+    formulas: u64
+    /// The entries that are formulas, and who needs whom, as of the last
+    /// change of a formula: single cells as their key over the entry that
+    /// names them, in order, and areas of more cells in a list.
+    linked: bool
+    worked: Vec<u32>
+    singles: Vec<u64>
+    wides: Vec<(Area, u32)>
+}
+
+pub fn Book.new(rows: u64, cols: u64) -> Book {
+    Book {
+        rows: std.num.clamp(rows, 1u64, MOST_ROWS)
+        cols: std.num.clamp(cols, 1u64, MOST_COLS)
+        at: Map.new<u64, u32>()
+        entries: Vec.new<Entry>()
+        formulas: 0u64
+        linked: true
+        worked: Vec.new<u32>()
+        singles: Vec.new<u64>()
+        wides: Vec.new<(Area, u32)>()
+    }
+}
+
+fn Book.slot(b: Book, r: u64, c: u64) -> Option<u64> {
+    if b.at.get_view(key_of(r, c)) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// What a cell comes to.
+pub fn Book.value(b: Book, r: u64, c: u64) -> Value {
+    if b.slot(r, c) is .Some(i) { b.entries[i].value } else { .Empty }
+}
+
+/// A cell's text as it was typed.
+pub fn Book.text(b: Book, r: u64, c: u64) -> str {
+    if b.slot(r, c) is .Some(i) { b.entries[i].text.clone() } else { "" }
+}
+
+/// `s` on one line: a break or another control byte becomes a space.
+fn flat(s: str) -> str {
+    let b: [u8] = s
+    let plain = true
+    for x in b { if x < 32u8 { plain = false } }
+    if plain { return s.clone() }
+    let out = Vec.with_capacity<u8>(b.len())
+    for x in b { out.push(if x < 32u8 { 32u8 } else { x }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Write a cell's text. Formulas stay as they were until `work_out`.
+fn Book.put(mut b: Book, key: u64, s: str) {
+    let bytes: [u8] = s
+    let formula = bytes.len() > 1u64 && bytes[0] == 61u8
+    let value: Value = if formula { .Empty } else { plain_value(s) }
+    let found = b.slot(row_of(key), col_of(key))
+    let was = if found is .Some(i) { b.entries[i].formula } else { false }
+    if was || formula { b.linked = false }
+    if was { b.formulas = b.formulas - 1u64 }
+    if formula { b.formulas = b.formulas + 1u64 }
+    if bytes.len() == 0u64 {
+        let .Some(i) = found else { return }
+        let _ = b.at.remove(key)
+        // The last one takes its place, so that the list has no holes.
+        let last = b.entries.len() - 1u64
+        if i < last {
+            b.entries.swap(i, last)
+            b.at.insert(b.entries[i].key, i.to_u32())
+        }
+        b.entries.truncate(last)
+        b.linked = b.formulas == 0u64
+        return
+    }
+    if found is .Some(i) {
+        b.entries[i] = Entry { key, text: flat(s), formula, value, said: "", stale: false, waits: 0u64 }
+        return
+    }
+    b.at.insert(key, b.entries.len().to_u32())
+    b.entries.push(Entry { key, text: flat(s), formula, value, said: "", stale: false, waits: 0u64 })
+}
+
+/// Read again which cells the formulas need.
+fn Book.link(mut b: Book) {
+    b.worked.clear()
+    b.singles.clear()
+    b.wides.clear()
+    b.linked = true
+    if b.formulas == 0u64 { return }
+    let areas = Vec.new<Area>()
+    for i in 0..b.entries.len() {
+        if !b.entries[i].formula { continue }
+        b.worked.push(i.to_u32())
+        areas.clear()
+        areas_in(b.entries[i].text, mut areas)
+        for a in areas {
+            // What is not in the sheet never changes.
+            if a.r1 >= b.rows || a.c1 >= b.cols { continue }
+            if a.cells() == 1u64 { b.singles.push(key_of(a.r0, a.c0) << 32u32 | i) } else { b.wides.push((a, i.to_u32())) }
+        }
+    }
+    b.singles.sort()
+}
+
+/// The entries that name cell `key`, one for each time they do.
+fn Book.needing(b: Book, key: u64, mut out: Vec<u32>) {
+    out.clear()
+    let (lo, hi) = (0u64, b.singles.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if b.singles[mid] < key << 32u32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    while lo < b.singles.len() && b.singles[lo] >> 32u32 == key {
+        out.push((b.singles[lo] & 0xFFFFFFFFu64).to_u32())
+        lo = lo + 1u64
+    }
+    let (r, c) = (row_of(key), col_of(key))
+    for k in 0..b.wides.len() {
+        let (a, i) = b.wides[k]
+        if a.holds(r, c) { out.push(i) }
+    }
+}
+
+fn Book.mark(mut b: Book, mut queue: Vec<u32>, i: u32) {
+    if b.entries[i.to_u64()].stale { return }
+    b.entries[i.to_u64()].stale = true
+    b.entries[i.to_u64()].waits = 0u64
+    queue.push(i)
+}
+
+/// Work out the formulas that the cells in `changed` reach, each once and
+/// after those that it needs. What is left then waits for itself.
+fn Book.work_out(mut b: Book, changed: [u64]) {
+    if !b.linked { b.link() }
+    if b.formulas == 0u64 { return }
+    let queue = Vec.new<u32>()
+    let near = Vec.new<u32>()
+    if changed.len() > b.worked.len() {
+        for k in 0..b.worked.len() {
+            let i = b.worked[k]
+            b.mark(mut queue, i)
+        }
+    } else {
+        for key in changed {
+            if b.slot(row_of(key), col_of(key)) is .Some(i) { if b.entries[i].formula { b.mark(mut queue, i.to_u32()) } }
+            b.needing(key, mut near)
+            for i in near { b.mark(mut queue, i) }
+        }
+    }
+    let k: u64 = 0u64
+    while k < queue.len() {
+        b.needing(b.entries[queue[k].to_u64()].key, mut near)
+        for i in near {
+            b.mark(mut queue, i)
+            b.entries[i.to_u64()].waits = b.entries[i.to_u64()].waits + 1u64
+        }
+        k = k + 1u64
+    }
+    let ready = Vec.new<u32>()
+    for i in queue { if b.entries[i.to_u64()].waits == 0u64 { ready.push(i) } }
+    k = 0u64
+    while k < ready.len() {
+        let i = ready[k].to_u64()
+        let v = b.result(b.entries[i].text)
+        b.entries[i].said = if v is .Text { b.said(b.entries[i].text) } else { "" }
+        b.entries[i].value = v
+        b.entries[i].stale = false
+        b.needing(b.entries[i].key, mut near)
+        for d in near {
+            let w = b.entries[d.to_u64()].waits - 1u64
+            b.entries[d.to_u64()].waits = w
+            if w == 0u64 { ready.push(d) }
+        }
+        k = k + 1u64
+    }
+    for i in queue {
+        if !b.entries[i.to_u64()].stale { continue }
+        b.entries[i.to_u64()].stale = false
+        b.entries[i.to_u64()].value = .Wrong(WRONG_CIRCLE)
+    }
+}
+
+/// How deep brackets go into each other.
+const DEEPEST: u64 = 60u64
+
+/// Where the reading of a formula is, and what is wrong so far.
+struct Reader {
+    i: u64
+    deep: u64
+    wrong: u8
+}
+
+fn Reader.fails(mut k: Reader, wrong: u8) -> f64 {
+    if k.wrong == 0u8 { k.wrong = wrong }
+    0.0
+}
+
+/// The next byte that is no space; 0 at the end.
+fn Reader.next(mut k: Reader, f: [u8]) -> u8 {
+    k.i = past_spaces(f, k.i)
+    byte_at(f, k.i)
+}
+
+/// The cell that formula `f` names and nothing else.
+fn only_cell(f: [u8]) -> Option<Named> {
+    let .Some(n) = named_at(f, past_spaces(f, 1u64)) else { return .None }
+    if past_spaces(f, n.end) == f.len() { .Some(n) } else { .None }
+}
+
+/// The text of the cell that a formula only names.
+fn Book.said(b: Book, text: str) -> str {
+    if only_cell(text) is .Some(n) { b.shown(n.r, n.c) } else { "" }
+}
+
+fn Book.result(b: Book, text: str) -> Value {
+    let f: [u8] = text
+    if only_cell(f) is .Some(n) { if b.value(n.r, n.c) is .Text { return .Text } }
+    let k = Reader { i: 1u64, deep: 0u64, wrong: 0u8 }
+    let v = b.sum(f, mut k)
+    if k.next(f) != 0u8 || k.i < f.len() { let _ = k.fails(WRONG_FORMULA) }
+    if k.wrong != 0u8 { return .Wrong(k.wrong) }
+    if std.f64.is_finite(v) { .Number(v) } else { .Wrong(WRONG_SIZE) }
+}
+
+fn Book.sum(b: Book, f: [u8], mut k: Reader) -> f64 {
+    let v = b.product(f, mut k)
+    while k.wrong == 0u8 {
+        let op = k.next(f)
+        if op != 43u8 && op != 45u8 { break }
+        k.i = k.i + 1u64
+        let w = b.product(f, mut k)
+        v = if op == 43u8 { v + w } else { v - w }
+    }
+    v
+}
+
+fn Book.product(b: Book, f: [u8], mut k: Reader) -> f64 {
+    let v = b.part(f, mut k)
+    while k.wrong == 0u8 {
+        let op = k.next(f)
+        if op != 42u8 && op != 47u8 { break }
+        k.i = k.i + 1u64
+        let w = b.part(f, mut k)
+        if op == 42u8 { v = v * w } else if w == 0.0 { v = k.fails(WRONG_ZERO) } else { v = v / w }
+    }
+    v
+}
+
+/// A number, a cell, a function or what is in brackets, with its signs.
+fn Book.part(b: Book, f: [u8], mut k: Reader) -> f64 {
+    let minus = false
+    while true {
+        let c = k.next(f)
+        if c != 43u8 && c != 45u8 { break }
+        if c == 45u8 { minus = !minus }
+        k.i = k.i + 1u64
+    }
+    let v = b.bare_part(f, mut k)
+    if minus { -v } else { v }
+}
+
+fn Book.bare_part(b: Book, f: [u8], mut k: Reader) -> f64 {
+    let c = k.next(f)
+    if c == 40u8 {
+        if k.deep == DEEPEST { return k.fails(WRONG_FORMULA) }
+        k.deep = k.deep + 1u64
+        k.i = k.i + 1u64
+        let v = b.sum(f, mut k)
+        k.deep = k.deep - 1u64
+        if k.next(f) != 41u8 { return k.fails(WRONG_FORMULA) }
+        k.i = k.i + 1u64
+        return v
+    }
+    // What a formula names after it moved off the sheet.
+    if c == 35u8 { return k.fails(WRONG_PLACE) }
+    let end = number_end(f, k.i)
+    if end > k.i {
+        let v = read_number(f, k.i, end)
+        k.i = end
+        return v
+    }
+    if named_at(f, k.i) is .Some(n) {
+        k.i = n.end
+        if n.r >= b.rows || n.c >= b.cols { return k.fails(WRONG_PLACE) }
+        return match b.value(n.r, n.c) {
+            .Empty => 0.0
+            .Number(v) => v
+            .Text => k.fails(WRONG_TEXT)
+            .Wrong(w) => k.fails(w)
+        }
+    }
+    b.called(f, mut k)
+}
+
+/// What a function has seen of its numbers.
+struct Tally {
+    sum: f64
+    n: u64
+    least: f64
+    most: f64
+    /// COUNT only counts: a wrong cell is none of its numbers.
+    counts: bool
+}
+
+fn Tally.add(mut a: Tally, mut k: Reader, v: Value) {
+    match v {
+        .Number(x) => {
+            a.sum = a.sum + x
+            a.least = if a.n == 0u64 || x < a.least { x } else { a.least }
+            a.most = if a.n == 0u64 || x > a.most { x } else { a.most }
+            a.n = a.n + 1u64
+        }
+        .Wrong(w) => { if !a.counts { let _ = k.fails(w) } }
+        _ => {}
+    }
+}
+
+/// SUM, AVERAGE, MIN, MAX or COUNT of cells, areas and numbers.
+fn Book.called(b: Book, f: [u8], mut k: Reader) -> f64 {
+    let from = k.i
+    while is_letter(byte_at(f, k.i)) { k.i = k.i + 1u64 }
+    let name = Vec.with_capacity<u8>(8u64)
+    for x in f[from..k.i] { name.push(x & 223u8) }
+    let name = std.text.from_utf8_lossy(name)
+    let known = name == "SUM" || name == "AVERAGE" || name == "MIN" || name == "MAX" || name == "COUNT"
+    if !known || byte_at(f, k.i) != 40u8 || k.deep == DEEPEST { return k.fails(WRONG_FORMULA) }
+    k.deep = k.deep + 1u64
+    let a = Tally { sum: 0.0, n: 0u64, least: 0.0, most: 0.0, counts: name == "COUNT" }
+    while true {
+        k.i = k.i + 1u64
+        b.take(f, mut k, mut a)
+        let c = k.next(f)
+        if k.wrong != 0u8 || (c != 44u8 && c != 59u8) { break }
+    }
+    k.deep = k.deep - 1u64
+    if k.next(f) != 41u8 { return k.fails(WRONG_FORMULA) }
+    k.i = k.i + 1u64
+    if name == "SUM" { a.sum } else if name == "MIN" { a.least } else if name == "MAX" { a.most } else if name == "COUNT" { a.n.to_f64() } else if a.n == 0u64 { k.fails(WRONG_ZERO) } else { a.sum / a.n.to_f64() }
+}
+
+/// One of the things between a function's brackets.
+fn Book.take(b: Book, f: [u8], mut k: Reader, mut a: Tally) {
+    let _ = k.next(f)
+    if named_at(f, k.i) is .Some(n) {
+        let to = n
+        if byte_at(f, n.end) == 58u8 {
+            let .Some(z) = named_at(f, n.end + 1u64) else {
+                let _ = k.fails(WRONG_FORMULA)
+                return
+            }
+            to = z
+        }
+        let after = byte_at(f, past_spaces(f, to.end))
+        if to.end != n.end || after == 44u8 || after == 59u8 || after == 41u8 {
+            k.i = to.end
+            b.tally(area_of((n.r, n.c), (to.r, to.c)), mut k, mut a)
+            return
+        }
+    }
+    let was = k.wrong
+    let v = b.sum(f, mut k)
+    if was == k.wrong { a.add(mut k, .Number(v)) }
+}
+
+fn Book.tally(b: Book, over: Area, mut k: Reader, mut a: Tally) {
+    if over.r1 >= b.rows || over.c1 >= b.cols {
+        let _ = k.fails(WRONG_PLACE)
+        return
+    }
+    // Ask whichever are fewer: the cells of the area, or those that hold something.
+    if over.cells() > b.entries.len() {
+        for i in 0..b.entries.len() {
+            let key = b.entries[i].key
+            if over.holds(row_of(key), col_of(key)) { a.add(mut k, b.entries[i].value) }
+        }
+        return
+    }
+    for r in over.r0..over.r1 + 1u64 {
+        for c in over.c0..over.c1 + 1u64 { a.add(mut k, b.value(r, c)) }
+    }
+}
+
+fn Book.is_formula(b: Book, r: u64, c: u64) -> bool { if b.slot(r, c) is .Some(i) { b.entries[i].formula } else { false } }
+
+/// What a cell comes to as text, before it is cut to its width.
+pub fn Book.shown(b: Book, r: u64, c: u64) -> str {
+    let .Some(i) = b.slot(r, c) else { return "" }
+    match b.entries[i].value {
+        .Wrong(w) => mark_of(w)
+        .Number(v) if b.entries[i].formula => number_text(v, DECIMALS)
+        .Text if b.entries[i].formula => b.entries[i].said.clone()
+        _ => b.entries[i].text.clone()
+    }
+}
+
+/// The smallest area with all the cells of `a` that hold something.
+fn Book.used(b: Book, a: Area) -> Option<Area> {
+    let found: Option<Area> = .None
+    for i in 0..b.entries.len() {
+        let (r, c) = (row_of(b.entries[i].key), col_of(b.entries[i].key))
+        if !a.holds(r, c) { continue }
+        let one = Area { r0: r, c0: c, r1: r, c1: c }
+        found = .Some(if found is .Some(f) { f.with(one) } else { one })
+    }
+    found
+}
+
+/// The cells of `a` with something in them, as the lines of a text with tabs
+/// between the cells.
+fn Book.tabbed(b: Book, a: Area) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in a.r0..a.r1 + 1u64 {
+        if r > a.r0 { out.push_byte(10u8) }
+        for c in a.c0..a.c1 + 1u64 {
+            if c > a.c0 { out.push_byte(9u8) }
+            let s = b.shown(r, c)
+            // One that starts with a quote would be read as a quoted one.
+            if s.starts_with("\"") { out.push_str("\"${s.replace("\"", "\"\"")}\"") } else { out.push_str(s) }
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// The lines and cells of a tab-separated text. A cell in quotes may have
+/// tabs, breaks and doubled quotes in it.
+fn split_cells(text: str) -> Vec<Vec<str>> {
+    let b: [u8] = text
+    let rows = Vec.new<Vec<str>>()
+    let row = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < b.len() {
+        let cell = Vec.new<u8>()
+        let end = if b[i] == 34u8 { quoted(b, i, mut cell) } else { i }
+        if end == i {
+            cell.clear()
+            while end < b.len() && b[end] != 9u8 && b[end] != 10u8 {
+                if b[end] != 13u8 { cell.push(b[end]) }
+                end = end + 1u64
+            }
+        }
+        row.push(std.text.from_utf8_lossy(cell))
+        // A tab at the very end has an empty cell after it.
+        if end < b.len() && b[end] == 9u8 {
+            if end + 1u64 == b.len() { row.push("") }
+        } else {
+            rows.push(std.mem.replace(mut row, Vec.new<str>()))
+        }
+        i = end + 1u64
+    }
+    if row.len() > 0u64 { rows.push(move row) }
+    rows
+}
+
+/// Read a cell in quotes from byte `i` on. Returns where it ends, or `i`
+/// when it is not closed before the end of a cell, and so is a plain one.
+fn quoted(b: [u8], i: u64, mut cell: Vec<u8>) -> u64 {
+    let j = i + 1u64
+    while j < b.len() {
+        if b[j] == 34u8 {
+            if byte_at(b, j + 1u64) != 34u8 {
+                let end = j + 1u64
+                if byte_at(b, end) == 13u8 { end = end + 1u64 }
+                return if end >= b.len() || b[end] == 9u8 || b[end] == 10u8 { end } else { i }
+            }
+            j = j + 1u64
+        }
+        cell.push(b[j])
+        j = j + 1u64
+    }
+    i
+}
+
+// ------------------------------------------------------------------ the sheet
+
+/// How narrow and how wide a column gets.
+pub const COL_MIN: f32 = 12.0
+pub const COL_MAX: f32 = 300.0
+/// What is left of the sheet for the cells that scroll, however wide the
+/// frozen ones get.
+const LEAST_ROOM: f32 = 30.0
+/// Where the thumbs are, at the right and the bottom.
+const RAIL: f32 = 5.0
+const THUMB_MIN: f32 = 10.0
+/// How near to a column's edge a press takes hold of it.
+const NEAR: f32 = 2.5
+const PAD: f32 = 2.0
+const STEP_S: f32 = 0.11
+/// Steps that `undo` goes back, and the cells that all of them hold.
+const MOST_STEPS: u64 = 200u64
+const MOST_HELD: u64 = 400000u64
+/// One value fills a chosen area of this many cells at most.
+const MOST_FILLED: u64 = 200000u64
+const NONE: u64 = 18446744073709551615u64
+
+/// How large a sheet is, and which first rows and columns stay in view.
+@derive(Copy, Eq, Show)
+pub struct SheetSpec {
+    rows: u64 = 1000u64
+    cols: u64 = 26u64
+    frozen_rows: u64 = 0u64
+    frozen_cols: u64 = 0u64
+    col_w: f32 = 40.0
+}
+
+struct Change {
+    key: u64
+    was: str
+    now: str
+}
+
+struct Step { changes: Vec<Change> }
+
+/// What was copied last. Pasted here again its formulas are formulas.
+struct Copied {
+    text: str
+    from: (u64, u64)
+    /// How far down and to the right of its first cell each formula is.
+    formulas: Vec<(u64, u64, str)>
+    /// It was cut: its formulas name the cells that they did.
+    cut: bool
+}
+
+/// What the pointer has hold of.
+@derive(Copy)
+enum Hold {
+    Nothing,
+    Cells,
+    Cols,
+    Rows,
+    /// The right edge of a column, and how far the pointer is from it.
+    Edge { c: u64, off: f32 },
+    /// The thumb at the right or at the bottom.
+    Down(f32),
+    Along(f32),
+    Writing,
+}
+
+/// A rect on its way.
+@derive(Copy)
+struct Going {
+    x: ovel.motion.Glide
+    y: ovel.motion.Glide
+    w: ovel.motion.Glide
+    h: ovel.motion.Glide
+}
+
+fn going() -> Going {
+    let g = ovel.motion.glide(0.0, STEP_S)
+    Going { x: g, y: g, w: g, h: g }
+}
+
+fn Going.go(mut g: Going, r: (f32, f32, f32, f32), at_once: bool) {
+    if at_once {
+        g.x.jump(r.0)
+        g.y.jump(r.1)
+        g.w.jump(r.2)
+        g.h.jump(r.3)
+    } else {
+        g.x.go(r.0)
+        g.y.go(r.1)
+        g.w.go(r.2)
+        g.h.go(r.3)
+    }
+}
+
+fn Going.rests(g: Going) -> bool { g.x.rests() && g.y.rests() && g.w.rests() && g.h.rests() }
+
+fn Going.step(mut g: Going, dt_s: f32) -> bool {
+    let a = g.x.step(dt_s)
+    let b = g.y.step(dt_s)
+    let c = g.w.step(dt_s)
+    let d = g.h.step(dt_s)
+    a || b || c || d
+}
+
+/// Cells in lettered columns and numbered rows, under a bar with the name of
+/// the chosen cell and what is in it. Text stands at the left and numbers at
+/// the right; what starts with `=` is worked out.
+///
+/// The cells in view are a ring, as in a virtual list, in both directions:
+/// row `r` lives in place `r % places`. They lie in four panes, as the frozen
+/// rows and the frozen columns each stay while the others scroll. The letters
+/// and the numbers have panes of their own, with the lines between the cells.
+pub struct Sheet {
+    node: u32
+    book: Book
+    /// The active cell, and the far corner of what is chosen with it.
+    at: (u64, u64)
+    to: (u64, u64)
+    /// The cell that is written in, in place. Its box has the focus then.
+    field: ovel.controls.TextInput
+    writing: bool
+    /// The writing began with a letter: the arrows leave the cell.
+    quick: bool
+    /// Where Enter goes back to after Tab.
+    lead: u64
+    layer: u16
+    theme: ovel.visual.Theme
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    row_h: f32
+    /// How wide the numbers of the rows are.
+    side: f32
+    /// `lefts[c]`: where column `c` begins, the last being the width of all.
+    lefts: Vec<f32>
+    still_rows: u64
+    still_cols: u64
+    scroll: (f32, f32)
+    aim: (f32, f32)
+    /// The panes of the letters and of the numbers, frozen and not, and those
+    /// of the cells: the second bit for rows that scroll, the first for columns.
+    tops: Vec<u32>
+    sides: Vec<u32>
+    panes: Vec<u32>
+    layers: Vec<u16>
+    /// Of each pane: the tint of what is chosen, the frame of the active
+    /// cell, and the plain ground in it.
+    tints: Vec<u32>
+    frames: Vec<u32>
+    plates: Vec<u32>
+    /// The places: first those that are frozen, then the ring.
+    heads: Vec<u32>
+    col_lines: Vec<u32>
+    col_at: Vec<u64>
+    numbers: Vec<u32>
+    row_lines: Vec<u32>
+    row_at: Vec<u64>
+    cells: Vec<u32>
+    name: u32
+    content: u32
+    /// The edge that is dragged, and the stronger lines after what is frozen.
+    edge: u32
+    still_x: u32
+    still_y: u32
+    /// The thin lines under the letters, beside the numbers and in the bar.
+    borders: Vec<u32>
+    down: u32
+    along: u32
+    frame_way: Going
+    tint_way: Going
+    /// The pane that the frame is in.
+    pane: u64
+    lit: bool
+    hold: Hold
+    /// Where the pointer was last, while it holds something.
+    px: f32
+    py: f32
+    steps: Vec<Step>
+    done: u64
+    held: u64
+    copied: Copied
+    told: Option<Area>
+}
+
+/// An empty sheet in a box `w` x `h`.
+pub fn sheet(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, spec: SheetSpec, x: f32, y: f32, w: f32, h: f32) -> Sheet {
+    let book = Book.new(spec.rows, spec.cols)
+    let row_h = (ovel.widgets.text_height(t, 1u64) + 2.0).ceil()
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(node, std.f32.min(theme.card_corner(4.0), 6.0))
+    t.set_edge(node, theme.edge())
+    t.set_focusable(node, true)
+    let col_w = if spec.col_w > 0.0 { std.f32.clamp(spec.col_w, COL_MIN, COL_MAX) } else { 40.0 }
+    let lefts = Vec.with_capacity<f32>(book.cols + 1u64)
+    for c in 0..book.cols + 1u64 { lefts.push(c.to_f32() * col_w) }
+    let side = (ovel.widgets.text_width(t, "${book.rows}") + 4.0).ceil()
+    let tall = t.fonts[t.face(ovel.core.FONT_STRONG)].box_h(1u64)
+    let name = t.add_node(node, ovel.core.KIND_TEXT, layer, x, y, 1.0, tall, 0u32, theme.text)
+    t.set_face(name, ovel.core.FONT_STRONG)
+    let content = t.add_node(node, ovel.core.KIND_TEXT, layer, x, y, 1.0, ovel.widgets.text_height(t, 1u64), 0u32, theme.text_muted)
+    let s = Sheet {
+        node
+        book
+        at: (0u64, 0u64)
+        to: (0u64, 0u64)
+        field: ovel.controls.text_input(mut t, node, layer, theme, "", x, y, 10.0)
+        writing: false
+        quick: false
+        lead: 0u64
+        layer
+        theme
+        x
+        y
+        w
+        h
+        row_h
+        side
+        lefts
+        still_rows: std.num.min(spec.frozen_rows, MOST_ROWS)
+        still_cols: std.num.min(spec.frozen_cols, MOST_COLS)
+        scroll: (0.0, 0.0)
+        aim: (0.0, 0.0)
+        tops: Vec.new<u32>()
+        sides: Vec.new<u32>()
+        panes: Vec.new<u32>()
+        layers: Vec.new<u16>()
+        tints: Vec.new<u32>()
+        frames: Vec.new<u32>()
+        plates: Vec.new<u32>()
+        heads: Vec.new<u32>()
+        col_lines: Vec.new<u32>()
+        col_at: Vec.new<u64>()
+        numbers: Vec.new<u32>()
+        row_lines: Vec.new<u32>()
+        row_at: Vec.new<u64>()
+        cells: Vec.new<u32>()
+        name
+        content
+        borders: Vec.new<u32>()
+        still_x: NO_NODE
+        still_y: NO_NODE
+        edge: NO_NODE
+        down: NO_NODE
+        along: NO_NODE
+        frame_way: going()
+        tint_way: going()
+        pane: 4u64
+        lit: false
+        hold: .Nothing
+        px: 0.0
+        py: 0.0
+        steps: Vec.new<Step>()
+        done: 0u64
+        held: 0u64
+        copied: Copied { text: "", from: (0u64, 0u64), formulas: Vec.new<(u64, u64, str)>(), cut: false }
+        told: .None
+    }
+    // At least one row and one column scroll, and they have room to.
+    s.still_rows = std.num.min(s.still_rows, std.num.min(s.book.rows - 1u64, (0.6 * s.room().1 / row_h).to_u64()))
+    s.still_cols = std.num.min(s.still_cols, std.num.min(s.book.cols - 1u64, (0.6 * s.room().0 / col_w).to_u64()))
+    s.build(mut t)
+    s
+}
+
+/// The room of all the cells, frozen or not.
+fn Sheet.room(s: Sheet) -> (f32, f32) {
+    (std.f32.max(s.w - s.side - RAIL, 0.0), std.f32.max(s.h - 2.0 * s.row_h - 1.0 - RAIL, 0.0))
+}
+
+/// Where the first cell is before anything scrolls.
+fn Sheet.origin(s: Sheet) -> (f32, f32) { (s.x + s.side, s.y + 2.0 * s.row_h + 1.0) }
+
+fn Sheet.still(s: Sheet) -> (f32, f32) { (s.lefts[s.still_cols], s.still_rows.to_f32() * s.row_h) }
+
+fn Sheet.build(mut s: Sheet, mut t: ovel.core.Tree) {
+    let (theme, layer) = (s.theme, s.layer)
+    // The box of the field was added first, and is to be above the cells.
+    let field = s.field.box_id
+    let from = t.len().to_u32()
+    for k in 0..8u64 {
+        let id = t.add_node(s.node, ovel.core.KIND_SCROLL, layer, s.x, s.y, 0.0, 0.0, 0u32, theme.text)
+        let inner = t.add_scroll_layer(id)
+        s.layers.push(inner)
+        if k < 2u64 { s.tops.push(id) } else if k < 4u64 { s.sides.push(id) } else { s.panes.push(id) }
+    }
+    s.seat_panes(mut t)
+    let (cols, rows) = s.in_view()
+    s.grow_heads(mut t, cols, rows)
+    for p in 0..4u64 {
+        let inner = s.layers[4u64 + p]
+        let tint = t.add_node(s.panes[p], ovel.core.KIND_BOX, inner, s.x, s.y, 0.0, 0.0, ovel.display.with_alpha(theme.tinting(), 38u32), theme.text)
+        t.set_edge(tint, theme.tinting())
+        let frame = t.add_node(s.panes[p], ovel.core.KIND_BOX, inner, s.x, s.y, 0.0, 0.0, theme.text_muted, theme.text)
+        let plate = t.add_node(frame, ovel.core.KIND_BOX, inner, s.x, s.y, 0.0, 0.0, theme.surface, theme.text)
+        t.set_radius(frame, std.f32.min(theme.radius, 2.0))
+        t.set_radius(plate, std.f32.min(theme.radius, 1.0))
+        t.set_visible(tint, false)
+        t.set_visible(frame, false)
+        s.tints.push(tint)
+        s.frames.push(frame)
+        s.plates.push(plate)
+    }
+    s.grow_cells(mut t, 0u64, 0u64)
+    for _ in 0..3u64 { s.borders.push(t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 0.0, 0.0, theme.border, theme.text)) }
+    let strong = mix(theme.surface, theme.text_muted, 0.55)
+    s.still_x = t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 0.0, 0.0, strong, theme.text)
+    s.still_y = t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 0.0, 0.0, strong, theme.text)
+    s.edge = t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 1.0, 1.0, theme.tinting(), theme.text)
+    t.set_visible(s.edge, false)
+    let thumb = mix(theme.surface, theme.text_muted, 0.6)
+    s.down = t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 2.0, 2.0, thumb, theme.text)
+    s.along = t.add_node(s.node, ovel.core.KIND_BOX, layer, s.x, s.y, 2.0, 2.0, thumb, theme.text)
+    t.set_radius(s.down, 100.0)
+    t.set_radius(s.along, 100.0)
+    t.paint_after(from, s.content)
+    t.set_radius(field, std.f32.min(theme.radius, 2.0))
+    t.set_bg(field, theme.surface)
+    t.set_edge(field, theme.tinting())
+    t.set_visible(field, false)
+    let _ = t.set_rect(field, s.x, s.y, 10.0, s.row_h)
+    s.lay_out(mut t)
+}
+
+/// Another place and size.
+pub fn Sheet.place(mut s: Sheet, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if !t.set_rect(s.node, x, y, w, h) { return }
+    s.x = x
+    s.y = y
+    s.w = w
+    s.h = h
+    s.seat_panes(mut t)
+    for i in s.still_cols..s.col_at.len() { s.col_at[i] = NONE }
+    for i in s.still_rows..s.row_at.len() { s.row_at[i] = NONE }
+    s.lay_out(mut t)
+}
+
+/// Put the panes where the frozen cells leave room for them.
+fn Sheet.seat_panes(s: Sheet, mut t: ovel.core.Tree) {
+    let (ox, oy) = s.origin()
+    let (rw, rh) = s.room()
+    let (sw, sh) = s.still()
+    let all_h = s.book.rows.to_f32() * s.row_h
+    let xs = [ox, ox + sw]
+    let ys = [oy, oy + sh]
+    let ws = [std.f32.min(sw, rw), std.f32.clamp(rw - sw, 0.0, s.lefts[s.book.cols] - sw)]
+    let hs = [std.f32.min(sh, rh), std.f32.clamp(rh - sh, 0.0, all_h - sh)]
+    for k in 0..2u64 {
+        // The lines between the cells are in here too, so they go all the way.
+        let _ = t.set_rect(s.tops[k], xs[k], oy - s.row_h, ws[k], s.row_h + hs[0] + hs[1])
+        let _ = t.set_rect(s.sides[k], s.x, ys[k], s.side + ws[0] + ws[1], hs[k])
+        for c in 0..2u64 { let _ = t.set_rect(s.panes[2u64 * k + c], xs[c], ys[k], ws[c], hs[k]) }
+    }
+}
+
+/// Everything that stands still or is in view, where it is now.
+fn Sheet.lay_out(mut s: Sheet, mut t: ovel.core.Tree) {
+    let (ox, oy) = s.origin()
+    let (sw, sh) = s.still()
+    let wide = t.x[s.panes[1].to_u64()] + t.w[s.panes[1].to_u64()]
+    let low = t.y[s.panes[2].to_u64()] + t.h[s.panes[2].to_u64()]
+    let _ = t.set_rect(s.still_x, ox + sw - 0.5, oy - s.row_h, if sw > 0.0 { 0.5 } else { 0.0 }, low - oy + s.row_h)
+    let _ = t.set_rect(s.still_y, s.x, oy + sh - 0.5, wide - s.x, if sh > 0.0 { 0.5 } else { 0.0 })
+    let _ = t.set_rect(s.borders[0], s.x, oy - 0.5, wide - s.x, 0.5)
+    let _ = t.set_rect(s.borders[1], ox - 0.5, oy - s.row_h, 0.5, low - oy + s.row_h)
+    let _ = t.set_rect(s.borders[2], s.x + s.name_room(), s.y + 3.5, 0.5, s.row_h - 6.0)
+    s.place_name(mut t)
+    for i in 0..s.still_cols {
+        s.col_at[i] = i
+        s.show_col(mut t, i)
+    }
+    for i in 0..s.still_rows {
+        s.row_at[i] = i
+        s.show_row(mut t, i)
+    }
+    for i in 0..s.row_at.len() { for k in 0..s.still_cols { s.write(mut t, i, k) } }
+    let (ax, ay) = s.aim
+    s.scroll_to(mut t, ax, ay)
+    s.bind(mut t)
+    s.place_thumbs(mut t)
+    s.paint(mut t, true)
+    if s.writing { s.place_field(mut t) }
+}
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (k * 255.0 + 0.5).to_u32()) }
+
+// ------------------------------------------------------------------ what is in view
+
+/// The places that the frozen and the scrolling columns and rows need.
+fn Sheet.in_view(s: Sheet) -> (u64, u64) {
+    let (rw, rh) = s.room()
+    let (sw, sh) = s.still()
+    let rows = (std.f32.max(rh - sh, 0.0) / s.row_h).ceil().to_u64() + 1u64
+    let first = s.col_below(sw + s.scroll.0)
+    let last = s.col_below(std.f32.max(rw, sw) + s.scroll.0)
+    (std.num.min(s.still_cols + last - first + 2u64, s.book.cols), std.num.min(s.still_rows + rows, s.book.rows))
+}
+
+/// The column that is `x` from the left edge of the first.
+fn Sheet.col_below(s: Sheet, x: f32) -> u64 {
+    let (lo, hi) = (0u64, s.book.cols)
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if s.lefts[mid] <= x { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn Sheet.row_below(s: Sheet, y: f32) -> u64 { std.num.min((std.f32.max(y, 0.0) / s.row_h).to_u64(), s.book.rows - 1u64) }
+
+/// Which half of the panes place `i` is in: 0 for what is frozen.
+fn half(i: u64, still: u64) -> u64 { if i < still { 0u64 } else { 1u64 } }
+
+/// Places for `cols` columns and `rows` rows, with their letters and numbers.
+fn Sheet.grow_heads(mut s: Sheet, mut t: ovel.core.Tree, cols: u64, rows: u64) {
+    let from = t.len().to_u32()
+    let ink = s.theme.text_muted
+    while s.heads.len() < cols {
+        let k = half(s.heads.len(), s.still_cols)
+        let line = t.add_node(s.tops[k], ovel.core.KIND_BOX, s.layers[k], 0.0, 0.0, 0.5, 1.0, s.theme.border, ink)
+        let head = t.add_node(s.tops[k], ovel.core.KIND_BUTTON, s.layers[k], 0.0, 0.0, 1.0, s.row_h, 0u32, ink)
+        t.set_focusable(head, false)
+        t.set_visible(head, false)
+        t.set_visible(line, false)
+        s.heads.push(head)
+        s.col_lines.push(line)
+        s.col_at.push(NONE)
+    }
+    while s.numbers.len() < rows {
+        let k = half(s.numbers.len(), s.still_rows)
+        let line = t.add_node(s.sides[k], ovel.core.KIND_BOX, s.layers[2u64 + k], 0.0, 0.0, 1.0, 0.5, s.theme.border, ink)
+        let number = t.add_node(s.sides[k], ovel.core.KIND_BUTTON, s.layers[2u64 + k], 0.0, 0.0, s.side, s.row_h, 0u32, ink)
+        t.set_focusable(number, false)
+        t.set_visible(number, false)
+        t.set_visible(line, false)
+        s.numbers.push(number)
+        s.row_lines.push(line)
+        s.row_at.push(NONE)
+    }
+    t.paint_after(from, s.panes[3])
+}
+
+/// A cell for each place, where there were `had_cols` x `had_rows`.
+fn Sheet.grow_cells(mut s: Sheet, mut t: ovel.core.Tree, had_cols: u64, had_rows: u64) {
+    let from = t.len().to_u32()
+    let (cols, rows) = (s.heads.len(), s.numbers.len())
+    let all = Vec.with_capacity<u32>(cols * rows)
+    for r in 0..rows {
+        for c in 0..cols {
+            if r < had_rows && c < had_cols {
+                all.push(s.cells[r * had_cols + c])
+                continue
+            }
+            let p = 2u64 * half(r, s.still_rows) + half(c, s.still_cols)
+            let id = t.add_node(s.panes[p], ovel.core.KIND_TEXT, s.layers[4u64 + p], 0.0, 0.0, 1.0, s.row_h - 1.0, 0u32, s.theme.text)
+            t.set_text(id, "")
+            all.push(id)
+        }
+    }
+    s.cells = all
+    t.paint_after(from, s.plates[3])
+}
+
+/// Give the places of the ring the rows and columns that are in view, and
+/// write those that came into it.
+fn Sheet.bind(mut s: Sheet, mut t: ovel.core.Tree) {
+    let (cols, rows) = s.in_view()
+    let (had_cols, had_rows) = (s.heads.len(), s.numbers.len())
+    if cols > had_cols || rows > had_rows {
+        s.grow_heads(mut t, cols, rows)
+        s.grow_cells(mut t, had_cols, had_rows)
+        // A longer ring wants them in other places.
+        for i in s.still_cols..s.col_at.len() { s.col_at[i] = NONE }
+        for i in s.still_rows..s.row_at.len() { s.row_at[i] = NONE }
+    }
+    let ring = s.heads.len() - s.still_cols
+    let (sw, sh) = s.still()
+    let first = std.num.min(std.num.max(s.col_below(sw + s.scroll.0), s.still_cols), s.book.cols - ring)
+    for k in 0..ring {
+        let c = first + (k + ring - first % ring) % ring
+        let i = s.still_cols + k
+        if s.col_at[i] == c { continue }
+        s.col_at[i] = c
+        s.show_col(mut t, i)
+        for r in 0..s.row_at.len() { s.write(mut t, r, i) }
+    }
+    let ring = s.numbers.len() - s.still_rows
+    let first = std.num.min(std.num.max(s.row_below(sh + s.scroll.1), s.still_rows), s.book.rows - ring)
+    for k in 0..ring {
+        let r = first + (k + ring - first % ring) % ring
+        let i = s.still_rows + k
+        if s.row_at[i] == r { continue }
+        s.row_at[i] = r
+        s.show_row(mut t, i)
+        for c in 0..s.col_at.len() { s.write(mut t, i, c) }
+    }
+}
+
+/// The letter of the column in place `i`, and the line after it.
+fn Sheet.show_col(s: Sheet, mut t: ovel.core.Tree, i: u64) {
+    let c = s.col_at[i]
+    let (ox, oy) = s.origin()
+    let x = ox + s.lefts[c]
+    let wide = s.lefts[c + 1u64] - s.lefts[c]
+    let _ = t.set_rect(s.heads[i], x, oy - s.row_h, wide, s.row_h)
+    let _ = t.set_rect(s.col_lines[i], x + wide - 0.5, oy - s.row_h, 0.5, t.h[s.tops[0].to_u64()])
+    t.set_text(s.heads[i], col_name(c))
+    t.set_visible(s.heads[i], true)
+    t.set_visible(s.col_lines[i], true)
+    s.light_head(mut t, s.heads[i], c >= s.chosen().c0 && c <= s.chosen().c1)
+}
+
+fn Sheet.show_row(s: Sheet, mut t: ovel.core.Tree, i: u64) {
+    let r = s.row_at[i]
+    let y = s.origin().1 + r.to_f32() * s.row_h
+    let _ = t.set_rect(s.numbers[i], s.x, y, s.side, s.row_h)
+    let _ = t.set_rect(s.row_lines[i], s.x, y + s.row_h - 0.5, t.w[s.sides[0].to_u64()], 0.5)
+    t.set_text(s.numbers[i], "${r + 1u64}")
+    t.set_visible(s.numbers[i], true)
+    t.set_visible(s.row_lines[i], true)
+    s.light_head(mut t, s.numbers[i], r >= s.chosen().r0 && r <= s.chosen().r1)
+}
+
+fn Sheet.light_head(s: Sheet, mut t: ovel.core.Tree, id: u32, on: bool) {
+    t.set_bg(id, if on { ovel.display.with_alpha(s.theme.tinting(), 38u32) } else { 0u32 })
+    t.set_fg(id, if on { s.theme.text } else { s.theme.text_muted })
+}
+
+/// The start of a text, which is more than the widest cell shows.
+fn head_of(s: str) -> str {
+    let b: [u8] = s
+    if b.len() <= 600u64 { s.clone() } else { std.text.from_utf8_lossy(b[0u64..s.floor_char_boundary(600u64)]) }
+}
+
+/// Write the cell in row place `i` and column place `k`. What was right
+/// already is not written again.
+fn Sheet.write(s: Sheet, mut t: ovel.core.Tree, i: u64, k: u64) {
+    let (r, c) = (s.row_at[i], s.col_at[k])
+    if r == NONE || c == NONE { return }
+    let id = s.cells[i * s.col_at.len() + k]
+    let value = s.book.value(r, c)
+    if value is .Empty {
+        t.set_text(id, "")
+        return
+    }
+    let (ox, oy) = s.origin()
+    let (x, y) = (ox + s.lefts[c], oy + r.to_f32() * s.row_h + 1.0)
+    let wide = s.lefts[c + 1u64] - s.lefts[c] - PAD
+    let full = head_of(s.book.shown(r, c))
+    if value is .Number(v) {
+        // A number that is cut would be another one: it loses decimals instead.
+        let d = usual_decimals(v)
+        if s.book.is_formula(r, c) { full = number_text(v, d) }
+        while ovel.widgets.text_width(t, full) > wide && d > 0u64 {
+            d = d - 1u64
+            full = number_text(v, d)
+        }
+        if ovel.widgets.text_width(t, full) > wide {
+            full = "###"
+            if ovel.widgets.text_width(t, full) > wide { full = "#" }
+        }
+        let w = ovel.widgets.text_width(t, full)
+        t.set_text(id, full)
+        t.set_fg(id, s.theme.text)
+        let _ = t.set_rect(id, x + 0.5 * PAD + wide - w, y, w, s.row_h - 1.0)
+        return
+    }
+    t.set_text(id, ovel.widgets.ellipsized(t, full, wide))
+    t.set_fg(id, if value is .Wrong(_) { s.theme.danger } else { s.theme.text })
+    let _ = t.set_rect(id, x + 0.5 * PAD, y, wide, s.row_h - 1.0)
+}
+
+fn Sheet.write_all(s: Sheet, mut t: ovel.core.Tree) {
+    for i in 0..s.row_at.len() { for k in 0..s.col_at.len() { s.write(mut t, i, k) } }
+}
+
+// ------------------------------------------------------------------ scrolling
+
+fn Sheet.farthest(s: Sheet, t: ovel.core.Tree) -> (f32, f32) {
+    let (sw, sh) = s.still()
+    (std.f32.max(s.lefts[s.book.cols] - sw - t.w[s.panes[1].to_u64()], 0.0), std.f32.max(s.book.rows.to_f32() * s.row_h - sh - t.h[s.panes[2].to_u64()], 0.0))
+}
+
+/// Scroll to `x` and `y`, as far as the cells go. True when it moved.
+pub fn Sheet.scroll_to(mut s: Sheet, mut t: ovel.core.Tree, x: f32, y: f32) -> bool {
+    if x != x || y != y { return false }
+    let (mx, my) = s.farthest(t)
+    s.aim = (std.f32.clamp(x, 0.0, mx), std.f32.clamp(y, 0.0, my))
+    // Whole pixels, so that the letters stay sharp.
+    let (nx, ny) = ((s.aim.0 * t.zoom).round() / t.zoom, (s.aim.1 * t.zoom).round() / t.zoom)
+    let (dx, dy) = (nx - s.scroll.0, ny - s.scroll.1)
+    if dx == 0.0 && dy == 0.0 { return false }
+    s.scroll = (nx, ny)
+    if dx != 0.0 { for k in [1u64, 5u64, 7u64] { t.scroll_layer(s.layers[k], dx, 0.0) } }
+    if dy != 0.0 { for k in [3u64, 6u64, 7u64] { t.scroll_layer(s.layers[k], 0.0, dy) } }
+    s.bind(mut t)
+    s.place_thumbs(mut t)
+    s.draw(mut t)
+    if s.writing { s.place_field(mut t) }
+    true
+}
+
+/// The wheel turned over the sheet. False when it was at its end already.
+pub fn Sheet.on_wheel(mut s: Sheet, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if !ovel.cards.is_in(t, w.view, s.node) { return false }
+    let (x, y) = s.aim
+    s.scroll_to(mut t, x + w.dx, y + w.dy)
+}
+
+/// Bring a cell into view. One that is frozen is there.
+fn Sheet.reveal(mut s: Sheet, mut t: ovel.core.Tree, r: u64, c: u64) {
+    let (x, y) = s.scroll
+    let (sw, sh) = s.still()
+    if c >= s.still_cols {
+        let w = t.w[s.panes[1].to_u64()]
+        x = std.f32.min(std.f32.max(x, s.lefts[c + 1u64] - sw - w), s.lefts[c] - sw)
+    }
+    if r >= s.still_rows {
+        let top = r.to_f32() * s.row_h - sh
+        y = std.f32.min(std.f32.max(y, top + s.row_h - t.h[s.panes[2].to_u64()]), top)
+    }
+    if (x, y) != s.scroll { let _ = s.scroll_to(mut t, x, y) }
+}
+
+fn Sheet.place_thumbs(s: Sheet, mut t: ovel.core.Tree) {
+    let (mx, my) = s.farthest(t)
+    let (a, b) = (s.panes[1].to_u64(), s.panes[2].to_u64())
+    t.set_visible(s.along, mx > 0.0)
+    t.set_visible(s.down, my > 0.0)
+    if mx > 0.0 {
+        let long = std.f32.min(std.f32.max(t.w[a] * t.w[a] / (t.w[a] + mx), THUMB_MIN), t.w[a])
+        let _ = t.set_rect(s.along, t.x[a] + (t.w[a] - long) * s.scroll.0 / mx, s.y + s.h - 0.5 * RAIL - 1.0, long, 2.0)
+    }
+    if my > 0.0 {
+        let long = std.f32.min(std.f32.max(t.h[b] * t.h[b] / (t.h[b] + my), THUMB_MIN), t.h[b])
+        let _ = t.set_rect(s.down, s.x + s.w - 0.5 * RAIL - 1.0, t.y[b] + (t.h[b] - long) * s.scroll.1 / my, 2.0, long)
+    }
+}
+
+// ------------------------------------------------------------------ what is chosen
+
+/// The chosen cells; the active one is at a corner of them.
+pub fn Sheet.chosen(s: Sheet) -> Area { area_of(s.at, s.to) }
+
+/// Choose one cell and bring it into view. One outside takes the nearest.
+pub fn Sheet.choose(mut s: Sheet, mut t: ovel.core.Tree, r: u64, c: u64) {
+    s.at = (std.num.min(r, s.book.rows - 1u64), std.num.min(c, s.book.cols - 1u64))
+    s.to = s.at
+    s.lead = s.at.1
+    s.reveal(mut t, s.at.0, s.at.1)
+    s.paint(mut t, false)
+}
+
+/// Choose all the cells from the active one to this one.
+pub fn Sheet.extend(mut s: Sheet, mut t: ovel.core.Tree, r: u64, c: u64) {
+    s.to = (std.num.min(r, s.book.rows - 1u64), std.num.min(c, s.book.cols - 1u64))
+    s.reveal(mut t, s.to.0, s.to.1)
+    s.paint(mut t, false)
+}
+
+/// Choose whole columns, whole rows or all: what is in view stays.
+fn Sheet.choose_area(mut s: Sheet, mut t: ovel.core.Tree, from: (u64, u64), to: (u64, u64)) {
+    s.at = from
+    s.to = to
+    s.lead = from.1
+    s.paint(mut t, false)
+}
+
+pub fn Sheet.choose_all(mut s: Sheet, mut t: ovel.core.Tree) { s.choose_area(mut t, (0u64, 0u64), (s.book.rows - 1u64, s.book.cols - 1u64)) }
+
+fn Sheet.rect_of(s: Sheet, a: Area) -> (f32, f32, f32, f32) {
+    let (ox, oy) = s.origin()
+    (ox + s.lefts[a.c0], oy + a.r0.to_f32() * s.row_h, s.lefts[a.c1 + 1u64] - s.lefts[a.c0], (a.r1 - a.r0 + 1u64).to_f32() * s.row_h)
+}
+
+/// The letters and numbers of what is chosen, the bar, and where the frame
+/// and the tint are to go.
+fn Sheet.paint(mut s: Sheet, mut t: ovel.core.Tree, at_once: bool) {
+    let a = s.chosen()
+    for i in 0..s.heads.len() { if s.col_at[i] != NONE { s.light_head(mut t, s.heads[i], s.col_at[i] >= a.c0 && s.col_at[i] <= a.c1) } }
+    for i in 0..s.numbers.len() { if s.row_at[i] != NONE { s.light_head(mut t, s.numbers[i], s.row_at[i] >= a.r0 && s.row_at[i] <= a.r1) } }
+    let pane = 2u64 * half(s.at.0, s.still_rows) + half(s.at.1, s.still_cols)
+    let frame = s.rect_of(area_of(s.at, s.at))
+    // It glides to what is near. From another pane, or from far away, it jumps.
+    let far = std.f32.abs(frame.0 - s.frame_way.x.goal) > s.w || std.f32.abs(frame.1 - s.frame_way.y.goal) > s.h
+    s.frame_way.go(frame, at_once || far || pane != s.pane)
+    s.pane = pane
+    let tint = s.rect_of(a)
+    let far = std.f32.abs(tint.2 - s.tint_way.w.goal) > s.w || std.f32.abs(tint.3 - s.tint_way.h.goal) > s.h || std.f32.abs(tint.0 - s.tint_way.x.goal) > s.w || std.f32.abs(tint.1 - s.tint_way.y.goal) > s.h
+    s.tint_way.go(tint, at_once || far)
+    s.draw(mut t)
+    s.show_bar(mut t)
+}
+
+/// The frame and the tint where they are now. Of the tint a pane gets only
+/// what it shows: a whole column may be longer than a screen can say.
+fn Sheet.draw(s: Sheet, mut t: ovel.core.Tree) {
+    let many = s.at != s.to
+    for p in 0..4u64 {
+        let v = s.panes[p].to_u64()
+        let x0 = t.x[v] + (if p % 2u64 == 1u64 { s.scroll.0 } else { 0.0 }) - 3.0
+        let y0 = t.y[v] + (if p >= 2u64 { s.scroll.1 } else { 0.0 }) - 3.0
+        let (x1, y1) = (x0 + t.w[v] + 6.0, y0 + t.h[v] + 6.0)
+        let g = s.tint_way
+        let (a, b) = (std.f32.max(g.x.at, x0), std.f32.max(g.y.at, y0))
+        let (c, d) = (std.f32.min(g.x.at + g.w.at, x1), std.f32.min(g.y.at + g.h.at, y1))
+        let on = many && c > a && d > b
+        t.set_visible(s.tints[p], on)
+        if on { let _ = t.set_rect(s.tints[p], a, b, c - a, d - b) }
+        // The field has an edge of its own.
+        t.set_visible(s.frames[p], p == s.pane && !s.writing)
+        if p != s.pane { continue }
+        let f = s.frame_way
+        t.set_bg(s.frames[p], if s.lit { s.theme.tinting() } else { s.theme.text_muted })
+        let _ = t.set_rect(s.frames[p], f.x.at, f.y.at, f.w.at, f.h.at)
+        let _ = t.set_rect(s.plates[p], f.x.at + 1.0, f.y.at + 1.0, std.f32.max(f.w.at - 2.0, 0.0), std.f32.max(f.h.at - 2.0, 0.0))
+    }
+}
+
+/// What the name of the chosen cells has of the bar.
+fn Sheet.name_room(s: Sheet) -> f32 { std.f32.min(50.0, 0.35 * s.w) }
+
+fn Sheet.place_name(s: Sheet, mut t: ovel.core.Tree) {
+    let room = s.name_room()
+    for id in [s.name, s.content] {
+        let i = id.to_u64()
+        let _ = t.set_rect(id, if id == s.name { s.x + 4.0 } else { s.x + room + 4.0 }, s.y + 0.5 * (s.row_h - t.h[i]) + 0.5, if id == s.name { room - 2.0 } else { std.f32.max(s.w - room - 8.0, 0.0) }, t.h[i])
+    }
+}
+
+/// The name of what is chosen, and the text of the active cell.
+fn Sheet.show_bar(s: Sheet, mut t: ovel.core.Tree) {
+    let a = s.chosen()
+    let name = if a.cells() == 1u64 {
+        cell_name(a.r0, a.c0)
+    } else if a.cells() == s.book.rows * s.book.cols {
+        "All"
+    } else if a.r0 == 0u64 && a.r1 + 1u64 == s.book.rows {
+        "${col_name(a.c0)}:${col_name(a.c1)}"
+    } else if a.c0 == 0u64 && a.c1 + 1u64 == s.book.cols {
+        "${a.r0 + 1u64}:${a.r1 + 1u64}"
+    } else {
+        "${cell_name(a.r0, a.c0)}:${cell_name(a.r1, a.c1)}"
+    }
+    t.set_text(s.name, ovel.widgets.ellipsized(t, name, t.w[s.name.to_u64()]))
+    let text = if s.writing { s.field.content() } else { s.book.text(s.at.0, s.at.1) }
+    t.set_text(s.content, ovel.widgets.ellipsized(t, head_of(text), t.w[s.content.to_u64()]))
+}
+
+/// Let `dt_s` pass: the frame glides, and cells come along while the pointer
+/// that chooses is held past an edge. False when nothing moves.
+pub fn Sheet.tick(mut s: Sheet, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    if s.hold is .Cells | .Cols | .Rows {
+        let (ox, oy) = s.origin()
+        let (a, b) = (s.panes[1].to_u64(), s.panes[2].to_u64())
+        let v = t.layer_view(s.layer)
+        let (x, y) = (s.px + v.dx, s.py + v.dy)
+        let dx = if s.hold is .Rows { 0.0 } else { past(x, ox, t.x[a] + t.w[a]) }
+        let dy = if s.hold is .Cols { 0.0 } else { past(y, oy, t.y[b] + t.h[b]) }
+        if dx != 0.0 || dy != 0.0 {
+            let (ax, ay) = s.aim
+            // The farther out, the faster.
+            let k = 9.0 * std.f32.min(std.f32.max(dt_s, 0.0), 0.1)
+            if s.scroll_to(mut t, ax + dx * k, ay + dy * k) {
+                moves = true
+                s.reach(mut t)
+            }
+        }
+    }
+    if s.frame_way.rests() && s.tint_way.rests() { return moves }
+    let a = s.frame_way.step(dt_s)
+    let b = s.tint_way.step(dt_s)
+    s.draw(mut t)
+    moves || a || b
+}
+
+/// How far `v` is outside of `lo` to `hi`: below 0 before it.
+fn past(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { v - lo } else if v > hi { v - hi } else { 0.0 } }
+
+// ------------------------------------------------------------------ the pointer
+
+/// The column and the row under a point of the layer, or the nearest.
+fn Sheet.cell_at(s: Sheet, t: ovel.core.Tree, x: f32, y: f32) -> (u64, u64) {
+    let (ox, oy) = s.origin()
+    let (sw, sh) = s.still()
+    let (a, b) = (s.panes[1].to_u64(), s.panes[2].to_u64())
+    let lx = std.f32.clamp(x, ox, std.f32.max(t.x[a] + t.w[a] - 0.01, ox)) - ox
+    let ly = std.f32.clamp(y, oy, std.f32.max(t.y[b] + t.h[b] - 0.01, oy)) - oy
+    (s.row_below(if ly < sh { ly } else { ly + s.scroll.1 }), s.col_below(if lx < sw { lx } else { lx + s.scroll.0 }))
+}
+
+/// Where the right edge of column `c` is in the layer; `.None` when it is
+/// not in view.
+fn Sheet.edge_x(s: Sheet, t: ovel.core.Tree, c: u64) -> Option<f32> {
+    let k = half(c, s.still_cols)
+    let v = s.panes[k].to_u64()
+    let x = s.origin().0 + s.lefts[c + 1u64] - (if k == 1u64 { s.scroll.0 } else { 0.0 })
+    if x >= t.x[v] - 0.01 && x <= t.x[v] + t.w[v] + 0.01 { .Some(x) } else { .None }
+}
+
+/// The column whose right edge is at this point among the letters.
+fn Sheet.edge_at(s: Sheet, t: ovel.core.Tree, x: f32, y: f32) -> Option<u64> {
+    let (ox, oy) = s.origin()
+    if y < oy - s.row_h || y >= oy || x < ox { return .None }
+    let (_, c) = s.cell_at(t, x - NEAR, oy)
+    if s.edge_x(t, c) is .Some(e) { if std.f32.abs(e - x) <= NEAR { return .Some(c) } }
+    .None
+}
+
+/// The pointer is at (`x`, `y`) on the screen and holds nothing: show the
+/// edge that it could drag. Returns the cursor that fits there.
+pub fn Sheet.on_hover(s: Sheet, mut t: ovel.core.Tree, x: f32, y: f32) -> ovel.host.CursorShape {
+    let v = t.layer_view(s.layer)
+    if s.edge_at(t, x + v.dx, y + v.dy) is .Some(c) {
+        s.show_edge(mut t, c)
+        return .ResizeEW
+    }
+    t.set_visible(s.edge, false)
+    let on = ovel.input.hit_test(t, x, y)
+    if s.writing && on != NO_NODE && ovel.cards.is_in(t, on, s.field.box_id) { .Text } else { .Default }
+}
+
+fn Sheet.show_edge(s: Sheet, mut t: ovel.core.Tree, c: u64) {
+    let .Some(x) = s.edge_x(t, c) else {
+        t.set_visible(s.edge, false)
+        return
+    }
+    let _ = t.set_rect(s.edge, x - 1.0, s.origin().1 - s.row_h, 1.0, if s.hold is .Edge { .. } { t.h[s.tops[0].to_u64()] } else { s.row_h })
+    t.set_visible(s.edge, true)
+}
+
+/// A press inside the sheet, after `InputState.pointer_down`. It chooses a
+/// cell, a whole column or row, or all in the corner, with Shift up to there;
+/// takes hold of a column's edge or a thumb; a double click writes in the
+/// cell, or fits the column to what is in it. The sheet has the pointer then:
+/// what follows goes to `on_drag`, and the release to `on_release`.
+pub fn Sheet.on_press(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState) -> bool {
+    if st.pressed == NO_NODE || !ovel.cards.is_in(t, st.pressed, s.node) { return false }
+    let shift = (st.mods & ovel.input.MOD_SHIFT) != 0u8
+    s.px = st.press_x
+    s.py = st.press_y
+    if s.writing && ovel.cards.is_in(t, st.pressed, s.field.box_id) {
+        st.focus(s.field.box_id)
+        let _ = s.field.on_press(mut t, st.focused, s.px, s.py, st.clicks, shift)
+        st.capture(s.field.box_id, 0.0)
+        s.hold = .Writing
+        return true
+    }
+    s.finish(mut t, mut st, true)
+    st.focus(s.node)
+    s.show_focus(mut t, mut st)
+    st.capture(s.node, 0.0)
+    s.hold = .Nothing
+    let v = t.layer_view(s.layer)
+    let (x, y) = (s.px + v.dx, s.py + v.dy)
+    let (ox, oy) = s.origin()
+    if y < s.y + s.row_h {
+        // The bar: write in the active cell.
+        s.begin(mut t, mut st, false)
+        return true
+    }
+    if s.edge_at(t, x, y) is .Some(c) {
+        if st.clicks == 2u32 {
+            s.fit_col(mut t, c)
+        } else {
+            s.hold = .Edge { c, off: s.edge_x(t, c).unwrap_or(x) - x }
+            s.show_edge(mut t, c)
+        }
+        return true
+    }
+    let (a, b) = (s.panes[1].to_u64(), s.panes[2].to_u64())
+    let (wide, low) = (t.x[a] + t.w[a], t.y[b] + t.h[b])
+    if x >= s.x + s.w - RAIL {
+        s.hold = .Down(grip_of(y, t.y[s.down.to_u64()], t.h[s.down.to_u64()]))
+        s.drag_thumb(mut t)
+        return true
+    }
+    if y >= s.y + s.h - RAIL {
+        s.hold = .Along(grip_of(x, t.x[s.along.to_u64()], t.w[s.along.to_u64()]))
+        s.drag_thumb(mut t)
+        return true
+    }
+    // Past the last cell there is nothing to choose.
+    if x >= wide || y >= low { return true }
+    let (r, c) = s.cell_at(t, x, y)
+    let (last_r, last_c) = (s.book.rows - 1u64, s.book.cols - 1u64)
+    if x < ox && y < oy {
+        s.choose_all(mut t)
+    } else if y < oy {
+        s.hold = .Cols
+        s.choose_area(mut t, (0u64, if shift { s.at.1 } else { c }), (last_r, c))
+    } else if x < ox {
+        s.hold = .Rows
+        s.choose_area(mut t, (if shift { s.at.0 } else { r }, 0u64), (r, last_c))
+    } else if shift {
+        s.hold = .Cells
+        s.extend(mut t, r, c)
+    } else {
+        s.choose(mut t, r, c)
+        if st.clicks == 2u32 { s.begin(mut t, mut st, false) } else { s.hold = .Cells }
+    }
+    true
+}
+
+/// How far into a thumb a press is; one beside it takes its middle.
+fn grip_of(v: f32, from: f32, long: f32) -> f32 { if v >= from && v < from + long { v - from } else { 0.5 * long } }
+
+/// The pointer that pressed in the sheet is at (`x`, `y`) now.
+pub fn Sheet.on_drag(mut s: Sheet, mut t: ovel.core.Tree, x: f32, y: f32) {
+    if x != x || y != y { return }
+    s.px = x
+    s.py = y
+    match s.hold {
+        .Nothing => {}
+        .Writing => s.field.on_drag(mut t, x, y)
+        .Down(_) | .Along(_) => s.drag_thumb(mut t)
+        .Edge { c, off } => {
+            let v = t.layer_view(s.layer)
+            let left = s.origin().0 + s.lefts[c] - (if c >= s.still_cols { s.scroll.0 } else { 0.0 })
+            s.set_width(mut t, c, x + v.dx + off - left)
+            s.show_edge(mut t, c)
+        }
+        _ => s.reach(mut t)
+    }
+}
+
+/// The button came up, or the pointer was lost.
+pub fn Sheet.on_release(mut s: Sheet, mut t: ovel.core.Tree) {
+    s.hold = .Nothing
+    t.set_visible(s.edge, false)
+}
+
+/// Choose up to the cell under the pointer.
+fn Sheet.reach(mut s: Sheet, mut t: ovel.core.Tree) {
+    let v = t.layer_view(s.layer)
+    let (r, c) = s.cell_at(t, s.px + v.dx, s.py + v.dy)
+    let to = if s.hold is .Cols { (s.book.rows - 1u64, c) } else if s.hold is .Rows { (r, s.book.cols - 1u64) } else { (r, c) }
+    if to == s.to { return }
+    s.to = to
+    s.paint(mut t, false)
+}
+
+fn Sheet.drag_thumb(mut s: Sheet, mut t: ovel.core.Tree) {
+    let v = t.layer_view(s.layer)
+    let (mx, my) = s.farthest(t)
+    let (ax, ay) = s.aim
+    if s.hold is .Down(off) {
+        let (b, k) = (s.panes[2].to_u64(), s.down.to_u64())
+        let room = t.h[b] - t.h[k]
+        if room > 0.0 { let _ = s.scroll_to(mut t, ax, (s.py + v.dy - off - t.y[b]) / room * my) }
+    } else if s.hold is .Along(off) {
+        let (a, k) = (s.panes[1].to_u64(), s.along.to_u64())
+        let room = t.w[a] - t.w[k]
+        if room > 0.0 { let _ = s.scroll_to(mut t, (s.px + v.dx - off - t.x[a]) / room * mx, ay) }
+    }
+}
+
+// ------------------------------------------------------------------ columns
+
+pub fn Sheet.width(s: Sheet, c: u64) -> f32 requires c < s.book.cols { s.lefts[c + 1u64] - s.lefts[c] }
+
+/// Make column `c` this wide, from `COL_MIN` to `COL_MAX`; those after it
+/// move along. A frozen one leaves room for those that scroll.
+pub fn Sheet.set_width(mut s: Sheet, mut t: ovel.core.Tree, c: u64, w: f32) {
+    if c >= s.book.cols || w != w { return }
+    let most = if c < s.still_cols { std.f32.clamp(s.room().0 - LEAST_ROOM - s.still().0 + s.width(c), COL_MIN, COL_MAX) } else { COL_MAX }
+    let by = (std.f32.clamp(w, COL_MIN, most) * t.zoom).round() / t.zoom - s.width(c)
+    if by == 0.0 { return }
+    for k in c + 1u64..s.lefts.len() { s.lefts[k] = s.lefts[k] + by }
+    s.seat_panes(mut t)
+    // Those in the ring are written where they are now.
+    for i in s.still_cols..s.col_at.len() { if s.col_at[i] >= c { s.col_at[i] = NONE } }
+    s.lay_out(mut t)
+}
+
+/// As wide as the widest thing in it.
+fn Sheet.fit_col(mut s: Sheet, mut t: ovel.core.Tree, c: u64) {
+    let wide = ovel.widgets.text_width(t, col_name(c)) + 4.0
+    for i in 0..s.book.entries.len() {
+        let key = s.book.entries[i].key
+        if col_of(key) != c || wide >= COL_MAX { continue }
+        wide = std.f32.max(wide, ovel.widgets.text_width(t, head_of(s.book.shown(row_of(key), c))) + PAD + 1.0)
+    }
+    s.set_width(mut t, c, wide.ceil())
+}
+
+// ------------------------------------------------------------------ writing
+
+/// Write in the active cell: its text with the caret at the end, or `fresh`.
+fn Sheet.begin(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, fresh: bool) {
+    // Enter after it still goes below where the row began.
+    let lead = s.lead
+    s.choose(mut t, s.at.0, s.at.1)
+    s.lead = lead
+    s.writing = true
+    s.quick = fresh
+    s.field.ed = ovel.text.TextEditor.new(if fresh { "" } else { s.book.text(s.at.0, s.at.1) })
+    s.field.ed.single_line = true
+    st.focus(s.field.box_id)
+    s.place_field(mut t)
+    s.field.show_focus(mut t, s.field.box_id)
+    s.show_focus(mut t, mut st)
+    s.draw(mut t)
+    s.show_bar(mut t)
+}
+
+/// The field over its cell, wider when the text is. It hides while its cell
+/// is out of view.
+fn Sheet.place_field(mut s: Sheet, mut t: ovel.core.Tree) {
+    let (r, c) = s.at
+    let p = 2u64 * half(r, s.still_rows) + half(c, s.still_cols)
+    let v = s.panes[p].to_u64()
+    let (ox, oy) = s.origin()
+    let x = ox + s.lefts[c] - (if p % 2u64 == 1u64 { s.scroll.0 } else { 0.0 })
+    let y = oy + r.to_f32() * s.row_h - (if p >= 2u64 { s.scroll.1 } else { 0.0 })
+    let seen = x >= t.x[v] - 0.5 && x + COL_MIN <= t.x[v] + t.w[v] + 0.5 && y >= t.y[v] - 0.5 && y + s.row_h <= t.y[v] + t.h[v] + 0.5
+    t.set_visible(s.field.box_id, seen)
+    if !seen { return }
+    let room = s.origin().0 + s.room().0 - x
+    let wide = std.f32.min(std.f32.max(s.width(c), t.fonts[ovel.core.FONT_UI].box_w(s.field.ed.text) + 12.0), room)
+    let i = s.field.box_id.to_u64()
+    if t.x[i] == x && t.y[i] == y && t.w[i] == wide { s.field.reflow(mut t) } else { s.field.place(mut t, x, y, wide) }
+}
+
+/// Stop writing, and keep what was written or not. The focus goes back to
+/// the sheet when it was in the field.
+pub fn Sheet.finish(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, keep: bool) {
+    if !s.writing { return }
+    s.writing = false
+    t.set_visible(s.field.box_id, false)
+    if st.focused == s.field.box_id { st.focus(s.node) }
+    s.field.show_focus(mut t, NO_NODE)
+    s.draw(mut t)
+    if keep {
+        let changes = Vec.new<Change>()
+        s.change(mut changes, s.at.0, s.at.1, s.field.content())
+        s.apply(mut t, move changes)
+    }
+    s.show_bar(mut t)
+}
+
+/// Call it when the focus moved. Writing ends when the focus goes elsewhere.
+pub fn Sheet.show_focus(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if s.writing && st.focused != s.field.box_id { s.finish(mut t, mut st, true) }
+    let lit = st.focused == s.node || (s.writing && st.focused == s.field.box_id)
+    if lit == s.lit { return }
+    s.lit = lit
+    s.draw(mut t)
+}
+
+/// Typed text: into the cell that is written in, or over the active one.
+pub fn Sheet.on_text(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, text: str) -> bool {
+    if !s.writing {
+        let b: [u8] = text
+        if st.focused != s.node || b.len() == 0u64 || b[0] < 32u8 { return false }
+        s.begin(mut t, mut st, true)
+    }
+    if !s.field.on_text(mut t, st.focused, text) { return false }
+    s.wrote(mut t)
+    true
+}
+
+/// What an input method has not finished, as `TextInput.set_marked` takes it.
+pub fn Sheet.set_marked(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, text: str, lo: u64, hi: u64) -> bool {
+    if !s.writing {
+        if st.focused != s.node || text.is_empty() { return false }
+        s.begin(mut t, mut st, true)
+    }
+    if !s.field.set_marked(mut t, st.focused, text, lo, hi) { return false }
+    s.wrote(mut t)
+    true
+}
+
+fn Sheet.wrote(mut s: Sheet, mut t: ovel.core.Tree) {
+    s.reveal(mut t, s.at.0, s.at.1)
+    s.place_field(mut t)
+    s.show_bar(mut t)
+}
+
+// ------------------------------------------------------------------ keys
+
+/// The cell `dr` rows down and `dc` columns to the right of `from`, or the
+/// last one on the way.
+fn Sheet.beside(s: Sheet, from: (u64, u64), dr: i64, dc: i64) -> (u64, u64) {
+    (std.num.clamp(from.0.to_i64() + dr, 0i64, s.book.rows.to_i64() - 1i64).to_u64(), std.num.clamp(from.1.to_i64() + dc, 0i64, s.book.cols.to_i64() - 1i64).to_u64())
+}
+
+/// From `from` to the end of the cells with something in them that it is in,
+/// or else to the next that has something, or the end of the sheet.
+fn Sheet.leap(s: Sheet, from: (u64, u64), dr: i64, dc: i64) -> (u64, u64) {
+    let at = from
+    let next = s.beside(at, dr, dc)
+    let inside = !(s.book.value(at.0, at.1) is .Empty) && !(s.book.value(next.0, next.1) is .Empty)
+    while next != at {
+        let full = !(s.book.value(next.0, next.1) is .Empty)
+        if inside && !full { return at }
+        at = next
+        if !inside && full { return at }
+        next = s.beside(at, dr, dc)
+    }
+    at
+}
+
+fn Sheet.go(mut s: Sheet, mut t: ovel.core.Tree, to: (u64, u64), extend: bool) {
+    if extend { s.extend(mut t, to.0, to.1) } else { s.choose(mut t, to.0, to.1) }
+}
+
+/// On to the next cell of the row, or the one before, with the next row
+/// after the last. False at the end of the sheet.
+fn Sheet.tab(mut s: Sheet, mut t: ovel.core.Tree, back: bool) -> bool {
+    let (r, c) = s.at
+    let lead = s.lead
+    if back {
+        if c > 0u64 { s.choose(mut t, r, c - 1u64) } else if r > 0u64 { s.choose(mut t, r - 1u64, s.book.cols - 1u64) } else { return false }
+    } else if c + 1u64 < s.book.cols {
+        s.choose(mut t, r, c + 1u64)
+    } else if r + 1u64 < s.book.rows {
+        s.choose(mut t, r + 1u64, 0u64)
+        return true
+    } else {
+        return false
+    }
+    s.lead = std.num.min(lead, s.at.1)
+    true
+}
+
+/// A key, with the `MOD_` bits. `.Copy` and `.Cut` have the text for the
+/// clipboard; for `.Paste` give the clipboard's text to `paste`.
+///
+/// - The arrows, Home, End and the page keys choose another cell, with Shift
+///   all up to there. With Ctrl or Cmd they go to the end of what is filled,
+///   and Home and End to the first cell and the last that holds something.
+/// - Enter or F2 writes in the cell, and any letter writes over it. Enter
+///   then goes on down and Tab to the right, with Shift back; Escape leaves
+///   the cell as it was. The arrows leave it too when a letter began it.
+/// - Delete and Backspace empty the chosen cells; Ctrl+Z and Ctrl+Y undo
+///   and redo; Ctrl+A chooses all.
+/// - Alt with Left and Right makes the column narrower and wider.
+///
+/// Tab at the end of the sheet, and Ctrl with Tab, are left to the app.
+pub fn Sheet.on_key(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let way: (i64, i64) = if key == ovel.input.KEY_UP { (-1i64, 0i64) } else if key == ovel.input.KEY_DOWN { (1i64, 0i64) } else if key == ovel.input.KEY_LEFT { (0i64, -1i64) } else if key == ovel.input.KEY_RIGHT { (0i64, 1i64) } else { (0i64, 0i64) }
+    let arrow = way != (0i64, 0i64)
+    if s.writing {
+        if st.focused != s.field.box_id { return .Ignored }
+        let tab = key == ovel.input.KEY_TAB && !ctrl
+        if key == ovel.input.KEY_ENTER || tab || (s.quick && arrow && !shift && !ctrl && !alt) {
+            s.finish(mut t, mut st, true)
+            if tab {
+                let _ = s.tab(mut t, shift)
+            } else if arrow {
+                s.go(mut t, s.beside(s.at, way.0, way.1), false)
+            } else {
+                s.enter(mut t, shift)
+            }
+            return .Done
+        }
+        if key == ovel.input.KEY_ESCAPE {
+            s.finish(mut t, mut st, false)
+            return .Done
+        }
+        let r = s.field.on_key(mut t, st.focused, key, mods)
+        if r.took() { s.wrote(mut t) }
+        // The cell does not move from under what is written in it.
+        return if r is .Ignored && (arrow || key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN) { .Done } else { r }
+    }
+    if st.focused != s.node { return .Ignored }
+    if alt {
+        if way.1 == 0i64 || ctrl { return .Ignored }
+        s.set_width(mut t, s.at.1, s.width(s.at.1) + 4.0 * way.1.to_f32())
+        return .Done
+    }
+    if ctrl && !arrow && key != ovel.input.KEY_HOME && key != ovel.input.KEY_END { return s.shortcut(mut t, key, shift) }
+    let from = if shift { s.to } else { s.at }
+    let page = (std.f32.max(t.h[s.panes[2].to_u64()] / s.row_h, 2.0)).to_i64() - 1i64
+    if arrow {
+        s.go(mut t, if ctrl { s.leap(from, way.0, way.1) } else { s.beside(from, way.0, way.1) }, shift)
+    } else if key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN {
+        s.go(mut t, s.beside(from, if key == ovel.input.KEY_PAGE_UP { -page } else { page }, 0i64), shift)
+    } else if key == ovel.input.KEY_HOME {
+        s.go(mut t, (if ctrl { 0u64 } else { from.0 }, 0u64), shift)
+    } else if key == ovel.input.KEY_END {
+        let r0 = if ctrl { 0u64 } else { from.0 }
+        let r1 = if ctrl { s.book.rows - 1u64 } else { from.0 }
+        let used = s.book.used(Area { r0, c0: 0u64, r1, c1: s.book.cols - 1u64 })
+        s.go(mut t, if used is .Some(a) { (a.r1, a.c1) } else { (r0, 0u64) }, shift)
+    } else if key == ovel.input.KEY_TAB {
+        if !s.tab(mut t, shift) { return .Ignored }
+    } else if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_F1 + 1u32 {
+        s.begin(mut t, mut st, false)
+    } else if key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE {
+        s.clear(mut t)
+    } else {
+        return .Ignored
+    }
+    .Done
+}
+
+/// Enter goes on below, under where the row was begun.
+fn Sheet.enter(mut s: Sheet, mut t: ovel.core.Tree, back: bool) {
+    let (r, _) = s.beside(s.at, if back { -1i64 } else { 1i64 }, 0i64)
+    s.choose(mut t, r, s.lead)
+}
+
+fn Sheet.shortcut(mut s: Sheet, mut t: ovel.core.Tree, key: u32, shift: bool) -> ovel.controls.KeyReply {
+    let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+    if k == 97u32 {
+        s.choose_all(mut t)
+    } else if k == 99u32 || k == 120u32 {
+        let text = if k == 120u32 { s.cut_text(mut t) } else { s.copy_text() }
+        if text.is_empty() { return .Done }
+        return if k == 120u32 { .Cut(text) } else { .Copy(text) }
+    } else if k == 118u32 {
+        return .Paste
+    } else if k == 122u32 && !shift {
+        let _ = s.undo(mut t)
+    } else if k == 121u32 || k == 122u32 {
+        let _ = s.redo(mut t)
+    } else {
+        return .Ignored
+    }
+    .Done
+}
+
+// ------------------------------------------------------------------ changes
+
+/// Add what cell (`r`, `c`) is to hold, when that is something else.
+fn Sheet.change(s: Sheet, mut changes: Vec<Change>, r: u64, c: u64, text: str) {
+    let was = s.book.text(r, c)
+    let now = flat(text)
+    if was != now { changes.push(Change { key: key_of(r, c), was, now }) }
+}
+
+/// Make the changes as one step that can be undone.
+fn Sheet.apply(mut s: Sheet, mut t: ovel.core.Tree, move changes: Vec<Change>) {
+    if changes.len() == 0u64 { return }
+    // What was undone is gone then.
+    while s.steps.len() > s.done {
+        s.held = s.held - s.steps[s.steps.len() - 1u64].changes.len()
+        s.steps.truncate(s.steps.len() - 1u64)
+    }
+    s.held = s.held + changes.len()
+    s.steps.push(Step { changes })
+    s.done = s.steps.len()
+    while s.steps.len() > 1u64 && (s.steps.len() > MOST_STEPS || s.held > MOST_HELD) {
+        s.held = s.held - s.steps[0].changes.len()
+        let _ = s.steps.remove(0u64) ?? Step { changes: Vec.new<Change>() }
+        s.done = s.done - 1u64
+    }
+    let _ = s.replay(mut t, s.done - 1u64, false)
+}
+
+/// Write what the cells of step `i` were, or what they became. Returns where
+/// they are.
+fn Sheet.replay(mut s: Sheet, mut t: ovel.core.Tree, i: u64, back: bool) -> Area {
+    let keys = Vec.with_capacity<u64>(s.steps[i].changes.len())
+    let first = s.steps[i].changes[0].key
+    let all = area_of((row_of(first), col_of(first)), (row_of(first), col_of(first)))
+    for k in 0..s.steps[i].changes.len() {
+        let key = s.steps[i].changes[k].key
+        if back { s.book.put(key, s.steps[i].changes[k].was) } else { s.book.put(key, s.steps[i].changes[k].now) }
+        keys.push(key)
+        all = all.with(area_of((row_of(key), col_of(key)), (row_of(key), col_of(key))))
+    }
+    s.book.work_out(keys)
+    s.told = .Some(if s.told is .Some(a) { a.with(all) } else { all })
+    s.write_all(mut t)
+    s.show_bar(mut t)
+    all
+}
+
+/// Take back the last change of the user, and choose where it was.
+pub fn Sheet.undo(mut s: Sheet, mut t: ovel.core.Tree) -> bool {
+    if s.done == 0u64 { return false }
+    s.done = s.done - 1u64
+    let a = s.replay(mut t, s.done, true)
+    s.show_area(mut t, a)
+    true
+}
+
+pub fn Sheet.redo(mut s: Sheet, mut t: ovel.core.Tree) -> bool {
+    if s.done == s.steps.len() { return false }
+    let a = s.replay(mut t, s.done, false)
+    s.done = s.done + 1u64
+    s.show_area(mut t, a)
+    true
+}
+
+fn Sheet.show_area(mut s: Sheet, mut t: ovel.core.Tree, a: Area) {
+    s.reveal(mut t, a.r0, a.c0)
+    s.choose_area(mut t, (a.r0, a.c0), (a.r1, a.c1))
+}
+
+/// Empty the chosen cells.
+pub fn Sheet.clear(mut s: Sheet, mut t: ovel.core.Tree) {
+    let (a, changes) = (s.chosen(), Vec.new<Change>())
+    for i in 0..s.book.entries.len() {
+        let key = s.book.entries[i].key
+        if a.holds(row_of(key), col_of(key)) { changes.push(Change { key, was: s.book.entries[i].text.clone(), now: "" }) }
+    }
+    s.apply(mut t, move changes)
+}
+
+/// The text that a copy would take now, for an app whose clipboard asks for
+/// it beforehand. `copy_text` also remembers the formulas, for `paste`.
+pub fn Sheet.chosen_text(s: Sheet) -> str {
+    let .Some(a) = s.filled() else { return "" }
+    s.book.tabbed(a)
+}
+
+/// The chosen cells, as far as they hold something: whole rows and columns
+/// end where their last cell is.
+fn Sheet.filled(s: Sheet) -> Option<Area> {
+    let a = s.chosen()
+    let .Some(used) = s.book.used(a) else { return .None }
+    .Some(Area { r1: used.r1, c1: used.c1, ..a })
+}
+
+/// The chosen cells as text, with a tab between two cells and a break
+/// between two rows, for the clipboard. Formulas give what they come to; the
+/// sheet keeps them for a `paste` of the same text. Nothing when all of the
+/// cells are empty.
+pub fn Sheet.copy_text(mut s: Sheet) -> str { s.take_copy(false) }
+
+/// `copy_text`, and empty the cells.
+pub fn Sheet.cut_text(mut s: Sheet, mut t: ovel.core.Tree) -> str {
+    let text = s.take_copy(true)
+    s.clear(mut t)
+    text
+}
+
+fn Sheet.take_copy(mut s: Sheet, cut: bool) -> str {
+    let .Some(a) = s.filled() else { return "" }
+    let formulas = Vec.new<(u64, u64, str)>()
+    for i in 0..s.book.entries.len() {
+        let (r, c) = (row_of(s.book.entries[i].key), col_of(s.book.entries[i].key))
+        if s.book.entries[i].formula && a.holds(r, c) { formulas.push((r - a.r0, c - a.c0, s.book.entries[i].text.clone())) }
+    }
+    let text = s.book.tabbed(a)
+    s.copied = Copied { text: text.clone(), from: (a.r0, a.c0), formulas, cut }
+    text
+}
+
+/// Put a tab-separated text into the cells from the first chosen one on, as
+/// one step, and choose them; one cell alone fills all that are chosen. What
+/// reaches past the sheet is left out. In a cell that is written in it is
+/// typed text.
+pub fn Sheet.paste(mut s: Sheet, mut t: ovel.core.Tree, mut st: ovel.input.InputState, text: str) -> bool {
+    if s.writing { return s.on_text(mut t, mut st, text) }
+    let table = split_cells(text)
+    if table.len() == 0u64 { return false }
+    let a = s.chosen()
+    let changes = Vec.new<Change>()
+    // A clipboard may have given the breaks another form.
+    let same = s.copied.text.len() > 0u64 && text.replace("\r\n", "\n") == s.copied.text
+    let formulas = if same { s.copied.formulas.len() } else { 0u64 }
+    for k in 0..formulas {
+        let (dr, dc, _) = s.copied.formulas[k]
+        if dr < table.len() && dc < table[dr].len() { table[dr][dc] = s.copied.formulas[k].2.clone() }
+    }
+    let end = (a.r0, a.c0)
+    if table.len() == 1u64 && table[0].len() == 1u64 && a.cells() <= MOST_FILLED {
+        for r in a.r0..a.r1 + 1u64 {
+            for c in a.c0..a.c1 + 1u64 {
+                if formulas > 0u64 { s.change(mut changes, r, c, s.brought(table[0][0], (0u64, 0u64), (r, c))) } else { s.change(mut changes, r, c, table[0][0]) }
+            }
+        }
+        end = (a.r1, a.c1)
+    } else {
+        for i in 0..table.len() {
+            for k in 0..table[i].len() {
+                let (r, c) = (a.r0 + i, a.c0 + k)
+                if r >= s.book.rows || c >= s.book.cols { break }
+                if formulas > 0u64 { s.change(mut changes, r, c, s.brought(table[i][k], (i, k), (r, c))) } else { s.change(mut changes, r, c, table[i][k]) }
+                end = (std.num.max(end.0, r), std.num.max(end.1, c))
+            }
+        }
+    }
+    s.apply(mut t, move changes)
+    s.choose_area(mut t, (a.r0, a.c0), end)
+    true
+}
+
+/// A copied text at cell `to`, which was `off` from the first that was
+/// copied. A formula names the cells that are as far from it as before.
+fn Sheet.brought(s: Sheet, text: str, off: (u64, u64), to: (u64, u64)) -> str {
+    if s.copied.cut || !text.starts_with("=") { return text.clone() }
+    moved_formula(text, to.0.to_i64() - (s.copied.from.0 + off.0).to_i64(), to.1.to_i64() - (s.copied.from.1 + off.1).to_i64(), s.book.rows, s.book.cols)
+}
+
+// ------------------------------------------------------------------ for the app
+
+/// Put text into a cell, as the app and not the user: it is no step to undo.
+pub fn Sheet.set(mut s: Sheet, mut t: ovel.core.Tree, r: u64, c: u64, text: str) requires r < s.book.rows && c < s.book.cols {
+    s.book.put(key_of(r, c), text)
+    s.book.work_out([key_of(r, c)])
+    s.write_all(mut t)
+    s.show_bar(mut t)
+}
+
+/// `set` for many: a tab-separated text from cell (`r`, `c`) on, worked out once.
+pub fn Sheet.load(mut s: Sheet, mut t: ovel.core.Tree, r: u64, c: u64, text: str) {
+    let table = split_cells(text)
+    let keys = Vec.new<u64>()
+    for i in 0..table.len() {
+        for k in 0..table[i].len() {
+            if r + i >= s.book.rows || c + k >= s.book.cols { break }
+            s.book.put(key_of(r + i, c + k), table[i][k])
+            keys.push(key_of(r + i, c + k))
+        }
+    }
+    s.book.work_out(keys)
+    s.write_all(mut t)
+    s.show_bar(mut t)
+}
+
+/// The cells that the user changed since this was asked last, as the
+/// smallest area that holds them; `book.text` has what is in them now.
+pub fn Sheet.take_changed(mut s: Sheet) -> Option<Area> {
+    let a = s.told
+    s.told = .None
+    a
+}
+
+// ------------------------------------------------------------------ prices
+
+const MOST_PLANS: u64 = 4u64
+const PLAN_GAP: f32 = 6.0
+/// How much farther up and down the frame of the plan that stands out goes.
+const STAND: f32 = 5.0
+const PLAN_BUTTON: f32 = 15.0
+const PLAN_PAD: f32 = 7.0
+
+/// A line of what is in a plan, or is not.
+pub struct PlanLine {
+    text: str
+    has: bool
+}
+
+/// What one can buy. The app writes the prices, with their currency.
+pub struct Plan {
+    name: str
+    note: str
+    month: str
+    year: str
+    lines: Vec<PlanLine>
+    button: str
+}
+
+/// The words of a table of plans: the two sides of its switch, what stands
+/// after a price by the month and by the year, and the badge of the plan
+/// that stands out.
+pub struct PriceWords {
+    month: str
+    year: str
+    per_month: str
+    per_year: str
+    best: str
+}
+
+pub fn PriceWords.english() -> PriceWords { PriceWords { month: "Monthly", year: "Yearly", per_month: "a month", per_year: "a year", best: "Popular" } }
+
+/// Where a character of a price goes while its figures roll.
+@derive(Copy)
+struct Way {
+    from: f32
+    to: f32
+    /// How far from `to` it is where every figure has the same room.
+    even: f32
+    /// How much of its ink it has: one that comes in between fades in.
+    seen: f32
+    now: f32
+}
+
+struct PlanCard {
+    button: u32
+    price: ovel.motion.RollingNumber
+    /// One for each of `price.cells`.
+    ways: Vec<Way>
+    ink: u32
+    per: u32
+    month: str
+    year: str
+}
+
+/// What a click or a key did in a table of plans.
+@derive(Copy, Eq, Show)
+pub enum Asked {
+    Nothing,
+    /// The switch went to the month or the year: `yearly` says which.
+    Period,
+    /// The user wants this plan.
+    Plan(u64),
+}
+
+/// Up to four plans side by side, over them a switch for what they cost by
+/// the month or by the year. The figures roll from one to the other.
+pub struct PriceTable {
+    node: u32
+    period: ovel.pickers.Segmented
+    plans: Vec<PlanCard>
+    /// The plan whose button Tab stops at.
+    at: u64
+    per_month: str
+    per_year: str
+}
+
+/// A table for two to four `plans` in a box `w` x `h`. Plan `stands_out` is
+/// taller, above and below the same lines, and has the main button; the number of plans or more is for none.
+/// More lines than a plan has room for are counted in its last one.
+pub fn price_table(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, words: PriceWords, plans: [Plan], stands_out: u64, x: f32, y: f32, w: f32, h: f32) -> PriceTable {
+    let n = std.num.min(plans.len(), MOST_PLANS)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let period = ovel.pickers.segmented(mut t, node, layer, theme, [words.month.clone(), words.year.clone()], x, y, 0u64)
+    period.animate()
+    // The switch is as wide as its words, and in the middle.
+    let by = 0.5 * (w - t.w[period.track.to_u64()])
+    for id in [period.track, period.pill, period.segs[0], period.segs[1]] { t.move_to(id, t.x[id.to_u64()] + by, t.y[id.to_u64()]) }
+    let p = PriceTable { node, period, plans: Vec.with_capacity<PlanCard>(n), at: if stands_out < n { stands_out } else { 0u64 }, per_month: words.per_month.clone(), per_year: words.per_year.clone() }
+    if n == 0u64 { return p }
+    let wide = std.f32.max((w + PLAN_GAP) / n.to_f32() - PLAN_GAP, 1.0)
+    let top = y + t.h[p.period.track.to_u64()] + 6.0
+    let text_w = std.f32.max(wide - 2.0 * PLAN_PAD, 1.0)
+    // The prices of all plans are on one line, so their notes are as tall.
+    let notes: u64 = 1u64
+    for i in 0..n { if ovel.widgets.wrapped_lines(t, plans[i].note, text_w) > 1u64 { notes = 2u64 } }
+    let aside = if stands_out < n { STAND } else { 0.0 }
+    for i in 0..n {
+        let on = i == stands_out
+        let card = p.card(mut t, layer, theme, plans[i], words, on, notes, (x + i.to_f32() * (wide + PLAN_GAP), top + aside, wide, y + h - aside))
+        t.set_focusable(card.button, i == p.at)
+        p.plans.push(card)
+    }
+    p
+}
+
+/// One plan, from `at.0`, `at.1` on, `at.2` wide and down to `at.3`. The
+/// frame of the one that stands out goes farther; what is in it does not move.
+fn PriceTable.card(p: PriceTable, mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, plan: Plan, words: PriceWords, on: bool, notes: u64, at: (f32, f32, f32, f32)) -> PlanCard {
+    let (x, y, w, low) = at
+    let round = theme.card_corner(6.0)
+    let out = if on { STAND } else { 0.0 }
+    let (top, h) = (y - out, std.f32.max(low - y + 2.0 * out, 1.0))
+    let _ = ovel.widgets.shadow(mut t, p.node, layer, theme, x, top, w, h)
+    let card = ovel.widgets.sheet(mut t, p.node, layer, theme, x, top, w, h, round, if on { theme.level() } else { theme.surface }).node_id
+    if on {
+        t.set_edge(card, 0u32)
+        let inner = t.add_node(card, ovel.core.KIND_BOX, layer, x + 1.0, top + 1.0, w - 2.0, h - 2.0, theme.surface, theme.text)
+        t.set_radius(inner, std.f32.max(round - 1.0, 0.0))
+    }
+    let (left, text_w) = (x + PLAN_PAD, std.f32.max(w - 2.0 * PLAN_PAD, 1.0))
+    let line = ovel.widgets.text_height(t, 1u64)
+    let pen = y + PLAN_PAD - 1.0
+    let name_w = text_w
+    if on && !words.best.is_empty() {
+        let bw = ovel.widgets.text_width(t, words.best) + 8.0
+        if bw < 0.7 * text_w {
+            let _ = ovel.widgets.badge(mut t, card, layer, theme, words.best, left + text_w - bw, pen)
+            name_w = text_w - bw
+        }
+    }
+    let _ = ovel.widgets.label_in(mut t, card, layer, theme, ovel.core.FONT_STRONG, ovel.widgets.ellipsized(t, plan.name, name_w), left, pen)
+    pen = pen + line
+    let note_h = ovel.widgets.text_height(t, notes)
+    let note = t.add_node(card, ovel.core.KIND_TEXT, layer, left, pen, text_w, note_h, 0u32, theme.text_muted)
+    t.set_text(note, if ovel.widgets.wrapped_lines(t, plan.note, text_w) > notes { ovel.widgets.ellipsized(t, plan.note, 1.8 * text_w) } else { plan.note.clone() })
+    pen = pen + note_h + 2.0
+    let figures = ovel.motion.Figures { face: ovel.core.FONT_STRONG, size: 2.0, w: text_w }
+    let room = std.num.max(count_of(plan.month), count_of(plan.year))
+    let price = ovel.motion.rolling_figures(mut t, card, layer, theme.text, figures, plan.month, left, pen, std.num.max(room, 1u64))
+    pen = pen + t.h[price.view.to_u64()] - 2.0
+    let per = t.add_node(card, ovel.core.KIND_TEXT, layer, left, pen, text_w, line, 0u32, theme.text_muted)
+    t.set_text(per, ovel.widgets.ellipsized(t, words.per_month, text_w))
+    pen = pen + line + 3.0
+    let button = ovel.widgets.button_tone(mut t, card, layer, theme, "", text_w, PLAN_BUTTON, if on { ovel.widgets.BUTTON_PRIMARY } else { ovel.widgets.BUTTON_SECONDARY }).node_id
+    t.set_text(button, ovel.widgets.ellipsized(t, plan.button, text_w))
+    t.move_to(button, left, low - PLAN_PAD - PLAN_BUTTON)
+    let fits = (std.f32.max(low - PLAN_PAD - PLAN_BUTTON - 2.0 - pen, 0.0) / line).to_u64()
+    let shown = if plan.lines.len() <= fits { plan.lines.len() } else { std.num.max(fits, 1u64) - 1u64 }
+    for k in 0..shown {
+        let has = plan.lines[k].has
+        let _ = ovel.display.smooth_icon(mut t, card, layer, if has { ovel.icons.CHECK } else { ovel.icons.MINUS }, left + 1.0, pen + 0.5 * (line - 7.0), 7.0, if has { theme.level() } else { theme.text_muted })
+        let s = ovel.widgets.label(mut t, card, layer, theme, ovel.widgets.ellipsized(t, plan.lines[k].text, text_w - 10.0), left + 10.0, pen)
+        if !has { t.set_fg(s.node_id, theme.text_muted) }
+        pen = pen + line
+    }
+    if shown < plan.lines.len() && fits > 0u64 {
+        let more = ovel.widgets.label(mut t, card, layer, theme, "+${plan.lines.len() - shown}", left + 10.0, pen)
+        t.set_fg(more.node_id, theme.text_muted)
+    }
+    let ways = Vec.new<Way>()
+    for _ in price.cells { ways.push(Way { from: 0.0, to: 0.0, even: 0.0, seen: 1.0, now: 1.0 }) }
+    let c = PlanCard { button, price, ways, ink: theme.text, per, month: plan.month.clone(), year: plan.year.clone() }
+    c.show(mut t, plan.month, true)
+    c
+}
+
+/// Roll to the price `shown`. At rest its characters stand as in any text,
+/// with their own widths and kerning. A figure that rolls shows others on its
+/// way, so while they roll they move apart to equal places, and back.
+fn PlanCard.show(mut c: PlanCard, mut t: ovel.core.Tree, shown: str, up: bool) {
+    let n = c.price.cells.len()
+    let had = Vec.with_capacity<(u32, f32)>(n)
+    for k in 0..n { had.push((c.price.cells[k].code, t.x[c.price.cells[k].a.to_u64()])) }
+    c.price.set(mut t, shown, up)
+    let f = t.face(ovel.core.FONT_STRONG)
+    let size = c.price.set.size * c.price.shrunk
+    // A sign before both prices stays, wherever it is counted from the right.
+    let (old, new) = (n, n)
+    while old > 0u64 && had[old - 1u64].0 == 0u32 { old = old - 1u64 }
+    while new > 0u64 && c.price.cells[new - 1u64].code == 0u32 { new = new - 1u64 }
+    let lead = old > 0u64
+    let (pen, before) = (c.price.x, 0u32)
+    while new > 0u64 {
+        let k = new - 1u64
+        let code = c.price.cells[k].code
+        lead = lead && old > 0u64 && had[old - 1u64].0 == code && !ovel.motion.is_digit(code)
+        pen = pen + t.fonts[f].kern_px(before, code) / t.fonts[f].zoom * size
+        let same = had[k].0 == code || (ovel.motion.is_digit(had[k].0) && ovel.motion.is_digit(code))
+        let from = if lead { had[old - 1u64].1 } else if same { had[k].1 } else { pen }
+        let even = t.x[c.price.cells[k].a.to_u64()] - pen
+        c.ways[k] = Way { from, to: pen, even, seen: if lead { 1.0 } else if same { c.ways[k].now } else { 0.0 }, now: 1.0 }
+        pen = pen + t.fonts[f].advance(code) * size
+        before = code
+        new = k
+        if old > 0u64 { old = old - 1u64 }
+    }
+    c.stand(mut t)
+}
+
+/// Put the characters where they are on their way.
+fn PlanCard.stand(mut c: PlanCard, mut t: ovel.core.Tree) {
+    let p = std.f32.clamp(c.price.time / ovel.motion.ROLL_S, 0.0, 1.0)
+    let apart = smooth(std.f32.min(4.0 * p, 2.5 * (1.0 - p)))
+    for k in 0..c.price.cells.len() {
+        let cell = c.price.cells[k]
+        if cell.code == 0u32 { continue }
+        let w = c.ways[k]
+        let x = if p == 1.0 { w.to } else { w.from + (w.to - w.from) * smooth(p / 0.3) + w.even * apart }
+        // One that comes in waits until the others have made room.
+        let now = std.f32.max(w.seen, std.f32.clamp(4.0 * p - 0.8, 0.0, 1.0))
+        c.ways[k].now = now
+        let ink = ovel.display.with_alpha(c.ink, ((c.ink & 255u32).to_f32() * now).round().to_u32())
+        for id in [cell.a, cell.b] {
+            t.move_to(id, x, t.y[id.to_u64()])
+            t.set_fg(id, ink)
+        }
+    }
+}
+
+/// From 0 to 1 without a start or a stop that shows; past 1 it is 1.
+fn smooth(k: f32) -> f32 {
+    let p = std.f32.clamp(k, 0.0, 1.0)
+    p * p * (3.0 - 2.0 * p)
+}
+
+/// Roll on. False once the price rests.
+fn PlanCard.tick(mut c: PlanCard, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.price.time >= ovel.motion.ROLL_S { return false }
+    let moves = c.price.tick(mut t, dt_s)
+    c.stand(mut t)
+    moves
+}
+
+fn count_of(s: str) -> u64 { ovel.text.count_chars(s, 0u64, s.len()) }
+
+/// The digits of a price as one number, to tell which of two is more.
+fn worth(s: str) -> u64 {
+    let b: [u8] = s
+    let v: u64 = 0u64
+    for x in b { if is_digit(x) && v < 1000000000000000u64 { v = v * 10u64 + (x - 48u8).to_u64() } }
+    v
+}
+
+/// The prices are by the year now.
+pub fn PriceTable.yearly(p: PriceTable) -> bool { p.period.selected == 1u64 }
+
+/// Show the prices by the year or by the month. They roll there.
+pub fn PriceTable.set_yearly(mut p: PriceTable, mut t: ovel.core.Tree, on: bool) {
+    if on == p.yearly() { return }
+    p.period.select(mut t, if on { 1u64 } else { 0u64 })
+    p.roll(mut t)
+}
+
+fn PriceTable.roll(mut p: PriceTable, mut t: ovel.core.Tree) {
+    let on = p.yearly()
+    for i in 0..p.plans.len() {
+        let more = worth(p.plans[i].year) > worth(p.plans[i].month)
+        let shown = if on { p.plans[i].year.clone() } else { p.plans[i].month.clone() }
+        p.plans[i].show(mut t, shown, more == on)
+        let per = p.plans[i].per
+        t.set_text(per, ovel.widgets.ellipsized(t, if on { p.per_year } else { p.per_month }, t.w[per.to_u64()]))
+    }
+}
+
+/// A click on the switch or on the button of a plan.
+pub fn PriceTable.on_click(mut p: PriceTable, mut t: ovel.core.Tree, node: u32) -> Asked {
+    let was = p.yearly()
+    if p.period.on_click(mut t, node) {
+        if was == p.yearly() { return .Nothing }
+        p.roll(mut t)
+        return .Period
+    }
+    for i in 0..p.plans.len() {
+        if p.plans[i].button == node {
+            p.stop_at(mut t, i)
+            return .Plan(i)
+        }
+    }
+    .Nothing
+}
+
+/// Left and Right go along the switch, or the buttons of the plans; Enter
+/// and Space take the plan whose button has the focus.
+pub fn PriceTable.on_key(mut p: PriceTable, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> Asked {
+    let was = p.yearly()
+    if p.period.on_key(mut t, mut st, key) {
+        if was == p.yearly() { return .Nothing }
+        p.roll(mut t)
+        return .Period
+    }
+    let n = p.plans.len()
+    for i in 0..n {
+        if p.plans[i].button != st.focused { continue }
+        if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE { return .Plan(i) }
+        let to = if key == ovel.input.KEY_LEFT { (i + n - 1u64) % n } else if key == ovel.input.KEY_RIGHT { (i + 1u64) % n } else { return .Nothing }
+        p.stop_at(mut t, to)
+        st.focus(p.plans[to].button)
+        return .Nothing
+    }
+    .Nothing
+}
+
+fn PriceTable.stop_at(mut p: PriceTable, mut t: ovel.core.Tree, i: u64) {
+    t.set_focusable(p.plans[p.at].button, false)
+    t.set_focusable(p.plans[i].button, true)
+    p.at = i
+}
+
+/// Let the buttons answer the pointer through `touch`.
+pub fn PriceTable.add_touch(p: PriceTable, t: ovel.core.Tree, mut touch: ovel.motion.Touch) {
+    for i in 0..p.plans.len() { touch.add(t, p.plans[i].button) }
+}
+
+/// Move the switch and roll the figures. False once both rest.
+pub fn PriceTable.tick(mut p: PriceTable, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = p.period.tick(mut t, dt_s)
+    for i in 0..p.plans.len() { moves = p.plans[i].tick(mut t, dt_s) || moves }
+    moves
+}

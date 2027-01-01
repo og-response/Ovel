@@ -1743,11 +1743,11 @@ fn DrawList.patch_node(mut dl: DrawList, t: ovel.core.Tree, i: u64) -> u64 {
 }
 
 /// Only the ink of node `i`'s text differs from what its run shows, as when
-/// it fades: every glyph stays where it is.
+/// it fades: every glyph stays where it is. Marks have each their own color.
 fn DrawList.only_ink(dl: DrawList, t: ovel.core.Tree, i: u64, r: Drawn) -> bool {
     let old = dl.drawn[i]
     let kind = t.kinds[i]
-    old.text == r.text && old.on && old.x == r.x && old.y == r.y && old.w == r.w && old.h == r.h && old.layer_id == r.layer_id && old.group == r.group && kind != ovel.core.KIND_IMAGE && kind != ovel.core.KIND_LETTER && !t.is_gradient(i) && t.ink_hash(i.to_u32()) == 0u64 && (i >= dl.opens.len() || !dl.opens[i])
+    old.text == r.text && old.on && old.x == r.x && old.y == r.y && old.w == r.w && old.h == r.h && old.layer_id == r.layer_id && old.group == r.group && kind != ovel.core.KIND_IMAGE && kind != ovel.core.KIND_LETTER && kind != ovel.core.KIND_MARKS && !t.is_gradient(i) && t.ink_hash(i.to_u32()) == 0u64 && (i >= dl.opens.len() || !dl.opens[i])
 }
 
 fn DrawList.recolor(mut dl: DrawList, t: ovel.core.Tree, i: u64, lk: Look) -> u64 {

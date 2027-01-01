@@ -1,0 +1,1673 @@
+/// Ovel Intake — what a person hands over: files that are dropped or chosen,
+/// a code from a message, and a signature. Each part only shows and asks: the
+/// app opens the dialog, reads the files, checks the code and keeps the ink.
+namespace ovel.intake
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const STRONG: u64 = ovel.core.FONT_STRONG
+const GLIDE_S: f32 = 0.3
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.glance.mix(a, b, k) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.glance.faded(c, k) }
+
+/// A number that can be worked with.
+fn is_real(v: f32) -> bool { v - v == 0.0 }
+
+/// The command of a menu: Ctrl, or Cmd on macOS.
+fn is_command(mods: u8) -> bool { (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 }
+
+/// A small icon in a cell of its own, so that the finger finds it.
+@derive(Copy)
+struct Key {
+    cell: u32
+    icon: u32
+}
+
+fn key(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, size: f32, ink: u32, shape: ovel.path.Path) -> Key {
+    let cell = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size, size, 0u32, ink)
+    t.set_radius(cell, 0.3 * size)
+    let side = KEY_ICON
+    let icon = t.add_node(cell, ovel.core.KIND_PATH, layer, x + 0.5 * (size - side), y + 0.5 * (size - side), side, side, 0u32, ink)
+    t.set_path(icon, shape)
+    Key { cell, icon }
+}
+
+const KEY_ICON: f32 = 8.0
+
+/// An arrow that goes round: again.
+fn again_shape() -> ovel.path.Path { drawn("M19.500 12a7.500 7.500 0 1 1-2.300-5.400M17.800 2.800v4.200h-4.200") }
+
+/// An arrow that turns back: undo.
+fn back_shape() -> ovel.path.Path { drawn("M8 4.500L3.500 9 8 13.500M3.500 9H14a5.500 5.500 0 0 1 0 11H9") }
+
+fn drawn(d: str) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    p.svg(d, 24.0, 24.0, KEY_ICON, KEY_ICON, 2.0)
+    p
+}
+
+fn icon_shape(code: u32, size: f32) -> ovel.path.Path { ovel.icons.shape(code, size) ?? ovel.path.Path.new() }
+
+// ------------------------------------------------------------------ a zone for files
+
+/// How tall the zone is where its button stands beside the words, and where
+/// it is too narrow for that and the button goes under them.
+const ZONE_H: f32 = 46.0
+const TALL_ZONE_H: f32 = 80.0
+const NARROW: f32 = 210.0
+const PAD: f32 = 9.0
+const ROW_GAP: f32 = 4.0
+const KEY_W: f32 = 13.0
+/// The most files a zone takes, whatever it is asked for.
+pub const MOST_FILES: u64 = 200u64
+/// A dash and the gap after it, how thick it is, and how fast the dashes go
+/// round while files are held over the zone.
+const DASH: f32 = 6.5
+const DASH_THICK: f32 = 0.75
+const MARCH: f32 = 14.0
+
+/// The words of a zone. `{}` is where a number, a size or the kinds go.
+@derive(Eq, Show)
+pub struct DropWords {
+    title: str = "Drop files here"
+    over: str = "Let go to add them"
+    choose: str = "Choose files"
+    /// The line with what it takes: each part is there only if it is limited.
+    any: str = "Files of any kind"
+    each: str = "up to {} each"
+    count: str = "{} at most"
+    /// Why a file was not taken.
+    kind: str = "only {}"
+    large: str = "larger than {}"
+    many: str = "{} files are the most"
+    wait: str = "Waiting"
+    /// A file that failed for no reason that is known.
+    failed: str = "It did not go through"
+}
+
+/// What `FileDrop.add` did with a file.
+@derive(Copy, Eq, Show)
+pub enum Added {
+    /// It is in the list, under this number.
+    Yes(u64)
+    /// It is not of a kind that is taken, too large, or one too many.
+    Kind
+    Large
+    Many
+}
+
+/// What a press or a key asks of the app.
+@derive(Copy, Eq, Show)
+pub enum Asked {
+    /// It was not for this part: offer it to others.
+    Nothing
+    /// It was, and there is nothing to do.
+    Done
+    /// Open the dialog of the system, and `add` what comes of it.
+    Choose
+    /// Start with this file again, and say so with `set_share`.
+    Retry(u64)
+    /// This file has left the list: stop what is done with it.
+    Removed(u64)
+}
+
+@derive(Copy)
+struct Part {
+    node: u32
+    /// From the corner of its row.
+    x: f32
+    y: f32
+}
+
+struct FileRow {
+    id: u64
+    /// `ovel.work.IDLE` while it waits, `BUSY`, `DONE` or `FAILED`.
+    state: u64
+    node: u32
+    parts: Vec<Part>
+    tile: u32
+    icon: u32
+    name: u32
+    note: u32
+    track: u32
+    bar: u32
+    check: u32
+    retry: Key
+    remove: Key
+    size: str
+    /// Where it is in the list, from the top, and how much of it is there.
+    at: ovel.motion.Glide
+    there: ovel.motion.Glide
+    share: ovel.motion.Glide
+    leaves: bool
+}
+
+/// A zone to drop files on, and the list of those that were.
+pub struct FileDrop {
+    node: u32
+    zone: u32
+    /// The one dashed line round the zone.
+    dashes: u32
+    tile: u32
+    arrow: u32
+    title: u32
+    limits: u32
+    button: u32
+    /// The list scrolls in `view`.
+    view: u32
+    layer: u16
+    rows: Vec<FileRow>
+    /// Rows that left, for files to come.
+    spare: Vec<FileRow>
+    /// The node of a row that is painted last.
+    top: u32
+    next: u64
+    /// The row that Tab stops at, by its number; 0 for none.
+    chosen: u64
+    kinds: Vec<str>
+    most: u64
+    size: Option<u64>
+    words: DropWords
+    /// What the zone takes, in words.
+    takes: str
+    over: bool
+    lit: ovel.motion.Glide
+    march: f32
+    scroll: ovel.motion.Glide
+    scrolled: f32
+    room: f32
+    row_h: f32
+    theme: ovel.visual.Theme
+}
+
+/// A zone `w` wide with room for its list under it, `h` high in all. It takes
+/// files with one of the endings `kinds`, such as "png", or any with []; at
+/// most `most` of them, each no larger than `size` bytes if there is a limit.
+pub fn file_drop(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, move words: DropWords, kinds: [str], most: u64, size: Option<u64>, x: f32, y: f32, w: f32, h: f32) -> FileDrop requires w > 0.0 && most > 0u64 {
+    let limit = std.num.min(most, MOST_FILES)
+    let high = if w < NARROW { TALL_ZONE_H } else { ZONE_H }
+    let line = ovel.widgets.text_height(t, 1u64)
+    let list: Vec<str> = []
+    for k in kinds {
+        let bare: str = if k.starts_with(".") { k[1u64..k.len()].clone() } else { k.clone() }
+        list.push(bare)
+    }
+    let takes = limits_text(words, list, limit, size)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, std.f32.max(h, high), 0u32, theme.text)
+    let zone = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, high, theme.surface, theme.text)
+    t.set_radius(zone, corner(theme, high))
+    let long = ovel.widgets.face_width(t, STRONG, words.choose) + 12.0
+    let side: f32 = 22.0
+    let (tx, ty, from, room, top, bx, by) = if w < NARROW {
+        (x + 0.5 * (w - side), y + 7.0, x + PAD, w - 2.0 * PAD, y + 31.0, x + 0.5 * (w - long), y + high - 22.0)
+    } else {
+        (x + PAD + 1.0, y + 0.5 * (high - side), x + PAD + side + 8.0, w - 2.0 * PAD - side - long - 15.0, y + 0.5 * high - line, x + w - PAD - 2.0 - long, y + 0.5 * high - 7.5)
+    }
+    let tile = t.add_node(zone, ovel.core.KIND_BOX, layer, tx, ty, side, side, theme.surface_alt, theme.text)
+    t.set_radius(tile, 0.3 * side)
+    let arrow = ovel.display.smooth_icon(mut t, tile, layer, ovel.icons.UPLOAD, tx + 5.5, ty + 5.5, 11.0, theme.text)
+    let title = t.add_node(zone, ovel.core.KIND_TEXT, layer, from, top, std.f32.max(room, 1.0), line, 0u32, theme.text)
+    t.set_face(title, STRONG)
+    let limits = t.add_node(zone, ovel.core.KIND_TEXT, layer, from, top + line - 1.0, std.f32.max(room, 1.0), line, 0u32, theme.text_muted)
+    let button = t.add_node(zone, ovel.core.KIND_BUTTON, layer, bx, by, long, 15.0, theme.main_fill(), theme.main_ink())
+    t.set_radius(button, std.f32.min(theme.radius, 7.5))
+    t.set_sheen(button, theme.sheen)
+    t.set_face(button, STRONG)
+    t.set_text(button, words.choose)
+    let count = std.f32.clamp((around(w, high, 0.0) / DASH).round(), 4.0, 1200.0).to_u64()
+    let dashes = t.add_marks(zone, layer, 2u64 * count, x - 1.0, y - 1.0, w + 2.0, high + 2.0)
+    let low = y + high + 7.0
+    let view = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, low, w, std.f32.max(y + h - low, 0.0), 0u32, theme.text)
+    let inner = t.add_scroll_layer(view)
+    let f = FileDrop {
+        node, zone, dashes, tile, arrow, title, limits, button, view, layer: inner, rows: Vec.new<FileRow>(), spare: Vec.new<FileRow>(), top: view, next: 1u64, chosen: 0u64
+        kinds: list, most: limit, size, words, takes, over: false, lit: ovel.motion.glide(0.0, 0.2), march: 0.0
+        scroll: ovel.motion.glide(0.0, GLIDE_S), scrolled: 0.0, room: std.f32.max(y + h - low, 0.0), row_h: 2.0 * line + 4.0, theme
+    }
+    f.say(mut t, "")
+    f.light(mut t)
+    f
+}
+
+fn corner(theme: ovel.visual.Theme, h: f32) -> f32 { std.f32.min(theme.card_corner(theme.radius + 2.0), 0.3 * h) }
+
+fn limits_text(w: DropWords, kinds: [str], most: u64, size: Option<u64>) -> str {
+    let out = if kinds.len() == 0u64 { w.any.clone() } else { names_of(kinds) }
+    if size is .Some(n) { out.push(", ${put(w.each, ovel.calm.size_text(n))}") }
+    if most < MOST_FILES { out.push(", ${put(w.count, "$most")}") }
+    out
+}
+
+fn put(words: str, what: str) -> str { words.replace("{}", what) }
+
+/// The kinds as people write them: "PNG, JPG".
+fn names_of(kinds: [str]) -> str {
+    let out = ""
+    for i in 0..kinds.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(upper(kinds[i]))
+    }
+    out
+}
+
+fn upper(s: str) -> str {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(s) { out.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The title and the line under it: what the zone takes, or why it did not
+/// take the last file.
+fn FileDrop.say(mut f: FileDrop, mut t: ovel.core.Tree, wrong: str) {
+    place_words(mut t, f.title, STRONG, if f.over { f.words.over } else { f.words.title }, f.zone, f.is_narrow(t))
+    place_words(mut t, f.limits, ovel.core.FONT_UI, if wrong.is_empty() { f.takes } else { wrong }, f.zone, f.is_narrow(t))
+    t.set_fg(f.limits, if wrong.is_empty() { f.theme.text_muted } else { f.theme.danger })
+}
+
+fn FileDrop.is_narrow(f: FileDrop, t: ovel.core.Tree) -> bool { t.w[f.zone.to_u64()] < NARROW }
+
+/// Words cut to the width of their node, in the middle of the zone if it is narrow.
+fn place_words(mut t: ovel.core.Tree, id: u32, face: u64, s: str, zone: u32, middle: bool) {
+    let (i, z) = (id.to_u64(), zone.to_u64())
+    let short = cut_end(t, face, s, if middle { t.w[z] - 2.0 * PAD } else { t.w[i] })
+    t.set_text(id, short)
+    if !middle { return }
+    let wide = ovel.widgets.face_width(t, face, short)
+    let _ = t.set_rect(id, t.x[z] + 0.5 * (t.w[z] - wide), t.y[i], wide, t.h[i])
+}
+
+/// `s` with an ellipsis where it is too long for `w` units in font `face`.
+fn cut_end(t: ovel.core.Tree, face: u64, s: str, w: f32) -> str {
+    // The stronger font is a little wider than the one that `ellipsized` measures.
+    let one = ovel.widgets.face_width(t, face, s)
+    if one <= w && !has_breaks(s) { return s.clone() }
+    let usual = ovel.widgets.text_width(t, s)
+    ovel.widgets.ellipsized(t, s, if one > usual && usual > 0.0 { w * usual / one - 1.0 } else { w })
+}
+
+fn has_breaks(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < 32u8 { return true } }
+    false
+}
+
+/// The name of a file without the folders that lead to it, for a path of any system.
+fn base_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let at = b.len()
+    while at > 0u64 && b[at - 1u64] != 47u8 && b[at - 1u64] != 92u8 { at = at - 1u64 }
+    std.text.from_utf8_lossy(b[at..b.len()])
+}
+
+/// The letters after the last dot; nothing for a name without one.
+fn ending(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let at = b.len()
+    while at > 0u64 && b[at - 1u64] != 46u8 { at = at - 1u64 }
+    if at < 2u64 { "" } else { std.text.from_utf8_lossy(b[at..b.len()]) }
+}
+
+/// Names longer than this, in bytes, lose their middle before they are measured.
+const LONG_NAME: u64 = 400u64
+/// The most letters that are kept at the end of a name.
+const TAIL: u64 = 10u64
+
+/// A name in `w` units that keeps its end, since that says what it is:
+/// "holiday in the mou…s 04.jpg".
+pub fn short_name(t: ovel.core.Tree, name: str, w: f32) -> str {
+    let all = std.bytes.of_str(name)
+    let (a, z) = (all.len(), all.len())
+    if all.len() > LONG_NAME {
+        a = ovel.text.prev_char(all, LONG_NAME - 100u64)
+        z = ovel.text.prev_char(all, all.len() - 100u64)
+    }
+    let b = Vec.with_capacity<u8>(LONG_NAME)
+    for i in 0..a { b.push(if all[i] < 32u8 { 32u8 } else { all[i] }) }
+    for i in z..all.len() { b.push(if all[i] < 32u8 { 32u8 } else { all[i] }) }
+    let whole = std.text.from_utf8_lossy(b)
+    if a == all.len() && ovel.widgets.text_width(t, whole) <= w { return whole }
+    // What the end adds to the ellipsis before it.
+    let none = ovel.widgets.text_width(t, "\u{2026}")
+    let (at, wide) = (b.len(), 0.0f32)
+    for _ in 0..TAIL {
+        if at == 0u64 { break }
+        let to = ovel.text.prev_char(b, at)
+        let more = ovel.widgets.text_width(t, "\u{2026}${std.text.from_utf8_lossy(b[to..b.len()])}") - none
+        if more > 0.45 * (w - none) { break }
+        at = to
+        wide = more
+    }
+    // One letter more than fits, so that there is always something to cut.
+    let head = ovel.widgets.ellipsized(t, "${std.text.from_utf8_lossy(b[0u64..at])}\n", w - wide)
+    if wide == 0.0 || !head.ends_with("\u{2026}") { return ovel.widgets.ellipsized(t, whole, w) }
+    "$head${std.text.from_utf8_lossy(b[at..b.len()])}"
+}
+
+const PICTURES: [str; 10] = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "tif", "tiff"]
+const PLAYED: [str; 10] = ["mp4", "mov", "webm", "mkv", "avi", "mp3", "wav", "flac", "ogg", "m4a"]
+const PACKED: [str; 7] = ["zip", "gz", "tar", "7z", "rar", "xz", "zst"]
+const TABLES: [str; 5] = ["csv", "tsv", "xlsx", "xls", "ods"]
+
+fn is_one_of(end: str, list: [str]) -> bool {
+    for k in list { if std.text.eq_ignore_ascii_case(k, end) { return true } }
+    false
+}
+
+/// The icon for a file, by its ending.
+fn icon_of(name: str) -> u32 {
+    let end = ending(name)
+    if is_one_of(end, PICTURES) { ovel.icons.IMAGE } else if is_one_of(end, PLAYED) { ovel.icons.PLAY } else if is_one_of(end, PACKED) { ovel.icons.FOLDER } else if is_one_of(end, TABLES) { ovel.icons.GRID } else { ovel.icons.FILE }
+}
+
+/// Files are held over the zone, or not any more: it lights up. A host that
+/// is told only of a drop leaves this out.
+pub fn FileDrop.set_over(mut f: FileDrop, mut t: ovel.core.Tree, on: bool) {
+    if f.over == on { return }
+    f.over = on
+    f.lit.go(if on { 1.0 } else { 0.0 })
+    f.say(mut t, "")
+}
+
+/// Add a file by its name or path, and its size in bytes if that is known. It
+/// waits until `set_share`. One that is not taken is not in the list, and the
+/// zone says why until the next thing happens.
+pub fn FileDrop.add(mut f: FileDrop, mut t: ovel.core.Tree, path: str, size: Option<u64>) -> Added {
+    f.set_over(mut t, false)
+    let name = base_name(path)
+    if f.kinds.len() > 0u64 && !is_one_of(ending(name), f.kinds) {
+        f.refuse(mut t, name, put(f.words.kind, names_of(f.kinds)))
+        return .Kind
+    }
+    if f.size is .Some(most) {
+        if size is .Some(n) {
+            if n > most {
+                f.refuse(mut t, name, put(f.words.large, ovel.calm.size_text(most)))
+                return .Large
+            }
+        }
+    }
+    if f.len() >= f.most {
+        f.say(mut t, put(f.words.many, "${f.most}"))
+        return .Many
+    }
+    f.say(mut t, "")
+    let id = f.next
+    f.next = id + 1u64
+    let r = if f.spare.len() > 0u64 { f.spare.pop() ?? f.new_row(mut t) } else { f.new_row(mut t) }
+    r.id = id
+    r.state = ovel.work.IDLE
+    r.size = if size is .Some(n) { ovel.calm.size_text(n) } else { "" }
+    r.leaves = false
+    r.at.jump(f.len().to_f32() * (f.row_h + ROW_GAP))
+    r.there.jump(0.0)
+    r.there.go(1.0)
+    r.share.jump(0.0)
+    t.set_text(r.name, short_name(t, name, t.w[r.name.to_u64()]))
+    ovel.display.set_smooth_icon(mut t, r.icon, icon_of(name))
+    f.rows.push(r)
+    let last = f.rows.len() - 1u64
+    f.paint_row(mut t, last)
+    f.place_row(mut t, last)
+    t.set_visible(f.rows[last].node, true)
+    if f.chosen == 0u64 { f.choose(mut t, id) }
+    // The newest is where one looks.
+    f.scroll.go(f.most_scroll())
+    .Yes(id)
+}
+
+fn FileDrop.refuse(mut f: FileDrop, mut t: ovel.core.Tree, name: str, why: str) {
+    let i = f.limits.to_u64()
+    let room = if f.is_narrow(t) { t.w[f.zone.to_u64()] - 2.0 * PAD } else { t.w[i] }
+    let rest = ovel.widgets.text_width(t, ": $why") - ovel.widgets.text_width(t, "")
+    let short = short_name(t, name, std.f32.max(room - rest, 0.3 * room))
+    f.say(mut t, if short.is_empty() { why } else { "$short: $why" })
+}
+
+/// How many files are in the list.
+pub fn FileDrop.len(f: FileDrop) -> u64 {
+    let n: u64 = 0u64
+    for r in f.rows { if !r.leaves { n = n + 1u64 } }
+    n
+}
+
+/// How file `id` goes: `ovel.work.IDLE`, `BUSY`, `DONE` or `FAILED`; `.None`
+/// for one that is not in the list.
+pub fn FileDrop.state(f: FileDrop, id: u64) -> Option<u64> {
+    let i = f.find(id)
+    if i == f.rows.len() { .None } else { .Some(f.rows[i].state) }
+}
+
+fn FileDrop.find(f: FileDrop, id: u64) -> u64 {
+    for i in 0..f.rows.len() { if f.rows[i].id == id && !f.rows[i].leaves { return i } }
+    f.rows.len()
+}
+
+/// So much of file `id` is through, of 1.
+pub fn FileDrop.set_share(mut f: FileDrop, mut t: ovel.core.Tree, id: u64, share: f32) {
+    let i = f.find(id)
+    if i == f.rows.len() { return }
+    let to = ovel.glance.clamp01(share)
+    // A new start is not a way back.
+    if f.rows[i].state != ovel.work.BUSY { f.rows[i].share.jump(0.0) }
+    f.rows[i].share.go(to)
+    f.rows[i].state = ovel.work.BUSY
+    f.paint_row(mut t, i)
+}
+
+pub fn FileDrop.set_done(mut f: FileDrop, mut t: ovel.core.Tree, id: u64) {
+    let i = f.find(id)
+    if i == f.rows.len() { return }
+    f.rows[i].state = ovel.work.DONE
+    f.paint_row(mut t, i)
+}
+
+/// File `id` did not go through: `why` is shown in its row, with a button to
+/// try again.
+pub fn FileDrop.set_failed(mut f: FileDrop, mut t: ovel.core.Tree, id: u64, why: str) {
+    let i = f.find(id)
+    if i == f.rows.len() { return }
+    f.rows[i].state = ovel.work.FAILED
+    f.paint_row(mut t, i)
+    let note = f.rows[i].note
+    t.set_text(note, cut_end(t, ovel.core.FONT_UI, if why.is_empty() { f.words.failed } else { why }, t.w[note.to_u64()]))
+}
+
+/// Take file `id` out of the list: it slides away and those under it move up.
+pub fn FileDrop.remove(mut f: FileDrop, mut t: ovel.core.Tree, id: u64) {
+    let i = f.find(id)
+    if i == f.rows.len() { return }
+    f.rows[i].leaves = true
+    f.rows[i].there.go(0.0)
+    t.set_focusable(f.rows[i].node, false)
+    let (k, heir) = (0u64, 0u64)
+    for j in 0..f.rows.len() {
+        if f.rows[j].leaves { continue }
+        f.rows[j].at.go(k.to_f32() * (f.row_h + ROW_GAP))
+        k = k + 1u64
+        // The one that takes its place, or the last one.
+        if heir == 0u64 || j < i || f.find(heir) < i { heir = f.rows[j].id }
+    }
+    if f.chosen == id {
+        f.chosen = 0u64
+        f.choose(mut t, heir)
+    }
+    f.say(mut t, "")
+    f.scroll.go(std.f32.min(f.scroll.goal, f.most_scroll()))
+}
+
+/// Tab stops at row `id`.
+fn FileDrop.choose(mut f: FileDrop, mut t: ovel.core.Tree, id: u64) {
+    for r in f.rows { if !r.leaves { t.set_focusable(r.node, r.id == id) } }
+    f.chosen = id
+}
+
+fn FileDrop.most_scroll(f: FileDrop) -> f32 {
+    std.f32.max(f.len().to_f32() * (f.row_h + ROW_GAP) - ROW_GAP - f.room, 0.0)
+}
+
+/// Bring row `i` into view.
+fn FileDrop.reveal(mut f: FileDrop, i: u64) {
+    let top = f.rows[i].at.goal
+    f.scroll.go(std.f32.clamp(f.scroll.goal, top + f.row_h - f.room, std.f32.max(top, 0.0)))
+}
+
+/// The wheel over the list. False at its end, for what is around it.
+pub fn FileDrop.on_wheel(mut f: FileDrop, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != f.layer || !is_real(w.dy) { return false }
+    let to = std.f32.clamp(f.scroll.goal + w.dy, 0.0, f.most_scroll())
+    if to == f.scrolled { return false }
+    f.scroll.jump(to)
+    f.follow(mut t)
+    true
+}
+
+fn FileDrop.follow(mut f: FileDrop, mut t: ovel.core.Tree) {
+    if f.scroll.at == f.scrolled { return }
+    t.scroll_layer(f.layer, 0.0, f.scroll.at - f.scrolled)
+    f.scrolled = f.scroll.at
+}
+
+/// The nodes of a row, at the top left of the list.
+fn FileDrop.new_row(mut f: FileDrop, mut t: ovel.core.Tree) -> FileRow {
+    let (v, h, l, line) = (f.view.to_u64(), f.row_h, f.layer, ovel.widgets.text_height(t, 1u64))
+    let (x, y, w) = (t.x[v], t.y[v], t.w[v])
+    let first = t.len().to_u32()
+    let node = t.add_node(f.view, ovel.core.KIND_BOX, l, x, y, w, h, f.theme.surface, f.theme.text)
+    t.set_radius(node, std.f32.min(f.theme.card_corner(f.theme.radius), 0.28 * h))
+    t.set_edge(node, f.theme.edge())
+    let side = h - 10.0
+    let tile = t.add_node(node, ovel.core.KIND_BOX, l, x + 5.0, y + 5.0, side, side, f.theme.surface_alt, f.theme.text)
+    t.set_radius(tile, 0.3 * side)
+    let icon = ovel.display.smooth_icon(mut t, tile, l, ovel.icons.FILE, x + 5.0 + 0.5 * (side - 9.0), y + 5.0 + 0.5 * (side - 9.0), 9.0, f.theme.text_muted)
+    let from = side + 9.0
+    let room = std.f32.max(w - from - 2.0 * KEY_W - 9.0, 1.0)
+    let name = t.add_node(node, ovel.core.KIND_TEXT, l, x + from, y + 2.0, room, line, 0u32, f.theme.text)
+    let note = t.add_node(node, ovel.core.KIND_TEXT, l, x + from, y + line + 1.0, room, line, 0u32, f.theme.text_muted)
+    let bar_x = from + ovel.widgets.text_width(t, "100%  888 MB") + 2.0
+    let bar_w = std.f32.max(room + from - bar_x, 0.0)
+    let track = t.add_node(node, ovel.core.KIND_BOX, l, x + bar_x, y + 1.5 * line + 0.5, bar_w, 2.0, mix(f.theme.surface, f.theme.text, 0.12), f.theme.text)
+    t.set_radius(track, 1.0)
+    let bar = t.add_node(track, ovel.core.KIND_BOX, l, x + bar_x, y + 1.5 * line + 0.5, 2.0, 2.0, f.theme.level(), f.theme.text)
+    t.set_radius(bar, 1.0)
+    let ky = y + 0.5 * (h - KEY_W)
+    let retry = key(mut t, node, l, x + w - 2.0 * KEY_W - 6.0, ky, KEY_W, f.theme.text, again_shape())
+    let check = ovel.display.smooth_icon(mut t, node, l, ovel.icons.CHECK, x + w - 2.0 * KEY_W - 6.0 + 0.5 * (KEY_W - 9.0), ky + 0.5 * (KEY_W - 9.0), 9.0, f.theme.ok)
+    let remove = key(mut t, node, l, x + w - KEY_W - 5.0, ky, KEY_W, f.theme.text_muted, icon_shape(ovel.icons.CLOSE, KEY_ICON))
+    let parts = Vec.with_capacity<Part>((t.len().to_u32() - first).to_u64())
+    for id in first..t.len().to_u32() { parts.push(Part { node: id, x: t.x[id.to_u64()] - x, y: t.y[id.to_u64()] - y }) }
+    // What the app has over the page stays over it, and a row that moves up
+    // covers the one that leaves.
+    t.paint_after(first, f.top)
+    f.top = t.len().to_u32() - 1u32
+    FileRow {
+        id: 0u64, state: ovel.work.IDLE, node, parts, tile, icon, name, note, track, bar, check, retry, remove, size: ""
+        at: ovel.motion.glide(0.0, GLIDE_S), there: ovel.motion.glide(0.0, 0.24), share: ovel.motion.glide(0.0, 0.25), leaves: false
+    }
+}
+
+/// What row `i` shows for its state.
+fn FileDrop.paint_row(f: FileDrop, mut t: ovel.core.Tree, i: u64) {
+    let r = f.rows[i]
+    let (busy, done, failed) = (r.state == ovel.work.BUSY, r.state == ovel.work.DONE, r.state == ovel.work.FAILED)
+    t.set_visible(r.track, busy && t.w[r.track.to_u64()] >= 8.0)
+    t.set_visible(r.check, done)
+    t.set_visible(r.retry.cell, failed)
+    t.set_fg(r.note, if failed { f.theme.danger } else { f.theme.text_muted })
+    t.set_bg(r.tile, if failed { mix(f.theme.surface, f.theme.danger, 0.16) } else { f.theme.surface_alt })
+    t.set_fg(r.icon, if failed { f.theme.danger } else { f.theme.text })
+    if !failed { f.paint_share(mut t, i) }
+}
+
+fn FileDrop.paint_share(f: FileDrop, mut t: ovel.core.Tree, i: u64) {
+    let r = f.rows[i]
+    if r.state != ovel.work.BUSY {
+        let waits = r.state == ovel.work.IDLE
+        let note = if waits && r.size.is_empty() { f.words.wait.clone() } else if waits { "${f.words.wait}  ${r.size}" } else { r.size.clone() }
+        t.set_text(r.note, cut_end(t, ovel.core.FONT_UI, note, t.w[r.note.to_u64()]))
+        return
+    }
+    // All of it only when all of it is through.
+    let percent = (100.0 * r.share.at).floor().to_u64()
+    t.set_text(r.note, cut_end(t, ovel.core.FONT_UI, "$percent%  ${r.size}", t.w[r.note.to_u64()]))
+    let k = r.track.to_u64()
+    let _ = t.set_rect(r.bar, t.x[k], t.y[k], std.f32.min(2.0 + (t.w[k] - 2.0) * r.share.at, t.w[k]), t.h[k])
+}
+
+/// Row `i` where it is now: it rises as it comes and slides out as it goes.
+fn FileDrop.place_row(f: FileDrop, mut t: ovel.core.Tree, i: u64) {
+    let r = f.rows[i]
+    let (v, k) = (f.view.to_u64(), r.there.at)
+    let x = t.x[v] + (if r.leaves { 26.0 * (1.0 - k) } else { 0.0 })
+    let y = t.y[v] + r.at.at + (if r.leaves { 0.0 } else { 8.0 * (1.0 - k) })
+    for p in r.parts { t.move_to(p.node, x + p.x, y + p.y) }
+    t.set_opacity(r.node, k)
+}
+
+/// Let `dt_s` pass. True while a row moves, or files are held over the zone.
+pub fn FileDrop.tick(mut f: FileDrop, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = f.scroll.step(dt_s)
+    f.follow(mut t)
+    if f.over || !f.lit.rests() {
+        let _ = f.lit.step(dt_s)
+        f.march = (f.march + dt_s * MARCH) % DASH
+        f.light(mut t)
+        moves = f.over || !f.lit.rests() || moves
+    }
+    let gone = false
+    for i in 0..f.rows.len() {
+        if !f.rows[i].share.rests() {
+            moves = f.rows[i].share.step(dt_s) || moves
+            // A file that ended while its bar was still on the way keeps its words.
+            if f.rows[i].state == ovel.work.BUSY { f.paint_share(mut t, i) }
+        }
+        if f.rows[i].at.rests() && f.rows[i].there.rests() { continue }
+        let a = f.rows[i].at.step(dt_s)
+        let b = f.rows[i].there.step(dt_s)
+        moves = a || b || moves
+        f.place_row(mut t, i)
+        gone = gone || (f.rows[i].leaves && !b)
+    }
+    if gone { f.sweep(mut t) }
+    moves
+}
+
+/// Put the rows that have left aside.
+fn FileDrop.sweep(mut f: FileDrop, mut t: ovel.core.Tree) {
+    let all = std.mem.take(mut f.rows)
+    for r in move all {
+        if r.leaves && r.there.rests() {
+            t.set_visible(r.node, false)
+            f.spare.push(r)
+        } else { f.rows.push(r) }
+    }
+}
+
+/// The zone as bright as `lit` is.
+fn FileDrop.light(f: FileDrop, mut t: ovel.core.Tree) {
+    let (k, th) = (f.lit.at, f.theme)
+    t.set_bg(f.zone, mix(th.surface, th.level(), 0.13 * k))
+    t.set_bg(f.tile, mix(th.surface_alt, th.level(), k))
+    t.set_fg(f.arrow, mix(th.text, th.ink_on(th.level()), k))
+    let (a, tile) = (f.arrow.to_u64(), f.tile.to_u64())
+    t.move_to(f.arrow, t.x[a], t.y[tile] + 5.5 - 1.5 * k)
+    let ink = mix(mix(th.surface, th.text_muted, 0.75), th.level(), k)
+    let z = f.zone.to_u64()
+    let (x, y, w, h, r) = (t.x[z] + 0.5 * DASH_THICK, t.y[z] + 0.5 * DASH_THICK, t.w[z] - DASH_THICK, t.h[z] - DASH_THICK, t.radius[z])
+    let list = t.marks_of(f.dashes)
+    let n = t.marks[list].list.len() / 2u64
+    let pitch = around(w, h, r) / n.to_f32()
+    for i in 0..n {
+        // Two lines each, so that a dash goes round a corner.
+        let s = (i.to_f32() + f.march / DASH) * pitch
+        let (ax, ay) = on_round(w, h, r, s)
+        let (bx, by) = on_round(w, h, r, s + 0.24 * pitch)
+        let (cx, cy) = on_round(w, h, r, s + 0.48 * pitch)
+        t.put_mark(list, 2u64 * i, ovel.core.line_mark(x + ax, y + ay, x + bx, y + by, DASH_THICK, ink))
+        t.put_mark(list, 2u64 * i + 1u64, ovel.core.line_mark(x + bx, y + by, x + cx, y + cy, DASH_THICK, ink))
+    }
+    t.end_marks(f.dashes, list)
+}
+
+/// The way round a box with round corners.
+fn around(w: f32, h: f32, r: f32) -> f32 { 2.0 * (w + h) - 8.0 * r + ovel.path.TURN * r }
+
+/// The point `s` units along that way, from the top left clockwise.
+fn on_round(w: f32, h: f32, r: f32, s: f32) -> (f32, f32) {
+    let left = s % around(w, h, r)
+    let (wide, high, bend) = (w - 2.0 * r, h - 2.0 * r, 0.25 * ovel.path.TURN * r)
+    // Of each side: how long it is, where it begins and ends, and the middle of its corner.
+    let sides = [(wide, r, 0.0f32, 1.0f32, 0.0f32, w - r, r), (high, w, r, 0.0, 1.0, w - r, h - r), (wide, w - r, h, -1.0, 0.0, r, h - r), (high, 0.0, h - r, 0.0, -1.0, r, r)]
+    for i in 0..4u64 {
+        let (long, x, y, dx, dy, cx, cy) = sides[i]
+        if left <= long { return (x + dx * left, y + dy * left) }
+        left = left - long
+        if left < bend { return ovel.path.on_circle(cx, cy, r, 0.25 * (i.to_f32() + left / bend)) }
+        left = left - bend
+    }
+    (r, 0.0)
+}
+
+/// A press on the zone asks for files, and one on a row's buttons for what
+/// they say.
+pub fn FileDrop.on_click(mut f: FileDrop, mut t: ovel.core.Tree, node: u32) -> Asked {
+    if ovel.cards.is_in(t, node, f.zone) { return .Choose }
+    for i in 0..f.rows.len() {
+        let r = f.rows[i]
+        if r.leaves || !ovel.cards.is_in(t, node, r.node) { continue }
+        let id = r.id
+        if ovel.cards.is_in(t, node, r.remove.cell) {
+            f.remove(mut t, id)
+            return .Removed(id)
+        }
+        if ovel.cards.is_in(t, node, r.retry.cell) { return f.try_again(mut t, i) }
+        f.choose(mut t, id)
+        return .Done
+    }
+    .Nothing
+}
+
+fn FileDrop.try_again(mut f: FileDrop, mut t: ovel.core.Tree, i: u64) -> Asked {
+    f.rows[i].state = ovel.work.IDLE
+    f.rows[i].share.jump(0.0)
+    f.paint_row(mut t, i)
+    .Retry(f.rows[i].id)
+}
+
+/// Enter or Space on the button asks for files. In the list Up, Down, Home
+/// and End go from file to file, Delete or Backspace removes one, and Enter
+/// or Space tries one that failed again.
+pub fn FileDrop.on_key(mut f: FileDrop, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> Asked {
+    let goes = key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE
+    if st.focused == f.button { return if goes { .Choose } else { .Nothing } }
+    let i = f.find(f.chosen)
+    if i == f.rows.len() || st.focused != f.rows[i].node { return .Nothing }
+    let id = f.chosen
+    if key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE {
+        f.remove(mut t, id)
+        let k = f.find(f.chosen)
+        st.focus(if k == f.rows.len() { f.button } else { f.rows[k].node })
+        if k < f.rows.len() { f.reveal(k) }
+        return .Removed(id)
+    }
+    if goes { return if f.rows[i].state == ovel.work.FAILED { f.try_again(mut t, i) } else { .Done } }
+    if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT { return .Nothing }
+    let here = Vec.with_capacity<u64>(f.rows.len())
+    let at: u64 = 0u64
+    for k in 0..f.rows.len() {
+        if k == i { at = here.len() }
+        if !f.rows[k].leaves { here.push(k) }
+    }
+    let .Some(to) = ovel.glance.next_of(here.len(), at, key) else { return .Nothing }
+    let k = here[to]
+    f.choose(mut t, f.rows[k].id)
+    f.reveal(k)
+    st.focus(f.rows[k].node)
+    .Done
+}
+
+// ------------------------------------------------------------------ a one-time code
+
+const BOX_W: f32 = 19.0
+const BOX_H: f32 = 24.0
+const BOX_GAP: f32 = 4.0
+/// Between the two halves, where there are two.
+const HALVES: f32 = 15.0
+const FIGURE: f32 = 1.55
+/// How far the ring reaches past its box.
+const RIM: f32 = 1.5
+/// The ring is one unit thick: three edges of half a unit, each half over the
+/// next, so that no line shows between them. Half a unit stays free round the box.
+const RIMS: u64 = 3u64
+const RIM_STEP: f32 = 0.25
+const EMPTY: u8 = 32u8
+/// Seconds that a wrong code shakes, and that a right one takes to hop.
+const SHAKE_S: f32 = 0.45
+const HOP_S: f32 = 0.62
+
+/// What a code looks like.
+@derive(Copy, Eq, Show)
+pub struct CodeKind {
+    /// How many characters it has: 4 to 8.
+    count: u64 = 6u64
+    /// It has Latin letters too, which are shown as capitals.
+    letters: bool = false
+    /// A gap in its middle.
+    halves: bool = false
+    /// Dots take the place of what is typed.
+    hidden: bool = false
+}
+
+@derive(Copy)
+struct CodeBox {
+    cell: u32
+    figure: u32
+    dot: u32
+    x: f32
+    char: u8
+    /// How much of its figure is there.
+    there: ovel.motion.Glide
+}
+
+/// Boxes for the characters of a code that are one field: they share one
+/// stop of Tab, and a code is pasted into them whole.
+pub struct CodeBoxes {
+    /// Lies under the boxes and takes the focus.
+    node: u32
+    ring: [u32; 3]
+    caret: u32
+    boxes: Vec<CodeBox>
+    kind: CodeKind
+    /// The box that the next character goes to; the count after the last one.
+    at: u64
+    focused: bool
+    full: bool
+    /// `ovel.work.IDLE`, `DONE` for a right code and `FAILED` for a wrong one.
+    state: u64
+    /// How far the colors are on their way to that, and to which.
+    tone: ovel.motion.Glide
+    tint: u32
+    /// Since it was found right or wrong.
+    time: f32
+    ring_x: ovel.motion.Glide
+    y: f32
+    base: f32
+    theme: ovel.visual.Theme
+}
+
+/// How wide the boxes of a code are in all.
+pub fn code_width(kind: CodeKind) -> f32 {
+    kind.count.to_f32() * (BOX_W + BOX_GAP) - BOX_GAP + (if kind.halves { HALVES - BOX_GAP } else { 0.0 })
+}
+
+pub fn code_boxes(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, kind: CodeKind, x: f32, y: f32) -> CodeBoxes requires kind.count >= 4u64 && kind.count <= 8u64 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, code_width(kind), BOX_H, 0u32, theme.text)
+    let radius = std.f32.min(theme.radius + 1.0, 0.3 * BOX_W)
+    t.set_radius(node, radius)
+    t.set_focusable(node, true)
+    let high = t.fonts[t.face(STRONG)].ascent_px / t.zoom * FIGURE
+    let c = CodeBoxes {
+        node, ring: [NO_NODE, NO_NODE, NO_NODE], caret: NO_NODE, boxes: Vec.with_capacity<CodeBox>(kind.count), kind, at: 0u64, focused: false, full: false, state: ovel.work.IDLE
+        tone: ovel.motion.glide(0.0, 0.2), tint: theme.danger, time: HOP_S, ring_x: ovel.motion.glide(x, 0.16), y, base: y + 0.5 * (BOX_H + high * 0.76), theme
+    }
+    let pen = x
+    for i in 0..kind.count {
+        if kind.halves && i == (kind.count + 1u64) / 2u64 {
+            let dash = t.add_node(node, ovel.core.KIND_BOX, layer, pen - BOX_GAP + 0.5 * (HALVES - 5.0), y + 0.5 * BOX_H - 0.5, 5.0, 1.0, theme.text_muted, theme.text)
+            t.set_radius(dash, 0.5)
+            pen = pen + HALVES - BOX_GAP
+        }
+        let cell = t.add_node(node, ovel.core.KIND_BOX, layer, pen, y, BOX_W, BOX_H, theme.surface_alt, theme.text)
+        t.set_radius(cell, radius)
+        let figure = t.add_letter(cell, layer, "0", pen, c.base, FIGURE, 0u32)
+        t.set_face(figure, STRONG)
+        let dot = t.add_node(cell, ovel.core.KIND_BOX, layer, pen + 0.5 * BOX_W - 2.5, y + 0.5 * BOX_H - 2.5, 5.0, 5.0, 0u32, theme.text)
+        t.set_radius(dot, 2.5)
+        c.boxes.push(CodeBox { cell, figure, dot, x: pen, char: EMPTY, there: ovel.motion.glide(0.0, 0.16) })
+        pen = pen + BOX_W + BOX_GAP
+    }
+    for k in 0..RIMS {
+        let out = RIM - RIM_STEP * k.to_f32()
+        c.ring[k] = t.add_node(node, ovel.core.KIND_BOX, layer, x - out, y - out, BOX_W + 2.0 * out, BOX_H + 2.0 * out, 0u32, theme.text)
+        t.set_radius(c.ring[k], radius + out)
+        t.set_edge(c.ring[k], theme.accent)
+        t.set_paint_only(c.ring[k], true)
+        t.set_visible(c.ring[k], false)
+    }
+    c.caret = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + 0.5 * (BOX_H - 11.0), 1.0, 11.0, theme.accent, theme.text)
+    t.set_radius(c.caret, 0.5)
+    t.set_paint_only(c.caret, true)
+    t.set_visible(c.caret, false)
+    c.stand(mut t)
+    c
+}
+
+/// What the field keeps of a character: a digit or, if it takes them, a Latin
+/// letter as a capital, also from the wide forms of an input method; `EMPTY`
+/// for any other.
+fn kept(kind: CodeKind, code: u32) -> u8 {
+    let c = if code >= 0xFF10u32 && code <= 0xFF5Au32 { code - 0xFEE0u32 } else { code }
+    if c >= 48u32 && c <= 57u32 { return c.to_u8() }
+    if !kind.letters { return EMPTY }
+    if c >= 65u32 && c <= 90u32 { return c.to_u8() }
+    if c >= 97u32 && c <= 122u32 { return (c - 32u32).to_u8() }
+    EMPTY
+}
+
+/// Text that was typed, pasted or finished by an input method. What does not
+/// belong to a code, such as spaces and dashes, is left out, and a text with a
+/// whole code in it takes the place of all that was there. After a wrong code
+/// it begins anew; a right one stays as it is.
+///
+/// What an input method has not finished is not for this field: leave it out.
+pub fn CodeBoxes.on_text(mut c: CodeBoxes, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != c.node { return false }
+    if c.state == ovel.work.DONE { return true }
+    let n = c.boxes.len()
+    let (b, i) = (std.bytes.of_str(s), 0u64)
+    let chars = Vec.with_capacity<u8>(n)
+    while i < b.len() && chars.len() < n {
+        let k = kept(c.kind, ovel.text.decode_at(b, i))
+        if k != EMPTY { chars.push(k) }
+        i = ovel.text.next_char(b, i)
+    }
+    if chars.len() == 0u64 { return true }
+    if c.state == ovel.work.FAILED { for k in 0..n { c.put(mut t, k, EMPTY) } }
+    if c.state == ovel.work.FAILED || chars.len() == n { c.at = 0u64 }
+    for k in chars {
+        if c.at == n { break }
+        c.put(mut t, c.at, k)
+        c.at = c.at + 1u64
+        c.full = c.is_whole()
+    }
+    c.edited(mut t)
+    true
+}
+
+/// Box `i` has character `k` now.
+fn CodeBoxes.put(mut c: CodeBoxes, mut t: ovel.core.Tree, i: u64, k: u8) {
+    let b = c.boxes[i]
+    if b.char == k { return }
+    b.char = k
+    if k == EMPTY { b.there.go(0.0) } else {
+        t.set_text_bytes(b.figure, [k])
+        b.there.jump(0.0)
+        b.there.go(1.0)
+    }
+    c.boxes[i] = b
+    c.paint(mut t, i)
+}
+
+fn CodeBoxes.edited(mut c: CodeBoxes, mut t: ovel.core.Tree) {
+    c.state = ovel.work.IDLE
+    c.tone.go(0.0)
+    c.aim(mut t)
+}
+
+/// The ring goes to the box of the next character, with a caret if it is empty.
+fn CodeBoxes.aim(mut c: CodeBoxes, mut t: ovel.core.Tree) {
+    let b = c.boxes[std.num.min(c.at, c.boxes.len() - 1u64)]
+    c.ring_x.go(b.x)
+    let on = c.focused && c.state != ovel.work.DONE
+    for id in c.ring { t.set_visible(id, on) }
+    t.set_visible(c.caret, on && b.char == EMPTY)
+}
+
+/// The last box that can be gone to: the first empty one after the others.
+fn CodeBoxes.reach(c: CodeBoxes) -> u64 {
+    let n = c.boxes.len()
+    let k = n
+    while k > 0u64 && c.boxes[k - 1u64].char == EMPTY { k = k - 1u64 }
+    std.num.min(k, n - 1u64)
+}
+
+/// Left, Right, Home and End go from box to box. Backspace empties the box it
+/// is on, or the one before an empty one; with Ctrl or Cmd it empties all. The
+/// answer says what to do with the clipboard.
+pub fn CodeBoxes.on_key(mut c: CodeBoxes, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if focused != c.node { return .Ignored }
+    let erases = key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE
+    if is_command(mods) && !erases {
+        if key == 118u32 { return .Paste }
+        // What is hidden does not get out.
+        if key == 99u32 && !c.kind.hidden && c.reach() > 0u64 { return .Copy(c.code()) }
+        return .Ignored
+    }
+    let last = c.reach()
+    if erases {
+        if c.state == ovel.work.DONE { return .Done }
+        if is_command(mods) {
+            for i in 0..c.boxes.len() { c.put(mut t, i, EMPTY) }
+            c.at = 0u64
+        } else {
+            let empty = c.at == c.boxes.len() || c.boxes[c.at].char == EMPTY
+            if empty && key == ovel.input.KEY_BACKSPACE && c.at > 0u64 { c.at = c.at - 1u64 }
+            if c.at < c.boxes.len() { c.put(mut t, c.at, EMPTY) }
+        }
+        c.edited(mut t)
+        return .Done
+    }
+    if key == ovel.input.KEY_LEFT { c.at = std.num.max(std.num.min(c.at, c.boxes.len() - 1u64), 1u64) - 1u64 } else if key == ovel.input.KEY_RIGHT { c.at = std.num.min(c.at + 1u64, last) } else if key == ovel.input.KEY_HOME { c.at = 0u64 } else if key == ovel.input.KEY_END { c.at = last } else { return .Ignored }
+    c.aim(mut t)
+    .Done
+}
+
+/// A press goes to its box, or to the first empty one before it.
+pub fn CodeBoxes.on_click(mut c: CodeBoxes, mut t: ovel.core.Tree, node: u32) -> bool {
+    if !ovel.cards.is_in(t, node, c.node) { return false }
+    for i in 0..c.boxes.len() {
+        if ovel.cards.is_in(t, node, c.boxes[i].cell) { c.at = std.num.min(i, c.reach()) }
+    }
+    c.aim(mut t)
+    true
+}
+
+/// The ring is there while the field has the focus.
+pub fn CodeBoxes.show_focus(mut c: CodeBoxes, mut t: ovel.core.Tree, focused: u32) {
+    let on = focused == c.node
+    if on == c.focused { return }
+    c.focused = on
+    c.aim(mut t)
+}
+
+pub fn CodeBoxes.is_whole(c: CodeBoxes) -> bool {
+    for b in c.boxes { if b.char == EMPTY { return false } }
+    true
+}
+
+/// The characters so far, without the empty boxes.
+pub fn CodeBoxes.code(c: CodeBoxes) -> str {
+    let s = ""
+    for b in c.boxes { if b.char != EMPTY { s.push_byte(b.char & 127u8) } }
+    s
+}
+
+/// True once each time the last box was filled: check the code now.
+pub fn CodeBoxes.take_full(mut c: CodeBoxes) -> bool {
+    let was = c.full
+    c.full = false
+    was && c.is_whole()
+}
+
+/// The code is wrong: it shakes and takes the color of danger. It stays to be
+/// read, and the next character begins a new one.
+pub fn CodeBoxes.set_wrong(mut c: CodeBoxes, mut t: ovel.core.Tree) { c.judge(mut t, ovel.work.FAILED, c.theme.danger) }
+
+/// The code is right: it takes the good color, and no more typing.
+pub fn CodeBoxes.set_right(mut c: CodeBoxes, mut t: ovel.core.Tree) { c.judge(mut t, ovel.work.DONE, c.theme.ok) }
+
+fn CodeBoxes.judge(mut c: CodeBoxes, mut t: ovel.core.Tree, state: u64, tint: u32) {
+    if c.tint != tint { c.tone.jump(0.0) }
+    c.state = state
+    c.tint = tint
+    c.time = 0.0
+    c.tone.go(1.0)
+    c.aim(mut t)
+}
+
+/// Empty it, for another code.
+pub fn CodeBoxes.clear(mut c: CodeBoxes, mut t: ovel.core.Tree) {
+    for i in 0..c.boxes.len() { c.put(mut t, i, EMPTY) }
+    c.at = 0u64
+    c.full = false
+    c.edited(mut t)
+}
+
+/// Show the characters, or dots in their place.
+pub fn CodeBoxes.set_hidden(mut c: CodeBoxes, mut t: ovel.core.Tree, hidden: bool) {
+    c.kind.hidden = hidden
+    for i in 0..c.boxes.len() { c.paint(mut t, i) }
+}
+
+/// How far all of it is to the side while it shakes, and how far up box `i` is.
+fn CodeBoxes.shake(c: CodeBoxes) -> f32 {
+    if c.state != ovel.work.FAILED || c.time >= SHAKE_S { return 0.0 }
+    let p = c.time / SHAKE_S
+    4.5 * std.f32.sin(3.0 * ovel.path.TURN * p) * (1.0 - p) * (1.0 - p)
+}
+
+fn CodeBoxes.hop(c: CodeBoxes, i: u64) -> f32 {
+    if c.state != ovel.work.DONE { return 0.0 }
+    let p = (c.time - 0.045 * i.to_f32()) / 0.3
+    if p <= 0.0 || p >= 1.0 { 0.0 } else { 3.0 * std.f32.sin(0.5 * ovel.path.TURN * p) }
+}
+
+/// Box `i` with its figure.
+fn CodeBoxes.paint(c: CodeBoxes, mut t: ovel.core.Tree, i: u64) {
+    let (b, th, k) = (c.boxes[i], c.theme, c.tone.at)
+    let (x, up) = (b.x + c.shake(), c.hop(i))
+    t.move_to(b.cell, x, c.y - up)
+    t.set_bg(b.cell, mix(th.surface_alt, c.tint, 0.14 * k))
+    let edge = mix(th.edge(), c.tint, k)
+    t.set_edge(b.cell, if edge & 255u32 == 0u32 { 0u32 } else { edge })
+    let ink = faded(mix(th.text, c.tint, k), b.there.at)
+    let size = FIGURE * (0.6 + 0.4 * b.there.at)
+    let wide = t.fonts[t.face(STRONG)].advance(ovel.text.decode_at(t.text(b.figure), 0u64)) * size
+    t.set_letter(b.figure, x + 0.5 * (BOX_W - wide), c.base - up - 0.2 * (FIGURE - size) * 11.0, size)
+    t.set_fg(b.figure, if c.kind.hidden { 0u32 } else { ink })
+    let d = 5.0 * (0.4 + 0.6 * b.there.at)
+    let _ = t.set_rect(b.dot, x + 0.5 * (BOX_W - d), c.y - up + 0.5 * (BOX_H - d), d, d)
+    t.set_bg(b.dot, if c.kind.hidden { ink } else { 0u32 })
+}
+
+fn CodeBoxes.stand_ring(c: CodeBoxes, mut t: ovel.core.Tree) {
+    let x = c.ring_x.at + c.shake()
+    for k in 0..RIMS {
+        let out = RIM - RIM_STEP * k.to_f32()
+        t.move_to(c.ring[k], x - out, c.y - out)
+        t.set_edge(c.ring[k], mix(c.theme.accent, c.tint, c.tone.at))
+    }
+    t.move_to(c.caret, x + 0.5 * BOX_W - 0.5, t.y[c.caret.to_u64()])
+}
+
+fn CodeBoxes.stand(c: CodeBoxes, mut t: ovel.core.Tree) {
+    for i in 0..c.boxes.len() { c.paint(mut t, i) }
+    c.stand_ring(mut t)
+}
+
+/// Let `dt_s` pass. True while something moves; it rests between two keys.
+pub fn CodeBoxes.tick(mut c: CodeBoxes, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let all = c.time < HOP_S || !c.tone.rests()
+    c.time = std.f32.min(c.time + dt_s, HOP_S)
+    let moves = c.tone.step(dt_s) || c.time < HOP_S
+    for i in 0..c.boxes.len() {
+        let b = c.boxes[i]
+        if b.there.rests() && !all { continue }
+        moves = b.there.step(dt_s) || moves
+        c.boxes[i] = b
+        c.paint(mut t, i)
+    }
+    if all || !c.ring_x.rests() {
+        moves = c.ring_x.step(dt_s) || moves
+        c.stand_ring(mut t)
+    }
+    moves
+}
+
+// ------------------------------------------------------------------ a signature
+
+/// How wide a line is where the pen is slow and where it is fast, and the
+/// speed of a fast one in units a second.
+const THICK: f32 = 1.9
+const THIN: f32 = 0.7
+const FAST: f32 = 420.0
+/// A new point is at least this far from the last.
+const STEP: f32 = 1.0
+/// How far a curve may stray from the lines it is drawn with.
+const FLAT: f32 = 0.03
+/// The lines of one node, and the nodes at most: then the field is full.
+const SHEET: u64 = 256u64
+const SHEETS: u64 = 32u64
+const EDGE: f32 = 2.0
+/// How far an arrow key takes the pen, and with Shift.
+const KEY_STEP: f32 = 2.0
+const KEY_LEAP: f32 = 10.0
+
+/// A point of a stroke, from the top left of the field, and how wide the line
+/// is there.
+@derive(Copy, Eq, Show)
+pub struct InkPoint {
+    x: f32
+    y: f32
+    w: f32
+}
+
+@derive(Copy)
+struct Stroke {
+    /// Its first point, and its first line on the sheets.
+    from: u64
+    line: u64
+    /// The same press drew the one before too: it left the field in between.
+    joined: bool
+}
+
+@derive(Copy)
+struct Line {
+    a: InkPoint
+    b: InkPoint
+}
+
+/// A field to sign in with the pointer.
+pub struct Signature {
+    node: u32
+    hint: u32
+    /// Holds the sheets, so that all ink fades at once.
+    ink: u32
+    sheets: Vec<u32>
+    undo: Key
+    wipe: Key
+    /// Where the keys have the pen.
+    mark: u32
+    points: Vec<InkPoint>
+    strokes: Vec<Stroke>
+    /// Lines on the sheets, and how many of them stay when the next point comes.
+    lines: u64
+    settled: u64
+    /// The last one of those that stay.
+    last: Line
+    /// Where the pen is, whether it is down, and whether the keys hold it.
+    pen: (f32, f32)
+    down: bool
+    by_key: bool
+    /// This press has drawn something.
+    drew: bool
+    /// The way since the last tick, and the speed.
+    way: f32
+    speed: f32
+    wide: f32
+    hinted: ovel.motion.Glide
+    /// How much is left of ink that was wiped off.
+    fade: ovel.motion.Glide
+    color: u32
+    theme: ovel.visual.Theme
+}
+
+/// A field `w` x `h` with `hint` over its base line until the first stroke.
+pub fn signature(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, hint: str, x: f32, y: f32, w: f32, h: f32) -> Signature requires w >= 40.0 && h >= 30.0 {
+    let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, y, w, h, corner(theme, h), theme.surface).node_id
+    t.set_focusable(node, true)
+    let base = y + (0.74 * h).round()
+    let line = ovel.widgets.text_height(t, 1u64)
+    let _ = ovel.display.smooth_icon(mut t, node, layer, ovel.icons.CLOSE, x + 9.0, base - 10.0, 8.0, theme.text_muted)
+    let rule = t.add_node(node, ovel.core.KIND_BOX, layer, x + 10.0, base, w - 20.0, 0.5, mix(theme.surface, theme.text_muted, 0.6), theme.text)
+    t.set_paint_only(rule, true)
+    let words = t.add_node(node, ovel.core.KIND_TEXT, layer, x + 20.0, base + 2.0, w - 30.0, line, 0u32, theme.text_muted)
+    t.set_text(words, ovel.widgets.ellipsized(t, hint, w - 30.0))
+    let ink = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_paint_only(ink, true)
+    let undo = key(mut t, node, layer, x + w - 31.0, y + 4.0, 13.0, theme.text, back_shape())
+    let wipe = key(mut t, node, layer, x + w - 17.0, y + 4.0, 13.0, theme.text, icon_shape(ovel.icons.TRASH, KEY_ICON))
+    let mark = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, 5.0, 5.0, 0u32, theme.accent)
+    t.set_radius(mark, 2.5)
+    t.set_paint_only(mark, true)
+    t.set_edge(mark, theme.accent)
+    t.set_visible(mark, false)
+    let s = Signature {
+        node, hint: words, ink, sheets: Vec.new<u32>(), undo, wipe, mark, points: Vec.new<InkPoint>(), strokes: Vec.new<Stroke>(), lines: 0u64, settled: 0u64, last: Line { a: NOWHERE, b: NOWHERE }
+        pen: (24.0, base - y - 6.0), down: false, by_key: false, drew: false, way: 0.0, speed: 0.0, wide: THIN, hinted: ovel.motion.glide(1.0, 0.25), fade: ovel.motion.glide(1.0, 0.25), color: theme.text, theme
+    }
+    for k in [undo, wipe] { t.set_focusable(k.cell, true) }
+    s.more(mut t)
+    s.show_keys(mut t)
+    s
+}
+
+/// One more node of lines, over the others.
+fn Signature.more(mut s: Signature, mut t: ovel.core.Tree) {
+    let i = s.ink.to_u64()
+    let id = t.add_marks(s.ink, t.layer_ids[i], SHEET, t.x[i], t.y[i], t.w[i], t.h[i])
+    t.paint_after(id, if s.sheets.len() == 0u64 { s.ink } else { s.sheets[s.sheets.len() - 1u64] })
+    s.sheets.push(id)
+}
+
+/// The two buttons are faint while there is nothing to take back.
+fn Signature.show_keys(s: Signature, mut t: ovel.core.Tree) {
+    let ink = if s.is_empty() { mix(s.theme.surface, s.theme.text_muted, 0.5) } else { s.theme.text }
+    t.set_fg(s.undo.icon, ink)
+    t.set_fg(s.wipe.icon, ink)
+}
+
+pub fn Signature.is_empty(s: Signature) -> bool { s.points.len() == 0u64 }
+
+/// It has as much ink as it takes: what is drawn from now on does not stay.
+pub fn Signature.is_full(s: Signature) -> bool { s.lines + 64u64 > SHEET * SHEETS }
+
+/// The button went down on node `hit`, at (`x`, `y`) on the screen. True when
+/// that begins a stroke: give `node` the pointer with a way of 0.
+pub fn Signature.on_press(mut s: Signature, mut t: ovel.core.Tree, hit: u32, x: f32, y: f32) -> bool {
+    if !ovel.cards.is_in(t, hit, s.node) || ovel.cards.is_in(t, hit, s.undo.cell) || ovel.cards.is_in(t, hit, s.wipe.cell) { return false }
+    if !is_real(x) || !is_real(y) { return false }
+    s.lift(mut t)
+    s.by_key = false
+    t.set_visible(s.mark, false)
+    s.pen = s.place(t, x, y)
+    s.press(mut t)
+    true
+}
+
+/// The pointer that draws is at (`x`, `y`) on the screen. Outside the field
+/// the pen is up, and the line goes on where it comes back.
+pub fn Signature.on_drag(mut s: Signature, mut t: ovel.core.Tree, x: f32, y: f32) {
+    if !s.down || s.by_key || !is_real(x) || !is_real(y) { return }
+    s.go(mut t, s.place(t, x, y))
+}
+
+/// The pointer came up, or was lost: the stroke is done.
+pub fn Signature.on_drop(mut s: Signature, mut t: ovel.core.Tree) { if !s.by_key { s.lift(mut t) } }
+
+/// A point on the screen, from the top left of the field.
+fn Signature.place(s: Signature, t: ovel.core.Tree, x: f32, y: f32) -> (f32, f32) {
+    let i = s.node.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    (x + v.dx - t.x[i], y + v.dy - t.y[i])
+}
+
+fn Signature.press(mut s: Signature, mut t: ovel.core.Tree) {
+    if !s.fade.rests() || s.fade.at == 0.0 { s.dry(mut t) }
+    s.down = true
+    s.drew = false
+    s.way = 0.0
+    s.speed = 0.35 * FAST
+    s.wide = THIN + 0.5 * (THICK - THIN)
+    s.hinted.go(0.0)
+    if inside(t, s.node, s.pen) { s.begin(mut t, s.pen) }
+    s.show_keys(mut t)
+}
+
+fn Signature.begin(mut s: Signature, mut t: ovel.core.Tree, at: (f32, f32)) {
+    if s.is_full() { return }
+    s.strokes.push(Stroke { from: s.points.len(), line: s.lines, joined: s.drew })
+    s.drew = true
+    s.settled = s.lines
+    s.point(mut t, at)
+}
+
+/// How near its edge the pen can come.
+fn inside(t: ovel.core.Tree, node: u32, p: (f32, f32)) -> bool {
+    let i = node.to_u64()
+    p.0 >= EDGE && p.1 >= EDGE && p.0 <= t.w[i] - EDGE && p.1 <= t.h[i] - EDGE
+}
+
+/// The part of the way from `a` to `b` that is in the field, as shares of it.
+fn crossing(t: ovel.core.Tree, node: u32, a: (f32, f32), b: (f32, f32)) -> Option<(f32, f32)> {
+    let i = node.to_u64()
+    let (from, to) = (0.0f32, 1.0f32)
+    for (p, d, most) in [(a.0, b.0 - a.0, t.w[i] - EDGE), (a.1, b.1 - a.1, t.h[i] - EDGE)] {
+        if d == 0.0 {
+            if p < EDGE || p > most { return .None }
+            continue
+        }
+        let (k, l) = ((EDGE - p) / d, (most - p) / d)
+        from = std.f32.max(from, std.f32.min(k, l))
+        to = std.f32.min(to, std.f32.max(k, l))
+    }
+    if from < to { .Some((from, to)) } else { .None }
+}
+
+/// The pen goes to `to` while it is down.
+fn Signature.go(mut s: Signature, mut t: ovel.core.Tree, to: (f32, f32)) {
+    let (dx, dy) = (to.0 - s.pen.0, to.1 - s.pen.1)
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    // A hand that rests shakes less than this. It adds up, as the pen stays.
+    if far < STEP || !is_real(far) { return }
+    let was = s.pen
+    s.pen = to
+    s.way = s.way + far
+    let .Some((from, end)) = crossing(t, s.node, was, to) else { return }
+    if from > 0.0 || !inside(t, s.node, was) { s.begin(mut t, (was.0 + dx * from, was.1 + dy * from)) }
+    if s.strokes.len() == 0u64 || s.is_full() { return }
+    // Slowly to the width of this speed, so that it never jumps.
+    let fast = ovel.glance.clamp01(s.speed / FAST)
+    let aim = THICK + (THIN - THICK) * std.f32.sqrt(fast)
+    s.wide = s.wide + (aim - s.wide) * std.f32.min(0.15 + far / 40.0, 0.6)
+    s.point(mut t, (was.0 + dx * end, was.1 + dy * end))
+}
+
+fn Signature.point(mut s: Signature, mut t: ovel.core.Tree, at: (f32, f32)) {
+    s.points.push(InkPoint { x: at.0, y: at.1, w: s.wide })
+    s.draw(mut t)
+}
+
+/// Draw what the newest point brings: the curve to the middle before it, which
+/// stays, and the line from there to the point, which the next one replaces.
+fn Signature.draw(mut s: Signature, mut t: ovel.core.Tree) {
+    let p = s.points.view_of()[s.strokes[s.strokes.len() - 1u64].from..s.points.len()]
+    let (out, k) = (Vec.new<Line>(), p.len() - 1u64)
+    if k > 0u64 {
+        // The last line may go straight on.
+        if s.settled > s.strokes[s.strokes.len() - 1u64].line {
+            out.push(s.last)
+            s.settled = s.settled - 1u64
+        }
+        curve(p, k, mut out)
+        s.last = out[out.len() - 1u64]
+    }
+    let stays = s.settled + out.len()
+    tail(p, mut out)
+    s.lay(mut t, out)
+    s.settled = stays
+}
+
+const NOWHERE: InkPoint = InkPoint { x: 0.0, y: 0.0, w: 0.0 }
+
+fn middle(a: InkPoint, b: InkPoint) -> InkPoint { InkPoint { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y), w: 0.5 * (a.w + b.w) } }
+
+/// Add a line, or make the one before it longer if both are one to the eye.
+/// Each joint of two lines is drawn twice, so fewer of them look smoother.
+fn add(mut out: Vec<Line>, l: Line) {
+    let n = out.len()
+    if n > 0u64 {
+        let a = out[n - 1u64].a
+        let (dx, dy, jx, jy) = (l.b.x - a.x, l.b.y - a.y, l.a.x - a.x, l.a.y - a.y)
+        let long = std.f32.sqrt(dx * dx + dy * dy)
+        let on = dx * jx + dy * jy >= 0.0 && std.f32.abs(dx * jy - dy * jx) <= 0.01 * long
+        if on && long < 12.0 && long >= std.f32.sqrt(jx * jx + jy * jy) && std.f32.abs(l.b.w - a.w) <= 0.15 {
+            out[n - 1u64] = Line { a, b: l.b }
+            return
+        }
+    }
+    out.push(l)
+}
+
+/// The lines of the curve that is known once point `k` of a stroke is: it goes
+/// from middle to middle of the ways between its points, bent to the points.
+fn curve(p: [InkPoint], k: u64, mut out: Vec<Line>) {
+    let end = middle(p[k - 1u64], p[k])
+    if k == 1u64 {
+        straight(p[0], end, mut out)
+        return
+    }
+    let (a, c) = (middle(p[k - 2u64], p[k - 1u64]), p[k - 1u64])
+    let (bx, by) = (a.x - 2.0 * c.x + end.x, a.y - 2.0 * c.y + end.y)
+    let bends = std.f32.sqrt(0.25 * std.f32.sqrt(bx * bx + by * by) / FLAT)
+    let n = std.f32.clamp(std.f32.max(bends, steps(a, end)).ceil(), 1.0, 24.0).to_u64()
+    let was = a
+    for i in 1..=n {
+        let q = i.to_f32() / n.to_f32()
+        let (u, v, w) = ((1.0 - q) * (1.0 - q), 2.0 * q * (1.0 - q), q * q)
+        let now = InkPoint { x: u * a.x + v * c.x + w * end.x, y: u * a.y + v * c.y + w * end.y, w: u * a.w + v * c.w + w * end.w }
+        add(mut out, Line { a: was, b: now })
+        was = now
+    }
+}
+
+/// From the last middle to the last point; a stroke of one point is a dot.
+fn tail(p: [InkPoint], mut out: Vec<Line>) {
+    let n = p.len()
+    if n == 1u64 { out.push(Line { a: p[0], b: p[0] }) } else { straight(middle(p[n - 2u64], p[n - 1u64]), p[n - 1u64], mut out) }
+}
+
+/// All lines of a stroke, as it was drawn point by point.
+fn lines_of(p: [InkPoint], mut out: Vec<Line>) {
+    for k in 1..p.len() { curve(p, k, mut out) }
+    tail(p, mut out)
+}
+
+/// So many lines that one is hardly wider than the next.
+fn steps(a: InkPoint, b: InkPoint) -> f32 { std.f32.abs(b.w - a.w) / 0.15 }
+
+fn straight(a: InkPoint, b: InkPoint, mut out: Vec<Line>) {
+    let n = std.f32.clamp(steps(a, b).ceil(), 1.0, 12.0).to_u64()
+    let was = a
+    for i in 1..=n {
+        let q = i.to_f32() / n.to_f32()
+        let now = InkPoint { x: a.x + (b.x - a.x) * q, y: a.y + (b.y - a.y) * q, w: a.w + (b.w - a.w) * q }
+        add(mut out, Line { a: was, b: now })
+        was = now
+    }
+}
+
+/// Put `list` on the sheets after the lines that are settled, and take off
+/// what was there after them.
+fn Signature.lay(mut s: Signature, mut t: ovel.core.Tree, list: [Line]) {
+    let was = s.lines
+    s.lines = s.settled + list.len()
+    while s.sheets.len() * SHEET < s.lines { s.more(mut t) }
+    let i = s.ink.to_u64()
+    let (x, y) = (t.x[i], t.y[i])
+    let end = std.num.max(was, s.lines)
+    let k = s.settled
+    while k < end {
+        let sheet = s.sheets[k / SHEET]
+        let at = t.marks_of(sheet)
+        let stop = std.num.min((k / SHEET + 1u64) * SHEET, end)
+        for j in k..stop {
+            let m = if j < s.lines { mark_of(list[j - s.settled], x, y, s.color) } else { ovel.core.NO_MARK }
+            t.put_mark(at, j % SHEET, m)
+        }
+        t.end_marks(sheet, at)
+        k = stop
+    }
+}
+
+fn mark_of(l: Line, x: f32, y: f32, color: u32) -> ovel.core.Mark {
+    let w = 0.5 * (l.a.w + l.b.w)
+    if l.a == l.b { return ovel.core.box_mark(x + l.a.x - 0.75 * w, y + l.a.y - 0.75 * w, 1.5 * w, 1.5 * w, 0.75 * w, color) }
+    ovel.core.line_mark(x + l.a.x, y + l.a.y, x + l.b.x, y + l.b.y, w, color)
+}
+
+/// The pen goes up. A line that ends fast runs out thin.
+fn Signature.lift(mut s: Signature, mut t: ovel.core.Tree) {
+    if !s.down { return }
+    s.down = false
+    t.set_bg(s.mark, 0u32)
+    let n = s.points.len()
+    if n == 0u64 || s.speed < 0.15 * FAST || s.by_key { return }
+    if n - s.strokes[s.strokes.len() - 1u64].from < 3u64 || !inside(t, s.node, s.pen) { return }
+    s.points[n - 1u64] = InkPoint { w: 0.45 * s.points[n - 1u64].w, ..s.points[n - 1u64] }
+    let p = s.points.view_of()[s.strokes[s.strokes.len() - 1u64].from..n]
+    let out = Vec.new<Line>()
+    lines_of(p, mut out)
+    s.settled = s.strokes[s.strokes.len() - 1u64].line
+    s.lay(mut t, out)
+    s.settled = s.lines
+}
+
+/// Take the last stroke back: all that one press drew. False when there is none.
+pub fn Signature.take_back(mut s: Signature, mut t: ovel.core.Tree) -> bool {
+    s.lift(mut t)
+    if s.is_empty() { return false }
+    let at = s.strokes.len() - 1u64
+    while s.strokes[at].joined && at > 0u64 { at = at - 1u64 }
+    let k = s.strokes[at]
+    s.strokes.truncate(at)
+    s.points.truncate(k.from)
+    s.settled = k.line
+    s.lay(mut t, [])
+    if s.is_empty() { s.hinted.go(1.0) }
+    s.show_keys(mut t)
+    true
+}
+
+/// Take all of it away: it is empty at once, and the ink fades.
+pub fn Signature.clear(mut s: Signature, mut t: ovel.core.Tree) {
+    s.lift(mut t)
+    if s.is_empty() { return }
+    s.points.clear()
+    s.strokes.clear()
+    s.fade.go(0.0)
+    s.hinted.go(1.0)
+    s.show_keys(mut t)
+}
+
+/// The sheets are white again.
+fn Signature.dry(mut s: Signature, mut t: ovel.core.Tree) {
+    s.settled = 0u64
+    s.lay(mut t, [])
+    s.fade.jump(1.0)
+    t.set_opacity(s.ink, 1.0)
+}
+
+pub fn Signature.on_click(mut s: Signature, mut t: ovel.core.Tree, node: u32) -> bool {
+    if ovel.cards.is_in(t, node, s.undo.cell) { let _ = s.take_back(mut t) } else if ovel.cards.is_in(t, node, s.wipe.cell) { s.clear(mut t) } else { return ovel.cards.is_in(t, node, s.node) }
+    true
+}
+
+/// The arrows move a pen, further with Shift; Space puts it down and lifts it.
+/// Backspace, or Ctrl or Cmd with Z, takes a stroke back and Delete all of
+/// them. Enter and Space work on the two buttons.
+pub fn Signature.on_key(mut s: Signature, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    let goes = key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE
+    if goes && (focused == s.undo.cell || focused == s.wipe.cell) { return s.on_click(mut t, focused) }
+    // While the pointer draws, the keys wait.
+    if focused != s.node || (s.down && !s.by_key) { return false }
+    if key == ovel.input.KEY_BACKSPACE || (key == 122u32 && is_command(mods)) {
+        let _ = s.take_back(mut t)
+        return true
+    }
+    if key == ovel.input.KEY_DELETE {
+        s.clear(mut t)
+        return true
+    }
+    if is_command(mods) { return false }
+    if key == ovel.input.KEY_SPACE {
+        if s.down { s.lift(mut t) } else {
+            s.pen = s.held(t, s.pen)
+            s.by_key = true
+            s.press(mut t)
+        }
+        s.show_pen(mut t)
+        return true
+    }
+    let far = if (mods & ovel.input.MOD_SHIFT) != 0u8 { KEY_LEAP } else { KEY_STEP }
+    let (dx, dy) = if key == ovel.input.KEY_LEFT { (-far, 0.0f32) } else if key == ovel.input.KEY_RIGHT { (far, 0.0f32) } else if key == ovel.input.KEY_UP { (0.0f32, -far) } else if key == ovel.input.KEY_DOWN { (0.0f32, far) } else { return false }
+    let to = s.held(t, (s.pen.0 + dx, s.pen.1 + dy))
+    if s.down { s.go(mut t, to) }
+    s.pen = to
+    s.by_key = true
+    s.show_pen(mut t)
+    true
+}
+
+fn Signature.held(s: Signature, t: ovel.core.Tree, p: (f32, f32)) -> (f32, f32) {
+    let i = s.node.to_u64()
+    (std.f32.clamp(p.0, EDGE, t.w[i] - EDGE), std.f32.clamp(p.1, EDGE, t.h[i] - EDGE))
+}
+
+fn Signature.show_pen(s: Signature, mut t: ovel.core.Tree) {
+    let i = s.node.to_u64()
+    t.move_to(s.mark, t.x[i] + s.pen.0 - 2.5, t.y[i] + s.pen.1 - 2.5)
+    t.set_bg(s.mark, if s.down { s.theme.accent } else { 0u32 })
+    t.set_visible(s.mark, true)
+}
+
+/// The focus went to `focused`: the pen of the keys goes up and out of sight
+/// when that is another node.
+pub fn Signature.show_focus(mut s: Signature, mut t: ovel.core.Tree, focused: u32) {
+    if focused == s.node || !s.by_key { return }
+    s.lift(mut t)
+    s.by_key = false
+    t.set_visible(s.mark, false)
+}
+
+/// Let `dt_s` pass: from it comes the speed of the pen. True while the pen is
+/// down in a hand, or something fades.
+pub fn Signature.tick(mut s: Signature, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.down && !s.by_key && dt_s > 0.0 {
+        s.speed = s.speed + (s.way / dt_s - s.speed) * 0.5
+        s.way = 0.0
+    }
+    if !s.hinted.rests() {
+        let _ = s.hinted.step(dt_s)
+        t.set_fg(s.hint, faded(s.theme.text_muted, s.hinted.at))
+    }
+    if !s.fade.rests() {
+        if s.fade.step(dt_s) { t.set_opacity(s.ink, s.fade.at) } else { s.dry(mut t) }
+    }
+    (s.down && !s.by_key) || !s.hinted.rests() || !s.fade.rests()
+}
+
+/// The strokes as their points, to keep: `show` draws them again.
+pub fn Signature.to_strokes(s: Signature) -> Vec<Vec<InkPoint>> {
+    let out = Vec.with_capacity<Vec<InkPoint>>(s.strokes.len())
+    for i in 0..s.strokes.len() {
+        let one = Vec.new<InkPoint>()
+        for k in s.strokes[i].from..s.end_of(i) { one.push(s.points[k]) }
+        out.push(one)
+    }
+    out
+}
+
+fn Signature.end_of(s: Signature, i: u64) -> u64 { if i + 1u64 < s.strokes.len() { s.strokes[i + 1u64].from } else { s.points.len() } }
+
+/// Show strokes that were kept, in place of what is there. Points outside the
+/// field go to its edge, and what is no number is left out.
+pub fn Signature.show(mut s: Signature, mut t: ovel.core.Tree, strokes: [Vec<InkPoint>]) {
+    s.lift(mut t)
+    s.points.clear()
+    s.strokes.clear()
+    s.dry(mut t)
+    for one in strokes {
+        let first = true
+        for p in one {
+            if !is_real(p.x) || !is_real(p.y) || s.is_full() { continue }
+            s.wide = if is_real(p.w) { std.f32.clamp(p.w, 0.3 * THIN, THICK) } else { THIN }
+            let at = s.held(t, (p.x, p.y))
+            if first {
+                s.drew = false
+                s.begin(mut t, at)
+            } else {
+                let was = s.points[s.points.len() - 1u64]
+                if was.x != at.0 || was.y != at.1 { s.point(mut t, at) }
+            }
+            first = false
+        }
+    }
+    s.hinted.jump(if s.is_empty() { 1.0 } else { 0.0 })
+    t.set_fg(s.hint, faded(s.theme.text_muted, s.hinted.at))
+    s.show_keys(mut t)
+}
+
+/// The signature alone as a picture `w` x `h` pixels, in `color` on nothing:
+/// as large as it fits, in the middle. `ovel.image` shows such pixels.
+pub fn Signature.to_picture(s: Signature, t: ovel.core.Tree, w: u32, h: u32, color: u32) -> ovel.png.Picture requires w > 0u32 && h > 0u32 && w <= ovel.image.MAX_SIDE && h <= ovel.image.MAX_SIDE {
+    let pixels = Vec.filled<u32>(w.to_u64() * h.to_u64(), 0u32)
+    if s.is_empty() { return ovel.png.Picture { w, h, pixels } }
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for p in s.points {
+        x0 = std.f32.min(x0, p.x - p.w)
+        y0 = std.f32.min(y0, p.y - p.w)
+        x1 = std.f32.max(x1, p.x + p.w)
+        y1 = std.f32.max(y1, p.y + p.w)
+    }
+    let (wide, high) = (w.to_f32(), h.to_f32())
+    let i = s.node.to_u64()
+    // A dot alone does not become a ball: it grows four times what the field would at most.
+    let k = std.f32.min(std.f32.min(wide / (x1 - x0), high / (y1 - y0)), 4.0 * std.f32.min(wide / t.w[i], high / t.h[i]))
+    let (ox, oy) = (0.5 * (wide - k * (x0 + x1)), 0.5 * (high - k * (y0 + y1)))
+    let cover = Vec.filled<u8>(pixels.len(), 0u8)
+    let list = Vec.new<Line>()
+    for n in 0..s.strokes.len() {
+        let p = s.points.view_of()[s.strokes[n].from..s.end_of(n)]
+        list.clear()
+        lines_of(p, mut list)
+        for l in list {
+            let r = k * (if l.a == l.b { 0.75 * l.a.w } else { 0.25 * (l.a.w + l.b.w) })
+            stamp(mut cover, w, h, (ox + k * l.a.x, oy + k * l.a.y), (ox + k * l.b.x, oy + k * l.b.y), r)
+        }
+    }
+    for j in 0..cover.len() {
+        if cover[j] > 0u8 { pixels[j] = ovel.display.with_alpha(color, cover[j].to_u32() * (color & 255u32) / 255u32) }
+    }
+    ovel.png.Picture { w, h, pixels }
+}
+
+/// A line with round ends, `r` to each side: each pixel keeps the most that
+/// any line covers of it.
+fn stamp(mut cover: Vec<u8>, w: u32, h: u32, a: (f32, f32), b: (f32, f32), r: f32) {
+    let x0 = std.f32.clamp(std.f32.min(a.0, b.0) - r - 1.0, 0.0, w.to_f32()).to_u64()
+    let x1 = std.f32.clamp(std.f32.max(a.0, b.0) + r + 2.0, 0.0, w.to_f32()).to_u64()
+    let y0 = std.f32.clamp(std.f32.min(a.1, b.1) - r - 1.0, 0.0, h.to_f32()).to_u64()
+    let y1 = std.f32.clamp(std.f32.max(a.1, b.1) + r + 2.0, 0.0, h.to_f32()).to_u64()
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let long = dx * dx + dy * dy
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (px, py) = (x.to_f32() + 0.5 - a.0, y.to_f32() + 0.5 - a.1)
+            let q = if long > 0.0 { ovel.glance.clamp01((px * dx + py * dy) / long) } else { 0.0 }
+            let (ex, ey) = (px - q * dx, py - q * dy)
+            let on = std.f32.clamp(r + 0.5 - std.f32.sqrt(ex * ex + ey * ey), 0.0, std.f32.min(2.0 * r, 1.0))
+            let (j, c) = (y * w.to_u64() + x, (255.0 * on + 0.5).to_u8())
+            if c > cover[j] { cover[j] = c }
+        }
+    }
+}

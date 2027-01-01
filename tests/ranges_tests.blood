@@ -1,0 +1,140 @@
+// The slider with two thumbs of ranges.blood.
+namespace ovel.ranges_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn mid(t: ovel.core.Tree, id: u32) -> f32 { t.x[id.to_u64()] + 0.5 * t.w[id.to_u64()] }
+
+fn rest(mut r: ovel.ranges.RangeSlider, mut t: ovel.core.Tree) { while r.tick(mut t, 0.016) {} }
+
+/// A slider over 0 to 100 on 110 units, so that one unit is one value.
+fn plain(mut t: ovel.core.Tree, move scale: ovel.ranges.Scale, from: f64, to: f64) -> ovel.ranges.RangeSlider {
+    ovel.ranges.range_slider(mut t, NO, 0u16, theme(), move scale, from, to, [], 0.0, 0.0, 110.0, 30.0)
+}
+
+test "numbers: commas, places, signs and what is none" {
+    assert ovel.ranges.written(1234567.891, 2u32) == "1,234,567.89" && ovel.ranges.written(1000.0, 0u32) == "1,000"
+    assert ovel.ranges.written(-0.004, 2u32) == "0.00" && ovel.ranges.written(-12.5, 1u32) == "-12.5" && ovel.ranges.written(1002003.0, 0u32) == "1,002,003"
+    assert ovel.ranges.written(0.0f64 / 0.0, 2u32) == "-" && ovel.ranges.written(1.0e300, 0u32) == "1,000,000,000,000" && ovel.ranges.written(999.999, 2u32) == "1,000.00"
+}
+
+test "a press takes the nearer thumb, and a drag never takes it past the other" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let r = plain(mut t, ovel.ranges.Scale { least: 0.0, most: 100.0, apart: 10.0, after: " km" }, 20.0, 70.0)
+    assert near(mid(t, r.low), 25.0) && near(mid(t, r.high), 75.0) && t.text_str(r.words.0) == "20 km" && t.text_str(r.words.1) == "70 km"
+    let _ = written(mut t)
+    assert !r.tick(mut t, 0.1) && written(mut t) == 0u64
+    // Off its middle the thumb does not jump under the hand.
+    assert r.on_press(mut t, mut st, r.low, 27.0) && st.focused == r.low && r.from == 20.0
+    assert r.drag_to(mut t, 37.0) && (r.from - 30.0).abs() < 0.001 && near(mid(t, r.low), 35.0)
+    assert r.drag_to(mut t, 500.0) && r.from == 60.0 && r.to == 70.0
+    assert r.drag_to(mut t, -500.0) && r.from == 0.0 && !r.drag_to(mut t, -600.0)
+    r.drop()
+    assert !r.drag_to(mut t, 50.0)
+    // On the rail the nearer one comes, in a glide.
+    assert r.on_press(mut t, mut st, r.rail, 65.0) && st.focused == r.high && r.to == 60.0
+    let _ = r.tick(mut t, 0.016)
+    assert mid(t, r.high) < 75.0 && mid(t, r.high) > 65.0
+    rest(mut r, mut t)
+    assert near(mid(t, r.high), 65.0) && near(t.w[r.fill.to_u64()], 60.0)
+    assert !r.on_press(mut t, mut st, NO, 65.0)
+}
+
+test "two thumbs in one place: the way of the drag says which one goes" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    for (to, low, high) in [(30.0f32, 25.0f64, 50.0f64), (80.0f32, 50.0f64, 75.0f64)] {
+        let r = plain(mut t, ovel.ranges.Scale { least: 0.0, most: 100.0 }, 50.0, 50.0)
+        assert r.on_press(mut t, mut st, r.high, 55.0) && !r.drag_to(mut t, 55.2)
+        assert r.drag_to(mut t, to) && (r.from - low).abs() < 0.001 && (r.to - high).abs() < 0.001
+    }
+    // At an end the one that can move is held, whatever the first move.
+    let r = plain(mut t, ovel.ranges.Scale { least: 0.0, most: 100.0 }, 100.0, 100.0)
+    let _ = r.on_press(mut t, mut st, r.high, 105.0)
+    assert !r.drag_to(mut t, 109.0) && r.drag_to(mut t, 45.0) && (r.from - 40.0).abs() < 0.001 && r.to == 100.0
+}
+
+test "steps: values are on them, with a short last one, and keep their distance" {
+    let t = ovel.core.Tree.new()
+    let r = plain(mut t, ovel.ranges.Scale { least: 0.0, most: 100.0, step: 15.0, apart: 20.0 }, 31.0, 99.0)
+    assert r.from == 30.0 && r.to == 100.0
+    assert r.on_key(mut t, r.high, ovel.input.KEY_LEFT) && r.to == 90.0 && r.on_key(mut t, r.high, ovel.input.KEY_LEFT) && r.to == 75.0
+    assert r.on_key(mut t, r.high, ovel.input.KEY_HOME) && r.to == 60.0 && r.on_key(mut t, r.low, ovel.input.KEY_END) && r.from == 30.0
+    assert r.on_key(mut t, r.high, ovel.input.KEY_END) && r.to == 100.0 && r.on_key(mut t, r.low, ovel.input.KEY_PAGE_UP) && r.from == 75.0
+    assert r.on_key(mut t, r.low, ovel.input.KEY_HOME) && r.from == 0.0 && r.on_key(mut t, r.low, ovel.input.KEY_UP) && r.from == 15.0
+    assert !r.on_key(mut t, r.node, ovel.input.KEY_UP) && !r.on_key(mut t, r.low, ovel.input.KEY_ENTER)
+    assert t.can_focus(r.low) && t.can_focus(r.high)
+    // Without steps a key is a hundredth.
+    let s = plain(mut t, ovel.ranges.Scale { least: -1.0, most: 1.0 }, 0.0, 0.5)
+    assert s.on_key(mut t, s.low, ovel.input.KEY_LEFT) && (s.from + 0.02).abs() < 1.0e-9
+}
+
+test "values, whatever one does, stay in order, apart and on the scale" (seed: u64) {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let n = seed * 7919u64 + 17u64
+    let r = plain(mut t, ovel.ranges.Scale { least: -3.0, most: 50.5, step: if seed % 2u64 == 0u64 { 4.0 } else { 0.0 }, apart: 7.0 }, 0.0, 10.0)
+    let keys = [ovel.input.KEY_LEFT, ovel.input.KEY_RIGHT, ovel.input.KEY_PAGE_UP, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_HOME, ovel.input.KEY_END]
+    for _ in 0..400u64 {
+        n = (n * 1103515245u64 + 12345u64) % 2147483648u64
+        let at = (n / 256u64 % 160u64).to_f32() - 20.0
+        if n / 1024u64 % 3u64 == 0u64 { let _ = r.on_key(mut t, if n / 64u64 % 2u64 == 0u64 { r.low } else { r.high }, keys[n / 4096u64 % 6u64]) } else if n / 1024u64 % 3u64 == 1u64 { let _ = r.on_press(mut t, mut st, r.node, at) } else { let _ = r.drag_to(mut t, at) }
+        if n % 5u64 == 0u64 { let _ = r.tick(mut t, 0.05) }
+        assert r.from >= -3.0 && r.to <= 50.5 && r.to - r.from >= 7.0 - 1.0e-9
+        assert mid(t, r.low) <= mid(t, r.high) + 0.001
+        // The values never lie over each other, nor outside.
+        let (a, b) = (r.words.0.to_u64(), r.words.1.to_u64())
+        assert t.x[a] >= 0.0 && t.x[a] + t.w[a] < t.x[b] && t.x[b] + t.w[b] <= 110.001
+    }
+}
+
+test "wrong scales, values and counts do no harm" {
+    let t = ovel.core.Tree.new()
+    let none = 0.0f64 / 0.0
+    let r = plain(mut t, ovel.ranges.Scale { least: none, most: none, step: none, apart: none }, none, none)
+    assert r.from == 0.0 && r.to == 1.0
+    r.set(mut t, 5.0, -5.0)
+    assert r.from == 0.0 && r.to == 1.0
+    let s = plain(mut t, ovel.ranges.Scale { least: 10.0, most: 20.0, step: 1.0e9, apart: 1.0e9, before: "a word that is far too long for a thumb ", after: "\u{20AC}\u{20AC}" }, 12.0, 13.0)
+    assert s.from == 10.0 && s.to == 20.0 && std.text.from_utf8_slice(t.text(s.words.0))?.ends_with("\u{2026}")
+    let x = 0.0f32 / 0.0
+    let u = ovel.ranges.range_slider(mut t, NO, 0u16, theme(), ovel.ranges.Scale { least: 0.0, most: 1.0e300 }, 0.0, 1.0e299, [x, -4.0, 1.0e38, 1.0 / 0.0, 2.0], 0.0, 0.0, 110.0, 60.0)
+    assert u.to == 1.0e12 && u.shares[0] == 0.0 && u.shares[1] == 0.0 && u.shares[2] == 1.0
+    u.set_counts(mut t, [])
+    assert !u.drag_to(mut t, x)
+}
+
+test "bars: those inside are lit, and a move writes those at the thumb only" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let counts = Vec.new<f32>()
+    for i in 0..20u64 { counts.push((i % 7u64 + 1u64).to_f32()) }
+    let r = ovel.ranges.range_slider(mut t, NO, 0u16, theme(), ovel.ranges.Scale { least: 0.0, most: 100.0 }, 25.0, 75.0, counts, 0.0, 0.0, 110.0, 60.0)
+    let list = t.marks_of(r.bars)
+    assert r.shares.len() == 20u64 && t.mark_at(list, 4u64).color == r.rest && t.mark_at(list, 5u64).color == r.lit && t.mark_at(list, 14u64).color == r.lit && t.mark_at(list, 15u64).color == r.rest
+    // The tallest fills what is left under the values, all stand on the rail.
+    let tall = t.mark_at(list, 6u64)
+    assert tall.b >= t.y[r.words.0.to_u64()] + t.h[r.words.0.to_u64()] && near(tall.b + tall.d, t.mark_at(list, 0u64).b + t.mark_at(list, 0u64).d) && tall.b + tall.d < t.y[r.rail.to_u64()]
+    let _ = written(mut t)
+    let st = ovel.input.InputState.new()
+    let _ = r.on_press(mut t, mut st, r.low, 30.0)
+    let _ = r.drag_to(mut t, 32.5)
+    // Of twenty bars one differs: half of it is in the span.
+    assert t.marks[list].put.len() == 1u64 && t.mark_at(list, 5u64).color != r.lit && t.mark_at(list, 5u64).color != r.rest
+    assert written(mut t) <= 5u64
+    // Far more parts than room share the bars.
+    let many = ovel.ranges.range_slider(mut t, NO, 0u16, theme(), ovel.ranges.Scale { least: 0.0, most: 1.0 }, 0.0, 1.0, Vec.filled<f32>(5000u64, 1.0), 0.0, 0.0, 110.0, 60.0)
+    assert many.shares.len() == 50u64
+}

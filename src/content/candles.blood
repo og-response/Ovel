@@ -1,0 +1,980 @@
+/// Ovel Candles — a price over time: a candle for each span with where it
+/// opened, closed and how far it went, how much was traded under it, and the
+/// means of the last few. What is seen is drawn and no more, so ten thousand
+/// candles cost what a hundred do.
+///
+/// A candle that rose is hollow and one that fell is full, so they can be
+/// told apart without their colors.
+namespace ovel.candles
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const NONE: u64 = 18446744073709551615u64
+
+/// One span of time. `time` is its start in seconds since 1970, in the time
+/// of the place whose clock the chart should show.
+@derive(Copy, Eq, Show)
+pub struct Candle {
+    time: i64
+    open: f64
+    high: f64
+    low: f64
+    close: f64
+    volume: f64 = 0.0
+}
+
+/// How wide a candle with the gap beside it can be, in units.
+const THIN: f64 = 1.5
+const WIDE: f64 = 24.0
+/// At first, and how much room there is right of the last one, in candles.
+const USUAL: f64 = 5.0
+const AHEAD: f64 = 1.5
+/// Marks of one candle: two for its wick and four for its body.
+const PARTS: u64 = 6u64
+const LINES: u64 = 16u64
+const GAP: f32 = 3.0
+/// Of the height of the plot, what the volumes may take.
+const FOOT: f32 = 0.18
+const GLIDE_S: f32 = 0.22
+/// Larger numbers are kept at this.
+const MOST: f64 = 1.0e12
+/// From the first second of year 1 to the last of year 9999.
+const FIRST: i64 = -62135596800i64
+const LAST: i64 = 253402300799i64
+const DAY: i64 = 86400i64
+
+/// A number on its way, as `ovel.motion.Glide` but fine enough for prices.
+@derive(Copy)
+struct Way {
+    at: f64
+    from: f64
+    goal: f64
+    part: ovel.motion.Glide
+}
+
+fn way(v: f64) -> Way { Way { at: v, from: v, goal: v, part: ovel.motion.glide(1.0, GLIDE_S) } }
+
+fn Way.go(mut w: Way, v: f64) {
+    if v == w.goal { return }
+    w.from = w.at
+    w.goal = v
+    w.part.jump(0.0)
+    w.part.go(1.0)
+}
+
+fn Way.jump(mut w: Way, v: f64) { w = way(v) }
+
+fn Way.step(mut w: Way, dt_s: f32) {
+    if w.part.rests() { return }
+    let _ = w.part.step(dt_s)
+    w.at = if w.part.rests() { w.goal } else { w.from + (w.goal - w.from) * w.part.at.to_f64() }
+}
+
+/// The mean of the last `span` closes.
+struct Mean {
+    span: u64
+    values: Vec<f64>
+    /// The sum under each value, and how many closes are in it.
+    sums: Vec<(f64, u64)>
+}
+
+pub struct Candles {
+    /// Transparent, over the whole chart; it takes the focus.
+    area: u32
+    list: Vec<Candle>
+    means: Vec<Mean>
+    /// Digits of a price after its point.
+    places: u32
+    /// The plot cuts what is in it.
+    view: u32
+    cut: u16
+    grid: u32
+    volumes: u32
+    bodies: u32
+    curves: u32
+    /// How many candles the nodes above have room for.
+    room: u64
+    last_line: u32
+    /// The lines through the pointer: down, and across.
+    cross: (u32, u32)
+    /// Numbers beside the plot and times under it.
+    prices: Vec<u32>
+    times: Vec<u32>
+    last_tag: u32
+    price_tag: u32
+    time_tag: u32
+    /// The values over the plot, and those of the means under them.
+    head: u32
+    notes: Vec<u32>
+    plot_y: f32
+    plot_w: f32
+    plot_h: f32
+    /// Whether any candle has a volume.
+    has_volume: bool
+    /// The place at the right edge of the plot, in candles from the first.
+    right: Way
+    /// The logarithm of a candle's width. While it changes, candle `pin.0`
+    /// stays `pin.1` units left of the right edge.
+    zoom: Way
+    pin: (f64, f64)
+    low: Way
+    high: Way
+    most: Way
+    /// The usual seconds from one candle to the next.
+    pace: f64
+    /// The candle with the lines through it, or `NONE`, and how far down the
+    /// pointer is; not a number when the keys chose it.
+    at: u64
+    hand: f32
+    /// The place that a drag holds.
+    held: f64
+    rise: u32
+    fall: u32
+    ink: u32
+    faint: u32
+    line: u32
+    ground: u32
+}
+
+fn real(v: f64) -> bool { v - v == 0.0 }
+
+/// A candle that can be drawn: its ends hold all of it, and one with a wrong
+/// price is a gap. `.None` for a time that no clock shows.
+fn clean(c: Candle) -> Option<Candle> {
+    if c.time < FIRST || c.time > LAST { return .None }
+    let volume = if real(c.volume) && c.volume > 0.0 { std.f64.min(c.volume, MOST) } else { 0.0 }
+    if !(real(c.open) && real(c.high) && real(c.low) && real(c.close)) {
+        let no = 0.0f64 / 0.0
+        return .Some(Candle { time: c.time, open: no, high: no, low: no, close: no, volume })
+    }
+    let (o, e) = (std.f64.clamp(c.open, -MOST, MOST), std.f64.clamp(c.close, -MOST, MOST))
+    let (a, b) = (std.f64.clamp(c.low, -MOST, MOST), std.f64.clamp(c.high, -MOST, MOST))
+    .Some(Candle { time: c.time, open: o, close: e, low: std.f64.min(std.f64.min(a, b), std.f64.min(o, e)), high: std.f64.max(std.f64.max(a, b), std.f64.max(o, e)), volume })
+}
+
+fn is_gap(c: Candle) -> bool { c.close != c.close }
+
+/// A chart of `list`, oldest first, in a box `w` x `h`. Prices are written
+/// with `places` digits after the point. Each of `means` is a number of
+/// candles, whose mean is a line; [] draws none, and there are four at most.
+/// Create it before what may lie over it.
+pub fn candles(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, list: [Candle], places: u32, means: [u64], x: f32, y: f32, w: f32, h: f32) -> Candles requires w > 0.0 && h > 0.0 {
+    let area = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(area, true)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let hair = 1.0 / t.zoom
+    let view = t.add_node(area, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, theme.text)
+    let cut = t.add_scroll_layer(view)
+    let room = (w.to_f64() / THIN).to_u64() + 4u64
+    let count = std.num.min(means.len(), 4u64)
+    // What sticks out at the sides is cut by the view.
+    let wide = WIDE.to_f32()
+    let all = [0u32, 0u32, 0u32, 0u32]
+    for (k, n) in [(0u64, 2u64 * LINES), (1u64, room), (2u64, room * PARTS), (3u64, room * count)] {
+        all[k] = t.add_marks(view, cut, n, x - wide, y, w + 2.0 * wide, h)
+    }
+    let last_line = t.add_node(view, ovel.core.KIND_BOX, cut, x, y, w, hair, 0u32, theme.text)
+    let soft = ovel.display.with_alpha(theme.text_muted, 200u32)
+    let down = t.add_node(view, ovel.core.KIND_BOX, cut, x, y, hair, h, soft, theme.text)
+    let across = t.add_node(view, ovel.core.KIND_BOX, cut, x, y, w, hair, soft, theme.text)
+    let texts = Vec.new<u32>()
+    for _ in 0..2u64 * LINES {
+        let id = t.add_node(area, ovel.core.KIND_TEXT, layer, x, y, 0.0, line, 0u32, theme.text_muted)
+        t.set_visible(id, false)
+        texts.push(id)
+    }
+    let (fill, ink) = theme.hint_pair()
+    let tags = [0u32, 0u32, 0u32]
+    for k in 0..3u64 {
+        tags[k] = t.add_node(area, ovel.core.KIND_BUTTON, layer, x, y, 0.0, line, fill, ink)
+        t.set_focusable(tags[k], false)
+        t.set_radius(tags[k], std.f32.min(theme.radius, 2.5))
+        t.set_visible(tags[k], false)
+    }
+    let head = t.add_node(area, ovel.core.KIND_TEXT, layer, x, y, w, line, 0u32, theme.text)
+    let notes = Vec.new<u32>()
+    // Colors that are not taken for rising or falling.
+    let colors = [0u64, 3u64, 4u64, 6u64]
+    for k in 0..count { notes.push(t.add_node(area, ovel.core.KIND_TEXT, layer, x, y + line, 0.0, line, 0u32, ovel.charts.series_color(theme, colors[k]))) }
+    let c = Candles {
+        area
+        list: Vec.with_capacity<Candle>(list.len())
+        means: Vec.new<Mean>()
+        places: std.num.min(places, 6u32)
+        view
+        cut
+        grid: all[0]
+        volumes: all[1]
+        bodies: all[2]
+        curves: all[3]
+        room
+        last_line
+        cross: (down, across)
+        prices: texts[0u64..LINES].to_vec()
+        times: texts[LINES..2u64 * LINES].to_vec()
+        last_tag: tags[0]
+        price_tag: tags[1]
+        time_tag: tags[2]
+        head
+        notes
+        plot_y: y
+        plot_w: 0.0
+        plot_h: 1.0
+        has_volume: false
+        right: way(0.0)
+        zoom: way(USUAL.ln())
+        pin: (0.0, 0.0)
+        low: way(0.0)
+        high: way(1.0)
+        most: way(0.0)
+        pace: 60.0
+        at: NONE
+        hand: 0.0 / 0.0
+        held: 0.0 / 0.0
+        rise: theme.ok
+        fall: theme.danger
+        ink: theme.text
+        faint: theme.text_muted
+        line: ovel.display.with_alpha(theme.text_muted, 38u32)
+        ground: theme.bg
+    }
+    for k in 0..count { c.means.push(Mean { span: std.num.max(means[k], 1u64), values: Vec.with_capacity<f64>(list.len()), sums: Vec.with_capacity<(f64, u64)>(list.len()) }) }
+    c.set(mut t, list)
+    c
+}
+
+/// Show other candles, from the newest on. One that is not later than the
+/// one before it is left out.
+pub fn Candles.set(mut c: Candles, mut t: ovel.core.Tree, list: [Candle]) {
+    c.list.clear()
+    c.has_volume = false
+    for m in mut c.means {
+        m.values.clear()
+        m.sums.clear()
+    }
+    for one in list {
+        let .Some(k) = clean(one) else { continue }
+        if c.list.len() > 0u64 && k.time <= c.list[c.list.len() - 1u64].time { continue }
+        c.take(k)
+    }
+    c.pace = c.usual_pace()
+    c.at = NONE
+    c.held = 0.0 / 0.0
+    c.lay_out(mut t)
+    c.zoom.jump(c.zoom.goal)
+    c.right.jump(c.held_in(c.list.len().to_f64() + AHEAD))
+    c.fit(true)
+    c.draw(mut t)
+}
+
+/// A newer candle goes on at the end, and one with the time of the last one
+/// takes its place, as while it still changes. False for an older one, which
+/// changes nothing. A chart that shows the newest goes along.
+pub fn Candles.put(mut c: Candles, mut t: ovel.core.Tree, candle: Candle) -> bool {
+    let .Some(k) = clean(candle) else { return false }
+    let n = c.list.len()
+    if n > 0u64 && k.time < c.list[n - 1u64].time { return false }
+    if n > 0u64 && k.time == c.list[n - 1u64].time {
+        let _ = c.list.pop() ?? k
+        for m in mut c.means {
+            m.values.truncate(n - 1u64)
+            m.sums.truncate(n - 1u64)
+        }
+        c.take(k)
+    } else {
+        let (right, _) = c.goal()
+        let along = right >= n.to_f64() && c.held != c.held
+        c.take(k)
+        if n < 64u64 { c.pace = c.usual_pace() }
+        if n == 0u64 { c.right.jump(c.held_in(1.0 + AHEAD)) } else if along {
+            if c.zoom.part.rests() { c.right.go(c.held_in(right + 1.0)) } else { c.pin = (c.pin.0 + 1.0, c.pin.1) }
+        }
+    }
+    c.lay_out(mut t)
+    c.fit(n == 0u64)
+    c.draw(mut t)
+    true
+}
+
+/// Append a clean candle, and what the means are at it.
+fn Candles.take(mut c: Candles, k: Candle) {
+    c.list.push(k)
+    c.has_volume = c.has_volume || k.volume > 0.0
+    let n = c.list.len()
+    for m in mut c.means {
+        let (sum, count) = if n > 1u64 { m.sums[n - 2u64] } else { (0.0f64, 0u64) }
+        // The new one comes in and the oldest goes. Now and then all are
+        // summed anew, as what rounding adds would grow over thousands.
+        let anew = n % m.span == 0u64
+        if anew {
+            sum = 0.0
+            count = 0u64
+        } else if n > m.span && !is_gap(c.list[n - 1u64 - m.span]) {
+            sum = sum - c.list[n - 1u64 - m.span].close
+            count = count - 1u64
+        }
+        for one in c.list[(if anew { n - m.span } else { n - 1u64 })..n] {
+            if is_gap(one) { continue }
+            sum = sum + one.close
+            count = count + 1u64
+        }
+        m.sums.push((sum, count))
+        m.values.push(if count > 0u64 && n >= m.span { sum / count.to_f64() } else { 0.0 / 0.0 })
+    }
+}
+
+/// The mean time from one candle to the next, where a night or a week
+/// between two counts for a day's worth of them at most.
+fn Candles.usual_pace(c: Candles) -> f64 {
+    let n = c.list.len()
+    if n < 2u64 { return c.pace }
+    let some = Vec.new<i64>()
+    for k in 0..std.num.min(n - 1u64, 33u64) {
+        let i = k * (n - 1u64) / std.num.min(n - 1u64, 33u64)
+        some.push(c.list[i + 1u64].time - c.list[i].time)
+    }
+    some.sort()
+    let middle = some[some.len() / 2u64]
+    let sum: f64 = 0.0
+    for i in 1..n { sum = sum + std.num.min(c.list[i].time - c.list[i - 1u64].time, middle * 24i64).to_f64() }
+    sum / (n - 1u64).to_f64()
+}
+
+// ------------------------------------------------------------------ where things are
+
+fn Candles.line_h(c: Candles, t: ovel.core.Tree) -> f32 { t.h[c.head.to_u64()] }
+
+/// Give the plot what the numbers beside it leave. They only get more room,
+/// so the plot does not shake as a price goes on.
+fn Candles.lay_out(mut c: Candles, mut t: ovel.core.Tree) {
+    let i = c.area.to_u64()
+    let line = c.line_h(t)
+    let side = if c.plot_w > 0.0 { t.w[i] - c.plot_w } else { 0.0 }
+    let (least, most) = (0.0f64, 0.0f64)
+    for k in c.list[c.list.len() - std.num.min(c.list.len(), if c.plot_w > 0.0 { 1u64 } else { c.list.len() })..c.list.len()] {
+        if is_gap(k) { continue }
+        least = std.f64.min(least, k.low)
+        most = std.f64.max(most, k.high)
+    }
+    // Zeros are as wide as digits get.
+    for v in [least, most] { side = std.f32.max(side, (ovel.widgets.text_width(t, zeros(ovel.ranges.written(v, c.places))) + GAP).ceil()) }
+    c.plot_w = std.f32.max(t.w[i] - std.f32.min(side, 0.5 * t.w[i]), 1.0)
+    let top = line * (if c.notes.len() > 0u64 { 2.0 } else { 1.0 }) + 1.0
+    c.plot_y = t.y[i] + top
+    c.plot_h = std.f32.max(t.h[i] - top - line, 1.0)
+    let _ = t.set_rect(c.view, t.x[i], c.plot_y, c.plot_w, c.plot_h)
+}
+
+fn zeros(s: str) -> str {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(s) { out.push(if b >= 48u8 && b <= 57u8 { 48u8 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The place at the right edge and the width of a candle: now, and where
+/// they are going.
+fn Candles.now(c: Candles) -> (f64, f64) {
+    let pitch = c.zoom.at.exp()
+    (if c.zoom.part.rests() { c.right.at } else { c.held_at(c.pin.0 + c.pin.1 / pitch, pitch) }, pitch)
+}
+
+fn Candles.goal(c: Candles) -> (f64, f64) {
+    let pitch = c.zoom.goal.exp()
+    (if c.zoom.part.rests() { c.right.goal } else { c.held_at(c.pin.0 + c.pin.1 / pitch, pitch) }, pitch)
+}
+
+fn Candles.held_in(c: Candles, right: f64) -> f64 { c.held_at(right, c.zoom.goal.exp()) }
+
+/// The nearest right edge with a few candles in sight.
+fn Candles.held_at(c: Candles, right: f64, pitch: f64) -> f64 {
+    let (n, across) = (c.list.len().to_f64(), c.plot_w.to_f64() / pitch)
+    let few = std.f64.min(std.f64.min(3.0, n), 0.5 * across)
+    std.f64.clamp(right, few, n + std.f64.max(across - few, 0.0))
+}
+
+/// The candles in sight, from the first to the one after the last.
+fn Candles.seen(c: Candles, right: f64, pitch: f64) -> (u64, u64) {
+    let n = c.list.len()
+    let from = std.f64.max(right - c.plot_w.to_f64() / pitch, 0.0).floor().to_u64()
+    let to = std.num.min(std.f64.max(right, 0.0).ceil().to_u64(), n)
+    (std.num.max(std.num.min(from, to), to - std.num.min(to, c.room)), to)
+}
+
+/// The prices and volumes that the plot shows, once it is where it goes.
+fn Candles.fit(mut c: Candles, at_once: bool) {
+    let (right, pitch) = c.goal()
+    let (from, to) = c.seen(right, pitch)
+    let (lo, hi, most) = (1.0e300f64, -1.0e300f64, 0.0f64)
+    for i in from..to {
+        let k = c.list[i]
+        most = std.f64.max(most, k.volume)
+        if is_gap(k) { continue }
+        lo = std.f64.min(lo, k.low)
+        hi = std.f64.max(hi, k.high)
+        for m in c.means {
+            let v = m.values[i]
+            if v == v {
+                lo = std.f64.min(lo, v)
+                hi = std.f64.max(hi, v)
+            }
+        }
+    }
+    if lo <= hi {
+        // Air over and under, and some for a price that did not move.
+        let air = std.f64.max(0.06 * (hi - lo), if hi - lo > 1.0e-9 * hi.abs() { 0.0 } else { std.f64.max(0.01 * hi.abs(), 1.0) })
+        lo = lo - air
+        hi = hi + air
+        if at_once {
+            c.low.jump(lo)
+            c.high.jump(hi)
+        } else {
+            c.low.go(lo)
+            c.high.go(hi)
+        }
+    }
+    if at_once { c.most.jump(most) } else { c.most.go(most) }
+}
+
+/// The height that prices have, over the volumes.
+fn Candles.price_h(c: Candles) -> f32 { if c.has_volume { c.plot_h * (1.0 - FOOT) - 2.0 } else { c.plot_h } }
+
+fn Candles.y_of(c: Candles, v: f64) -> f32 { c.plot_y + ((c.high.at - v) / (c.high.at - c.low.at)).to_f32() * c.price_h() }
+
+fn Candles.price_at(c: Candles, y: f32) -> f64 { c.high.at - ((y - c.plot_y) / c.price_h()).to_f64() * (c.high.at - c.low.at) }
+
+/// The middle of candle `i`.
+fn Candles.x_of(c: Candles, t: ovel.core.Tree, i: u64) -> f32 {
+    let (right, pitch) = c.now()
+    t.x[c.area.to_u64()] + c.plot_w - ((right - i.to_f64() - 0.5) * pitch).to_f32()
+}
+
+// ------------------------------------------------------------------ times
+
+@derive(Copy, Eq)
+enum Unit { Second, Day, Month, Year }
+
+/// The steps that times are shown at, and about how long each is in seconds.
+const STEPS: [(Unit, i64, f64); 34] = [
+    (Unit.Second, 1i64, 1.0), (Unit.Second, 2i64, 2.0), (Unit.Second, 5i64, 5.0), (Unit.Second, 10i64, 10.0), (Unit.Second, 15i64, 15.0), (Unit.Second, 30i64, 30.0),
+    (Unit.Second, 60i64, 60.0), (Unit.Second, 120i64, 120.0), (Unit.Second, 300i64, 300.0), (Unit.Second, 600i64, 600.0), (Unit.Second, 900i64, 900.0), (Unit.Second, 1800i64, 1800.0),
+    (Unit.Second, 3600i64, 3600.0), (Unit.Second, 7200i64, 7200.0), (Unit.Second, 10800i64, 10800.0), (Unit.Second, 14400i64, 14400.0), (Unit.Second, 21600i64, 21600.0), (Unit.Second, 43200i64, 43200.0),
+    (Unit.Day, 1i64, 86400.0), (Unit.Day, 2i64, 172800.0), (Unit.Day, 3i64, 259200.0), (Unit.Day, 4i64, 345600.0), (Unit.Day, 7i64, 604800.0), (Unit.Day, 14i64, 1209600.0),
+    (Unit.Month, 1i64, 2629746.0), (Unit.Month, 2i64, 5259492.0), (Unit.Month, 3i64, 7889238.0), (Unit.Month, 6i64, 15778476.0),
+    (Unit.Year, 1i64, 31556952.0), (Unit.Year, 2i64, 63113904.0), (Unit.Year, 5i64, 157784760.0), (Unit.Year, 10i64, 315569520.0), (Unit.Year, 50i64, 1577847600.0), (Unit.Year, 100i64, 3155695200.0),
+]
+
+/// The year, month and day of a time.
+fn date_of(time: i64) -> (i64, i64, i64) {
+    // Days since the first of January of year 1, by spans of 400, 100, 4 and 1 years.
+    let d = (time - FIRST) / DAY
+    let y = 1i64 + d / 146097i64 * 400i64
+    d = d % 146097i64
+    let hundreds = std.num.min(d / 36524i64, 3i64)
+    d = d - hundreds * 36524i64
+    let fours = d / 1461i64
+    d = d % 1461i64
+    let ones = std.num.min(d / 365i64, 3i64)
+    d = d - ones * 365i64
+    y = y + hundreds * 100i64 + fours * 4i64 + ones
+    let m: u32 = 1u32
+    while d >= ovel.pickers.days_in_month(y.to_u32(), m).to_i64() {
+        d = d - ovel.pickers.days_in_month(y.to_u32(), m).to_i64()
+        m = m + 1u32
+    }
+    (y, m.to_i64(), d + 1i64)
+}
+
+/// Which step of its kind a time is in. Weeks begin on Monday.
+fn step_no(time: i64, unit: Unit, k: i64) -> i64 {
+    match unit {
+        .Second => (time - FIRST) / k,
+        .Day => (time - FIRST) / DAY / k,
+        .Month => {
+            let (y, m, _) = date_of(time)
+            (y * 12i64 + m - 1i64) / k
+        }
+        .Year => date_of(time).0 / k,
+    }
+}
+
+fn two(v: i64) -> str { if v < 10i64 { "0${v}" } else { "${v}" } }
+
+fn clock(time: i64, seconds: bool) -> str {
+    let s = (time - FIRST) % DAY
+    let hm = "${two(s / 3600i64)}:${two(s / 60i64 % 60i64)}"
+    if seconds { "${hm}:${two(s % 60i64)}" } else { hm }
+}
+
+fn month(m: i64) -> str { ovel.pickers.month_name(m.to_u32())[0u64..3u64].clone() }
+
+/// The words under the first candle of a step: a new day or year is named as
+/// that, and else what the step counts.
+fn step_name(time: i64, before: i64, unit: Unit, k: i64) -> str {
+    let (y, m, d) = date_of(time)
+    match unit {
+        .Second => if step_no(time, .Day, 1i64) != step_no(before, .Day, 1i64) { "${d} ${month(m)}" } else { clock(time, k < 60i64) },
+        .Day => "${d} ${month(m)}",
+        .Month => if y != date_of(before).0 { "${y}" } else { month(m) },
+        .Year => "${y}",
+    }
+}
+
+/// A time in full, as far as candles `pace` seconds apart need it.
+fn whole_time(time: i64, pace: f64) -> str {
+    let (y, m, d) = date_of(time)
+    let day = "${d} ${month(m)}"
+    if pace >= 0.9 * 86400.0 { "${day} ${y}" } else { "${day} ${clock(time, pace < 59.0)}" }
+}
+
+/// A large number in a few letters: 1.2K, 34.5M.
+fn short(v: f64) -> str {
+    for (unit, name) in [(1.0e9f64, "B"), (1.0e6f64, "M"), (1.0e3f64, "K")] {
+        // 999,960 is 1.0M and not 1,000.0K.
+        if v >= 0.99995 * unit { return "${ovel.ranges.written(v / unit, 1u32)}${name}" }
+    }
+    ovel.ranges.written(v, if v > 0.0 && v < 10.0 { 2u32 } else { 0u32 })
+}
+
+// ------------------------------------------------------------------ drawing
+
+/// Put mark `k` if it differs from the one there.
+fn put(mut t: ovel.core.Tree, list: u64, k: u64, m: ovel.core.Mark) -> bool {
+    if t.mark_at(list, k) == m { return false }
+    t.put_mark(list, k, m)
+    true
+}
+
+/// A box by its edges, which are whole pixels, with `color`.
+fn edges(z: f32, x0: f32, y0: f32, x1: f32, y1: f32, color: u32) -> ovel.core.Mark {
+    if x1 <= x0 || y1 <= y0 { ovel.core.NO_MARK } else { ovel.core.box_mark(x0 / z, y0 / z, (x1 - x0) / z, (y1 - y0) / z, 0.0, color) }
+}
+
+/// Text at a place.
+fn say(mut t: ovel.core.Tree, id: u32, s: str, x: f32, y: f32) {
+    t.set_text(id, s)
+    let _ = t.set_rect(id, x, y, ovel.widgets.text_width(t, s), t.h[id.to_u64()])
+}
+
+fn Candles.draw(c: Candles, mut t: ovel.core.Tree) {
+    let (right, pitch) = c.now()
+    let (from, to) = c.seen(right, pitch)
+    c.draw_bodies(mut t, from, to, pitch)
+    c.draw_means(mut t, from, to)
+    c.draw_grid(mut t, from, to, pitch)
+    c.draw_cross(mut t)
+}
+
+fn Candles.draw_bodies(c: Candles, mut t: ovel.core.Tree, from: u64, to: u64, pitch: f64) {
+    let z = t.zoom
+    let (bodies, volumes) = (t.marks_of(c.bodies), t.marks_of(c.volumes))
+    // In whole pixels, so that all are alike. The wick is in the middle, so
+    // both are odd or both are even.
+    let wick = std.f32.max((0.5 * z).floor(), 1.0)
+    let wide = std.f32.max((0.72 * pitch.to_f32() * z).floor(), 1.0)
+    if (wide.to_u32() + wick.to_u32()) % 2u32 == 1u32 { wide = if wide > wick { wide - 1.0 } else { wick } }
+    // One with no room inside cannot be hollow: it is paler then.
+    let hollow = wide >= 3.0 * wick
+    let pale = ovel.display.with_alpha(c.rise, 130u32)
+    let (soft_up, soft_down) = (ovel.display.with_alpha(c.rise, 70u32), ovel.display.with_alpha(c.fall, 130u32))
+    let foot = ((c.plot_y + c.plot_h) * z).round()
+    let (some, more) = (false, false)
+    for j in 0..c.room {
+        // Each has a place of its own for as long as it is in sight, so a
+        // change of one writes that one.
+        let i = from + (j + c.room - from % c.room) % c.room
+        let m = [ovel.core.NO_MARK; 6]
+        let v = ovel.core.NO_MARK
+        if i < to {
+            let k = c.list[i]
+            let up = k.close >= k.open
+            let x0 = (c.x_of(t, i) * z - 0.5 * wide).round()
+            let x1 = x0 + wide
+            if k.volume > 0.0 && c.most.at > 0.0 {
+                let tall = std.f32.max((k.volume / c.most.at).to_f32() * c.plot_h * FOOT * z, 1.0)
+                v = edges(z, x0, (foot - tall).round(), x1, foot, if up { soft_up } else { soft_down })
+            }
+            if !is_gap(k) {
+                let (top, end) = ((c.y_of(k.high) * z).round(), (c.y_of(k.low) * z).round())
+                let y0 = (c.y_of(std.f64.max(k.open, k.close)) * z).round()
+                // One that closed where it opened is a line.
+                let y1 = std.f32.max((c.y_of(std.f64.min(k.open, k.close)) * z).round(), y0 + wick)
+                let w0 = x0 + 0.5 * (wide - wick)
+                let color = if !up { c.fall } else if hollow { c.rise } else { pale }
+                m[0] = edges(z, w0, top, w0 + wick, y0, color)
+                m[1] = edges(z, w0, y1, w0 + wick, end, color)
+                if up && hollow && y1 - y0 > 2.0 * wick {
+                    m[2] = edges(z, x0, y0, x1, y0 + wick, color)
+                    m[3] = edges(z, x0, y1 - wick, x1, y1, color)
+                    m[4] = edges(z, x0, y0 + wick, x0 + wick, y1 - wick, color)
+                    m[5] = edges(z, x1 - wick, y0 + wick, x1, y1 - wick, color)
+                } else { m[2] = edges(z, x0, y0, x1, y1, color) }
+            }
+        }
+        for p in 0..PARTS { some = put(mut t, bodies, j * PARTS + p, m[p]) || some }
+        more = put(mut t, volumes, j, v) || more
+    }
+    if some { t.end_marks(c.bodies, bodies) }
+    if more { t.end_marks(c.volumes, volumes) }
+}
+
+fn Candles.draw_means(c: Candles, mut t: ovel.core.Tree, from: u64, to: u64) {
+    if c.means.len() == 0u64 { return }
+    let list = t.marks_of(c.curves)
+    let some = false
+    for s in 0..c.means.len() {
+        let color = t.fg[c.notes[s].to_u64()]
+        for j in 0..c.room {
+            // The step to a candle from the one before it.
+            let i = from + (j + c.room - from % c.room) % c.room
+            let m = ovel.core.NO_MARK
+            if i < to && i > 0u64 {
+                let (a, b) = (c.means[s].values[i - 1u64], c.means[s].values[i])
+                if a == a && b == b { m = ovel.core.line_mark(c.x_of(t, i - 1u64), c.y_of(a), c.x_of(t, i), c.y_of(b), 0.75, color) }
+            }
+            some = put(mut t, list, s * c.room + j, m) || some
+        }
+    }
+    if some { t.end_marks(c.curves, list) }
+}
+
+/// The lines behind the candles with their numbers and times, and the last price.
+fn Candles.draw_grid(c: Candles, mut t: ovel.core.Tree, from: u64, to: u64, pitch: f64) {
+    let (z, line) = (t.zoom, c.line_h(t))
+    let hair = 1.0 / z
+    let x = t.x[c.area.to_u64()]
+    let (side, end) = (x + c.plot_w + GAP, c.plot_y + c.plot_h)
+    let list = t.marks_of(c.grid)
+    let some = false
+    let n = c.list.len()
+    // The last price there is.
+    let last = n
+    while last > 0u64 && is_gap(c.list[last - 1u64]) { last = last - 1u64 }
+    if last > 0u64 {
+        let k = c.list[last - 1u64]
+        let color = if k.close >= k.open { c.rise } else { c.fall }
+        let y = c.y_of(k.close)
+        let low = c.plot_y + c.price_h()
+        // Out of sight the value waits at the edge, without its line.
+        let tag_y = std.f32.clamp(y, c.plot_y + 0.5 * line, std.f32.max(low - 0.5 * line, c.plot_y + 0.5 * line)) - 0.5 * line
+        let _ = t.set_rect(c.last_line, x, (y * z).round() / z, c.plot_w, hair)
+        t.set_bg(c.last_line, ovel.display.with_alpha(color, 170u32))
+        t.set_text(c.last_tag, ovel.ranges.written(k.close, c.places))
+        let _ = t.set_rect(c.last_tag, x + c.plot_w, tag_y, t.w[c.area.to_u64()] - c.plot_w, line)
+        t.set_bg(c.last_tag, color)
+        t.set_fg(c.last_tag, ink_on(color, c.ink, c.ground))
+    }
+    t.set_visible(c.last_line, last > 0u64)
+
+    // Round prices, far enough from each other, and no finer than they are written.
+    let span = c.high.at - c.low.at
+    let most = std.f32.clamp((c.price_h() / (1.7 * line)).floor(), 1.0, 12.0)
+    let fine: f64 = 1.0
+    for _ in 0u32..c.places { fine = fine * 0.1 }
+    let step = std.f64.max(round_step(span / most.to_f64()), fine)
+    let first = (c.low.at / step).ceil()
+    for k in 0..LINES {
+        let v = (first + k.to_f64()) * step
+        let y = c.y_of(v)
+        let on = n > 0u64 && v <= c.high.at
+        some = put(mut t, list, k, if on { ovel.core.box_mark(x, (y * z).round() / z, c.plot_w, hair, 0.0, c.line) } else { ovel.core.NO_MARK }) || some
+        if on { say(mut t, c.prices[k], ovel.ranges.written(v, c.places), side, y - 0.5 * line) }
+    }
+
+    // Times where a new hour, day, month or year begins.
+    let (long, usual) = (ovel.widgets.text_width(t, "00:00:00").to_f64() + 10.0, ovel.widgets.text_width(t, "28 May").to_f64() + 10.0)
+    let (unit, count, _) = STEPS[STEPS.len() - 1u64]
+    for (u, k, secs) in STEPS {
+        if secs * pitch >= (if secs < 60.0 { long } else { usual }) * c.pace {
+            unit = u
+            count = k
+            break
+        }
+    }
+    let used: u64 = 0u64
+    let free = x
+    for i in std.num.max(from, 1u64)..std.num.max(to, 1u64) {
+        let (now, before) = (c.list[i].time, c.list[i - 1u64].time)
+        if used == LINES || step_no(now, unit, count) == step_no(before, unit, count) { continue }
+        let name = step_name(now, before, unit, count)
+        let (at, w) = (c.x_of(t, i), ovel.widgets.text_width(t, name))
+        if at - 0.5 * w < free || at + 0.5 * w > x + c.plot_w + GAP { continue }
+        free = at + 0.5 * w + 4.0
+        some = put(mut t, list, LINES + used, ovel.core.box_mark((at * z).round() / z, c.plot_y, hair, c.plot_h, 0.0, c.line)) || some
+        say(mut t, c.times[used], name, at - 0.5 * w, end)
+        used = used + 1u64
+    }
+    for k in used..LINES { some = put(mut t, list, LINES + k, ovel.core.NO_MARK) || some }
+    if some { t.end_marks(c.grid, list) }
+}
+
+/// The smallest of 1, 2 or 5 times a power of ten that is `least` or more.
+fn round_step(least: f64) -> f64 {
+    let unit = std.f64.pow(10.0, std.f64.log10(std.f64.max(least, 1.0e-9)).floor())
+    for m in [1.0f64, 2.0, 5.0] { if m * unit >= least * 0.9999 { return m * unit } }
+    10.0 * unit
+}
+
+/// Of two inks the one that is farther from `fill` in lightness.
+fn ink_on(fill: u32, a: u32, b: u32) -> u32 {
+    let (f, p, q) = (ovel.qr.light(fill), ovel.qr.light(a), ovel.qr.light(b))
+    let (p, q) = ((std.f32.max(f, p) + 0.05) / (std.f32.min(f, p) + 0.05), (std.f32.max(f, q) + 0.05) / (std.f32.min(f, q) + 0.05))
+    if p >= q { a } else { b }
+}
+
+/// The lines through the chosen candle, and the values: its own, or those of
+/// the last one.
+fn Candles.draw_cross(c: Candles, mut t: ovel.core.Tree) {
+    let (z, line) = (t.zoom, c.line_h(t))
+    let i = c.area.to_u64()
+    let (x, w) = (t.x[i], t.w[i])
+    let n = c.list.len()
+    let on = c.at < n
+    let at = if on { c.at } else { std.num.max(n, 1u64) - 1u64 }
+    if on {
+        let k = c.list[at]
+        let cx = c.x_of(t, at)
+        let half = 0.5 / z
+        let _ = t.set_rect(c.cross.0, ((cx - half) * z).round() / z, c.plot_y, 1.0 / z, c.plot_h)
+        let name = whole_time(k.time, c.pace)
+        let wide = ovel.widgets.text_width(t, name) + 6.0
+        t.set_text(c.time_tag, name)
+        let _ = t.set_rect(c.time_tag, std.f32.clamp(cx - 0.5 * wide, x, std.f32.max(x + w - wide, x)), c.plot_y + c.plot_h, wide, line)
+        let y = if c.hand == c.hand { c.plot_y + c.hand } else { c.y_of(k.close) }
+        // Over the volumes there is no price to name.
+        let priced = y == y && y >= c.plot_y && y <= c.plot_y + c.price_h()
+        if priced {
+            let _ = t.set_rect(c.cross.1, x, (y * z).round() / z, c.plot_w, 1.0 / z)
+            t.set_text(c.price_tag, ovel.ranges.written(c.price_at(y), c.places))
+            let _ = t.set_rect(c.price_tag, x + c.plot_w, std.f32.clamp(y - 0.5 * line, c.plot_y, std.f32.max(c.plot_y + c.price_h() - line, c.plot_y)), w - c.plot_w, line)
+        }
+        t.set_visible(c.cross.1, priced)
+        t.set_visible(c.price_tag, priced)
+    } else {
+        t.set_visible(c.cross.1, false)
+        t.set_visible(c.price_tag, false)
+    }
+    t.set_visible(c.cross.0, on)
+    t.set_visible(c.time_tag, on)
+    c.clear_way(mut t)
+
+    // The values, as many as there is room for.
+    let words = ""
+    let inks = Vec.new<ovel.core.Ink>()
+    if n > 0u64 {
+        let k = c.list[at]
+        for (name, v) in [("O", k.open), ("H", k.high), ("L", k.low), ("C", k.close), ("V", k.volume)] {
+            if name == "V" && !c.has_volume { continue }
+            let value = if name == "V" { short(v) } else { ovel.ranges.written(v, c.places) }
+            let lead = if words.is_empty() { "" } else { "${words}   " }
+            let more = "${lead}${name} ${value}"
+            if ovel.widgets.text_width(t, more) > w { break }
+            inks.push(ovel.core.Ink { at: lead.len().to_u32(), color: c.faint })
+            inks.push(ovel.core.Ink { at: lead.len().to_u32() + 2u32, color: if is_gap(k) || name == "V" { c.ink } else if k.close >= k.open { c.rise } else { c.fall } })
+            words = more
+        }
+    }
+    t.set_text(c.head, words)
+    t.set_inks(c.head, inks)
+    let pen = x
+    for s in 0..c.means.len() {
+        let value = if n > 0u64 { c.means[s].values[at] } else { 0.0 / 0.0 }
+        let name = "Mean ${c.means[s].span}  ${ovel.ranges.written(value, c.places)}"
+        let wide = ovel.widgets.text_width(t, name)
+        let fits = n > 0u64 && pen + wide <= x + w
+        if fits { say(mut t, c.notes[s], name, pen, t.y[i] + line) }
+        t.set_visible(c.notes[s], fits)
+        pen = pen + wide + 6.0
+    }
+}
+
+/// Show the numbers and times that have a line, but none that lies half
+/// under a tag.
+fn Candles.clear_way(c: Candles, mut t: ovel.core.Tree) {
+    let list = t.marks_of(c.grid)
+    t.set_visible(c.last_tag, t.shown(c.last_line) && !(t.shown(c.price_tag) && touch(t, c.last_tag, c.price_tag)))
+    for k in 0..LINES {
+        for (id, mark, tags) in [(c.prices[k], k, [c.last_tag, c.price_tag]), (c.times[k], LINES + k, [c.time_tag, c.time_tag])] {
+            let on = t.mark_at(list, mark) != ovel.core.NO_MARK
+            for tag in tags { on = on && !(t.shown(tag) && touch(t, id, tag)) }
+            t.set_visible(id, on)
+        }
+    }
+}
+
+/// Whether two nodes lie over each other.
+fn touch(t: ovel.core.Tree, a: u32, b: u32) -> bool {
+    let (i, j) = (a.to_u64(), b.to_u64())
+    t.x[i] < t.x[j] + t.w[j] && t.x[j] < t.x[i] + t.w[i] && t.y[i] + 1.0 < t.y[j] + t.h[j] && t.y[j] + 1.0 < t.y[i] + t.h[i]
+}
+
+pub fn Candles.tick(mut c: Candles, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.rests() { return false }
+    let zooms = !c.zoom.part.rests()
+    c.zoom.step(dt_s)
+    if zooms && c.zoom.part.rests() {
+        let pitch = c.zoom.goal.exp()
+        c.right.jump(c.held_at(c.pin.0 + c.pin.1 / pitch, pitch))
+    }
+    c.right.step(dt_s)
+    c.low.step(dt_s)
+    c.high.step(dt_s)
+    c.most.step(dt_s)
+    c.draw(mut t)
+    !c.rests()
+}
+
+fn Candles.rests(c: Candles) -> bool { c.zoom.part.rests() && c.right.part.rests() && c.low.part.rests() && c.high.part.rests() && c.most.part.rests() }
+
+// ------------------------------------------------------------------ the hand
+
+/// The pointer's place in the plot, from its top left corner, if it is over it.
+fn Candles.inside(c: Candles, t: ovel.core.Tree, px: f32, py: f32) -> Option<(f32, f32)> {
+    let v = t.layer_view(t.layer_ids[c.area.to_u64()])
+    let (x, y) = (px + v.dx - t.x[c.area.to_u64()], py + v.dy - c.plot_y)
+    let seen = px >= v.x0 && px < v.x1 && py >= v.y0 && py < v.y1
+    if seen && x >= 0.0 && x < c.plot_w && y >= 0.0 && y < c.plot_h { .Some((x, y)) } else { .None }
+}
+
+/// The place under `x` of the plot, in candles from the first.
+fn Candles.place_at(c: Candles, x: f32) -> f64 {
+    let (right, pitch) = c.now()
+    right - (c.plot_w - x).to_f64() / pitch
+}
+
+/// The pointer is at (`px`, `py`) of the window: the candle under it shows
+/// its values, and outside the plot none does. True when it is over the plot.
+pub fn Candles.on_move(mut c: Candles, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let .Some(p) = c.inside(t, px, py) else {
+        c.look_at(mut t, NONE, 0.0 / 0.0)
+        return false
+    }
+    if c.list.len() > 0u64 { c.look_at(mut t, std.num.min(std.f64.max(c.place_at(p.0), 0.0).to_u64(), c.list.len() - 1u64), p.1) }
+    true
+}
+
+fn Candles.look_at(mut c: Candles, mut t: ovel.core.Tree, i: u64, hand: f32) {
+    if i == c.at && (hand == c.hand || (hand != hand && c.hand != c.hand)) { return }
+    c.at = i
+    c.hand = hand
+    c.draw_cross(mut t)
+}
+
+/// A press on the plot takes hold of it, to move through time. Then give the
+/// moves to `drag_to`, and call `drop` at the end.
+pub fn Candles.on_press(mut c: Candles, t: ovel.core.Tree, node: u32, px: f32, py: f32) -> bool {
+    if !ovel.cards.is_in(t, node, c.area) { return false }
+    let .Some(p) = c.inside(t, px, py) else { return false }
+    c.held = c.place_at(p.0)
+    // It stops under the hand.
+    let (right, pitch) = c.now()
+    c.zoom.jump(pitch.ln())
+    c.right.jump(right)
+    c.fit(false)
+    true
+}
+
+/// The pointer is at `px` with the button down: what it took hold of comes along.
+pub fn Candles.drag_to(mut c: Candles, mut t: ovel.core.Tree, px: f32) -> bool {
+    if c.held != c.held || px != px { return false }
+    let i = c.area.to_u64()
+    let x = px + t.layer_view(t.layer_ids[i]).dx - t.x[i]
+    let (was, pitch) = c.now()
+    let right = c.held_in(c.held + (c.plot_w - x).to_f64() / pitch)
+    if right == was { return false }
+    c.right.jump(right)
+    c.fit(false)
+    c.draw(mut t)
+    true
+}
+
+/// The button is up.
+pub fn Candles.drop(mut c: Candles) { c.held = 0.0 / 0.0 }
+
+/// The wheel turned by (`dx`, `dy`) units with the pointer at (`px`, `py`):
+/// away from the user is nearer, about the candle under the pointer, and
+/// sideways goes through time. Then call `tick`. False when it is at its end
+/// that way, so that what lies around the chart can scroll.
+pub fn Candles.on_wheel(mut c: Candles, mut t: ovel.core.Tree, px: f32, py: f32, dx: f32, dy: f32) -> bool {
+    let .Some(p) = c.inside(t, px, py) else { return false }
+    if dx != dx || dy != dy || c.list.len() == 0u64 { return false }
+    let before = c.goal()
+    if dx.abs() > dy.abs() {
+        let (right, pitch) = before
+        c.go_to(mut t, right + dx.to_f64() / pitch)
+    } else if dy != 0.0 { c.zoom_by(mut t, -std.f32.clamp(dy / 200.0, -0.5, 0.5).to_f64(), c.place_at(p.0), (c.plot_w - p.0).to_f64()) }
+    c.goal() != before
+}
+
+/// Make candles wider or narrower by the power `by`, while place `at` stays
+/// `far` units from the right edge.
+fn Candles.zoom_by(mut c: Candles, mut t: ovel.core.Tree, by: f64, at: f64, far: f64) {
+    c.pin = (at, far)
+    let goal = std.f64.clamp(c.zoom.goal + by, THIN.ln(), WIDE.ln())
+    if goal == c.zoom.goal { return }
+    let (right, _) = c.now()
+    c.right.jump(right)
+    c.zoom.go(goal)
+    c.fit(false)
+    c.draw(mut t)
+}
+
+/// Glide to where the right edge is at place `right`.
+fn Candles.go_to(mut c: Candles, mut t: ovel.core.Tree, right: f64) {
+    if !c.zoom.part.rests() {
+        let (now, _) = c.goal()
+        c.zoom.jump(c.zoom.goal)
+        c.right.jump(now)
+    }
+    c.right.go(c.held_in(right))
+    c.fit(false)
+    c.draw(mut t)
+}
+
+/// Left and Right go from candle to candle, Home and End to the first and the
+/// last, Page Up and Page Down through time by most of what is in sight, Up
+/// and Down or + and - make candles wider and narrower, and Escape hides the
+/// lines.
+pub fn Candles.on_key(mut c: Candles, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    let n = c.list.len()
+    if focused != c.area || n == 0u64 { return false }
+    let (right, pitch) = c.goal()
+    let across = c.plot_w.to_f64() / pitch
+    if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN || key == 43u32 || key == 61u32 || key == 45u32 {
+        // About the chosen candle if it is in sight, or else the right edge.
+        let (now, width) = c.now()
+        let at = if c.at < n { c.at.to_f64() + 0.5 } else { now }
+        let far = (now - at) * width
+        if far < 0.0 || far > c.plot_w.to_f64() {
+            at = now
+            far = 0.0
+        }
+        c.zoom_by(mut t, if key == ovel.input.KEY_DOWN || key == 45u32 { -0.25 } else { 0.25 }, at, far)
+        return true
+    }
+    if key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN {
+        c.go_to(mut t, right + (if key == ovel.input.KEY_PAGE_UP { -0.8 } else { 0.8 }) * across)
+        return true
+    }
+    if key == ovel.input.KEY_ESCAPE {
+        if c.at == NONE { return false }
+        c.look_at(mut t, NONE, 0.0 / 0.0)
+        return true
+    }
+    let (from, to) = c.seen(right, pitch)
+    let none = c.at >= n
+    let i = if key == ovel.input.KEY_LEFT {
+        if none { std.num.max(to, 1u64) - 1u64 } else { std.num.max(c.at, 1u64) - 1u64 }
+    } else if key == ovel.input.KEY_RIGHT {
+        if none { from } else { std.num.min(c.at + 1u64, n - 1u64) }
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        n - 1u64
+    } else {
+        return false
+    }
+    c.look_at(mut t, i, 0.0 / 0.0)
+    // Bring it in sight, with the one beyond it.
+    let p = i.to_f64()
+    if p + 1.0 > right { c.go_to(mut t, p + 1.0 + AHEAD) } else if p < right - across { c.go_to(mut t, p - 1.0 + across) }
+    true
+}

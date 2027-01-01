@@ -1,0 +1,397 @@
+/// Ovel Ranges — a slider with two thumbs for a span, as the least and the
+/// most one would pay. Small bars behind it can show how many things lie
+/// where, and the values stand over the thumbs.
+namespace ovel.ranges
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const THUMB: f32 = 10.0
+const RAIL_H: f32 = 3.0
+/// How far the shadow of a white thumb reaches past it.
+const SHADE: f32 = 2.0
+/// Between the values and what is under them, and between the two values.
+const GAP: f32 = 3.0
+const APART: f32 = 5.0
+const GLIDE_S: f32 = 0.16
+/// Values are kept within this, where every whole number is exact.
+const MOST: f64 = 1.0e12
+
+/// `v` with `places` digits after its point and a comma between thousands.
+/// What is no number is a dash.
+pub fn written(v: f64, places: u32) -> str {
+    if v != v { return "-" }
+    let unit: u64 = 1u64
+    let digits = std.num.min(places, 6u32)
+    for _ in 0u32..digits { unit = unit * 10u64 }
+    let n = (std.f64.min(v.abs(), MOST) * unit.to_f64() + 0.5).to_u64()
+    let out = std.bytes.Bytes.new()
+    if v < 0.0 && n > 0u64 { out.push_byte(45u8) }
+    let whole = n / unit
+    let group: u64 = 1u64
+    while whole / group >= 1000u64 { group = group * 1000u64 }
+    out.push_u64(whole / group)
+    while group > 1u64 {
+        group = group / 1000u64
+        let three = whole / group % 1000u64
+        out.push_byte(44u8)
+        for d in [three / 100u64, three / 10u64 % 10u64, three % 10u64] { out.push_byte(48u8 + d.to_u8()) }
+    }
+    if digits > 0u32 { out.push_byte(46u8) }
+    while unit > 1u64 {
+        unit = unit / 10u64
+        out.push_byte(48u8 + (n / unit % 10u64).to_u8())
+    }
+    std.text.from_utf8_lossy(out.view_of().to_vec())
+}
+
+/// What a span can be.
+pub struct Scale {
+    least: f64
+    most: f64
+    /// The values there are, counted from `least`; 0 for all. `most` is one of them always.
+    step: f64 = 0.0
+    /// The thumbs come no nearer to each other than this.
+    apart: f64 = 0.0
+    /// How the values are written: digits after the point, and what stands before and after them.
+    places: u32 = 0u32
+    before: str = ""
+    after: str = ""
+}
+
+@derive(Copy, Eq)
+enum Held {
+    Nothing
+    Low
+    High
+    /// Both thumbs are in one place: the way it is dragged says which one.
+    Either
+}
+
+/// A slider with two thumbs. `from` and `to` are its values.
+pub struct RangeSlider {
+    node: u32
+    rail: u32
+    fill: u32
+    /// The thumbs, which take the focus, with the values over them.
+    low: u32
+    high: u32
+    words: (u32, u32)
+    /// Soft nodes under the thumbs, in a look whose thumb is white.
+    shades: (u32, u32)
+    bars: u32
+    /// How high each bar is, from 0 to 1.
+    shares: Vec<f32>
+    from: f64
+    to: f64
+    scale: Scale
+    /// Where the thumbs are, from 0 to 1, and where they go.
+    at: (ovel.motion.Glide, ovel.motion.Glide)
+    held: Held
+    /// From the middle of the held thumb to the pointer, or where the press was.
+    grab: f32
+    rest: u32
+    lit: u32
+}
+
+fn real(v: f64, other: f64) -> f64 { if v != v { other } else { std.f64.clamp(v, -MOST, MOST) } }
+
+/// A span from `from` to `to` on `scale`, `w` units wide. With `counts`, how
+/// many things lie in each of as many equal parts of the scale, bars fill
+/// what `h` leaves between the values and the rail; [] draws none.
+pub fn range_slider(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, move scale: Scale, from: f64, to: f64, counts: [f32], x: f32, y: f32, w: f32, h: f32) -> RangeSlider requires w > THUMB {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let line = ovel.widgets.text_height(t, 1u64)
+    // No more bars than can be told from each other.
+    let n = std.num.min(counts.len(), (0.5 * (w - THUMB)).to_u64())
+    let bars = NO_NODE
+    if n > 0u64 && h > line + GAP + THUMB { bars = t.add_marks(node, layer, n, x, y + line + GAP, w, h - line - GAP - 0.5 * THUMB) }
+    let ry = y + h - 0.5 * (THUMB + RAIL_H)
+    let rail = t.add_node(node, ovel.core.KIND_BOX, layer, x, ry, w, RAIL_H, ovel.render.lerp_rgba(theme.surface_alt, theme.text, 20u32), theme.text)
+    t.set_radius(rail, 100.0)
+    let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, ry, 0.0, RAIL_H, theme.level(), theme.text)
+    let ids = [NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE, NO_NODE]
+    for k in 0..2u64 {
+        ids[k] = t.add_node(node, ovel.core.KIND_TEXT, layer, x, y, 0.0, line, 0u32, theme.text)
+        t.set_paint_only(ids[k], true)
+    }
+    for k in 0..2u64 {
+        if theme.thumb != 0u32 {
+            let s = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, THUMB + 2.0 * SHADE, THUMB + 2.0 * SHADE, 0x0000006Cu32, theme.text)
+            t.set_soft(s, 0.5 * THUMB + SHADE)
+            t.set_paint_only(s, true)
+            ids[2u64 + k] = s
+        }
+        let thumb = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + h - THUMB, THUMB, THUMB, if theme.thumb == 0u32 { theme.text } else { 0xFFFFFFFFu32 }, theme.text)
+        t.set_radius(thumb, 100.0)
+        // Two of them side by side are still two.
+        // A white one has a faint edge too: on white its shadow is not enough.
+        t.set_edge(thumb, if theme.thumb == 0u32 { theme.bg } else { 0x0000002Eu32 })
+        t.set_focusable(thumb, true)
+        ids[4u64 + k] = thumb
+    }
+    let least = real(scale.least, 0.0)
+    let most = real(scale.most, least + 1.0)
+    if most <= least { most = least + 1.0 }
+    let all = most - least
+    scale.least = least
+    scale.most = most
+    scale.step = std.f64.clamp(real(scale.step, 0.0), 0.0, all)
+    scale.apart = std.f64.clamp(real(scale.apart, 0.0), 0.0, all)
+    let still = ovel.motion.glide(0.0, GLIDE_S)
+    let lit = theme.level()
+    let r = RangeSlider {
+        node
+        rail
+        fill
+        low: ids[4]
+        high: ids[5]
+        words: (ids[0], ids[1])
+        shades: (ids[2], ids[3])
+        bars
+        shares: Vec.filled<f32>(n, 0.0)
+        from: least
+        to: most
+        scale
+        at: (still, still)
+        held: .Nothing
+        grab: 0.0
+        rest: ovel.render.lerp_rgba(theme.surface_alt, theme.text, 20u32)
+        lit: ovel.render.lerp_rgba(theme.surface, lit, 150u32)
+    }
+    r.take_counts(counts)
+    r.settle(from, to)
+    r.at = (ovel.motion.glide(r.share(r.from), GLIDE_S), ovel.motion.glide(r.share(r.to), GLIDE_S))
+    r.write(mut t)
+    r.draw(mut t)
+    r
+}
+
+/// Where value `v` is on the scale, from 0 to 1.
+fn RangeSlider.share(r: RangeSlider, v: f64) -> f32 { ((v - r.scale.least) / (r.scale.most - r.scale.least)).to_f32() }
+
+/// The value there is nearest to `v` and not outside `lo` to `hi`.
+fn RangeSlider.nearest(r: RangeSlider, v: f64, lo: f64, hi: f64) -> f64 {
+    let s = r.scale.step
+    let (least, most) = (r.scale.least, r.scale.most)
+    if s == 0.0 { return std.f64.max(std.f64.min(v, hi), lo) }
+    let c = least + ((v - least) / s).round() * s
+    // The end counts as a step, if the last one is a short one too.
+    if c > most || (most - v).abs() < (c - v).abs() { c = most }
+    let slack = s * 1.0e-6
+    if c > hi + slack { c = least + ((hi - least) / s + 1.0e-6).floor() * s }
+    if c < lo - slack { c = least + ((lo - least) / s - 1.0e-6).ceil() * s }
+    std.f64.clamp(c, least, most)
+}
+
+/// Take two values, in order and far enough from each other.
+fn RangeSlider.settle(mut r: RangeSlider, from: f64, to: f64) {
+    let (one, two) = (real(from, r.scale.least), real(to, r.scale.most))
+    let (a, b) = (std.f64.min(one, two), std.f64.max(one, two))
+    r.to = r.nearest(b, r.scale.least + r.scale.apart, r.scale.most)
+    r.from = r.nearest(a, r.scale.least, r.to - r.scale.apart)
+}
+
+/// The thumbs glide to other values.
+pub fn RangeSlider.set(mut r: RangeSlider, mut t: ovel.core.Tree, from: f64, to: f64) {
+    r.settle(from, to)
+    r.go(mut t)
+}
+
+/// Other bars, as many as there were.
+pub fn RangeSlider.set_counts(mut r: RangeSlider, mut t: ovel.core.Tree, counts: [f32]) {
+    r.take_counts(counts)
+    r.draw(mut t)
+}
+
+fn RangeSlider.take_counts(mut r: RangeSlider, counts: [f32]) {
+    let n = r.shares.len()
+    for k in 0..n { r.shares[k] = 0.0 }
+    let most: f32 = 0.0
+    for i in 0..counts.len() {
+        if n == 0u64 || !(counts[i] > 0.0) { continue }
+        // Several parts share a bar where there are too many.
+        let k = i * n / counts.len()
+        r.shares[k] = std.f32.min(r.shares[k] + counts[i], 1.0e30)
+        most = std.f32.max(most, r.shares[k])
+    }
+    if most > 0.0 { for k in 0..n { r.shares[k] = r.shares[k] / most } }
+}
+
+fn RangeSlider.go(mut r: RangeSlider, mut t: ovel.core.Tree) {
+    let (a, b) = r.at
+    a.go(r.share(r.from))
+    b.go(r.share(r.to))
+    r.at = (a, b)
+    r.write(mut t)
+}
+
+pub fn RangeSlider.tick(mut r: RangeSlider, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let (a, b) = r.at
+    if a.rests() && b.rests() { return false }
+    let one = a.step(dt_s)
+    let two = b.step(dt_s)
+    r.at = (a, b)
+    r.draw(mut t)
+    one || two
+}
+
+/// The middle of a thumb at share `k`.
+fn RangeSlider.x_of(r: RangeSlider, t: ovel.core.Tree, k: f32) -> f32 {
+    let i = r.node.to_u64()
+    t.x[i] + 0.5 * THUMB + k * (t.w[i] - THUMB)
+}
+
+fn RangeSlider.text(r: RangeSlider, v: f64) -> str { "${r.scale.before}${written(v, r.scale.places)}${r.scale.after}" }
+
+/// The values as text.
+fn RangeSlider.write(r: RangeSlider, mut t: ovel.core.Tree) {
+    let room = 0.5 * (t.w[r.node.to_u64()] - APART)
+    for (id, v) in [(r.words.0, r.from), (r.words.1, r.to)] { t.set_text(id, ovel.widgets.ellipsized(t, r.text(v), room)) }
+    r.stand_words(mut t)
+}
+
+/// Each value over its thumb, inside the slider, and the two never in one place.
+fn RangeSlider.stand_words(r: RangeSlider, mut t: ovel.core.Tree) {
+    let n = r.node.to_u64()
+    let (left, end, y) = (t.x[n], t.x[n] + t.w[n], t.y[n])
+    let (wa, wb) = (ovel.widgets.text_width(t, t.text(r.words.0)), ovel.widgets.text_width(t, t.text(r.words.1)))
+    let a = std.f32.clamp(r.x_of(t, r.at.0.at) - 0.5 * wa, left, end - wa)
+    let b = std.f32.clamp(r.x_of(t, r.at.1.at) - 0.5 * wb, left, end - wb)
+    let over = a + wa + APART - b
+    if over > 0.0 {
+        a = std.f32.clamp(a - 0.5 * over, left, std.f32.max(end - wb - APART - wa, left))
+        b = a + wa + APART
+    }
+    let h = t.h[r.words.0.to_u64()]
+    let _ = t.set_rect(r.words.0, a, y, wa, h)
+    let _ = t.set_rect(r.words.1, b, y, wb, h)
+}
+
+/// Thumbs, rail and bars where the thumbs are now.
+fn RangeSlider.draw(r: RangeSlider, mut t: ovel.core.Tree) {
+    let n = r.node.to_u64()
+    let (a, b) = (r.x_of(t, r.at.0.at), r.x_of(t, r.at.1.at))
+    let top = t.y[n] + t.h[n] - THUMB
+    let _ = t.set_rect(r.fill, a, t.y[r.fill.to_u64()], b - a, RAIL_H)
+    for (id, shade, x) in [(r.low, r.shades.0, a), (r.high, r.shades.1, b)] {
+        t.move_to(id, x - 0.5 * THUMB, top)
+        if shade != NO_NODE { t.move_to(shade, x - 0.5 * THUMB - SHADE, top - SHADE + 0.5) }
+    }
+    r.stand_words(mut t)
+    if r.bars == NO_NODE { return }
+    let i = r.bars.to_u64()
+    let (foot, room) = (t.y[i] + t.h[i] - 0.5 * RAIL_H - 1.0, t.h[i] - 0.5 * RAIL_H - 1.0)
+    let (x0, pitch) = (r.x_of(t, 0.0), (t.w[n] - THUMB) / r.shares.len().to_f32())
+    let gap = std.f32.max((std.f32.min(1.5, 0.3 * pitch) * t.zoom).round(), 1.0) / t.zoom
+    let list = t.marks_of(r.bars)
+    let changed = false
+    for k in 0..r.shares.len() {
+        let (from, to) = (x0 + k.to_f32() * pitch, x0 + (k + 1u64).to_f32() * pitch)
+        // A bar that the span ends in is lit by as much as is in it.
+        let inside = std.f32.clamp((std.f32.min(b, to) - std.f32.max(a, from)) / pitch, 0.0, 1.0)
+        let high = if r.shares[k] > 0.0 { std.f32.max(r.shares[k] * room, 1.0) } else { 0.0 }
+        let m = ovel.core.box_mark(from + 0.5 * gap, foot - high, pitch - gap, high, std.f32.min(0.75, 0.25 * pitch), ovel.render.lerp_rgba(r.rest, r.lit, (inside * 255.0).round().to_u32()))
+        if t.mark_at(list, k) == m { continue }
+        t.put_mark(list, k, m)
+        changed = true
+    }
+    if changed { t.end_marks(r.bars, list) }
+}
+
+// ------------------------------------------------------------------ the hand
+
+fn RangeSlider.at_pointer(r: RangeSlider, t: ovel.core.Tree, px: f32) -> f32 { px + t.layer_view(t.layer_ids[r.node.to_u64()]).dx }
+
+/// A press on the slider, at `px` of the window: the thumb there is held, and
+/// with none there the nearest one comes. It takes the focus. Then give the
+/// moves to `drag_to`, and call `drop` at the end.
+pub fn RangeSlider.on_press(mut r: RangeSlider, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32, px: f32) -> bool {
+    if !ovel.cards.is_in(t, node, r.node) { return false }
+    let x = r.at_pointer(t, px)
+    let (a, b) = (r.x_of(t, r.at.0.at), r.x_of(t, r.at.1.at))
+    let (to_a, to_b) = ((x - a).abs(), (x - b).abs())
+    let on = std.f32.min(to_a, to_b) <= 0.5 * THUMB
+    r.held = if on && b - a < 1.0 {
+        // At an end only one of them can move.
+        if r.to >= r.scale.most { Held.Low } else if r.from <= r.scale.least { Held.High } else { Held.Either }
+    } else if to_a < to_b || (to_a == to_b && x < a) { Held.Low } else { Held.High }
+    r.grab = if r.held == Held.Either { x } else if on { x - (if r.held == Held.Low { a } else { b }) } else { 0.0 }
+    st.focus(if r.held == Held.High { r.high } else { r.low })
+    if !on {
+        r.move_held(r.value_at(t, x))
+        r.go(mut t)
+    }
+    true
+}
+
+fn RangeSlider.value_at(r: RangeSlider, t: ovel.core.Tree, x: f32) -> f64 {
+    let i = r.node.to_u64()
+    let k = (x - t.x[i] - 0.5 * THUMB).to_f64() / (t.w[i] - THUMB).to_f64()
+    r.scale.least + std.f64.clamp(k, 0.0, 1.0) * (r.scale.most - r.scale.least)
+}
+
+/// The held thumb goes to value `v`, or as far as the other one lets it.
+fn RangeSlider.move_held(mut r: RangeSlider, v: f64) {
+    if r.held == Held.Low { r.from = r.nearest(v, r.scale.least, r.to - r.scale.apart) }
+    if r.held == Held.High { r.to = r.nearest(v, r.from + r.scale.apart, r.scale.most) }
+}
+
+/// The pointer is at `px` with the button down. True when the span changed.
+pub fn RangeSlider.drag_to(mut r: RangeSlider, mut t: ovel.core.Tree, px: f32) -> bool {
+    if px != px || r.held == Held.Nothing { return false }
+    let x = r.at_pointer(t, px)
+    if r.held == Held.Either {
+        if (x - r.grab).abs() < 0.5 { return false }
+        r.held = if x < r.grab { Held.Low } else { Held.High }
+        r.grab = r.grab - r.x_of(t, r.at.0.at)
+    }
+    let was = (r.from, r.to)
+    r.move_held(r.value_at(t, x - r.grab))
+    if was == (r.from, r.to) { return false }
+    // It is at the hand; only from step to step does it glide.
+    if r.scale.step > 0.0 {
+        r.go(mut t)
+        return true
+    }
+    let (a, b) = r.at
+    a.jump(r.share(r.from))
+    b.jump(r.share(r.to))
+    r.at = (a, b)
+    r.write(mut t)
+    r.draw(mut t)
+    true
+}
+
+/// The button is up.
+pub fn RangeSlider.drop(mut r: RangeSlider) { r.held = .Nothing }
+
+/// The arrows move the thumb with the focus by a step, or by a hundredth of
+/// the scale without steps, Page Up and Page Down by ten, Home and End as
+/// far as it goes.
+pub fn RangeSlider.on_key(mut r: RangeSlider, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != r.low && focused != r.high { return false }
+    let low = focused == r.low
+    let one = if r.scale.step > 0.0 { r.scale.step } else { 0.01 * (r.scale.most - r.scale.least) }
+    let v = if low { r.from } else { r.to }
+    let goal = if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_DOWN {
+        // From the end back to the last whole step, which may be nearer than one.
+        if r.scale.step > 0.0 { r.scale.least + (((v - r.scale.least) / one - 1.0e-6).ceil() - 1.0) * one } else { v - one }
+    } else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_UP {
+        v + one
+    } else if key == ovel.input.KEY_PAGE_DOWN {
+        v - 10.0 * one
+    } else if key == ovel.input.KEY_PAGE_UP {
+        v + 10.0 * one
+    } else if key == ovel.input.KEY_HOME {
+        r.scale.least
+    } else if key == ovel.input.KEY_END {
+        r.scale.most
+    } else {
+        return false
+    }
+    let held = r.held
+    r.held = if low { Held.Low } else { Held.High }
+    r.move_held(goal)
+    r.held = held
+    r.go(mut t)
+    true
+}

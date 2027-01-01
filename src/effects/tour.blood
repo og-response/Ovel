@@ -1,0 +1,522 @@
+/// Ovel Tour — a walk over an app for someone who is new to it. All of the
+/// app dims but for one place, which a card beside it tells about; the light
+/// then glides to the next place.
+///
+/// Make it after everything that it goes over. While `on` is true it takes
+/// every key and click, so ask it first, and call its `tick` at each frame:
+/// the light follows a place that moves, and at rest it writes nothing.
+///
+///     tour.start(mut t, mut st)
+///     if tour.on { let _ = tour.on_key(mut t, mut st, key, mods) }
+///     if tour.take_end() is .Some(seen) { ... }
+namespace ovel.tour
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+const GLIDE_S: f32 = 0.45
+/// How long a card takes to go, and to come.
+const GO_S: f32 = 0.1
+const COME_S: f32 = 0.22
+/// From the place to the edge of the light, and from there to the card.
+const ROOM: f32 = 3.0
+const GAP: f32 = 6.0
+/// What the card keeps free at the edges of the app.
+const RIM: f32 = 6.0
+const PAD: f32 = 9.0
+const CARD_W: f32 = 132.0
+const BUTTON_H: f32 = 15.0
+/// More stops than this are counted in figures.
+const MOST_DOTS: u64 = 8u64
+const PITCH: f32 = 6.5
+
+const BELOW: u8 = 0u8
+const ABOVE: u8 = 1u8
+const RIGHT: u8 = 2u8
+const LEFT: u8 = 3u8
+/// Beside no place: in the middle of the app, or over a place that fills it.
+const MIDDLE: u8 = 4u8
+
+/// One place to stop at: the node there, and what the card says. The card
+/// stands in the middle of the app for `NO_NODE`, as for a greeting.
+pub struct Stop {
+    target: u32
+    title: str
+    text: str
+}
+
+/// The words on the buttons.
+pub struct Words {
+    back: str
+    next: str
+    done: str
+    skip: str
+}
+
+pub fn words() -> Words { Words { back: "Back", next: "Next", done: "Done", skip: "Skip" } }
+
+/// A corner, a width and a height.
+@derive(Copy, Eq, Show)
+struct Box4 {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+pub struct Tour {
+    /// It is over the app and takes the keys and the clicks.
+    on: bool
+    /// The stop it is at.
+    at: u64
+    stops: Vec<Stop>
+    words: Words
+    node: u32
+    layer: u16
+    /// Holds what dims: four boxes around the light and its four corners.
+    veil: u32
+    dims: Vec<u32>
+    corners: Vec<u32>
+    ring: u32
+    card: u32
+    shadow: u32
+    face: u32
+    title: u32
+    text: u32
+    dots: Vec<u32>
+    pill: u32
+    figures: u32
+    back: u32
+    next: u32
+    skip: u32
+    /// The corner of the light, in whole pixels.
+    round: f32
+    /// The light as it is drawn, and where it set out from.
+    hole: Box4
+    from: Box4
+    way: ovel.motion.Glide
+    /// The place could be seen at the last look.
+    seen: bool
+    side: u8
+    shade: ovel.motion.Glide
+    slide: ovel.motion.Glide
+    /// The stop that the card tells of, and how much of it is there.
+    told: u64
+    there: f32
+    high: f32
+    before: u32
+    end: Option<bool>
+    moved: bool
+}
+
+fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+/// A tour over the box `w` by `h` at (`x`, `y`), which is the app. It is
+/// hidden until `start`.
+pub fn tour(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, move stops: Vec<Stop>, move words: Words, x: f32, y: f32, w: f32, h: f32) -> Tour requires w > 0.0 && h > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, 0u32)
+    let veil = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, 0u32, 0u32)
+    // Dark over a light app too: a pale veil would not read as shade.
+    // In a dark one the app stays readable, and the light itself is a little lighter.
+    let dim = if theme.is_dark() { ovel.display.with_alpha(theme.bg, 118u32) } else { ovel.display.with_alpha(theme.text, 128u32) }
+    let round = (std.f32.clamp(theme.radius + 1.0, 4.0, 7.0) * t.zoom).round() / t.zoom
+    let dims = Vec.with_capacity<u32>(4u64)
+    let corners = Vec.with_capacity<u32>(4u64)
+    for _ in 0..4u64 { dims.push(t.add_node(veil, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, dim, 0u32)) }
+    for k in 0..4u64 {
+        let id = t.add_node(veil, ovel.core.KIND_PATH, layer, x, y, round, round, 0u32, dim)
+        t.set_path(id, corner(k, round))
+        corners.push(id)
+    }
+    let ring = t.add_node(veil, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, if theme.is_dark() { ovel.display.with_alpha(theme.text, 26u32) } else { 0u32 }, 0u32)
+    t.set_edge(ring, theme.accent)
+    let th = theme.lifted()
+    let card = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, CARD_W, 0.0, 0u32, 0u32)
+    t.set_group(card, true)
+    let shadow = ovel.widgets.shadow(mut t, card, layer, th, x, y, CARD_W, 0.0)
+    let face = ovel.widgets.sheet(mut t, card, layer, th, x, y, CARD_W, 0.0, std.f32.min(th.card_corner(7.0), 11.0), th.surface).node_id
+    let title = ovel.widgets.label_in(mut t, card, layer, th, ovel.core.FONT_STRONG, "", x, y).node_id
+    let text = t.add_node(card, ovel.core.KIND_TEXT, layer, x, y, 0.0, 0.0, 0u32, th.text_muted)
+    let dots = Vec.with_capacity<u32>(MOST_DOTS)
+    if stops.len() > 1u64 && stops.len() <= MOST_DOTS {
+        for _ in 0..stops.len() {
+            let d = t.add_node(card, ovel.core.KIND_BOX, layer, x, y, 3.0, 3.0, ovel.render.lerp_rgba(th.surface, th.text_muted, 110u32), 0u32)
+            t.set_radius(d, 100.0)
+            dots.push(d)
+        }
+    }
+    let pill = t.add_node(card, ovel.core.KIND_BOX, layer, x, y, PITCH, 3.0, th.level(), 0u32)
+    t.set_radius(pill, 100.0)
+    t.set_visible(pill, dots.len() > 0u64)
+    let figures = ovel.widgets.label(mut t, card, layer, th, "", x, y).node_id
+    t.set_fg(figures, th.text_muted)
+    t.set_visible(figures, stops.len() > MOST_DOTS)
+    let skip = ovel.widgets.button_tone(mut t, card, layer, th, words.skip, 0.0, BUTTON_H, ovel.widgets.BUTTON_GHOST).node_id
+    t.set_fg(skip, th.text_muted)
+    let back = ovel.widgets.button_tone(mut t, card, layer, th, words.back, 0.0, BUTTON_H, ovel.widgets.BUTTON_SECONDARY).node_id
+    let next = ovel.widgets.button(mut t, card, layer, th, words.next, 0.0, BUTTON_H).node_id
+    for id in [skip, back, next] { t.set_radius(id, std.f32.min(th.radius, 0.5 * BUTTON_H)) }
+    t.set_visible(node, false)
+    Tour {
+        on: false, at: 0u64, stops, words, node, layer, veil, dims, corners, ring, card, shadow, face, title, text, dots, pill, figures, back, next, skip
+        round, hole: Box4 { x, y, w, h }, from: Box4 { x, y, w, h }, way: ovel.motion.glide(1.0, GLIDE_S), seen: false, side: MIDDLE
+        shade: ovel.motion.glide(0.0, 0.24), slide: ovel.motion.glide(0.0, 0.3), told: 0u64, there: 0.0, high: 0.0, before: NO_NODE, end: .None, moved: false
+    }
+}
+
+/// What a round corner of the light leaves dark of its square: the corner at
+/// the top left, top right, bottom right and bottom left.
+fn corner(k: u64, r: f32) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    p.comes_back()
+    let (right, low) = (k == 1u64 || k == 2u64, k >= 2u64)
+    p.point(if right { r } else { 0.0 }, if low { r } else { 0.0 })
+    for i in 0..=12u64 {
+        let (x, y) = ovel.path.on_circle(if right { 0.0 } else { r }, if low { 0.0 } else { r }, r, ((k + 3u64) % 4u64).to_f32() * 0.25 + i.to_f32() / 48.0)
+        p.point(x, y)
+    }
+    p.close()
+    p
+}
+
+// ------------------------------------------------------------------ the walk
+
+/// Begin at the first stop. The focus goes to the card, and back to where it
+/// was at the end. Nothing happens without stops, or while it is on.
+pub fn Tour.start(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if r.on || r.stops.len() == 0u64 { return }
+    r.on = true
+    r.at = 0u64
+    r.told = 0u64
+    r.there = 0.0
+    r.end = .None
+    r.moved = true
+    r.before = st.focused
+    // It may begin again while the shade of the last time still goes.
+    r.let_through(mut t, false)
+    // The light closes in from all of the app.
+    r.hole = r.app(t)
+    r.from = r.hole
+    r.seen = r.place(t) is .Some(_)
+    r.way.jump(0.0)
+    r.way.go(1.0)
+    r.slide.jump(0.0)
+    r.shade.go(1.0)
+    t.set_visible(r.node, true)
+    t.set_visible(r.card, true)
+    t.set_opacity(r.card, 0.0)
+    t.set_opacity(r.veil, r.shade.at)
+    r.side = MIDDLE
+    r.write(mut t)
+    r.put_hole(mut t)
+    r.put_card(mut t)
+    st.focus(r.next)
+}
+
+/// Go to stop `i`. One that is not there changes nothing.
+pub fn Tour.go(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState, i: u64) {
+    if !r.on || i >= r.stops.len() || i == r.at { return }
+    r.at = i
+    r.moved = true
+    r.slide.go(i.to_f32())
+    r.set_out(t)
+    // The buttons are those of the new stop at once: the keys may be faster than the card.
+    t.set_visible(r.back, i > 0u64)
+    t.set_visible(r.skip, i + 1u64 < r.stops.len())
+    if !t.can_focus(st.focused) || !ovel.cards.is_in(t, st.focused, r.card) { st.focus(r.next) }
+}
+
+/// The next stop, or the end after the last.
+pub fn Tour.forward(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if r.at + 1u64 < r.stops.len() { r.go(mut t, mut st, r.at + 1u64) } else { r.finish(mut t, mut st, true) }
+}
+
+pub fn Tour.backward(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if r.at > 0u64 { r.go(mut t, mut st, r.at - 1u64) }
+}
+
+/// End it: `seen` says whether that is after the last stop.
+pub fn Tour.finish(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState, seen: bool) {
+    if !r.on { return }
+    r.on = false
+    r.end = .Some(seen)
+    r.shade.go(0.0)
+    t.set_visible(r.card, false)
+    // The app can be used while the shade still goes.
+    r.let_through(mut t, true)
+    let b = r.before
+    st.focus(if b != NO_NODE && b.to_u64() < t.len() && t.can_focus(b) { b } else { NO_NODE })
+}
+
+/// True or false once after it ended: whether all of it was seen.
+pub fn Tour.take_end(mut r: Tour) -> Option<bool> {
+    let e = r.end
+    r.end = .None
+    e
+}
+
+/// The stop that it came to, once: for an app that has to open a page or
+/// scroll before its place can be seen.
+pub fn Tour.take_stop(mut r: Tour) -> Option<u64> {
+    if !r.moved { return .None }
+    r.moved = false
+    .Some(r.at)
+}
+
+/// The app has another size or place.
+pub fn Tour.resize(mut r: Tour, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) requires w > 0.0 && h > 0.0 {
+    if !t.set_rect(r.node, x, y, w, h) || !r.on { return }
+    if r.told == r.at { r.write(mut t) }
+    r.put_hole(mut t)
+    r.put_card(mut t)
+}
+
+fn Tour.let_through(r: Tour, mut t: ovel.core.Tree, on: bool) {
+    t.set_paint_only(r.node, on)
+    for d in r.dims { t.set_paint_only(d, on) }
+    for c in r.corners { t.set_paint_only(c, on) }
+    t.set_paint_only(r.ring, on)
+}
+
+// ------------------------------------------------------------------ input
+
+/// A click anywhere while it is on is its own. The focus comes back to the
+/// card when the press took it away.
+pub fn Tour.on_click(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    if !r.on { return false }
+    if !ovel.cards.is_in(t, st.focused, r.card) { st.focus(r.next) }
+    if node == r.next { r.forward(mut t, mut st) } else if node == r.back { r.backward(mut t, mut st) } else if node == r.skip { r.finish(mut t, mut st, false) }
+    true
+}
+
+/// The arrows go on and back, Home and End to the first and the last stop,
+/// Enter and Space press the button that has the focus, Tab goes round the
+/// buttons, and Escape ends it. Other keys do nothing, in the app either.
+pub fn Tour.on_key(mut r: Tour, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    if !r.on { return false }
+    if key == ovel.input.KEY_ESCAPE {
+        r.finish(mut t, mut st, false)
+    } else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_DOWN {
+        // An arrow that is held down stops at the last one.
+        if r.at + 1u64 < r.stops.len() { r.forward(mut t, mut st) }
+    } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_UP {
+        r.backward(mut t, mut st)
+    } else if key == ovel.input.KEY_HOME {
+        r.go(mut t, mut st, 0u64)
+    } else if key == ovel.input.KEY_END {
+        r.go(mut t, mut st, r.stops.len() - 1u64)
+    } else if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        if st.focused == r.back { r.backward(mut t, mut st) } else if st.focused == r.skip { r.finish(mut t, mut st, false) } else { r.forward(mut t, mut st) }
+    } else if key == ovel.input.KEY_TAB {
+        let ring = [r.skip, r.back, r.next]
+        let i: u64 = 2u64
+        for k in 0..3u64 { if ring[k] == st.focused { i = k } }
+        for _ in 0..3u64 {
+            i = if (mods & ovel.input.MOD_SHIFT) != 0u8 { (i + 2u64) % 3u64 } else { (i + 1u64) % 3u64 }
+            if t.can_focus(ring[i]) { break }
+        }
+        st.focus(ring[i])
+    }
+    true
+}
+
+// ------------------------------------------------------------------ where the light is
+
+fn Tour.app(r: Tour, t: ovel.core.Tree) -> Box4 {
+    let i = r.node.to_u64()
+    Box4 { x: t.x[i], y: t.y[i], w: t.w[i], h: t.h[i] }
+}
+
+/// The place of the current stop with some room around it, as far as it can
+/// be seen in the app. `.None` when it is hidden, scrolled away or not there.
+fn Tour.place(r: Tour, t: ovel.core.Tree) -> Option<Box4> {
+    let id = r.stops[r.at].target
+    if id == NO_NODE || id.to_u64() >= t.len() || !t.shown(id) { return .None }
+    let up = id
+    while up != NO_NODE {
+        if t.opacity[up.to_u64()] <= 0.0 { return .None }
+        up = t.parents[up.to_u64()]
+    }
+    let i = id.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let own = t.layer_view(r.layer)
+    let (sx, sy) = (t.x[i] - v.dx, t.y[i] - v.dy)
+    let (ax, ay) = (std.f32.max(sx, v.x0), std.f32.max(sy, v.y0))
+    let (bx, by) = (std.f32.min(sx + t.w[i], v.x1), std.f32.min(sy + t.h[i], v.y1))
+    let app = r.app(t)
+    let (x0, y0) = (std.f32.max(ax + own.dx - ROOM, app.x), std.f32.max(ay + own.dy - ROOM, app.y))
+    let (x1, y1) = (std.f32.min(bx + own.dx + ROOM, app.x + app.w), std.f32.min(by + own.dy + ROOM, app.y + app.h))
+    // Written so that a place that is not a number is none.
+    if !(t.w[i] > 0.0 && t.h[i] > 0.0 && sx == sx && sy == sy) { return .None }
+    if !(bx > ax && by > ay && x1 - x0 > ROOM && y1 - y0 > ROOM) { return .None }
+    .Some(Box4 { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// The light leaves for the place as it is from now on.
+fn Tour.set_out(mut r: Tour, t: ovel.core.Tree) {
+    let to = r.place(t)
+    r.seen = to is .Some(_)
+    r.from = r.hole
+    // A light that was out opens in the middle of the new place.
+    if r.hole.w <= 0.0 && to is .Some(b) { r.from = Box4 { x: b.x + 0.5 * b.w, y: b.y + 0.5 * b.h, w: 0.0, h: 0.0 } }
+    r.way.jump(0.0)
+    r.way.go(1.0)
+}
+
+/// Dim all but the light. Its edges are on whole pixels, so that no seam
+/// shows between the boxes and the corners.
+fn Tour.put_hole(r: Tour, mut t: ovel.core.Tree) {
+    let a = r.app(t)
+    let q = t.zoom
+    let (x0, y0) = (std.f32.clamp((r.hole.x * q).round() / q, a.x, a.x + a.w), std.f32.clamp((r.hole.y * q).round() / q, a.y, a.y + a.h))
+    let (x1, y1) = (std.f32.clamp(((r.hole.x + r.hole.w) * q).round() / q, x0, a.x + a.w), std.f32.clamp(((r.hole.y + r.hole.h) * q).round() / q, y0, a.y + a.h))
+    let _ = t.set_rect(r.dims[0], a.x, a.y, a.w, y0 - a.y)
+    let _ = t.set_rect(r.dims[1], a.x, y1, a.w, a.y + a.h - y1)
+    let _ = t.set_rect(r.dims[2], a.x, y0, x0 - a.x, y1 - y0)
+    let _ = t.set_rect(r.dims[3], x1, y0, a.x + a.w - x1, y1 - y0)
+    let s = r.round
+    let fits = x1 - x0 >= 2.0 * s && y1 - y0 >= 2.0 * s
+    for (k, cx, cy) in [(0u64, x0, y0), (1u64, x1 - s, y0), (2u64, x1 - s, y1 - s), (3u64, x0, y1 - s)] {
+        t.set_visible(r.corners[k], fits)
+        if fits { t.move_to(r.corners[k], cx, cy) }
+    }
+    let _ = t.set_rect(r.ring, x0, y0, x1 - x0, y1 - y0)
+    t.set_radius(r.ring, if fits { s } else { 0.0 })
+    t.set_visible(r.ring, x1 > x0 && y1 > y0)
+}
+
+// ------------------------------------------------------------------ the card
+
+/// Have the card tell of the current stop, and as tall as that takes.
+fn Tour.write(mut r: Tour, mut t: ovel.core.Tree) {
+    r.told = r.at
+    let a = r.app(t)
+    let n = r.stops.len()
+    let wide = std.f32.min(CARD_W, std.f32.max(a.w - 2.0 * RIM, 60.0))
+    let line = ovel.widgets.text_height(t, 1u64)
+    let inner = wide - 2.0 * PAD + 2.0 * t.fonts[ovel.core.FONT_UI].pad
+    // The bold letters of a title are a little wider than those it is measured with.
+    t.set_text(r.title, ovel.widgets.ellipsized(t, r.stops[r.at].title, 0.92 * inner))
+    t.set_text(r.text, r.stops[r.at].text)
+    let free = a.h - 2.0 * RIM - 2.0 * PAD - line - 6.0 - BUTTON_H
+    let lines = if r.stops[r.at].text.len() == 0u64 { 0u64 } else { ovel.widgets.wrapped_lines(t, r.stops[r.at].text, inner) }
+    let high = if lines == 0u64 { 0.0 } else { ovel.widgets.text_height(t, lines) }
+    let high = std.f32.max(std.f32.min(high, free), 0.0)
+    let _ = t.set_rect(r.title, t.x[r.title.to_u64()], t.y[r.title.to_u64()], inner + 4.0, line)
+    let _ = t.set_rect(r.text, t.x[r.text.to_u64()], t.y[r.text.to_u64()], inner, high)
+    r.high = 2.0 * PAD - 2.0 + line + high + 6.0 + BUTTON_H
+    t.set_text(r.figures, "${r.at + 1u64} / $n")
+    t.set_text(r.next, if r.at + 1u64 == n { r.words.done } else { r.words.next })
+    t.set_visible(r.back, r.at > 0u64)
+    t.set_visible(r.skip, r.at + 1u64 < n)
+    let _ = t.set_rect(r.card, t.x[r.card.to_u64()], t.y[r.card.to_u64()], wide, r.high)
+}
+
+/// The side of the place that the card goes to. It stays at the one it is at
+/// while that has room, so it does not jump about a place that moves.
+fn Tour.side_for(r: Tour, a: Box4, b: Box4, w: f32, h: f32) -> u8 {
+    if fits_at(r.side, a, b, w, h) { return r.side }
+    for s in [BELOW, RIGHT, LEFT, ABOVE] { if fits_at(s, a, b, w, h) { return s } }
+    MIDDLE
+}
+
+fn fits_at(side: u8, a: Box4, b: Box4, w: f32, h: f32) -> bool {
+    if side == BELOW { return b.y + b.h + GAP + h + RIM <= a.y + a.h }
+    if side == ABOVE { return b.y - GAP - h - RIM >= a.y }
+    if side == RIGHT { return b.x + b.w + GAP + w + RIM <= a.x + a.w }
+    side == LEFT && b.x - GAP - w - RIM >= a.x
+}
+
+/// Put the card beside the place, where there is room for it.
+fn Tour.put_card(mut r: Tour, mut t: ovel.core.Tree) {
+    let a = r.app(t)
+    let c = r.card.to_u64()
+    let (w, h) = (t.w[c], t.h[c])
+    let (x, y) = (a.x + 0.5 * (a.w - w), a.y + 0.5 * (a.h - h))
+    if r.place(t) is .Some(b) {
+        r.side = r.side_for(a, b, w, h)
+        x = b.x + 0.5 * (b.w - w)
+        y = b.y + 0.5 * (b.h - h)
+        if r.side == BELOW { y = b.y + b.h + GAP } else if r.side == ABOVE { y = b.y - GAP - h } else if r.side == RIGHT { x = b.x + b.w + GAP } else if r.side == LEFT { x = b.x - GAP - w } else { y = a.y + a.h - h - RIM }
+    } else {
+        r.side = MIDDLE
+    }
+    let q = t.zoom
+    let x = (std.f32.max(std.f32.min(x, a.x + a.w - w - RIM), a.x + std.f32.min(RIM, std.f32.max(0.5 * (a.w - w), 0.0))) * q).round() / q
+    let y = (std.f32.max(std.f32.min(y, a.y + a.h - h - RIM), a.y + RIM) * q).round() / q
+    t.move_to(r.card, x, y)
+    let _ = t.set_rect(r.face, x, y, w, h)
+    ovel.widgets.place_shadow(mut t, r.shadow, x, y, w, h)
+    let pad = t.fonts[ovel.core.FONT_UI].pad
+    t.move_to(r.title, x + PAD - pad, y + PAD - 2.0)
+    let line = ovel.widgets.text_height(t, 1u64)
+    t.move_to(r.text, x + PAD - pad, y + PAD - 1.0 + line)
+    // The foot: the count at the left, and the buttons from the right.
+    let foot = y + h - PAD - BUTTON_H + 2.0
+    let pen = x + w - PAD + 2.0
+    for id in [r.next, r.back, r.skip] {
+        if (t.flags[id.to_u64()] & ovel.core.FLAG_VISIBLE) == 0u8 { continue }
+        // The first button has the same width on the last stop, so it stays under the pointer.
+        let s = if id == r.next { std.f32.max(ovel.widgets.face_width(t, ovel.core.FONT_STRONG, r.words.next), ovel.widgets.face_width(t, ovel.core.FONT_STRONG, r.words.done)) } else { ovel.widgets.face_width(t, ovel.core.FONT_STRONG, t.text(id)) }
+        let bw = s + (if id == r.skip { 2.0 } else { 9.0 })
+        pen = pen - bw
+        let _ = t.set_rect(id, pen, foot, bw, BUTTON_H)
+        pen = pen - 3.0
+    }
+    let mid = foot + 0.5 * BUTTON_H
+    for k in 0..r.dots.len() { t.move_to(r.dots[k], x + PAD + 0.5 * (PITCH - 3.0) + k.to_f32() * PITCH, mid - 1.5) }
+    r.put_pill(mut t)
+    let _ = t.set_rect(r.figures, x + PAD - pad, mid - 0.5 * line, ovel.widgets.text_width(t, t.text(r.figures)), line)
+}
+
+fn Tour.put_pill(r: Tour, mut t: ovel.core.Tree) {
+    if r.dots.len() == 0u64 { return }
+    let d = r.dots[0].to_u64()
+    t.move_to(r.pill, t.x[d] - 0.5 * (PITCH - 3.0) + r.slide.at * PITCH, t.y[d])
+}
+
+// ------------------------------------------------------------------ time
+
+/// Let `dt_s` pass, and look where the place is now. True while something of
+/// the tour moves by itself.
+pub fn Tour.tick(mut r: Tour, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let dt = if dt_s > 0.0 { std.f32.min(dt_s, 0.25) } else { 0.0 }
+    let fades = false
+    if !r.shade.rests() {
+        fades = r.shade.step(dt)
+        t.set_opacity(r.veil, r.shade.at)
+        if !r.on && !fades {
+            t.set_visible(r.node, false)
+            r.let_through(mut t, false)
+        }
+    }
+    if !r.on { return fades }
+    let to = r.place(t)
+    // It came into view or went out of it: the light opens, or closes, on a way.
+    if (to is .Some(_)) != r.seen { r.set_out(t) }
+    let goes = r.way.step(dt)
+    let goal = if to is .Some(b) { b } else { Box4 { x: r.from.x + 0.5 * r.from.w, y: r.from.y + 0.5 * r.from.h, w: 0.0, h: 0.0 } }
+    let k = r.way.at
+    let hole = if goes { Box4 { x: mix(r.from.x, goal.x, k), y: mix(r.from.y, goal.y, k), w: mix(r.from.w, goal.w, k), h: mix(r.from.h, goal.h, k) } } else { goal }
+    if hole != r.hole {
+        r.hole = hole
+        r.put_hole(mut t)
+    }
+    let slid = !r.slide.rests()
+    let slides = r.slide.step(dt)
+    if r.told != r.at {
+        // The old card goes where it is, and the new one comes at its place.
+        r.there = r.there - dt / GO_S
+        if r.there <= 0.0 {
+            r.there = 0.0
+            r.write(mut t)
+            r.side = MIDDLE
+            r.put_card(mut t)
+        }
+    } else {
+        r.there = std.f32.min(r.there + dt / COME_S, 1.0)
+        r.put_card(mut t)
+    }
+    if slid { r.put_pill(mut t) }
+    t.set_opacity(r.card, ovel.motion.ease_out(r.there))
+    fades || goes || slides || r.told != r.at || r.there < 1.0
+}

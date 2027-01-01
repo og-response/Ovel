@@ -1,0 +1,326 @@
+// The price chart of candles.blood.
+namespace ovel.candles_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x0B0C0EFFu32
+/// Monday, the fourth of January 2027, at midnight.
+const START: i64 = 1799020800i64
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn one(i: u64, step: i64, open: f64, close: f64) -> ovel.candles.Candle {
+    ovel.candles.Candle { time: START + i.to_i64() * step, open, close, high: std.f64.max(open, close) + 1.0, low: std.f64.min(open, close) - 1.0, volume: 100.0 + (i % 5u64).to_f64() }
+}
+
+/// `n` candles `step` seconds apart, which go up and down by turns.
+fn many(n: u64, step: i64) -> Vec<ovel.candles.Candle> {
+    let out = Vec.with_capacity<ovel.candles.Candle>(n)
+    for i in 0..n {
+        let v = 100.0 + (i * 7u64 % 23u64).to_f64()
+        out.push(one(i, step, v, if i % 2u64 == 0u64 { v + 3.0 } else { v - 3.0 }))
+    }
+    out
+}
+
+fn made(mut t: ovel.core.Tree, list: [ovel.candles.Candle], means: [u64]) -> ovel.candles.Candles {
+    ovel.candles.candles(mut t, NO, 0u16, theme(), list, 2u32, means, 10.0, 10.0, 300.0, 160.0)
+}
+
+fn rest(mut c: ovel.candles.Candles, mut t: ovel.core.Tree) { while c.tick(mut t, 0.016) {} }
+
+/// The marks of candle `i`.
+fn parts(t: ovel.core.Tree, c: ovel.candles.Candles, i: u64) -> Vec<ovel.core.Mark> {
+    let list = t.marks_of(c.bodies)
+    let out = Vec.new<ovel.core.Mark>()
+    for p in 0..6u64 { out.push(t.mark_at(list, i % c.room * 6u64 + p)) }
+    out
+}
+
+/// The times under the plot that are shown, from the left.
+fn names(t: ovel.core.Tree, c: ovel.candles.Candles) -> str {
+    let out = ""
+    for id in c.times { if t.shown(id) { out = "${out}${t.text_str(id)}|" } }
+    out
+}
+
+fn same(a: [ovel.core.Mark], b: [ovel.core.Mark]) -> bool {
+    for k in 0..a.len() { if (a[k].color & 255u32) != 0u32 || (b[k].color & 255u32) != 0u32 { if a[k] != b[k] { return false } } }
+    a.len() == b.len()
+}
+
+test "a candle that rose is hollow and one that fell is full" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(4.0)
+    let c = made(mut t, [one(0u64, 60i64, 100.0, 110.0), one(1u64, 60i64, 110.0, 100.0)], [])
+    let (up, down) = (parts(t, c, 0u64), parts(t, c, 1u64))
+    // Two parts of a wick, and four sides, or one box.
+    assert up[5] != ovel.core.NO_MARK && up[0].color == theme().ok && up[2].d < 1.0
+    assert down[3] == ovel.core.NO_MARK && down[2].d > 20.0 && down[2].color == theme().danger
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(1280u32, 720u32, BG)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, BG)
+    let y = (c.y_of(104.0) * 4.0).to_u32()
+    assert fb.pixel_at((c.x_of(t, 0u64) * 4.0).to_u32(), y) != theme().ok && fb.pixel_at((c.x_of(t, 1u64) * 4.0).to_u32(), y) == theme().danger
+    assert fb.pixel_at((up[4].a * 4.0).round().to_u32(), y) == theme().ok
+    // Opened and closed at one price: a line, and the prices keep some air.
+    let flat = made(mut t, [ovel.candles.Candle { time: START, open: 5.0, high: 5.0, low: 5.0, close: 5.0 }], [])
+    assert parts(t, flat, 0u64)[2].d > 0.0 && flat.high.at > 5.0 && flat.low.at < 5.0 && !flat.has_volume
+}
+
+test "ten thousand candles cost no more marks than a hundred" {
+    let (t, u) = (ovel.core.Tree.new(), ovel.core.Tree.new())
+    let a = made(mut t, many(100u64, 60i64), [9u64])
+    let b = made(mut u, many(10000u64, 60i64), [9u64])
+    assert t.len() == u.len() && a.room == b.room && b.room < 210u64
+    let shown: u64 = 0u64
+    for i in 0..b.room { if u.mark_at(u.marks_of(b.bodies), i * 6u64) != ovel.core.NO_MARK { shown = shown + 1u64 } }
+    assert shown < 70u64 && shown > 40u64
+}
+
+test "the last one may change, newer ones go on, older ones are refused" {
+    let t = ovel.core.Tree.new()
+    let c = made(mut t, many(200u64, 60i64), [5u64])
+    let _ = written(mut t)
+    assert !c.tick(mut t, 0.016) && written(mut t) == 0u64
+    let last = c.list[199]
+    // A change of the last one inside the range: its own marks and few words.
+    let next = ovel.candles.Candle { close: last.close + 0.5, ..last }
+    let marks = t.marks_of(c.bodies)
+    assert c.put(mut t, next) && c.list.len() == 200u64 && !c.tick(mut t, 0.016)
+    assert t.marks[marks].put.len() <= 6u64 && written(mut t) < 9u64
+    assert t.text_str(c.last_tag) == ovel.ranges.written(next.close, 2u32)
+    assert c.put(mut t, next) && written(mut t) == 0u64
+    // The chart goes along with a new one.
+    let was = c.right.at
+    assert c.put(mut t, one(200u64, 60i64, 110.0, 111.0)) && c.list.len() == 201u64
+    rest(mut c, mut t)
+    assert c.right.at == was + 1.0
+    assert !c.put(mut t, last) && c.list.len() == 201u64
+    // Not when one looks at the past.
+    let _ = c.on_key(mut t, c.area, ovel.input.KEY_PAGE_UP)
+    rest(mut c, mut t)
+    let there = c.right.at
+    assert there < was - 20.0 && c.put(mut t, one(201u64, 60i64, 110.0, 111.0))
+    rest(mut c, mut t)
+    assert c.right.at == there
+}
+
+test "means: each is of the last few closes, also after thousands and a change" {
+    let t = ovel.core.Tree.new()
+    let list = many(3000u64, 60i64)
+    let c = made(mut t, list, [7u64, 50u64])
+    let _ = c.put(mut t, ovel.candles.Candle { close: 101.5, ..list[2999] })
+    for (s, span) in [(0u64, 7u64), (1u64, 50u64)] {
+        for i in [span - 1u64, span, 1234u64, 2998u64, 2999u64] {
+            let sum: f64 = 0.0
+            for k in i + 1u64 - span..=i { sum = sum + c.list[k].close }
+            assert (c.means[s].values[i] - sum / span.to_f64()).abs() < 1.0e-9
+        }
+        let early = c.means[s].values[span - 2u64]
+        assert early != early
+    }
+    // A gap is left out of it.
+    let none = 0.0f64 / 0.0
+    let g = made(mut t, [one(0u64, 60i64, 1.0, 2.0), ovel.candles.Candle { close: none, ..one(1u64, 60i64, 1.0, 2.0) }, one(2u64, 60i64, 1.0, 6.0)], [3u64])
+    assert g.means[0].values[2] == 4.0 && parts(t, g, 1u64)[2] == ovel.core.NO_MARK
+}
+
+test "the wheel: what is under the pointer stays there, all the way" {
+    let t = ovel.core.Tree.new()
+    let c = made(mut t, many(1000u64, 60i64), [])
+    let _ = c.on_key(mut t, c.area, ovel.input.KEY_PAGE_UP)
+    rest(mut c, mut t)
+    let at = c.place_at(90.0)
+    let (_, wide) = c.now()
+    assert c.on_wheel(mut t, 100.0, 60.0, 0.0, -80.0)
+    let steps: u64 = 0u64
+    while c.tick(mut t, 0.016) {
+        assert (c.place_at(90.0) - at).abs() < 0.001
+        steps = steps + 1u64
+    }
+    let (_, now) = c.now()
+    assert steps > 5u64 && now > 1.3 * wide && (c.place_at(90.0) - at).abs() < 0.001
+    // It ends at the widest and at the narrowest, where all still have room.
+    for _ in 0..40u64 { let _ = c.on_wheel(mut t, 100.0, 60.0, 0.0, 100.0) }
+    rest(mut c, mut t)
+    let (right, thin) = c.now()
+    let (from, to) = c.seen(right, thin)
+    assert (thin - 1.5).abs() < 0.001 && to - from > 120u64 && to - from <= c.room
+    assert !c.on_wheel(mut t, 5.0, 5.0, 0.0, 100.0)
+    // What it can not do any more is left to what lies around it.
+    assert !c.on_wheel(mut t, 100.0, 60.0, 0.0, 100.0)
+    // Sideways it goes through time.
+    assert c.on_wheel(mut t, 100.0, 60.0, -30.0, 0.0)
+    rest(mut c, mut t)
+    assert (c.now().0 - (right - 20.0)).abs() < 0.01
+}
+
+test "a drag holds on to its place, and stops with a few in sight" {
+    let t = ovel.core.Tree.new()
+    let c = made(mut t, many(400u64, 60i64), [])
+    assert c.on_press(t, c.area, 100.0, 60.0)
+    let at = c.place_at(90.0)
+    assert c.drag_to(mut t, 180.0) && (c.place_at(170.0) - at).abs() < 0.001
+    assert c.drag_to(mut t, 90000.0) && (c.now().0 - 3.0).abs() < 0.001
+    assert c.drag_to(mut t, -90000.0) && c.place_at(0.0) < 398.0
+    c.drop()
+    assert !c.drag_to(mut t, 100.0) && !c.on_press(t, NO, 100.0, 60.0) && !c.on_press(t, c.area, 100.0, 12.0)
+}
+
+test "a frame on the way is as one drawn from nothing" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let c = made(mut t, many(500u64, 900i64), [9u64])
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(640u32, 360u32, BG)
+    for k in 0..12u64 {
+        if k == 1u64 { let _ = c.on_wheel(mut t, 150.0, 60.0, 0.0, -90.0) }
+        if k == 4u64 { let _ = c.on_move(mut t, 120.0, 70.0) }
+        if k == 6u64 {
+            let _ = c.on_press(t, c.area, 120.0, 70.0)
+            let _ = c.drag_to(mut t, 171.0)
+        }
+        let _ = c.tick(mut t, 0.03)
+        let (_, _) = t.commit_frame()
+        let _ = dl.sync(t)
+        let _ = ovel.render.repaint(mut dl, mut fb, BG)
+        let fresh = ovel.render.DrawList.new()
+        let _ = fresh.sync(t)
+        let all = ovel.render.FrameBuffer.new(640u32, 360u32, BG)
+        ovel.render.rasterize(fresh, mut all)
+        assert ovel.render.diff_pixels(all, fb) == 0u64
+    }
+}
+
+test "the keys: from candle to candle, to the ends, and the lines go away" {
+    let t = ovel.core.Tree.new()
+    let c = made(mut t, many(300u64, 3600i64), [])
+    assert t.can_focus(c.area) && !c.on_key(mut t, NO, ovel.input.KEY_LEFT) && !c.on_key(mut t, c.area, ovel.input.KEY_ESCAPE)
+    assert c.on_key(mut t, c.area, ovel.input.KEY_LEFT) && c.at == 299u64 && c.on_key(mut t, c.area, ovel.input.KEY_LEFT) && c.at == 298u64
+    assert t.shown(c.cross.0) && t.shown(c.time_tag) && t.text_str(c.price_tag) == ovel.ranges.written(c.list[298].close, 2u32)
+    assert std.text.from_utf8_slice(t.text(c.head))?.contains("C ${ovel.ranges.written(c.list[298].close, 2u32)}")
+    assert c.on_key(mut t, c.area, ovel.input.KEY_HOME) && c.at == 0u64
+    rest(mut c, mut t)
+    // It came in sight.
+    assert c.x_of(t, 0u64) > 10.0 && c.x_of(t, 0u64) < 60.0 && t.text_str(c.time_tag) == "4 Jan 00:00"
+    assert c.on_key(mut t, c.area, ovel.input.KEY_END) && c.at == 299u64
+    rest(mut c, mut t)
+    assert c.x_of(t, 299u64) < 10.0 + c.plot_w
+    let (_, wide) = c.now()
+    assert c.on_key(mut t, c.area, 43u32)
+    rest(mut c, mut t)
+    assert c.now().1 > wide && c.on_key(mut t, c.area, ovel.input.KEY_DOWN)
+    assert c.on_key(mut t, c.area, ovel.input.KEY_ESCAPE) && !t.shown(c.cross.0) && !t.shown(c.price_tag)
+}
+
+test "the pointer: the candle under it, its price, and none outside" {
+    let t = ovel.core.Tree.new()
+    let c = made(mut t, many(300u64, 3600i64), [4u64])
+    let x = c.x_of(t, 280u64)
+    assert c.on_move(mut t, x + 1.0, c.plot_y + 30.0) && c.at == 280u64
+    assert t.text_str(c.price_tag) == ovel.ranges.written(c.price_at(c.plot_y + 30.0), 2u32)
+    let _ = written(mut t)
+    // Along one candle down only the line across and its tag go.
+    assert c.on_move(mut t, x, c.plot_y + 31.0) && written(mut t) <= 6u64
+    assert c.on_move(mut t, x, c.plot_y + 31.0) && written(mut t) == 0u64
+    // Over the volumes there is no price.
+    assert c.on_move(mut t, x, c.plot_y + c.plot_h - 2.0) && !t.shown(c.price_tag) && t.shown(c.cross.0)
+    // No number or time that is shown lies under a tag.
+    let _ = c.on_move(mut t, x, c.plot_y + 40.0)
+    for id in c.prices { for tag in [c.last_tag, c.price_tag] { assert !(t.shown(id) && t.shown(tag) && ovel.candles.touch(t, id, tag)) } }
+    for id in c.times { assert !(t.shown(id) && ovel.candles.touch(t, id, c.time_tag)) }
+    assert !c.on_move(mut t, 0.0, 0.0) && c.at > 300u64 && !t.shown(c.cross.0)
+}
+
+test "times: at round steps, and a new day, month or year by its name" {
+    assert ovel.candles.date_of(START) == (2027i64, 1i64, 4i64) && ovel.candles.date_of(0i64) == (1970i64, 1i64, 1i64) && ovel.candles.date_of(-1i64) == (1969i64, 12i64, 31i64)
+    assert ovel.candles.date_of(951782400i64) == (2000i64, 2i64, 29i64) && ovel.candles.date_of(4107542399i64) == (2100i64, 2i64, 28i64) && ovel.candles.date_of(253402300799i64) == (9999i64, 12i64, 31i64)
+    let t = ovel.core.Tree.new()
+    for (step, want) in [(60i64, ":"), (900i64, ":00|"), (14400i64, " Feb|"), (86400i64, "Jul|"), (2629746i64, "20")] {
+        let c = made(mut t, many(200u64, step), [])
+        let s = names(t, c)
+        assert s.contains(want)
+        // At least two, and none over the next.
+        let end: f32 = -1.0
+        let count: u64 = 0u64
+        for id in c.times {
+            if !t.shown(id) { continue }
+            assert t.x[id.to_u64()] > end
+            end = t.x[id.to_u64()] + t.w[id.to_u64()]
+            count = count + 1u64
+        }
+        assert count >= 2u64 && count < 9u64
+    }
+    // Weeks begin on Monday, across nights and weekends that are not there.
+    assert ovel.candles.step_no(START, ovel.candles.Unit.Day, 7i64) == ovel.candles.step_no(START - 1i64, ovel.candles.Unit.Day, 7i64) + 1i64
+    assert ovel.candles.short(999960.0) == "1.0M" && ovel.candles.short(1234.0) == "1.2K" && ovel.candles.short(12.0) == "12" && ovel.candles.short(0.5) == "0.50"
+}
+
+test "prices: round numbers, apart from each other, no finer than written" {
+    assert ovel.candles.round_step(0.03) == 0.05 && ovel.candles.round_step(1.0) == 1.0 && ovel.candles.round_step(21.0) == 50.0 && ovel.candles.round_step(0.0) > 0.0
+    let t = ovel.core.Tree.new()
+    for size in [0.001f64, 1.0, 50000.0, 1.0e11] {
+        let c = made(mut t, [ovel.candles.Candle { time: START, open: size, close: 1.2 * size, high: 1.3 * size, low: 0.9 * size, volume: 1.0 }, ovel.candles.Candle { time: START + 60i64, open: size, close: size, high: size, low: size }], [])
+        let some = t.mark_at(t.marks_of(c.grid), 0u64)
+        let words = Vec.new<str>()
+        for id in c.prices {
+            if !t.shown(id) { continue }
+            assert !words.contains(t.text_str(id)) && t.x[id.to_u64()] + t.w[id.to_u64()] <= 310.5
+            words.push(t.text_str(id))
+        }
+        assert size < 0.01 || some != ovel.core.NO_MARK
+    }
+}
+
+test "wrong candles, and none at all, do no harm" {
+    let t = ovel.core.Tree.new()
+    let none = 0.0f64 / 0.0
+    let e = made(mut t, [], [9u64])
+    assert !t.shown(e.last_tag) && t.text_str(e.head) == "" && !e.tick(mut t, 0.1)
+    let _ = e.on_move(mut t, 50.0, 60.0)
+    let _ = e.on_press(t, e.area, 50.0, 60.0)
+    let _ = e.drag_to(mut t, 90.0)
+    e.drop()
+    assert !e.on_wheel(mut t, 50.0, 60.0, 0.0, 9.0) && !e.on_key(mut t, e.area, ovel.input.KEY_HOME)
+    // The first one comes at once.
+    assert e.put(mut t, one(0u64, 60i64, 10.0, 12.0)) && t.shown(e.last_tag) && parts(t, e, 0u64)[0] != ovel.core.NO_MARK
+    let huge = 1.0e308
+    let bad = [
+        ovel.candles.Candle { time: START, open: none, high: none, low: none, close: none, volume: none }
+        ovel.candles.Candle { time: START, open: 1.0, high: 1.0, low: 1.0, close: 1.0 }
+        ovel.candles.Candle { time: START + 60i64, open: 1.0, high: -huge, low: huge, close: 2.0, volume: -4.0 }
+        ovel.candles.Candle { time: START + 120i64, open: 1.0, high: huge, low: -huge, close: huge, volume: huge }
+        ovel.candles.Candle { time: 9223372036854775807i64, open: 1.0, high: 1.0, low: 1.0, close: 1.0 }
+        ovel.candles.Candle { time: START + 180i64, open: 1.0 / 0.0, high: 1.0, low: 1.0, close: 1.0 }
+    ]
+    let c = made(mut t, bad, [1u64, 0u64, 1000000u64, 2u64, 3u64, 4u64])
+    assert c.list.len() == 4u64 && c.list[1].high == 1.0e12 && c.list[1].low == -1.0e12 && c.list[1].volume == 0.0 && c.means.len() == 4u64
+    for k in [ovel.input.KEY_HOME, ovel.input.KEY_RIGHT, ovel.input.KEY_UP, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_END] {
+        let _ = c.on_key(mut t, c.area, k)
+        rest(mut c, mut t)
+    }
+    let _ = c.on_wheel(mut t, 50.0, 60.0, 0.0f32 / 0.0, 1.0)
+    // In a box with hardly any room nothing breaks either.
+    let tiny = ovel.candles.candles(mut t, NO, 0u16, theme(), many(50u64, 60i64), 2u32, [5u64], 0.0, 0.0, 4.0, 3.0)
+    let _ = tiny.on_key(mut t, tiny.area, ovel.input.KEY_LEFT)
+    rest(mut tiny, mut t)
+}
+
+test "other candles take the place of these, as if they had been first" {
+    let t = ovel.core.Tree.new()
+    let a = made(mut t, many(300u64, 60i64), [5u64])
+    let _ = a.on_key(mut t, a.area, ovel.input.KEY_HOME)
+    a.set(mut t, many(150u64, 900i64))
+    let b = made(mut t, many(150u64, 900i64), [5u64])
+    assert a.at > 300u64 && names(t, a) == names(t, b) && !a.tick(mut t, 0.016)
+    for i in 100..150u64 { assert same(parts(t, a, i), parts(t, b, i)) }
+}

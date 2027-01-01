@@ -1,0 +1,551 @@
+// The week, the year of squares and the feed of agenda.blood.
+namespace ovel.agenda_tests
+
+const NO: u32 = 4294967295u32
+const NONE: u64 = ovel.agenda.NONE
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+fn seen(t: ovel.core.Tree, id: u32) -> bool { t.shown(id) }
+
+fn event(title: str, day: u64, from: u32, to: u32) -> ovel.agenda.Event { ovel.agenda.Event { title: title.clone(), day, from, to } }
+
+fn week(mut t: ovel.core.Tree, events: [ovel.agenda.Event]) -> ovel.agenda.WeekSchedule {
+    ovel.agenda.week_schedule(mut t, NO, 0u16, theme(), ["Mon", "Tue", "Wed", "Thu", "Fri"], events, 8u32, 0.0, 0.0, 600.0, 200.0)
+}
+
+fn settle(mut s: ovel.agenda.WeekSchedule, mut t: ovel.core.Tree) { for _ in 0..40u64 { let _ = s.tick(mut t, 0.016) } }
+
+/// Where minute `m` of day `day` is on the screen.
+fn place(s: ovel.agenda.WeekSchedule, t: ovel.core.Tree, day: u64, m: f32) -> (f32, f32) {
+    (s.left + (day.to_f32() + 0.5) * s.wide, s.y_of(m) - t.layer_view(s.layer).dy)
+}
+
+fn drag(mut s: ovel.agenda.WeekSchedule, mut t: ovel.core.Tree, from: (f32, f32), to: (f32, f32)) -> bool {
+    let hit = ovel.input.hit_test(t, from.0, from.1)
+    if !s.on_press(mut t, hit, from.0, from.1) { return false }
+    s.drag_to(mut t, to.0, to.1)
+}
+
+test "week: events at the same time share the width of their group" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 660u32), event("b", 0u64, 600u32, 630u32), event("c", 0u64, 630u32, 690u32), event("d", 0u64, 690u32, 720u32), event("e", 1u64, 540u32, 600u32)])
+    let (a, b, c, d, e) = (s.slots[0].face.to, s.slots[1].face.to, s.slots[2].face.to, s.slots[3].face.to, s.slots[4].face.to)
+    // c comes after b in its lane; d begins as c ends and is on its own.
+    assert near(a.w, b.w) && near(b.x, c.x) && b.x > a.x + a.w && b.y + b.h < c.y
+    assert near(d.x, a.x) && d.w > 1.9 * a.w && near(e.w, d.w) && e.x > d.x + d.w
+    assert near(a.h, 2.0 * 26.0 - 1.0)
+}
+
+test "week: a drag over empty room asks the app, which adds or refuses" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32)])
+    let _ = written(mut t)
+    // A press alone writes nothing and asks nothing.
+    let from = place(s, t, 2u64, 607.0)
+    assert ovel.input.hit_test(t, from.0, from.1) == s.room
+    assert s.on_press(mut t, s.room, from.0, from.1) && written(mut t) == 0u64
+    assert !s.drop(mut t) && s.take_change() is .None
+    assert drag(mut s, mut t, from, place(s, t, 3u64, 668.0)) && seen(t, s.ghost.node)
+    assert t.text_str(s.ghost.title) == "10:00 – 11:15"
+    // It goes in steps: a small way changes nothing.
+    settle(mut s, mut t)
+    let _ = written(mut t)
+    let p = place(s, t, 2u64, 670.0)
+    assert s.drag_to(mut t, p.0, p.1) && written(mut t) == 0u64
+    assert s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Add { day: 2u64, from: 600u32, to: 675u32 }) && s.take_change() is .None
+    assert seen(t, s.ghost.node)
+    let id = s.add(mut t, event("new", 2u64, 600u32, 675u32))
+    assert id == 1u64 && !seen(t, s.ghost.node) && seen(t, s.node_of(id)) && s.chosen == id
+    // It stands in the marked place, and a press there finds it.
+    assert t.text_str(s.slots[id].face.title) == "new" && s.event_at(t, ovel.input.hit_test(t, from.0, from.1)) == id
+    // Upwards, and then no.
+    assert drag(mut s, mut t, place(s, t, 4u64, 700.0), place(s, t, 4u64, 601.0)) && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Add { day: 4u64, from: 600u32, to: 705u32 })
+    // A press elsewhere leaves the mark, one in the hours takes it away.
+    assert !s.on_press(mut t, s.node, 1.0, 1.0) && seen(t, s.ghost.node)
+    assert s.on_press(mut t, s.room, from.0, from.1) && !seen(t, s.ghost.node)
+    assert s.on_click(mut t, s.room) && s.at.day == 2u64 && s.at.from == 600u32
+    assert drag(mut s, mut t, place(s, t, 3u64, 607.0), place(s, t, 3u64, 790.0)) && s.drop(mut t) && seen(t, s.ghost.node)
+    s.refuse(mut t)
+    assert !seen(t, s.ghost.node)
+}
+
+test "week: an event is carried to another day, and stretched at its lower edge" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32), event("b", 1u64, 540u32, 600u32)])
+    let node = s.node_of(0u64)
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), place(s, t, 1u64, 589.0))
+    assert t.opacity[node.to_u64()] < 0.5 && seen(t, s.ghost.node)
+    assert s.drop(mut t) && !seen(t, s.ghost.node) && t.opacity[node.to_u64()] == 1.0
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 0u64, day: 1u64, from: 570u32, to: 630u32 })
+    settle(mut s, mut t)
+    // Both now share the day.
+    assert near(t.w[node.to_u64()], t.w[s.node_of(1u64).to_u64()]) && t.w[node.to_u64()] < 0.5 * s.wide
+    let r = s.slots[0].face.to
+    let (x, y) = (r.x + 4.0, r.y + r.h - 1.0 - t.layer_view(s.layer).dy)
+    assert s.stretches(t, 0u64, y) && !s.stretches(t, 0u64, y - 10.0)
+    assert drag(mut s, mut t, (x, y), (x, y + 13.0)) && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 0u64, day: 1u64, from: 570u32, to: 660u32 })
+    // Above its start it keeps one step.
+    settle(mut s, mut t)
+    let r = s.slots[0].face.to
+    let y = r.y + r.h - 1.0 - t.layer_view(s.layer).dy
+    assert drag(mut s, mut t, (x, y), (x, y - 90.0)) && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 0u64, day: 1u64, from: 570u32, to: 585u32 })
+}
+
+test "week: Escape puts a drag back, and a drag to where it was says nothing" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32)])
+    let st = ovel.input.InputState.new()
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), place(s, t, 3u64, 700.0))
+    assert s.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8)
+    assert !s.drop(mut t) && s.take_change() is .None && !seen(t, s.ghost.node)
+    assert s.span(0u64).day == 0u64 && t.opacity[s.node_of(0u64).to_u64()] == 1.0
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), place(s, t, 0u64, 563.0)) && s.drop(mut t)
+    assert s.take_change() is .None
+    // An end at midnight is the last one, and days end at the sides.
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), (-500.0, 9000.0)) && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 0u64, day: 0u64, from: 1380u32, to: 1440u32 })
+    let bad: f32 = 0.0 / 0.0
+    assert s.on_press(mut t, s.room, bad, bad) && s.drag_to(mut t, bad, bad) && s.drop(mut t)
+}
+
+test "week: all of it goes with the keys" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32), event("b", 2u64, 550u32, 600u32), event("c", 2u64, 720u32, 780u32)])
+    let st = ovel.input.InputState.new()
+    let (up, down, left, right) = (ovel.input.KEY_UP, ovel.input.KEY_DOWN, ovel.input.KEY_LEFT, ovel.input.KEY_RIGHT)
+    assert !s.on_key(mut t, mut st, down, 0u8)
+    // Two stops for Tab: the place in the hours and one event.
+    let stops: u64 = 0u64
+    for i in 0..t.len() { if t.can_focus(i.to_u32()) { stops = stops + 1u64 } }
+    assert stops == 2u64 && t.can_focus(s.spot) && t.can_focus(s.node_of(0u64))
+    st.focus(s.node_of(0u64))
+    assert s.on_key(mut t, mut st, right, 0u8) && st.focused == s.node_of(1u64) && !t.can_focus(s.node_of(0u64))
+    assert s.on_key(mut t, mut st, down, 0u8) && st.focused == s.node_of(2u64)
+    assert s.on_key(mut t, mut st, left, 0u8) && st.focused == s.node_of(0u64)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_END, 0u8) && s.on_key(mut t, mut st, up, 0u8) && st.focused == s.node_of(1u64)
+    // Alt moves: one that starts between two steps goes to the next.
+    assert s.on_key(mut t, mut st, down, ovel.input.MOD_ALT)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 1u64, day: 2u64, from: 555u32, to: 605u32 })
+    assert s.on_key(mut t, mut st, up, ovel.input.MOD_ALT) && s.on_key(mut t, mut st, right, ovel.input.MOD_ALT)
+    // Only the last word about an event waits.
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 1u64, day: 3u64, from: 540u32, to: 590u32 }) && s.take_change() is .None
+    assert s.on_key(mut t, mut st, down, ovel.input.MOD_SHIFT)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 1u64, day: 3u64, from: 540u32, to: 600u32 })
+    assert s.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8) && s.take_change() == .Some(ovel.agenda.Change.Open { id: 1u64 })
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DELETE, 0u8) && s.take_change() == .Some(ovel.agenda.Change.Remove { id: 1u64 })
+    s.remove(mut t, 1u64)
+    assert s.node_of(1u64) == NO && s.chosen != 1u64 && t.can_focus(s.node_of(s.chosen))
+    // A new one from the place in the hours.
+    st.focus(s.spot)
+    assert s.on_key(mut t, mut st, right, 0u8) && s.on_key(mut t, mut st, down, 0u8) && s.on_key(mut t, mut st, down, ovel.input.MOD_SHIFT)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8)
+    assert s.take_change() == .Some(ovel.agenda.Change.Add { day: 1u64, from: 495u32, to: 570u32 })
+    // The free id is given out again.
+    assert s.add(mut t, event("d", 1u64, 495u32, 570u32)) == 1u64
+}
+
+test "week: the keys and the edges scroll, the wheel stops at the end" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32)])
+    let st = ovel.input.InputState.new()
+    st.focus(s.spot)
+    for _ in 0..15u64 { assert s.on_key(mut t, mut st, ovel.input.KEY_PAGE_DOWN, 0u8) }
+    settle(mut s, mut t)
+    let (_, y) = place(s, t, 0u64, s.at.to.to_f32())
+    assert s.at.to == 1440u32 && y < 200.0 && y > 17.0
+    s.scroll_to(t, 480u32)
+    settle(mut s, mut t)
+    // A carried event at the lower edge brings the hours along, and moves with them.
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), (place(s, t, 0u64, 0.0).0, 198.0))
+    let was = s.held
+    assert s.tick(mut t, 0.1)
+    for _ in 0..10u64 { let _ = s.tick(mut t, 0.1) }
+    assert s.held.from > was.from && s.scrolled > 300.0
+    assert s.drop(mut t)
+    settle(mut s, mut t)
+    let w = ovel.input.Wheel { layer: s.layer, view: s.view, dx: 0.0, dy: 5000.0 }
+    assert s.on_wheel(mut t, w) && !s.on_wheel(mut t, w)
+    // The thumb, held at its top, goes to the top.
+    let k = s.thumb.to_u64()
+    assert s.on_press(mut t, s.thumb, t.x[k], t.y[k] + 1.0) && s.drag_to(mut t, t.x[k], -50.0) && s.drop(mut t) && s.scrolled == 0.0
+}
+
+test "week: an event is drawn where it was let go, also when the ghost stands still there" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32)])
+    let k = s.node_of(0u64).to_u64()
+    assert drag(mut s, mut t, place(s, t, 0u64, 560.0), place(s, t, 3u64, 560.0))
+    settle(mut s, mut t)
+    assert s.drop(mut t)
+    let r = s.rect_of(s.span(0u64), 0u64, 1u64)
+    assert s.span(0u64).day == 3u64 && near(t.x[k], r.x) && near(t.y[k], r.y)
+    // And as tall as it was stretched.
+    assert drag(mut s, mut t, place(s, t, 3u64, 597.0), place(s, t, 3u64, 690.0))
+    settle(mut s, mut t)
+    assert s.drop(mut t) && s.span(0u64).to == 690u32 && near(t.h[k], s.rect_of(s.span(0u64), 0u64, 1u64).h)
+}
+
+test "week: at rest nothing is written, and a moved event writes only what moves" {
+    let t = ovel.core.Tree.new()
+    let s = week(mut t, [event("a", 0u64, 540u32, 600u32), event("b", 1u64, 540u32, 600u32), event("c", 2u64, 540u32, 600u32)])
+    s.set_now(mut t, 1u64, 600.0)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.set_now(mut t, 1u64, 600.0)
+    assert written(mut t) == 0u64
+    // The line and its dot, not the day.
+    s.set_now(mut t, 1u64, 601.0)
+    assert written(mut t) == 3u64
+    s.set(mut t, 0u64, event("a", 0u64, 600u32, 660u32))
+    let _ = written(mut t)
+    assert s.tick(mut t, 0.016) && written(mut t) == 4u64
+    settle(mut s, mut t)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.set_now(mut t, 9u64, 601.0)
+    assert !seen(t, s.pill) && !seen(t, s.now[0])
+}
+
+/// A week 540 wide with three events at one time, which have no room side by
+/// side. The second by time is the last that was added.
+fn crowd(mut t: ovel.core.Tree) -> ovel.agenda.WeekSchedule {
+    let events = [event("Demo", 2u64, 540u32, 660u32), event("Tests", 2u64, 600u32, 690u32), event("Notes", 2u64, 555u32, 675u32), event("Lunch", 4u64, 540u32, 600u32)]
+    ovel.agenda.week_schedule(mut t, NO, 0u16, theme(), ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], events, 8u32, 0.0, 0.0, 540.0, 200.0)
+}
+
+/// What the pointer finds at the left end of event `id`, `down` from its top.
+fn found(s: ovel.agenda.WeekSchedule, t: ovel.core.Tree, id: u64, down: f32) -> u64 {
+    let r = s.slots[id].rest
+    s.event_at(t, ovel.input.hit_test(t, r.x + 2.0, r.y + down - t.layer_view(s.layer).dy))
+}
+
+test "cascade: events without room for a word lie over each other, a strip apart" {
+    let t = ovel.core.Tree.new()
+    let s = crowd(mut t)
+    let (a, b, c) = (s.slots[0].face, s.slots[2].face, s.slots[1].face)
+    let end = s.left + 3.0 * s.wide
+    assert a.to.x < b.to.x && b.to.x < c.to.x && b.to.x - a.to.x > 8.0 && near(b.to.x - a.to.x, c.to.x - b.to.x)
+    assert near(a.to.x + a.to.w, b.to.x + b.to.w) && near(b.to.x + b.to.w, c.to.x + c.to.w) && c.to.x + c.to.w < end
+    // In the order of the day, whichever came first, and with an edge each.
+    assert t.place_of(a.node) < t.place_of(b.node) && t.place_of(b.node) < t.place_of(c.node) && t.place_of(c.time) < t.place_of(s.ghost.node)
+    assert t.faces[a.node.to_u64()] != 0u8 && t.faces[c.node.to_u64()] != 0u8 && t.faces[s.slots[3].face.node.to_u64()] == 0u8
+    // More than a letter of each is read, and the pointer finds each at its strip.
+    for id in 0..3u64 { assert t.text_str(s.slots[id].face.title).len() >= 3u64 && found(s, t, id, 30.0) == id }
+    // One that is on its own again has the day and no edge.
+    s.remove(mut t, 0u64)
+    s.remove(mut t, 2u64)
+    settle(mut s, mut t)
+    assert s.slots[1].face.to.w > 0.9 * s.wide && t.faces[c.node.to_u64()] == 0u8 && t.text_str(c.title) == "Tests"
+}
+
+test "cascade: the one under the pointer comes to the front, and the others are still found" {
+    let t = ovel.core.Tree.new()
+    let s = crowd(mut t)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.on_hover(mut t, s.slots[0].face.node)
+    assert s.front == 0u64 && seen(t, s.lifted.node) && t.text_str(s.lifted.title) == "Demo" && !t.text_str(s.lifted.time).is_empty()
+    settle(mut s, mut t)
+    assert s.lifted.to.w > 0.9 * s.wide && t.place_of(s.lifted.node) > t.place_of(s.slots[1].face.time)
+    // It hides the others from the eye only.
+    for id in 0..3u64 { assert found(s, t, id, 30.0) == id }
+    let _ = written(mut t)
+    s.on_hover(mut t, s.slots[0].face.bar)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.on_hover(mut t, s.slots[1].face.node)
+    assert s.front == 1u64 && t.text_str(s.lifted.title) == "Tests"
+    // An event with a place of its own needs none of this, and brings it back.
+    s.on_hover(mut t, s.slots[3].face.node)
+    assert s.front == NONE && s.tick(mut t, 0.016)
+    settle(mut s, mut t)
+    assert !seen(t, s.lifted.node)
+    s.on_hover(mut t, NO)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "cascade: the focus brings one to the front as wide as the day" {
+    let t = ovel.core.Tree.new()
+    let s = crowd(mut t)
+    let st = ovel.input.InputState.new()
+    st.focus(s.node_of(0u64))
+    s.on_focus(mut t, st.focused)
+    settle(mut s, mut t)
+    assert s.front == 0u64 && s.slots[0].face.to.w > 0.9 * s.wide
+    // Down goes by the time, and the one before goes back to its place.
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8) && st.focused == s.node_of(2u64) && s.front == 2u64
+    settle(mut s, mut t)
+    assert s.slots[2].face.to.w > 0.9 * s.wide && s.slots[0].face.to == s.slots[0].rest && t.text_str(s.lifted.title) == "Notes"
+    // The pointer comes first while it is over another.
+    s.on_hover(mut t, s.slots[1].face.node)
+    assert s.front == 1u64
+    s.on_hover(mut t, NO)
+    assert s.front == 2u64
+    // It goes along when the keys move it, and stays behind in no cascade.
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN, ovel.input.MOD_ALT) && s.lifted.to.y == s.rect_of(s.span(2u64), 0u64, 1u64).y
+    assert s.on_key(mut t, mut st, ovel.input.KEY_RIGHT, ovel.input.MOD_ALT) && s.span(2u64).day == 3u64 && s.front == NONE
+    settle(mut s, mut t)
+    assert !seen(t, s.lifted.node) && s.slots[2].face.to.w > 0.9 * s.wide
+    st.focus(s.node_of(1u64))
+    s.on_focus(mut t, st.focused)
+    s.remove(mut t, 1u64)
+    assert s.front == NONE && !seen(t, s.lifted.node)
+    s.on_focus(mut t, NO)
+    assert s.front == NONE
+}
+
+test "cascade: one of it is carried, stretched and let go" {
+    let t = ovel.core.Tree.new()
+    let s = crowd(mut t)
+    let y = s.slots[0].rest.y + 30.0 - t.layer_view(s.layer).dy
+    let x = s.slots[0].rest.x + 2.0
+    s.on_hover(mut t, s.slots[0].face.node)
+    assert drag(mut s, mut t, (x, y), (x, y + 26.0)) && s.held == s.moved(s.span(0u64), ovel.input.KEY_PAGE_DOWN, false).unwrap_or(s.span(1u64))
+    // The ghost stands for it, so nothing else is in front.
+    assert s.front == NONE && !seen(t, s.lifted.node) && seen(t, s.ghost.node)
+    assert s.cancel(mut t) && s.front == 0u64 && seen(t, s.lifted.node) && !seen(t, s.ghost.node)
+    assert drag(mut s, mut t, (x, y), (x + s.wide, y)) && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 0u64, day: 3u64, from: 540u32, to: 660u32 }) && s.front == NONE
+    settle(mut s, mut t)
+    assert s.slots[0].face.to.w > 0.9 * s.wide
+    // The lower edge of one that others lie on, at its strip.
+    let r = s.slots[2].rest
+    let low = r.y + r.h - 1.0 - t.layer_view(s.layer).dy
+    assert drag(mut s, mut t, (r.x + 1.0, low), (r.x + 1.0, low + 26.0)) && s.ghost.to.w > 0.9 * s.wide && s.drop(mut t)
+    assert s.take_change() == .Some(ovel.agenda.Change.Move { id: 2u64, day: 2u64, from: 555u32, to: 735u32 })
+    assert s.front == 2u64 && s.slots[2].cascades
+}
+
+test "cascade: a frame after a change of the order is as a new one" {
+    let t = ovel.core.Tree.new()
+    let s = crowd(mut t)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(540u32, 200u32, 0x000000FFu32)
+    for turn in 0..6u32 {
+        if turn == 1u32 { s.on_hover(mut t, s.slots[0].face.node) }
+        // It starts later than the others now, so it is painted after them.
+        if turn == 2u32 { s.set(mut t, 0u64, event("Demo", 2u64, 615u32, 700u32)) }
+        if turn == 3u32 { let _ = s.add(mut t, event("Early", 2u64, 500u32, 680u32)) }
+        if turn == 4u32 { s.on_hover(mut t, NO) }
+        if turn == 5u32 { s.remove(mut t, 1u64) }
+        for _ in 0..3u64 {
+            let _ = s.tick(mut t, 0.03)
+            let (_, _) = t.commit_frame()
+            let _ = dl.sync(t)
+            let _ = ovel.render.repaint(mut dl, mut fb, 0x000000FFu32)
+            let whole = ovel.render.DrawList.new()
+            let _ = whole.sync(t)
+            let other = ovel.render.FrameBuffer.new(540u32, 200u32, 0x000000FFu32)
+            ovel.render.rasterize(whole, mut other)
+            assert ovel.render.diff_pixels(fb, other) == 0u64
+        }
+    }
+    assert t.place_of(s.slots[4].face.node) < t.place_of(s.slots[2].face.node) && t.place_of(s.slots[2].face.node) < t.place_of(s.slots[0].face.node)
+    // Each place names its node and each node its place.
+    for k in 0..t.len() { assert t.place_of(t.painted(k).to_u32()) == k }
+}
+
+test "week: wrong times, other days and many events are safe" {
+    let t = ovel.core.Tree.new()
+    let none = week(mut t, [])
+    let st = ovel.input.InputState.new()
+    assert none.chosen == NONE && none.node_of(0u64) == NO && !none.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8)
+    none.remove(mut t, 7u64)
+    let s = week(mut t, [event("back", 0u64, 700u32, 100u32), event("late", 0u64, 99999u32, 4294967295u32), event("gone", 40u64, 0u32, 60u32), event("ёжик встречает длинноесловобезпробелов и ещё одно", 1u64, 0u32, 1440u32), event("", 2u64, 60u32, 75u32)])
+    assert s.span(0u64).to == 715u32 && s.span(1u64).from == 1425u32 && s.span(1u64).to == 1440u32
+    assert s.node_of(2u64) == NO && !seen(t, s.slots[2].face.node) && seen(t, s.node_of(3u64))
+    s.set(mut t, 2u64, event("here", 4u64, 0u32, 60u32))
+    assert seen(t, s.node_of(2u64))
+    for i in 0..120u32 { let _ = s.add(mut t, event("x", 3u64, 600u32 + i % 7u32, 660u32)) }
+    settle(mut s, mut t)
+    for i in 5..125u64 {
+        let r = s.slots[i].face.to
+        assert r.w >= 0.0 && r.x >= s.left + 3.0 * s.wide && r.x + r.w <= s.left + 4.0 * s.wide
+    }
+    // Later ones go under what floats over the events.
+    assert t.place_of(s.slots[124].face.node) < t.place_of(s.ghost.node)
+    s.set_now(mut t, 0u64, 0.0 / 0.0)
+    assert !seen(t, s.now[0]) && seen(t, s.pill)
+}
+
+test "heatmap: five levels from the values, and one day far above changes little" {
+    let t = ovel.core.Tree.new()
+    let bad: f32 = 0.0 / 0.0
+    let v = Vec.filled<f32>(40u64, 0.0)
+    for i in 0..30u64 { v[i] = (1u64 + i % 4u64).to_f32() }
+    v[3] = 1.0e9
+    v[35] = bad
+    v[36] = -8.0
+    let h = ovel.agenda.heatmap(mut t, NO, 0u16, theme(), v, "tasks", 2027u32, 1u32, 2u32, 0.0, 0.0, 300.0)
+    assert h.levels[0] == 1u8 && h.levels[1] == 2u8 && h.levels[2] == 3u8 && h.levels[3] == 4u8 && h.levels[7] == 4u8
+    assert h.levels[33] == 0u8 && h.levels[35] == 0u8 && h.levels[36] == 0u8
+    let list = t.marks_of(h.squares)
+    assert t.mark_at(list, 0u64).color == h.inks[1] && t.mark_at(list, 40u64).color == h.inks[0] && t.mark_at(list, 44u64).color == h.inks[4]
+    // 2 January 2027 is a Saturday: the next day but one begins a week.
+    let (a, b, c) = (h.corner(0u64), h.corner(1u64), h.corner(2u64))
+    assert near(a.0, b.0) && near(a.1, 5.0 * h.pitch + h.y) && c.0 > a.0 && near(c.1, h.y)
+}
+
+test "heatmap: a year is a few nodes, and only squares with another level are written" {
+    let t = ovel.core.Tree.new()
+    let v = Vec.filled<f32>(365u64, 2.0)
+    let h = ovel.agenda.heatmap(mut t, NO, 0u16, theme(), v, "", 2026u32, 1u32, 1u32, 0.0, 0.0, 310.0)
+    assert t.len() <= 24u64
+    let _ = written(mut t)
+    assert !h.tick(mut t, 0.016) && written(mut t) == 0u64
+    h.set_values(mut t, v)
+    h.finish(mut t)
+    assert written(mut t) == 0u64
+    v[100] = 0.0
+    h.set_values(mut t, v)
+    let moves = true
+    let frames: u64 = 0u64
+    while moves {
+        moves = h.tick(mut t, 0.016)
+        if written(mut t) > 0u64 { frames = frames + 1u64 }
+    }
+    let list = t.marks_of(h.squares)
+    assert t.mark_at(list, 100u64).color == h.inks[0] && t.mark_at(list, 101u64).color == h.inks[4]
+    assert frames > 10u64 && frames < 25u64
+    h.replay(mut t)
+    assert t.mark_at(list, 101u64).color == h.inks[0]
+    h.finish(mut t)
+    assert t.mark_at(list, 101u64).color == h.inks[4] && !h.tick(mut t, 0.016)
+}
+
+test "heatmap: the pointer and the arrows let a day tell its date and value" {
+    let t = ovel.core.Tree.new()
+    let v = Vec.filled<f32>(60u64, 0.0)
+    v[31] = 2.5
+    let h = ovel.agenda.heatmap(mut t, NO, 0u16, theme(), v, "hours", 2027u32, 12u32, 1u32, 20.0, 10.0, 200.0)
+    let (x, y) = h.corner(31u64)
+    assert !seen(t, h.tip) && h.on_move(mut t, x + 1.0, y + 1.0) && seen(t, h.tip)
+    assert t.text_str(h.words) == "Sat 1 January 2028: 2.5 hours"
+    let k = h.tip.to_u64()
+    assert t.x[k] >= 20.0 && t.x[k] + t.w[k] <= 220.02
+    let _ = written(mut t)
+    assert h.on_move(mut t, x + 2.0, y + 2.0) && written(mut t) == 0u64
+    assert h.on_click(mut t, h.node) && h.chosen == 31u64
+    assert !h.on_move(mut t, 0.0, 0.0) && !seen(t, h.tip) && !h.on_click(mut t, h.node)
+    assert !h.on_move(mut t, 0.0 / 0.0, 5.0)
+    assert !h.on_key(mut t, NO, ovel.input.KEY_LEFT)
+    assert h.on_key(mut t, h.spot, ovel.input.KEY_LEFT) && h.chosen == 24u64 && seen(t, h.tip)
+    assert h.on_key(mut t, h.spot, ovel.input.KEY_DOWN) && h.chosen == 25u64
+    assert h.on_key(mut t, h.spot, ovel.input.KEY_HOME) && h.on_key(mut t, h.spot, ovel.input.KEY_LEFT) && h.chosen == 0u64
+    assert h.on_key(mut t, h.spot, ovel.input.KEY_END) && h.on_key(mut t, h.spot, ovel.input.KEY_DOWN) && h.chosen == 59u64
+    assert h.on_key(mut t, h.spot, ovel.input.KEY_ESCAPE) && !seen(t, h.tip) && !h.on_key(mut t, h.spot, ovel.input.KEY_ESCAPE)
+}
+
+test "heatmap: more weeks than there is room for leave the oldest out" {
+    let t = ovel.core.Tree.new()
+    let v = Vec.filled<f32>(3000u64, 1.0)
+    v[2999] = 9.0
+    let h = ovel.agenda.heatmap(mut t, NO, 0u16, theme(), v, "", 2020u32, 1u32, 1u32, 0.0, 0.0, 150.0)
+    assert h.levels.len() < 400u64 && h.levels.len() + h.left_out == 3000u64 && h.levels[h.levels.len() - 1u64] == 4u8
+    // 2 999 days after the first of 2020, whatever was left out.
+    assert h.date(h.levels.len() - 1u64) == (2028u32, 3u32, 18u32)
+    assert ovel.pickers.weekday(h.first.0, h.first.1, h.first.2) == 0u32
+    let w = t.w[h.node.to_u64()]
+    assert w <= 150.02
+    h.set_values(mut t, v)
+    let small = ovel.agenda.heatmap(mut t, NO, 0u16, theme(), [1.0f32], "", 2020u32, 1u32, 1u32, 0.0, 0.0, 1.0)
+    assert small.levels.len() == 1u64
+}
+
+fn entry(title: str, more: str, day: str) -> ovel.agenda.Entry { ovel.agenda.Entry { title: title.clone(), more: more.clone(), time: "9:00", day: day.clone() } }
+
+fn feed(mut t: ovel.core.Tree, keep: u64) -> ovel.agenda.EventFeed {
+    ovel.agenda.event_feed(mut t, NO, 0u16, theme(), [entry("c", "", "Today"), entry("b", "more of it", "Today"), entry("a", "", "Yesterday")], keep, 0.0, 0.0, 180.0)
+}
+
+fn run(mut f: ovel.agenda.EventFeed, mut t: ovel.core.Tree) { for _ in 0..40u64 { let _ = f.tick(mut t, 0.016) } }
+
+test "feed: a name over each day, and a line between entries of one day" {
+    let t = ovel.core.Tree.new()
+    let f = feed(mut t, 9u64)
+    assert seen(t, f.rows[0].head) && !seen(t, f.rows[1].head) && seen(t, f.rows[2].head)
+    assert seen(t, f.rows[0].line) && !seen(t, f.rows[1].line) && !seen(t, f.rows[2].line)
+    let (i, last) = (f.rows[0].line.to_u64(), f.rows[1].disc.to_u64())
+    assert t.h[i] > 2.0 && t.y[i] + t.h[i] < t.y[last]
+    let _ = written(mut t)
+    assert !f.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "feed: a new entry glides in, the others make room, and the oldest leaves" {
+    let t = ovel.core.Tree.new()
+    let f = feed(mut t, 4u64)
+    let n = t.len()
+    let was = f.rows[0].y.at
+    f.add(mut t, entry("d", "", "Today"))
+    assert t.text_str(f.rows[0].title) == "d" && f.rows[0].y.at < f.rows[0].y.goal && f.rows[1].y.at == was
+    assert t.opacity[f.rows[0].node.to_u64()] == 0.0 && f.tick(mut t, 0.016) && t.opacity[f.rows[0].node.to_u64()] > 0.0
+    run(mut f, mut t)
+    assert f.rows[1].y.at > was && seen(t, f.rows[0].head) && !seen(t, f.rows[1].head) && f.rows[0].y.at == was
+    let _ = written(mut t)
+    assert !f.tick(mut t, 0.016) && written(mut t) == 0u64
+    // From here on the nodes of the one that leaves are used for the new one.
+    let full = t.len()
+    assert full > n
+    for _ in 0..50u64 { f.add(mut t, entry("e", "", "Tomorrow")) }
+    assert f.count() == 4u64 && t.len() <= full + full
+    let most = t.len()
+    for _ in 0..50u64 { f.add(mut t, entry("e", "", "")) }
+    assert t.len() == most
+    run(mut f, mut t)
+    assert f.height(t) > 0.0
+}
+
+test "feed: an entry with more opens, and the keys go from one to the next" {
+    let t = ovel.core.Tree.new()
+    let f = feed(mut t, 9u64)
+    let st = ovel.input.InputState.new()
+    let (high, below) = (f.height(t), f.rows[2].y.at)
+    assert !seen(t, f.rows[1].more) && !f.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    assert f.on_click(mut t, f.rows[1].title) && f.is_open(1u64) && f.height(t) > high
+    run(mut f, mut t)
+    assert seen(t, f.rows[1].more) && near(f.rows[2].y.at - below, f.rows[1].extra)
+    assert t.opacity[f.rows[1].more.to_u64()] == 1.0
+    st.focus(f.node_of(1u64))
+    assert f.on_key(mut t, mut st, ovel.input.KEY_ENTER) && !f.is_open(1u64)
+    run(mut f, mut t)
+    assert !seen(t, f.rows[1].more) && near(f.rows[2].y.at, below) && near(f.height(t), high)
+    assert f.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == f.node_of(2u64) && !t.can_focus(f.node_of(1u64))
+    // Nothing more to say: it stays shut.
+    assert f.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && !f.is_open(2u64)
+    // The focus stays on its entry when one comes in at the top.
+    f.add(mut t, entry("d", "", "Today"))
+    assert st.focused == f.node_of(3u64) && f.chosen == 3u64
+    assert f.on_key(mut t, mut st, ovel.input.KEY_HOME) && f.chosen == 0u64
+    assert !f.on_click(mut t, NO) && f.node_of(77u64) == NO
+}
+
+test "feed: none, long words and a narrow box are safe" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.agenda.event_feed(mut t, NO, 0u16, theme(), [], 2u64, 0.0, 0.0, 120.0)
+    let st = ovel.input.InputState.new()
+    assert f.count() == 0u64 && f.height(t) == 0.0 && !f.on_key(mut t, mut st, ovel.input.KEY_DOWN) && !f.tick(mut t, 0.016)
+    let long = "строка\nбез\tконца".repeat(300u64)
+    f.add(mut t, ovel.agenda.Entry { title: long.clone(), note: long.clone(), more: long.clone(), time: long.clone(), day: long.clone(), icon: 99u32 })
+    f.set_open(mut t, 0u64, true)
+    run(mut f, mut t)
+    let _ = std.bytes.validate_utf8(t.text(f.rows[0].title))?
+    let _ = std.bytes.validate_utf8(t.text(f.rows[0].more))?
+    let title = f.rows[0].title.to_u64()
+    assert t.x[title] + t.w[title] <= t.x[f.rows[0].time.to_u64()] + 0.02
+    let tiny = ovel.agenda.event_feed(mut t, NO, 0u16, theme(), [entry("abc", "def", "g")], 1u64, 0.0, 0.0, 3.0)
+    assert tiny.count() == 1u64
+}
