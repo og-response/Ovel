@@ -1400,3 +1400,33 @@ fn a_line_takes_any_number() needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 test "calm: a line over time takes any number, and loses none that counts" { provide { std.sys.Host } { a_line_takes_any_number() } }
+
+// ------------------------------------------------------------------ sizes
+
+fn a_dense_bar_has_smaller() needs { std.sys.Fs } {
+    let s = stage()
+    let names: [str] = ["Read", "Edit"]
+    let acts: [Act] = [.One(1), .One(2)]
+    let usual = ovel.calm.segments_width_as(s.t, names, .{})
+    let dense: ovel.calm.SegmentsLook = .{ h: 36.0, inset: 3.0, size: 13.0 }
+    assert ovel.calm.segments_width_as(s.t, names, dense) < usual
+    s.p.begin()
+    let _ = ovel.calm.segments_as(mut s.p, mut s.t, s.k, 10.0, 40.0, names, .Some(1u64), acts, dense)
+    let _ = s.p.end(mut s.t)
+    // The tray is as high as asked, and the chosen part lies inside it.
+    let tray = s.p.slots[0u64].id.to_u64()
+    assert s.t.h[tray] == 36.0 && s.t.y[tray] == 22.0
+    let thumbs = 0u64
+    for i in 1u64..s.p.used() {
+        let n = s.p.slots[i].id.to_u64()
+        if s.p.slots[i].sort == .Fill && s.t.bg[n] == s.k.thumb {
+            assert s.t.h[n] == 30.0 && s.t.y[n] == 25.0
+            thumbs = thumbs + 1u64
+        }
+    }
+    assert thumbs == 1u64
+    let small: ovel.calm.ButtonLook = .{ h: 32.0, pad: 15.0, size: 13.0 }
+    assert ovel.calm.button_width(s.t, "Save", "", small) < ovel.calm.button_width(s.t, "Save", "", .{ h: 32.0, pad: 15.0 })
+}
+
+test "calm: a dense bar has smaller names, and a tray of its own height" { provide { std.sys.Host } { a_dense_bar_has_smaller() } }
