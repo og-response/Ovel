@@ -1296,6 +1296,24 @@ int32_t ovel_window_explore(const uint8_t *path, size_t len) {
     return ok;
 }
 
+// Open a document that `open_file` let through, if it is a file that is there
+// at an absolute path. A colon after the drive would name a stream in a file of
+// another kind.
+int32_t ovel_window_open_file(const uint8_t *path, size_t len) {
+    WCHAR *p = len && len < 32000 ? wide_of(path, len) : NULL;
+    size_t n = p ? wcslen(p) : 0;
+    int32_t ok = 0;
+    if (n > 3) {
+        for (size_t i = 0; i < n; i++) if (p[i] == L'/') p[i] = L'\\';
+        int drive = p[1] == L':' && p[2] == L'\\';
+        int absolute = drive || (p[0] == L'\\' && p[1] == L'\\');
+        DWORD a = absolute && !wcschr(p + (drive ? 2 : 0), L':') ? GetFileAttributesW(p) : INVALID_FILE_ATTRIBUTES;
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) ok = shell_open(L"open", p);
+    }
+    free(p);
+    return ok;
+}
+
 // Wake the app out of `wait`. Any thread may call it, at any time.
 void ovel_window_wake(void) {
     AcquireSRWLockExclusive(&lock);

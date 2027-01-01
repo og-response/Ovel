@@ -35,6 +35,7 @@ pub extern service Native {
     fn ask_save(title: [u8], name: [u8], kinds: [u8]) -> i32 = "ovel_window_ask_save"
     fn browse(url: [u8]) -> i32 = "ovel_window_browse"
     fn explore(path: [u8]) -> i32 = "ovel_window_explore"
+    fn open_document(path: [u8]) -> i32 = "ovel_window_open_file"
     fn close() = "ovel_window_close"
     fn read(mut px: [u32], w: i32, h: i32) -> i32 = "ovel_window_read"
     fn fake(kind: i32, a: i32, b: i32, c: i32) = "ovel_window_fake"
@@ -527,6 +528,31 @@ pub fn open_url(url: str) -> bool needs { Native } {
 pub fn open_folder(path: str) -> bool needs { Native } {
     if has_control(path, 0u8) { return false }
     Native.explore(std.bytes.of_str(path)) != 0i32
+}
+
+/// The endings of the files that `open_file` opens: documents and pictures,
+/// none of which the system starts as a program.
+const DOCUMENT_ENDINGS: [str; 12] = ["pdf", "txt", "rtf", "docx", "pptx", "xlsx", "csv", "png", "jpg", "jpeg", "html", "htm"]
+
+/// Open the document at the absolute path `path` with the program the system
+/// has for its kind. Only a file that is there, with one of the endings
+/// "pdf", "txt", "rtf", "docx", "pptx", "xlsx", "csv", "png", "jpg", "jpeg",
+/// "html" or "htm": any other name is refused, so a program or a script is
+/// never started. False when refused, or when the system could not open it.
+pub fn open_file(path: str) -> bool needs { Native } {
+    if !is_document(path) { return false }
+    Native.open_document(std.bytes.of_str(path)) != 0i32
+}
+
+/// Whether the name at the end of `path` is one of a document that
+/// `open_file` takes.
+fn is_document(path: str) -> bool {
+    if path.len() > URL_BYTES || has_control(path, 0u8) { return false }
+    let low = std.text.ascii_lower_str(path)
+    for ending in DOCUMENT_ENDINGS {
+        if low.ends_with(".$ending") { return true }
+    }
+    false
 }
 
 /// Whether `url` is one `open_url` takes: of its three schemes, with

@@ -717,6 +717,16 @@ int32_t ovel_window_explore(const uint8_t *path, size_t len) {
     }
 }
 
+// Open a document that `open_file` let through, if it is a file that is there.
+int32_t ovel_window_open_file(const uint8_t *path, size_t len) {
+    @autoreleasepool {
+        NSString *p = string_of(path, len);
+        BOOL dir = NO;
+        if (!p.absolutePath || ![NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&dir] || dir) return 0;
+        return [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:p]];
+    }
+}
+
 // ---------------------------------------------------------------- window
 
 void ovel_window_title(const uint8_t *s, size_t len) {

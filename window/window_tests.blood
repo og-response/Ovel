@@ -488,6 +488,19 @@ fn refused() needs { Native } {
     }
 }
 
+test "window: only documents open, never a program" {
+    for good in ["C:/a/b.pdf", "C:\\a\\b.DOCX", "/home/a/notes.txt", "x.tar.png", "page.htm"] { assert is_document(good) }
+    for bad in ["", "a", "a.exe", "a.txt.exe", "a.bat", "a.cmd", "a.lnk", "a.js", "a.docm", "a.txt ", "a.txt.", "a.", "folder/", "a.desktop", "a.sh"] { assert !is_document(bad) }
+    provide { Native } { refused_files() }
+}
+
+fn refused_files() needs { Native } {
+    // A program, what is not there, a name that is not absolute, and a folder.
+    for bad in ["C:/Windows/notepad.exe", "/bin/sh", "C:/no/such/file.txt", "/no/such/file.txt", "window.txt", "C:/Windows", "C:/Windows/notepad.exe:s.txt"] {
+        assert !open_file(bad)
+    }
+}
+
 // A dialog comes to the front of the screen, so these wait for OVEL_TEST_DIALOG=1.
 test "window: closing under an open file dialog ends both" { provide { std.sys.Host } { provide { Native } { close_under_dialog(false) } } }
 
