@@ -818,6 +818,75 @@ fn a_switch_says_what_it_is() needs { std.sys.Fs } {
 
 test "calm: a switch says what it is, and is off while it is saved" { provide { std.sys.Host } { a_switch_says_what_it_is() } }
 
+/// Draw `times` at `w` by itself. Gives back what is wrong, or "".
+fn show_times(mut s: Stage, w: f32, one: ovel.calm.Times) -> str { show_times_at(mut s, w, one, "06:30") }
+
+fn show_times_at(mut s: Stage, w: f32, one: ovel.calm.Times, typed: str) -> str {
+    let at = ovel.pen.Field.new(typed, false)
+    let acts = ovel.calm.TimesActs { rhythms: [Act.One(0), Act.One(1), Act.One(2)], days: [Act.Two(0), Act.Two(1), Act.Two(2), Act.Two(3), Act.Two(4), Act.Two(5), Act.Two(6)], hours: [Act.Two(10), Act.Two(11), Act.Two(12), Act.Two(13), Act.Two(14), Act.Two(15), Act.Two(16)], at: Act.Away }
+    s.p.begin()
+    let end = ovel.calm.times(mut s.p, mut s.t, s.k, 0.0, 0.0, w, mut at, one, acts)
+    let _ = s.p.end(mut s.t)
+    let tall = ovel.calm.times_height(s.t, w, one, at)
+    if end != tall { return "ends at $end, and is said to be $tall high" }
+    for l in lines_of(s.p, s.t) { if l.y + l.h > end { return "'${l.s}' ends below the part" } }
+    for l in lines_of(s.p, s.t) { if l.x < -1.5 || l.x + l.w > w + 1.5 { return "'${l.s}' leaves the card of $w" } }
+    for p in s.p.spots { if p.place.x < -1.5 || p.place.x + p.place.w > w + 1.5 { return "the place of '${p.name}' leaves the card of $w" } }
+    ""
+}
+
+/// What stands on the screen, one line of text after the other.
+fn read_all(s: Stage) -> str {
+    let out = ""
+    for l in lines_of(s.p, s.t) { out = "$out|${l.s}" }
+    out
+}
+
+fn an_app_names_what_starts_it() needs { std.sys.Fs, std.sys.Stdio } {
+    let s = stage()
+    let now = ovel.calm.Moment { day: 20819i64, minute: 785u32 }
+    let old = ovel.calm.Times { plan: .{}, now }
+    let long = "Only by the schedule below or after every new delivery of flour"
+    // 320 units of a phone leave 248 on a card.
+    assert is_none("times at 200", show_times(mut s, 200.0, .{ plan: .{}, now, never: long.clone(), never_said: long.clone() }))
+    for w in [248.0f32, 310.0, 350.0, 700.0] {
+        // Without names of its own it says what it always said.
+        assert is_none("times", show_times(mut s, w, old))
+        assert read_all(s).starts_with("|By hand|On days|") && read_all(s).ends_with("|Only when someone starts it.")
+        for never in [long.clone(), "\u{202E}Off\n", "", "\u{200B}", "W".repeat(5000u64)] { for never_said in ["Nothing else starts it.", "", " \n\u{200B}", long.repeat(80u64)] { for rhythm in [ovel.calm.Rhythm.Never, ovel.calm.Rhythm.Days, ovel.calm.Rhythm.Hours] {
+            let one = ovel.calm.Times { plan: .{ rhythm, days: 21u32 }, now, never: never.clone(), never_said: never_said.clone() }
+            assert is_none("times", show_times(mut s, w, one))
+            // The others stay to be read beside a long name.
+            assert read_all(s).contains("|On days|")
+            // What is said without a plan is not said of a plan.
+            if rhythm != .Never && never_said == "Nothing else starts it." { assert !read_all(s).contains(never_said) }
+        } } }
+        let _ = show_times(mut s, w, .{ plan: .{}, now, never: "Off", never_said: "" })
+        assert ovel.calm.times_height(s.t, w, .{ plan: .{}, now, never: "Off", never_said: "" }, ovel.pen.Field.new("", false)) == 44.0
+        assert read_all(s).starts_with("|Off|On days|") && !read_all(s).contains("someone")
+        let _ = show_times(mut s, w, .{ plan: .{}, now, never: "\u{200B}", never_said: "Only after a delivery." })
+        assert read_all(s).starts_with("|By hand|") && read_all(s).ends_with("|Only after a delivery.")
+    }
+}
+
+test "calm: an app says itself what it is when nothing happens by itself" { provide { std.sys.Host } { an_app_names_what_starts_it() } }
+
+fn what_is_typed_moves_nothing() needs { std.sys.Fs, std.sys.Stdio } {
+    let s = stage()
+    for w in [248.0f32, 310.0, 350.0, 700.0] { for minute in [0u32, 785u32, 1439u32] {
+        for (rhythm, days, hours) in [(ovel.calm.Rhythm.Days, 127u32, 6u32), (.Days, 21u32, 6u32), (.Days, 63u32, 6u32), (.Days, 0u32, 6u32), (.Hours, 0u32, 1u32), (.Hours, 0u32, 6u32), (.Hours, 0u32, 8u32), (.Hours, 0u32, 12u32)] {
+            let one = ovel.calm.Times { plan: .{ rhythm, days, hours }, now: .{ day: 20819i64, minute }, clock: "On the clock of the bakery" }
+            let tall = ovel.calm.times_height(s.t, w, one, ovel.pen.Field.new("", false))
+            for typed in ["", "6", "6:", "6:3", "6:30", "25:00", "1111", "00:00", "20:48", "13:05", "13:06", "23:59", "no time"] {
+                assert is_none("times with $typed", show_times_at(mut s, w, one, typed))
+                assert ovel.calm.times_height(s.t, w, one, ovel.pen.Field.new(typed, false)) == tall
+            }
+        }
+    } }
+}
+
+test "calm: what is typed as a time moves nothing below it" { provide { std.sys.Host } { what_is_typed_moves_nothing() } }
+
 fn a_saved_secret_is_gone() needs { std.sys.Fs } {
     let s = stage()
     let typed = "s3cret of the mill"
