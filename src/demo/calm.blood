@@ -962,7 +962,7 @@ fn Screen.ovens(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
             let (p, q) = if d == .Worst && j == 0u64 { (-5.0f32, 0.01f32) } else if d == .Worst && j == 7u64 { (0.9f32, 0.2f32) } else { (a, if last { 1.0 } else { a + long }) }
             spans.push(.{ from: p, to: q, state: if last { .Busy } else if bad { .Bad } else { .Good }, name: "${bread(d, i + j)}, batch ${30u64 + j}", act: .Run { lane: i, i: j } })
         }
-        list.push(.{ name: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, note: if d == .Worst { bread(d, i + 5u64) } else if i % 3u64 == 0u64 { "Bakes oat rolls, ${clock(s.left(161u64))} left" } else if i % 3u64 == 1u64 { "Stopped 12 min ago" } else { "Free" }, state: match i % 3u64 { 0 => .Busy, 1 => .Bad, _ => .Good }, spans, counts: d != .Worst && i % 3u64 == 0u64 })
+        list.push(.{ name: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, note: if d == .Worst { bread(d, i + 5u64) } else if i % 3u64 == 0u64 { "Bakes oat rolls, ${clock(s.left(161u64))} left" } else if i % 3u64 == 1u64 { "Stopped 12 min ago" } else { "Free" }, state: match i % 3u64 { 0 => .Busy, 1 => .Bad, _ => .Good }, spans, counts: d != .Worst && i % 3u64 == 0u64, act: .Some(Act.Row(i)) })
     }
     ovel.calm.lanes(mut s.p, mut t, k, card, list, HOURS)
     y = card.y + card.h + 14.0
