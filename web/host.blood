@@ -43,6 +43,7 @@ pub extern service Page {
     fn asset(name: [u8]) -> i32 = "ovel_web_asset"
     fn path() -> i32 = "ovel_web_path"
     fn go(path: [u8], replace: i32) -> i32 = "ovel_web_go"
+    fn save(path: [u8]) -> i32 = "ovel_web_save"
     fn keep(key: [u8], value: [u8]) = "ovel_web_keep"
     fn kept(key: [u8]) -> i32 = "ovel_web_kept"
     fn ask(id: i32, method: [u8], path: [u8], body: [u8]) -> i32 = "ovel_web_ask"
@@ -385,6 +386,15 @@ pub fn path() -> str needs { Page } { text(Page.path()) }
 pub fn go(path: str, replace: bool) -> bool needs { Page } {
     if !is_own_path(path) { return false }
     Page.go(std.bytes.of_str(path), if replace { 1i32 } else { 0i32 }) != 0i32
+}
+
+/// Give the file at `path` on this site to the browser's downloads: call it
+/// while a press lasts. The page stays as it is, whatever the server answers,
+/// and the name is what the server says, or the end of the path. False for a
+/// path that is not on this site.
+pub fn save(path: str) -> bool needs { Page } {
+    if !is_own_path(path) { return false }
+    Page.save(std.bytes.of_str(path)) != 0i32
 }
 
 /// Remember a short text in this browser, such as the chosen theme. It is no
