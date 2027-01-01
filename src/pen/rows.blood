@@ -14,6 +14,9 @@ pub enum Lead {
     Under(State)
     /// A round picture of someone: the letters of their name, see `initials`.
     Letters(str)
+    /// A small picture of a page on white paper: the image, `ratio` times as
+    /// wide as it is high, and `ovel.image.NO_IMAGE` for an empty sheet.
+    Picture { image: u32, ratio: f32 }
 }
 
 /// What a row says.
@@ -121,6 +124,10 @@ pub fn row_with<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.
             avatar(mut p, mut t, k, x + 22.0, mid, 44.0, s)
             x = x + 58.0
         }
+        .Picture { image, ratio } => {
+            paper(mut p, mut t, k, x, mid, image, ratio)
+            x = x + 46.0
+        }
     }
     let right = r.x + r.w - CARD_PAD
     let fold = false
@@ -165,6 +172,22 @@ pub fn row_with<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.
     } else if !note.is_empty() {
         let _ = p.text(mut t, x, low, note, ovel.pen.Type { room, ..small(k.quiet) })
     }
+}
+
+/// The most room of the picture of a row.
+const PAPER_W: f32 = 32.0
+const PAPER_H: f32 = 44.0
+
+/// The picture of a page, as large as fits, from `x` on and around `mid`.
+fn paper<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, image: u32, ratio: f32) {
+    // A ratio that is no number, or none at all, gets the shape of a sheet.
+    let ratio = if ratio > 0.05 && ratio < 20.0 { ratio } else { PAPER_W / PAPER_H }
+    let w = std.f32.min(PAPER_W, PAPER_H * ratio)
+    let h = std.f32.min(PAPER_H, PAPER_W / ratio)
+    let page = ovel.pen.rect(x + 0.5 * (PAPER_W - w), mid - 0.5 * h, w, h)
+    p.fill(mut t, ovel.pen.inset(page, -1.0), .{ color: k.line, radius: 7.0 })
+    p.fill(mut t, page, .{ color: 0xFFFFFFFFu32, radius: 6.0 })
+    if image != ovel.image.NO_IMAGE { p.picture(mut t, page, image, 6.0) }
 }
 
 /// The sign or the small ring of a row, around the point.

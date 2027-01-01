@@ -1430,3 +1430,32 @@ fn a_dense_bar_has_smaller() needs { std.sys.Fs } {
 }
 
 test "calm: a dense bar has smaller names, and a tray of its own height" { provide { std.sys.Host } { a_dense_bar_has_smaller() } }
+
+/// What a row with this lead draws: where its name begins, and how many
+/// pictures it has.
+fn row_of(move lead: ovel.calm.Lead) -> (f32, u64) needs { std.sys.Fs } {
+    let s = stage()
+    s.p.begin()
+    ovel.calm.row(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, 400.0, ovel.calm.ROW_H), ovel.calm.Row { lead, title: "Name" }, Option<Act>.None, .None)
+    let _ = s.p.end(mut s.t)
+    let (at, pictures) = (0.0f32, 0u64)
+    for i in 0u64..s.p.used() {
+        let slot = s.p.slots[i]
+        if slot.sort == .Picture { pictures += 1 }
+        if slot.sort == .Text && s.t.text_str(slot.id).eq("Name") { at = s.t.x[slot.id.to_u64()] + s.t.fonts[0u64].pad }
+    }
+    (at, pictures)
+}
+
+fn a_picture_leads_a_row() needs { std.sys.Fs } {
+    let (bare, _) = row_of(.Bare)
+    let (sheet, none) = row_of(.Picture { image: ovel.image.NO_IMAGE, ratio: 0.7 })
+    let (shown, one) = row_of(.Picture { image: 3, ratio: 0.7 })
+    assert sheet == bare + 46.0 && shown == sheet
+    assert none == 0u64 && one == 1u64
+    // A ratio that is no number does not stop it.
+    let (odd, _) = row_of(.Picture { image: 3, ratio: 0.0 })
+    assert odd == sheet
+}
+
+test "calm: a row can start with the picture of a page" { provide { std.sys.Host } { a_picture_leads_a_row() } }
