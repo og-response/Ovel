@@ -88,9 +88,13 @@ pub struct Type {
     room: f32 = 0.0
     /// Added between two letters, in ems: large letters stand closer, such as -0.03.
     track: f32 = 0.0
-    /// Every digit takes the same room, so that a number that counts does not
-    /// shake what is beside it.
+    /// Every digit takes the same room, so that numbers stand in columns.
     even: bool = false
+    /// The last number goes on every second, such as the 41 of "2:41 left":
+    /// its last digit takes the room of the widest one, so that it does not
+    /// shake what stands after it. The digits stay as close as the font sets
+    /// them. Leave it out for what changes once a minute.
+    counts: bool = false
 }
 
 /// What of a thing is on its way, beside what the thing means.
@@ -424,7 +428,7 @@ fn cleared(s: str, most: u64, many: bool) -> str {
 }
 
 /// Whether the letters of a text are placed one by one.
-fn Type.is_set(how: Type) -> bool { how.track != 0.0 || how.even }
+fn Type.is_set(how: Type) -> bool { how.track != 0.0 || how.even || how.counts }
 
 /// The room that each digit takes in an even text, in units at size 1.
 fn digit_room(t: ovel.core.Tree, f: u64) -> f32 {
@@ -435,13 +439,21 @@ fn digit_room(t: ovel.core.Tree, f: u64) -> f32 {
 
 fn is_digit(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
 
+/// Where the digit of `b` is that counts, or the end of `b` for none.
+fn counting(b: [u8], how: Type) -> u64 {
+    if how.even || !how.counts { return b.len() }
+    for i in 0u64..b.len() { if is_digit(b[b.len() - 1u64 - i].to_u32()) { return b.len() - 1u64 - i } }
+    b.len()
+}
+
 /// How far the pen goes for letter `c` after `before`, and how far into that
-/// its ink starts, in units at size 1 and without the track.
-fn stride(t: ovel.core.Tree, f: u64, how: Type, digit: f32, before: u32, c: u32) -> (f32, f32) {
+/// its ink starts, in units at size 1 and without the track. `last` says
+/// that it is the digit that counts.
+fn stride(t: ovel.core.Tree, f: u64, how: Type, last: bool, digit: f32, before: u32, c: u32) -> (f32, f32) {
     let own = t.fonts[f].advance(c)
     if how.even && is_digit(c) { return (digit, 0.5 * (digit - own)) }
     let kern = if how.even && is_digit(before) { 0.0 } else { t.fonts[f].kern_px(before, c) / t.fonts[f].zoom }
-    (own + kern, kern)
+    (if last { digit } else { own + kern }, kern)
 }
 
 /// Where the letter ends that is the last one to end within `room`, and how
@@ -451,10 +463,11 @@ fn reach(t: ovel.core.Tree, b: [u8], how: Type, room: f32) -> (u64, f32) {
     let k = times(t, f, how.size)
     let digit = digit_room(t, f)
     let between = how.track * how.size
+    let last = counting(b, how)
     let (i, x, before) = (0u64, 0.0f32, 0u32)
     while i < b.len() {
         let c = ovel.text.decode_at(b, i)
-        let more = stride(t, f, how, digit, before, c).0 * k + (if i == 0u64 { 0.0 } else { between })
+        let more = stride(t, f, how, i == last, digit, before, c).0 * k + (if i == 0u64 { 0.0 } else { between })
         if x + more > room { return (i, x) }
         x = x + more
         before = c
@@ -489,7 +502,13 @@ pub fn fitted(t: ovel.core.Tree, s: str, how: Type) -> str {
         while to > 0u64 && t.fonts[f].x_at(b, 0u64, to) > left / one { to = ovel.text.prev_char(b, to) }
     }
     while to > 0u64 && b[to - 1u64] == 32u8 { to = to - 1u64 }
-    "${std.text.from_utf8_lossy(b[0u64..to])}…"
+    let cut = "${std.text.from_utf8_lossy(b[0u64..to])}…"
+    // Without its end another number may be the last one, and wider.
+    while how.counts && to > 0u64 && wide(t, cut, how) > how.room {
+        to = ovel.text.prev_char(b, to)
+        cut = "${std.text.from_utf8_lossy(b[0u64..to])}…"
+    }
+    cut
 }
 
 /// One line of text, its left, middle or right at `x` and its middle at
@@ -508,14 +527,20 @@ pub fn Pen.text<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, mid: f32, s: st
         return w
     }
     let digit = digit_room(t, f)
+    let last = counting(b, how)
     let (i, at, before) = (0u64, left, 0u32)
     // Letters that stand as the font sets them stay in one node.
     let (from, from_x) = (0u64, left)
     while i < b.len() {
         let c = ovel.text.decode_at(b, i)
         let next = ovel.text.next_char(b, i)
-        let (on, ink) = stride(t, f, how, digit, before, c)
-        if how.track != 0.0 || is_digit(c) {
+        let (on, ink) = stride(t, f, how, i == last, digit, before, c)
+        if i == last && how.track == 0.0 {
+            // What stands after the number starts where it always does.
+            p.run(mut t, from_x, top, b[from..next], f, k, how.color)
+            from = next
+            from_x = at + on * k
+        } else if how.track != 0.0 || (how.even && is_digit(c)) {
             if from < i { p.run(mut t, from_x, top, b[from..i], f, k, how.color) }
             if c != 32u32 { p.run(mut t, at + ink * k, top, b[i..next], f, k, how.color) }
             from = next

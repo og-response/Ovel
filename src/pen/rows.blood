@@ -28,6 +28,9 @@ pub struct Row {
     state: Option<State> = .None
     /// Or a small ring, for how far it is, from 0 to 1.
     part: Option<f32> = .None
+    /// The last number of `value` or `when` goes on every second, such as in
+    /// "2:41 left"; not for one that changes once a minute.
+    counts: bool = false
 }
 
 /// A button at the end of a row, beside the press on the row itself.
@@ -127,9 +130,7 @@ pub fn row<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree,
     if !fold && !(value.is_empty() && when.is_empty()) {
         // A name gets at least half of what is there.
         let most = std.f32.max(0.5 * (right - x) - mark, 1.0)
-        // Beside a ring the numbers go on.
-        let counts = w.part is .Some(_)
-        let (a, b) = (ovel.pen.Type { even: counts, ..plain(k.ink) }, ovel.pen.Type { even: counts, ..small(k.quiet) })
+        let (a, b) = (ovel.pen.Type { counts: w.counts, ..plain(k.ink) }, ovel.pen.Type { counts: w.counts, ..small(k.quiet) })
         let vw = std.f32.min(ovel.pen.width(t, value, a), most)
         let ww = std.f32.min(ovel.pen.width(t, when, b), most)
         let vy = if when.is_empty() { mid } else { mid - 9.0 }

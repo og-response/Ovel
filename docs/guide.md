@@ -540,6 +540,7 @@ What a press means comes back from `Pen.release` and `Pen.on_key` as the app's o
 
 - A state is never told by its color alone: a sign or a word goes with it. Every text has a contrast of 4.5 to 1, by day and at night.
 - Buttons, rows, tiles and links take a press on at least 44 by 44. The steps, bars and lines of a log are smaller, so give the same way by a button or a link too.
+- A time that goes on every second, such as "2:41 left", does not shake what stands after it: say `counts` in the `Hero`, `Dial`, `Row`, `Leg` or `Lane` that has it. Leave it out for one that changes once a minute.
 - `action` is a button that works: while it does, it keeps the width it has and takes no second press.
 - Words that come from someone, such as a name, cannot put a sign of Ovel's own, a second line or another direction into the page. What is too long ends in `…`, and a part never draws out of its rect.
 - On a window less than 720 wide the header goes over two lines; the parts need no less than 320.

@@ -236,6 +236,46 @@ fn a_text_in_the_middle_has_even_lines() needs { std.sys.Fs } {
 
 test "calm: a text in the middle has lines of one length" { provide { std.sys.Host } { a_text_in_the_middle_has_even_lines() } }
 
+fn wide_of(s: Stage, text: str, how: ovel.pen.Type) -> f32 { ovel.pen.width(s.t, text, how) }
+fn are_same(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+fn a_number_that_counts_keeps_its_room() needs { std.sys.Fs } {
+    let s = stage()
+    let plain = ovel.calm.plain(0u32)
+    let counts = ovel.pen.Type { counts: true, ..plain }
+    // What goes on every second keeps its width.
+    for (a, b) in [("1:41 left", "1:48 left"), ("21 min 11 s", "21 min 14 s"), ("1", "4")] {
+        assert !are_same(wide_of(s, a, plain), wide_of(s, b, plain))
+        assert are_same(wide_of(s, a, counts), wide_of(s, b, counts))
+    }
+    // The widest digit needs no more than it has, and the others stand as
+    // the font sets them.
+    assert are_same(wide_of(s, "0:04 left", counts), wide_of(s, "0:04 left", plain))
+    s.p.begin()
+    let _ = s.p.text(mut s.t, 0.0, 50.0, "21 min 11 s", counts)
+    let _ = s.p.end(mut s.t)
+    let said = lines_of(s.p, s.t)
+    assert said.len() == 2u64 && said[0u64].s == "21 min 11" && said[1u64].s == " s"
+    assert are_same(wide_of(s, "no number", counts), wide_of(s, "no number", plain))
+    assert wide_of(s, "", counts) == 0.0
+    // Cut short, another number is the last one: it has to fit too.
+    for room in 10u32..120u32 {
+        let how = ovel.pen.Type { room: room.to_f32(), ..counts }
+        assert wide_of(s, ovel.pen.fitted(s.t, "11:11 and 1,111,111 of 11 in 1:11 left", how), counts) <= how.room + 0.01 || room < 20u32
+    }
+    // A minute under a dial and beside a ring is one text, not torn.
+    let d = ovel.calm.Dial { part: 0.5, face: ovel.image.NO_IMAGE, icon: ovel.calm.ICON_PLAY, name: "Rye", left: "11 min left" }
+    s.p.begin()
+    ovel.calm.dials(mut s.p, mut s.t, s.k, 0.0, 0.0, 300.0, [d], [Act.One(0)])
+    ovel.calm.row(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 200.0, 600.0, 60.0), .{ title: "Rye", value: "11 min left", part: .Some(0.5) }, .None, .None)
+    let _ = s.p.end(mut s.t)
+    let whole = 0u64
+    for l in lines_of(s.p, s.t) { if l.s == "11 min left" { whole = whole + 1u64 } }
+    assert whole == 2u64
+}
+
+test "calm: a number that counts keeps its room and looks whole" { provide { std.sys.Host } { a_number_that_counts_keeps_its_room() } }
+
 fn a_hidden_field_gives_nothing_away() needs { std.sys.Fs } {
     let s = stage()
     let f = ovel.pen.Field.hidden()

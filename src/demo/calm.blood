@@ -490,7 +490,7 @@ fn Screen.today(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
     for i in 0u64..(match d { .Many => MANY, .Worst => 9u64, _ => 3u64 }) {
         let total = 161u64 + 97u64 * i
         let left = s.left(total)
-        now.push(ovel.calm.Dial { part: if d == .Worst && i == 1u64 { 7.5 } else if d == .Worst && i == 2u64 { -3.0 } else { 1.0 - left.to_f32() / (1.4 * total.to_f32() + 90.0 * i.to_f32()) }, face: s.art.face(i + 1u64), icon: ovel.calm.tile_icon(i + 2u64), name: bread(d, i + 1u64), note: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, left: if d == .Worst && i == 2u64 { "" } else { "${clock(left)} left" } })
+        now.push(ovel.calm.Dial { part: if d == .Worst && i == 1u64 { 7.5 } else if d == .Worst && i == 2u64 { -3.0 } else { 1.0 - left.to_f32() / (1.4 * total.to_f32() + 90.0 * i.to_f32()) }, face: s.art.face(i + 1u64), icon: ovel.calm.tile_icon(i + 2u64), name: bread(d, i + 1u64), note: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, left: if d == .Worst && i == 2u64 { "" } else { "${clock(left)} left" }, counts: true })
         acts.push(.Dial(i))
         if i > 40u64 { break }
     }
@@ -529,7 +529,7 @@ fn Screen.batch_row(mut s: Screen, mut t: ovel.core.Tree, r: ovel.layout.Rect, i
     let d = s.data
     let worst = d == .Worst
     let w = match i {
-        0 => ovel.calm.Row { title: bread(d, 1u64), note: "Shelf 2", value: if worst { "${bread(d, 9u64)}" } else { "62%" }, when: if worst { "since 1 January 1970, 00:00:00.000" } else { "${clock(s.left(161u64))} left" }, part: .Some(if worst { 900.0 } else { 0.62 }) }
+        0 => ovel.calm.Row { title: bread(d, 1u64), note: "Shelf 2", value: if worst { "${bread(d, 9u64)}" } else { "62%" }, when: if worst { "since 1 January 1970, 00:00:00.000" } else { "${clock(s.left(161u64))} left" }, part: .Some(if worst { 900.0 } else { 0.62 }), counts: true }
         1 => ovel.calm.Row { title: bread(d, 0u64), note: if worst { bread(d, 9u64) } else { "Went cold at 148 °C" }, value: "Stopped", when: "12 min ago", state: .Some(.Bad) }
         2 => ovel.calm.Row { title: bread(d, 2u64), note: if worst { "" } else { "48 pieces" }, value: "Done", when: "08:10", state: .Some(.Good) }
         3 => ovel.calm.Row { title: bread(d, 3u64), note: "", value: if worst { "" } else { "Done" }, when: if worst { "1,284,007 min ago" } else { "07:42" }, state: if worst { .None } else { .Some(.Good) } }
@@ -564,7 +564,7 @@ fn Screen.ovens(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
             let (p, q) = if d == .Worst && j == 0u64 { (-5.0f32, 0.01f32) } else if d == .Worst && j == 7u64 { (0.9f32, 0.2f32) } else { (a, if last { 1.0 } else { a + long }) }
             spans.push(.{ from: p, to: q, state: if last { .Busy } else if bad { .Bad } else { .Good }, name: "${bread(d, i + j)}, batch ${30u64 + j}", act: .Run { lane: i, i: j } })
         }
-        list.push(.{ name: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, note: if d == .Worst { bread(d, i + 5u64) } else if i % 3u64 == 0u64 { "Bakes oat rolls, ${clock(s.left(161u64))} left" } else if i % 3u64 == 1u64 { "Stopped 12 min ago" } else { "Free" }, state: match i % 3u64 { 0 => .Busy, 1 => .Bad, _ => .Good }, spans })
+        list.push(.{ name: if d == .Worst { bread(d, i) } else { "Oven ${i + 1u64}" }, note: if d == .Worst { bread(d, i + 5u64) } else if i % 3u64 == 0u64 { "Bakes oat rolls, ${clock(s.left(161u64))} left" } else if i % 3u64 == 1u64 { "Stopped 12 min ago" } else { "Free" }, state: match i % 3u64 { 0 => .Busy, 1 => .Bad, _ => .Good }, spans, counts: d != .Worst && i % 3u64 == 0u64 })
     }
     ovel.calm.lanes(mut s.p, mut t, k, card, list, HOURS)
     y = card.y + card.h + 14.0
@@ -742,6 +742,20 @@ fn Screen.parts(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
         ovel.calm.tile(mut s.p, mut t, cx - 22.0, my + 116.0, 44.0, s.art.face(i), ovel.calm.tile_icon(i))
     }
     y = m.y + m.h + 14.0
+    // Time that is left: only what goes on every second says that it counts.
+    let times = [("11 min left", false), ("1:11 left", true), ("21 min 11 s", true)]
+    let h = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + ovel.calm.DIALS_H + 3.0 * ovel.calm.ROW_H + 30.0)
+    let hy = ovel.calm.titled(mut s.p, mut t, k, h, "Time that is left", .None)
+    let going: Vec<ovel.calm.Dial> = []
+    for i in 0u64..3u64 {
+        let (said, counts) = times[i]
+        let note = if counts { "Every second" } else { "Every minute" }
+        going.push(.{ part: 0.3 + 0.2 * i.to_f32(), face: s.art.face(i), icon: ovel.calm.tile_icon(i), name: bread(d, i), note: note.clone(), left: said.clone(), counts })
+        let line = ovel.pen.rect(x, hy + 14.0 + ovel.calm.DIALS_H + ovel.calm.ROW_H * i.to_f32(), w, ovel.calm.ROW_H)
+        ovel.calm.row(mut s.p, mut t, k, line, .{ title: bread(d, i), note, value: said.clone(), when: said.clone(), part: .Some(0.3 + 0.2 * i.to_f32()), counts }, .None, .None)
+    }
+    ovel.calm.dials(mut s.p, mut t, k, x + 12.0, hy + 14.0, w - 24.0, going, [Act.Try(30), Act.Try(31), Act.Try(32)])
+    y = h.y + h.h + 14.0
     // Fields: with a hint, hidden, wrong, off.
     let two = inner >= 620.0
     let fw = if two { 0.5 * inner - 10.0 } else { inner }

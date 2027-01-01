@@ -81,6 +81,8 @@ pub struct Leg {
     weight: f32
     /// It has not begun, or never will.
     empty: bool
+    /// The last number of `note` goes on every second, such as in "2:41".
+    counts: bool = false
 }
 
 pub const LEGS_H: f32 = 54.0
@@ -153,10 +155,9 @@ pub fn legs<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree
     }
 }
 
-/// The time of a step that goes on counts.
-fn leg_note(l: Leg, color: u32) -> ovel.pen.Type { if l.state == .Busy { even(small(color)) } else { small(color) } }
+fn leg_note(l: Leg, color: u32) -> ovel.pen.Type { ovel.pen.Type { counts: l.counts, ..small(color) } }
 
-/// `how` with digits that all take the same room, for a number that changes.
+/// `how` with digits that all take the same room, for numbers in columns.
 pub fn even(how: ovel.pen.Type) -> ovel.pen.Type { ovel.pen.Type { even: true, ..how } }
 
 // ------------------------------------------------------------------ now
@@ -172,6 +173,9 @@ pub struct Dial {
     name: str
     note: str = ""
     left: str = ""
+    /// The last number of `left` goes on every second, such as in "2:41 left";
+    /// not for one that changes once a minute.
+    counts: bool = false
 }
 
 pub const DIALS_H: f32 = 156.0
@@ -203,7 +207,7 @@ pub fn dials<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tre
         let set = ovel.pen.Type { side: .Center, room, ..strong(k.ink) }
         let _ = p.text(mut t, cx, y + 98.0, named(g.name), set)
         let _ = p.text(mut t, cx, y + 116.0, one_line(g.note), ovel.pen.Type { side: .Center, room, ..small(k.quiet) })
-        let _ = p.text(mut t, cx, y + 136.0, one_line(g.left), ovel.pen.Type { side: .Center, room, ..even(small(k.ink)) })
+        let _ = p.text(mut t, cx, y + 136.0, one_line(g.left), ovel.pen.Type { side: .Center, room, counts: g.counts, ..small(k.ink) })
         p.spot(back, acts[i].clone(), "${named(g.name)}, ${one_line(g.note)}, ${one_line(g.left)}")
     }
 }
@@ -227,6 +231,8 @@ pub struct Lane<A> {
     note: str = ""
     state: State = .Idle
     spans: Vec<Span<A>> = []
+    /// The last number of `note` goes on every second, such as in "2:41 left".
+    counts: bool = false
 }
 
 fn lanes_folded(w: f32) -> bool { w < 720.0 }
@@ -284,7 +290,7 @@ pub fn lanes<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tre
         badge(mut p, mut t, k, r.x + 30.0, mid, g.state)
         let room = if folded { std.f32.max(r.w - 68.0, 1.0) } else { 236.0 }
         let _ = p.text(mut t, r.x + 48.0, mid, named(g.name), ovel.pen.Type { room, ..strong(k.ink) })
-        let _ = p.text(mut t, r.x + 48.0, mid + 19.0, one_line(g.note), ovel.pen.Type { room, even: g.state == .Busy, ..small(k.quiet) })
+        let _ = p.text(mut t, r.x + 48.0, mid + 19.0, one_line(g.note), ovel.pen.Type { room, counts: g.counts, ..small(k.quiet) })
         let by = if folded { y + 66.0 } else { y + 0.5 * step - 14.0 }
         p.fill(mut t, ovel.pen.rect(lx, by, lw, 28.0), .{ color: k.ground, radius: 9.0 })
         for o in pieces(g.spans, lw) {

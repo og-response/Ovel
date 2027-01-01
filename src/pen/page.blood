@@ -111,7 +111,8 @@ pub struct Hero {
     /// Below: the part that counts, and the rest, which is quiet.
     strong: str = ""
     rest: str = ""
-    /// A number in it goes on, such as a time that is left.
+    /// The last number of `strong` or `rest` goes on every second, such as in
+    /// "2:41 left"; not for one that changes once a minute.
     counts: bool = false
 }
 
@@ -138,7 +139,7 @@ pub fn hero<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y
     let (first, rest) = (one_line(h.strong), one_line(h.rest))
     let more = (rest.strip_prefix("·") ?? rest).trim().clone()
     if first.is_empty() && more.is_empty() { return low + 118.0 }
-    let (a, b) = (ovel.pen.Type { even: h.counts, ..strong(k.ink) }, ovel.pen.Type { even: h.counts, ..plain(k.quiet) })
+    let (a, b) = (ovel.pen.Type { counts: h.counts, ..strong(k.ink) }, ovel.pen.Type { counts: h.counts, ..plain(k.quiet) })
     let tail = if first.is_empty() || more.is_empty() { more.clone() } else { " · $more" }
     let (n, m) = (ovel.pen.width(t, first, a), ovel.pen.width(t, tail, b))
     if n + m <= w {
