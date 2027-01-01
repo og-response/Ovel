@@ -521,7 +521,8 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
 | [`pick`](../src/pen/pick.blood) | `choice`, a button that opens a list of names, `choice_list`, the list, and `Choices`, what it keeps; `labelled_choice`, the same with its name; `switch`, something that is on or off, as a row |
 | [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times |
-| [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
+| [`pairs`](../src/pen/pairs.blood) | `pairs`, names with their values that are edited, added and taken away; `Pair`, one of them, whose value can be a secret |
+| [`over`](../src/pen/over.blood) | `menu`, of an account; `ask`, a question about what cannot be undone; `toast`, what was done, with a way back; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
 | [`art`](../src/pen/art.blood) | `Art`, the pictures of the lights and the tiles, made once; `TILE_ICONS`, `TILE_HUES` |
 
 ```blood
@@ -553,6 +554,17 @@ match c.on_key(h.tree, key, mods) {
 ```
 
 A list of more than eight names has a field that finds the ones with what is typed; in a shorter one a letter goes to the next name that begins with it.
+
+A value that is saved as a secret never comes back to the page. Send its name alone and make it with `Pair.sealed(name)`: it shows ten dots whatever its length, has nothing to copy, and can only be replaced. `Pair.wanted` says what to save, which is `.Kept` for a secret that stays, and after a save `Pair.saved` forgets what was typed.
+
+An `ask` comes before what cannot be undone. Keep the `Ask` as it was when it was asked, together with what it is about, and act on that at the answer, since the page may show something else by then. The focus starts on the safe answer and Tab stays inside. The app takes Escape as the safe answer, and gives the focus back to the button that asked. With a `name` it has to be written first: check `Ask.is_sure` again when the answer comes. For what can be undone do it at once and say so with a `Toasts`:
+
+```blood
+toasts.offer("Oven 2 was taken away", "Undo")
+// In each frame. True once it can no longer be taken back.
+if toasts.step(dt) { gone = .None }
+ovel.calm.toast(mut p, mut h.tree, k, w, tall, mut toasts, Act.Undo)
+```
 
 What a press means comes back from `Pen.release` and `Pen.on_key` as the app's own value, here an `Act`.
 

@@ -269,6 +269,8 @@ pub enum Kind {
     Glass
     /// A word that leads somewhere.
     Link
+    /// What takes something away for good: red words, and never the loudest.
+    Bad
 }
 
 /// What a button looks like beside its label.
@@ -316,10 +318,11 @@ fn button_named<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.
         .Quiet => mix(k.tray, k.ink, 0.07 * d.hover + 0.07 * d.press)
         .Glass => mix_over(blend(k.glass, k.thumb, d.hover), k.ink, 0.07 * d.press)
         .Link => thin(k.hover, d.hover + 0.6 * d.press)
+        .Bad => if how.off { k.tray } else { mix(k.bad_soft, k.bad, 0.08 * d.hover + 0.10 * d.press) }
     }
     if (fill & 255u32) != 0u32 { p.fill(mut t, on, .{ color: fill, radius, edge: if how.kind == .Glass { k.glass_edge } else { 0u32 } }) }
     if d.ring { focus_ring(mut p, mut t, k, r, radius) }
-    let color = if how.off { k.quiet } else { match how.kind { .Main => k.on_button, .Link => k.accent, _ => k.ink } }
+    let color = if how.off { k.quiet } else { match how.kind { .Main => k.on_button, .Link => k.accent, .Bad => k.bad, _ => k.ink } }
     let mark = mark_room(label, icon, how)
     let room = std.f32.max(w - 2.0 * side_pad(how) - mark, 1.0)
     let text = std.f32.min(ovel.pen.width(t, label, strong(0u32)), room)
@@ -383,10 +386,11 @@ pub fn round<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tre
         .Glass => mix_over(blend(k.glass, k.thumb, d.hover), k.ink, 0.07 * d.press)
         .Quiet => mix(k.tray, k.ink, 0.07 * d.hover + 0.07 * d.press)
         .Link => thin(k.hover, d.hover + 0.6 * d.press)
+        .Bad => mix(k.bad_soft, k.bad, 0.08 * d.hover + 0.10 * d.press)
     }
     p.fill(mut t, pushed(p, r, d.press), .{ color, radius: 0.5 * size, edge: if kind == .Glass { k.glass_edge } else { 0u32 } })
     if d.ring { focus_ring(mut p, mut t, k, r, 0.5 * size) }
-    let ink = if kind == .Main { k.on_button } else { k.ink }
+    let ink = match kind { .Main => k.on_button, .Bad => k.bad, _ => k.ink }
     if icon.is_empty() {
         let _ = p.text(mut t, x + 0.5 * size, mid, letters, .{ face: STRONG, size: SMALL, color: ink, side: .Center, room: std.f32.max(size - 10.0, 1.0) })
     } else {

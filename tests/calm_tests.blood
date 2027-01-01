@@ -418,8 +418,11 @@ fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
         let h = ovel.host.HeadlessHost.new(spec)
         wear(mut h.tree)
         let s = ovel.calm_demo.open(mut h, false, false)
-        for page in PAGES {
+        let pages = PAGES.to_vec()
+        for over in ["oven&toast=1", "oven&ask=1", "today&menu=1"] { pages.push(over.clone()) }
+        for page in pages {
             s.set("page=$page")
+            s.step(1.0)
             s.draw(mut h)
             for p in s.p.spots {
                 // Bars of a day, spans and quoted lines are as small as what they show.
@@ -814,3 +817,264 @@ fn a_switch_says_what_it_is() needs { std.sys.Fs } {
 }
 
 test "calm: a switch says what it is, and is off while it is saved" { provide { std.sys.Host } { a_switch_says_what_it_is() } }
+
+fn a_saved_secret_is_gone() needs { std.sys.Fs } {
+    let s = stage()
+    let typed = "s3cret of the mill"
+    let list: Vec<ovel.calm.Pair> = [ovel.calm.Pair.plain("LANGUAGE", "pt"), ovel.calm.Pair.fresh(), ovel.calm.Pair.sealed("KEY")]
+    list[1u64].name.set("MILL")
+    list[1u64].value.set(typed)
+    // Once it is a secret it is no longer seen, also not by taking it back.
+    list[1u64].turn()
+    assert list[1u64].wanted() == .Secret(typed.clone())
+    for w in [280.0f32, 720.0] { assert !told(mut s, mut list, w, typed) }
+    assert list[1u64].value.on_key(s.t, 97u32, ovel.input.MOD_CTRL) == .Done
+    for key in [99u32, 120u32] { assert list[1u64].value.on_key(s.t, key, ovel.input.MOD_CTRL) == .Done }
+    list[1u64].turn()
+    assert list[1u64].wanted() == .Plain("")
+    let _ = list[1u64].value.on_key(s.t, 122u32, ovel.input.MOD_CTRL)
+    assert list[1u64].value.content().is_empty()
+    // Saved, nothing of it is left: neither the text nor how long it was.
+    list[1u64].turn()
+    list[1u64].value.set(typed)
+    for a in mut list { a.saved() }
+    assert list[0u64].value.content() == "pt" && list[0u64].wanted() == .Plain("pt")
+    assert list[1u64].value.content().is_empty() && list[1u64].wanted() == .Kept && list[1u64].is_sealed()
+    for w in [280.0f32, 720.0] { assert !told(mut s, mut list, w, typed) && dots(s) == [10u64, 10u64] }
+    // It stays a secret, and an empty new value does not take the old one away.
+    list[1u64].turn()
+    assert list[1u64].secret && list[1u64].is_sealed()
+    list[1u64].replace(true)
+    assert list[1u64].wanted() == .Kept
+    list[1u64].value.set("new")
+    assert list[1u64].wanted() == .Secret("new")
+    list[1u64].replace(false)
+    assert list[1u64].wanted() == .Kept && list[1u64].value.content().is_empty()
+}
+
+fn show_pairs(mut s: Stage, mut list: Vec<ovel.calm.Pair>, w: f32) -> f32 {
+    let acts: Vec<ovel.calm.PairActs<Act>> = []
+    for i in 0u64..list.len() { acts.push(.{ name: .One(4u64 * i), value: .One(4u64 * i + 1u64), lock: .One(4u64 * i + 2u64), replace: .One(4u64 * i + 3u64), drop: .Two(i) }) }
+    s.p.begin()
+    let end = ovel.calm.pairs(mut s.p, mut s.t, s.k, 0.0, 0.0, w, mut list, .{}, acts, .Away)
+    let _ = s.p.end(mut s.t)
+    end
+}
+
+/// Whether `word` is anywhere on the screen or in what a reader is told.
+fn told(mut s: Stage, mut list: Vec<ovel.calm.Pair>, w: f32, word: str) -> bool {
+    let _ = show_pairs(mut s, mut list, w)
+    for i in 0u64..s.p.used() { if s.p.slots[i].sort == .Text && s.t.text_str(s.p.slots[i].id).contains(word) { return true } }
+    for spot in s.p.spots { if spot.name.contains(word) { return true } }
+    false
+}
+
+/// How many dots stand in each text that has some.
+fn dots(s: Stage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..s.p.used() {
+        if s.p.slots[i].sort != .Text { continue }
+        let n = s.t.text_str(s.p.slots[i].id).split("•").len() - 1u64
+        if n > 0u64 { out.push(n) }
+    }
+    out
+}
+
+test "calm: a secret that is saved is nowhere" { provide { std.sys.Host } { a_saved_secret_is_gone() } }
+
+fn names_are_there_once() needs { std.sys.Fs } {
+    let s = stage()
+    let list: Vec<ovel.calm.Pair> = [ovel.calm.Pair.plain("A", ""), ovel.calm.Pair.fresh(), ovel.calm.Pair.plain("B", "1")]
+    assert ovel.calm.pairs_wrong(list) is .None
+    // What looks the same is the same.
+    list.push(ovel.calm.Pair.plain(" A\u{200B} ", "2"))
+    assert ovel.calm.pairs_wrong(list) == .Some((3u64, "Two are called A"))
+    list.push(ovel.calm.Pair.plain("\u{202E}", "3"))
+    list[3u64].name.set("C")
+    assert ovel.calm.pairs_wrong(list) == .Some((4u64, "A value needs a name"))
+    // A break that came with a value stays in it, and the field has one line.
+    list[4u64] = ovel.calm.Pair.plain("D".repeat(9000u64), "1\n2\r\n3")
+    for w in [1.0f32, 280.0, 559.0, 560.0, 720.0] { assert show_pairs(mut s, mut list, w) == ovel.calm.pairs_height(w, 5u64) }
+    assert list[4u64].wanted() == .Plain("1\n2\r\n3") && list[4u64].value.line_count() == 1u64
+    let all: Vec<ovel.calm.Pair> = []
+    s.p.tall = 900.0
+    for i in 0u64..3000u64 { all.push(ovel.calm.Pair.plain("N$i", "$i")) }
+    let _ = show_pairs(mut s, mut all, 720.0)
+    assert s.p.spots.len() < 200u64
+    let none: Vec<ovel.calm.Pair> = []
+    assert show_pairs(mut s, mut none, 720.0) == ovel.calm.pairs_height(720.0, 0u64)
+}
+
+test "calm: a name is there once, and a value has one" { provide { std.sys.Host } { names_are_there_once() } }
+
+const SAFE: Act = Act.One(1u64)
+const SURE: Act = Act.One(2u64)
+const WORD: Act = Act.One(3u64)
+const ASKS: Act = Act.One(9u64)
+
+fn show_ask(mut s: Stage, w: f32, h: f32, open: bool, a: ovel.calm.Ask, mut f: ovel.pen.Field) {
+    s.p.begin()
+    let _ = ovel.calm.button(mut s.p, mut s.t, s.k, 20.0, 40.0, "Delete…", "", ASKS, .{})
+    ovel.calm.ask(mut s.p, mut s.t, s.k, w, h, open, a, mut f, .{ away: .Away, field: WORD, safe: SAFE, sure: SURE })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_question_starts_safe() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    let f = ovel.pen.Field.new("", false)
+    let a = ovel.calm.Ask { title: "Delete Oven 2?", lost: "All it baked.", sure: "Delete Oven 2", name: "Oven 2" }
+    s.p.focus = .Some(ASKS)
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    s.p.step(1.0)
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    assert s.p.focus == .Some(SAFE)
+    // Tab goes round inside, and past the answer that cannot be given yet.
+    let seen: Vec<Act> = []
+    for _ in 0u64..6u64 {
+        let _ = s.p.on_key(ovel.input.KEY_TAB, 0u8, false)
+        show_ask(mut s, 800.0, 600.0, true, a, mut f)
+        seen.push(s.p.focus ?? .None)
+    }
+    for on in seen { assert on == SAFE || on == WORD }
+    assert seen.contains(WORD)
+    assert !is_live(s, SURE)
+    for typed in ["oven 2", "Oven", "Oven 22", ""] {
+        f.set(typed)
+        show_ask(mut s, 800.0, 600.0, true, a, mut f)
+        assert !is_live(s, SURE)
+    }
+    f.set(" Oven 2 ")
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    assert is_live(s, SURE)
+    // A press beside it is the safe answer, and one on it is none.
+    let _ = s.p.point(.Some((5.0f32, 595.0f32)))
+    assert s.p.press() == .Some(.Away) && s.p.release() == .Some(.Away)
+    let _ = s.p.point(.Some((400.0f32, 190.0f32)))
+    let _ = s.p.press()
+    assert s.p.release() is .None
+    // While it is done neither can be given.
+    show_ask(mut s, 800.0, 600.0, true, ovel.calm.Ask { busy: true, ..a.clone() }, mut f)
+    assert !is_live(s, SURE) && !is_live(s, SAFE)
+    // Closed, it is not there.
+    show_ask(mut s, 800.0, 600.0, false, a, mut f)
+    s.p.step(1.0)
+    show_ask(mut s, 800.0, 600.0, false, a, mut f)
+    assert s.p.spots.len() == 1u64 && is_live(s, ASKS)
+}
+
+fn is_live(s: Stage, act: Act) -> bool {
+    for spot in s.p.spots { if spot.act == act && spot.live { return true } }
+    false
+}
+
+test "calm: a question starts at the safe answer and keeps Tab" { provide { std.sys.Host } { a_question_starts_safe() } }
+
+fn a_question_is_seen_whole() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    let long = "Grandmother's twelve-hour sourdough ".repeat(60u64)
+    for w in [320.0f32, 460.0, 1440.0] { for h in [340.0f32, 500.0, 900.0] { for name in ["", "Oven 2"] { for wrong in ["", "The bakery did not answer"] {
+        let f = ovel.pen.Field.new("", false)
+        let a = ovel.calm.Ask { title: long.clone(), lost: long.clone(), sure: long.clone(), name: name.clone(), wrong: wrong.clone() }
+        show_ask(mut s, w, h, true, a, mut f)
+        s.p.step(1.0)
+        show_ask(mut s, w, h, true, a, mut f)
+        assert is_live(s, SAFE)
+        for spot in s.p.spots { if spot.act == SAFE || spot.act == SURE {
+            let r = spot.place
+            assert r.x >= 0.0 && r.x + r.w <= w && r.y >= 0.0 && r.y + r.h <= h && r.h >= 44.0
+        } }
+        for l in lines_of(s.p, s.t) { if l.s.starts_with("Grandmother") { assert l.y >= 0.0 } }
+    } } } }
+}
+
+test "calm: a question is seen whole in a low window" { provide { std.sys.Host } { a_question_is_seen_whole() } }
+
+test "calm: a name that no one can write is a word" {
+    for name in ["\u{200B}\u{202E}", "x".repeat(5000u64), " \n "] {
+        let a = ovel.calm.Ask { name: name.clone() }
+        assert a.word() == "delete" && a.is_sure("delete") && !a.is_sure("")
+    }
+    let b = ovel.calm.Ask { name: "a\nb" }
+    assert b.is_sure("a b")
+    assert ovel.calm.Ask {}.is_sure("") && !(ovel.calm.Ask { busy: true }.is_sure(""))
+}
+
+fn what_was_done_can_be_undone() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    let b = ovel.calm.Toasts.new()
+    assert !b.step(100.0)
+    b.offer("Oven 2 was taken away", "Undo")
+    show_toast(mut s, mut b, 800.0)
+    s.p.step(1.0)
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(5.0) && is_live(s, SAFE)
+    // Under the pointer it waits, however long that is.
+    let _ = s.p.point(.Some((400.0f32, 560.0f32)))
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(1000.0) && b.open
+    let _ = s.p.point(.None)
+    // With the keyboard on it too.
+    s.p.focus = .Some(SAFE)
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(1000.0) && b.open
+    s.p.focus = .None
+    show_toast(mut s, mut b, 800.0)
+    // No time and no number do nothing.
+    assert !b.step(0.0) && !b.step(-5.0) && !b.step(0.0f32 / 0.0f32)
+    assert b.step(5.0) && !b.step(5.0)
+    show_toast(mut s, mut b, 800.0)
+    s.p.step(1.0)
+    show_toast(mut s, mut b, 800.0)
+    assert s.p.spots.is_empty()
+    // What is only said has no button, and no name makes it leave the window.
+    for w in [320.0f32, 1440.0] { for undo in ["", "Undo", "Take all of it back again please, now"] {
+        b.offer("\u{202E}${"Donaudampfschifffahrt".repeat(300u64)}\n", undo)
+        show_toast(mut s, mut b, w)
+        s.p.step(1.0)
+        show_toast(mut s, mut b, w)
+        assert is_live(s, SAFE) == !undo.is_empty()
+        for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.x + spot.place.w <= w }
+        for l in lines_of(s.p, s.t) { assert l.x >= 0.0 && l.x + l.w <= w }
+    } }
+}
+
+fn show_toast(mut s: Stage, mut b: ovel.calm.Toasts, w: f32) {
+    s.p.begin()
+    ovel.calm.toast(mut s.p, mut s.t, s.k, w, 600.0, mut b, SAFE)
+    let _ = s.p.end(mut s.t)
+}
+
+test "calm: what was done waits under the pointer, and can be undone" { provide { std.sys.Host } { what_was_done_can_be_undone() } }
+
+fn what_was_taken_comes_back() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 1000u32, height: 900u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.set("page=oven")
+    s.step(1.0)
+    s.draw(mut h)
+    s.act(.Away_(1u64))
+    // The second press of a double one is not for the next.
+    s.act(.Away_(1u64))
+    assert s.pairs.len() == 2u64 && s.pairs[1u64].name.content() == "MILL_KEY"
+    s.act(.Undo)
+    assert s.pairs.len() == 3u64 && s.pairs[1u64].name.content() == "DISPLAY_LANGUAGE" && s.pairs[1u64].value.content() == "pt"
+    s.act(.Undo)
+    assert s.pairs.len() == 3u64
+    // Escape is the safe answer, and the focus is back where it was asked.
+    s.act(.Ask)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, .KeyDown { key: ovel.input.KEY_ESCAPE, mods: 0u8, repeat: false })
+    s.draw(mut h)
+    assert !s.asks && s.p.focus == .Some(.Ask)
+    // Without the name nothing happens, whatever is pressed.
+    s.act(.Ask)
+    s.act(.Sure)
+    assert s.saving == 0.0
+}
+
+test "calm: what was taken away comes back once, where it was" { provide { std.sys.Host } { what_was_taken_comes_back() } }

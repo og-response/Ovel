@@ -84,8 +84,12 @@ fn breaks(b: [u8]) -> u64 {
     n
 }
 
+/// The line that byte `at` is in. In a field of one line all is one: a break
+/// that came with the text stays in it, and is shown as a space.
+fn Field.line(f: Field, at: u64) -> (u64, u64) { if f.ed.single_line { (0u64, f.ed.text.len()) } else { line_at(f.ed.text, at) } }
+
 /// How many lines there are.
-pub fn Field.line_count(f: Field) -> u64 { breaks(f.ed.text) + 1u64 }
+pub fn Field.line_count(f: Field) -> u64 { if f.ed.single_line { 1u64 } else { breaks(f.ed.text) + 1u64 } }
 
 const DOT: str = "•"
 
@@ -93,7 +97,7 @@ const DOT: str = "•"
 fn Field.shown(f: Field, lo: u64, hi: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     if !f.secret {
-        for c in f.ed.text[lo..hi] { out.push(c) }
+        for c in f.ed.text[lo..hi] { out.push(if c < 32u8 && f.ed.single_line { 32u8 } else { c }) }
         return out
     }
     for _ in 0u64..ovel.text.count_chars(f.ed.text, lo, hi) { for c in std.bytes.of_str(DOT) { out.push(c) } }
@@ -102,7 +106,7 @@ fn Field.shown(f: Field, lo: u64, hi: u64) -> Vec<u8> {
 
 /// How far into its line byte `at` is.
 fn Field.x_of(f: Field, t: ovel.core.Tree, at: u64) -> f32 {
-    let (lo, _) = line_at(f.ed.text, at)
+    let (lo, _) = f.line(at)
     let b = f.shown(lo, at)
     let face = t.face(f.look.face)
     t.fonts[face].run_w(b, 0u64, b.len()) * times(t, face, f.look.size)
@@ -127,7 +131,7 @@ pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.
     f.look = look
     let n = f.line_count()
     let cursor = f.ed.cursor
-    let row = breaks(f.ed.text[0u64..cursor])
+    let row = if f.ed.single_line { 0u64 } else { breaks(f.ed.text[0u64..cursor]) }
     let x = f.x_of(t, cursor)
     // A field that is not written in shows where its text begins.
     if !look.focused && f.ed.single_line {
@@ -153,7 +157,7 @@ pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.
     let (from, to) = (std.num.min(cursor, f.ed.anchor), std.num.max(cursor, f.ed.anchor))
     let lo: u64 = 0u64
     for i in 0u64..n {
-        let (_, hi) = line_at(f.ed.text, lo)
+        let (_, hi) = f.line(lo)
         let y = y0 + i.to_f32() * look.line
         if y + look.line > r.y && y < r.y + r.h {
             if look.focused && from < to && from <= hi && to > lo {
@@ -232,7 +236,7 @@ pub fn Field.set_marked(mut f: Field, t: ovel.core.Tree, s: str, lo: u64, hi: u6
 
 /// A key, as `ovel.controls.TextInput.on_key` takes it.
 pub fn Field.on_key(mut f: Field, t: ovel.core.Tree, key: u32, mods: u8) -> ovel.controls.KeyReply {
-    let (lo, hi) = line_at(f.ed.text, f.ed.cursor)
+    let (lo, hi) = f.line(f.ed.cursor)
     let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
     if !(up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN) {
         let had = if f.secret { f.ed.cursor == f.ed.anchor } else { true }
@@ -254,9 +258,9 @@ pub fn Field.on_key(mut f: Field, t: ovel.core.Tree, key: u32, mods: u8) -> ovel
     let line = (lo, hi)
     for _ in 0u64..steps {
         if up && line.0 > 0u64 {
-            line = line_at(f.ed.text, line.0 - 1u64)
+            line = f.line(line.0 - 1u64)
         } else if !up && line.1 < f.ed.text.len() {
-            line = line_at(f.ed.text, line.1 + 1u64)
+            line = f.line(line.1 + 1u64)
         }
     }
     let (a, b) = line
@@ -281,8 +285,8 @@ fn is_taking(key: u32, mods: u8) -> bool {
 fn Field.at_point(f: Field, t: ovel.core.Tree, px: f32, py: f32) -> u64 {
     let n = f.line_count()
     let row = if f.ed.single_line { 0u64 } else { std.num.min(std.f32.max((py - f.place.y + f.dy) / f.look.line, 0.0).to_u64(), n - 1u64) }
-    let line = line_at(f.ed.text, 0u64)
-    for _ in 0u64..row { line = line_at(f.ed.text, line.1 + 1u64) }
+    let line = f.line(0u64)
+    for _ in 0u64..row { line = f.line(line.1 + 1u64) }
     f.at_x(t, line.0, line.1, px - f.place.x + f.dx)
 }
 
@@ -312,7 +316,7 @@ fn Field.take_units(mut f: Field, at: u64) {
         f.ed.select_word(b)
         (lo, std.num.max(f.ed.cursor, f.ed.anchor))
     } else {
-        (line_at(f.ed.text, a).0, std.num.min(line_at(f.ed.text, b).1 + 1u64, f.ed.text.len()))
+        (f.line(a).0, std.num.min(f.line(b).1 + 1u64, f.ed.text.len()))
     }
     let back = at < f.unit_at
     f.ed.place(if back { hi } else { lo }, false)

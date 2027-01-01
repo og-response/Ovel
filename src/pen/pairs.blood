@@ -1,0 +1,195 @@
+/// Names and their values in the calm look, edited in place. A value can be a
+/// secret: once it is saved no one gets it back, not even as the number of
+/// its letters. It can only be replaced.
+namespace ovel.calm
+
+/// A name and its value. Make it with `plain`, `sealed` or `fresh`.
+pub struct Pair {
+    name: ovel.pen.Field
+    /// What was typed for it. For a secret that is saved there is nothing here.
+    value: ovel.pen.Field
+    secret: bool
+    /// There is a saved secret, which the app does not know.
+    had: bool
+    /// A new value for it is being typed.
+    replaces: bool
+}
+
+const PAIR_NAME: u64 = 200u64
+
+fn Pair.with(name: str, move value: ovel.pen.Field, secret: bool, had: bool) -> Pair {
+    let n = ovel.pen.Field.new(name, false)
+    n.most = PAIR_NAME
+    Pair { name: n, value, secret, had, replaces: false }
+}
+
+/// One whose value is seen.
+pub fn Pair.plain(name: str, value: str) -> Pair { Pair.with(name, ovel.pen.Field.new(value, false), false, false) }
+
+/// One with a secret that was saved. The app needs no more than its name, so
+/// do not send the value to where it is shown.
+pub fn Pair.sealed(name: str) -> Pair { Pair.with(name, ovel.pen.Field.hidden(), true, true) }
+
+/// An empty one.
+pub fn Pair.fresh() -> Pair { Pair.plain("", "") }
+
+/// Whether its value is a saved secret that stays.
+pub fn Pair.is_sealed(a: Pair) -> bool { a.had && !a.replaces }
+
+/// Make it a secret, or no longer one: then what was typed is taken away, so
+/// that a press does not show it. A saved secret stays one.
+pub fn Pair.turn(mut a: Pair) {
+    if a.had { return }
+    if a.secret { a.value = ovel.pen.Field.new("", false) } else {
+        // What was there cannot be undone into view either.
+        let typed = a.value.content()
+        a.value = ovel.pen.Field.hidden()
+        a.value.set(typed)
+    }
+    a.secret = !a.secret
+}
+
+/// Type a new value for a saved secret, or after all keep the old one.
+pub fn Pair.replace(mut a: Pair, on: bool) {
+    if !a.had { return }
+    a.replaces = on
+    a.value = ovel.pen.Field.hidden()
+}
+
+/// What is to be saved of a value.
+@derive(Eq)
+pub enum PairValue {
+    /// It is the saved secret: leave it as it is.
+    Kept
+    Plain(str)
+    Secret(str)
+}
+
+pub fn Pair.wanted(a: Pair) -> PairValue {
+    if a.is_sealed() || (a.had && a.value.ed.text.len() == 0u64) { return .Kept }
+    if a.secret { .Secret(a.value.content()) } else { .Plain(a.value.content()) }
+}
+
+/// It was saved: the value of a secret is forgotten here.
+pub fn Pair.saved(mut a: Pair) {
+    if !a.secret { return }
+    a.had = a.had || a.value.ed.text.len() > 0u64
+    a.replaces = false
+    a.value = ovel.pen.Field.hidden()
+}
+
+/// One that was added and not filled in, which is not worth a word.
+pub fn Pair.is_blank(a: Pair) -> bool { a.name.content().trim().is_empty() && !a.had && a.value.ed.text.len() == 0u64 }
+
+/// The first pair that cannot be saved as it is, and why: a value without a
+/// name, or a name that is there twice.
+pub fn pairs_wrong(list: [Pair]) -> Option<(u64, str)> {
+    let names = Set.new<str>()
+    for i in 0u64..list.len() {
+        if list[i].is_blank() { continue }
+        let name = one_line(list[i].name.content())
+        if name.is_empty() { return .Some((i, "A value needs a name")) }
+        if names.contains(name) { return .Some((i, "Two are called $name")) }
+        names.insert(name)
+    }
+    .None
+}
+
+/// What is said around `pairs`.
+@derive(Eq, Show)
+pub struct Pairs {
+    /// In an empty field.
+    name_hint: str = "Name"
+    value_hint: str = "Value"
+    /// The button below them.
+    add: str = "Add one"
+    /// Why it cannot be saved, in place of what `pairs_wrong` finds.
+    wrong: str = ""
+}
+
+/// What can be done with one of them.
+pub struct PairActs<A> {
+    name: A
+    value: A
+    /// Make the value a secret, or no longer one: `Pair.turn`.
+    lock: A
+    /// A new value for a saved secret, and back: `Pair.replace`.
+    replace: A
+    drop: A
+}
+
+const PAIR_STEP: f32 = 56.0
+const PAIR_FOLDED: f32 = 116.0
+const PAIR_HEAD: f32 = 26.0
+/// As many dots for every secret.
+const DOTS: str = "••••••••••"
+
+fn pairs_folded(w: f32) -> bool { w < 560.0 }
+fn pair_step(w: f32) -> f32 { if pairs_folded(w) { PAIR_FOLDED } else { PAIR_STEP } }
+
+/// How high `pairs` is for `n` of them.
+pub fn pairs_height(w: f32, n: u64) -> f32 { (if pairs_folded(w) || n == 0u64 { 0.0 } else { PAIR_HEAD }) + pair_step(w) * n.to_f32() + (if pairs_folded(w) { 88.0 } else { 52.0 }) }
+
+/// Names and values on a card, `w` wide, each of them in two fields, with a
+/// button that makes the value a secret and one that takes the pair away. On
+/// a phone a name stands above its value. Below them is the button that adds
+/// one, and what is wrong. Gives back where it ends.
+pub fn pairs<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, mut list: Vec<Pair>, how: Pairs, acts: [PairActs<A>], add: A) -> f32 requires list.len() == acts.len() {
+    let folded = pairs_folded(w)
+    let n = list.len()
+    let (at, said) = pairs_wrong(list) ?? (n, "")
+    let (nw, vx) = if folded { (w - 52.0, x) } else { ((0.38 * (w - 104.0)).round(), x + (0.38 * (w - 104.0)).round() + 12.0) }
+    let vw = if folded { w - 52.0 } else { x + w - 104.0 - vx }
+    let top = y
+    if !folded && n > 0u64 {
+        let _ = p.text(mut t, x, y + 9.0, how.name_hint, ovel.pen.Type { room: nw, ..strong(k.ink) })
+        let _ = p.text(mut t, vx, y + 9.0, how.value_hint, ovel.pen.Type { room: vw, ..strong(k.ink) })
+        top = y + PAIR_HEAD
+    }
+    let step = pair_step(w)
+    let (first, last) = p.near(top, step, n)
+    for i in first..last {
+        let line = top + step * i.to_f32()
+        let low = if folded { line + 52.0 } else { line }
+        let name = named(list[i].name.content())
+        // A name that is still being written is not wrong yet.
+        let bad = i == at && !p.is_focused(acts[i].name)
+        entry_as(mut p, mut t, k, ovel.pen.rect(x, line, std.f32.max(nw, 1.0), 44.0), mut list[i].name, acts[i].name.clone(), "${how.name_hint} ${i + 1u64}", .{ hint: how.name_hint.clone(), bad })
+        // Tab goes as it is read: on a phone past the button at the right of the name.
+        if folded { drop_of(mut p, mut t, k, x + w - 44.0, line + 22.0, name, acts[i].drop.clone()) }
+        let r = ovel.pen.rect(vx, low, std.f32.max(vw, 1.0), 44.0)
+        if list[i].is_sealed() { seal(mut p, mut t, k, r, name, acts[i].replace.clone()) } else {
+            let back = if list[i].had { ovel.pen.width(t, "Keep old", strong(0u32)) + 32.0 } else { 0.0 }
+            let hint = if list[i].had { "New value" } else { how.value_hint.clone() }
+            entry_as(mut p, mut t, k, ovel.pen.rect(r.x, r.y, std.f32.max(r.w - back, 1.0), r.h), mut list[i].value, acts[i].value.clone(), "${how.value_hint} of $name", .{ hint })
+            if back > 0.0 { let _ = button_named(mut p, mut t, k, r.x + r.w - back + 16.0, low + 22.0, "Keep old", "", acts[i].replace.clone(), .{ kind: .Link }, "Keep the old value of $name") }
+        }
+        let lx = if folded { x + w - 44.0 } else { x + w - 96.0 }
+        let secret = list[i].secret
+        if list[i].had {
+            p.icon(mut t, ovel.pen.rect(lx + 13.0, low + 13.0, ICON, ICON), ICON_LOCK, 24.0, 2.0, k.quiet)
+            p.hold(ovel.pen.rect(lx, low, 44.0, 44.0), acts[i].lock.clone(), "The value of $name is a secret, and stays one")
+        } else {
+            round(mut p, mut t, k, lx, low + 22.0, 44.0, if secret { ICON_LOCK } else { ICON_OPEN }, "", acts[i].lock.clone(), if secret { "The value of $name is a secret. Empty it, and show what is typed" } else { "Make the value of $name a secret" }, if secret { .Quiet } else { .Link })
+        }
+        if !folded { drop_of(mut p, mut t, k, x + w - 44.0, low + 22.0, name, acts[i].drop.clone()) }
+    }
+    let end = top + step * n.to_f32()
+    let bw = button(mut p, mut t, k, x, end + 26.0, how.add, ICON_PLUS, add.clone(), .{ h: 44.0, pad: 20.0, most: w })
+    let wrong = if how.wrong.is_empty() && at < n && !p.is_focused(acts[at].name) { said } else { how.wrong }
+    if folded { refusal(mut p, mut t, k, x, end + 66.0, w, .Left, wrong) } else { refusal(mut p, mut t, k, x + bw + 20.0, end + 26.0, w - bw - 20.0, .Left, wrong) }
+    y + pairs_height(w, n)
+}
+
+fn drop_of<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, name: str, move act: A) { round(mut p, mut t, k, x, mid, 44.0, ICON_CLOSE, "", move act, "Take $name away", .Link) }
+
+/// A saved secret: dots, and the word that replaces it.
+fn seal<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, name: str, move act: A) {
+    let d = touch(mut p, act)
+    p.fill(mut t, r, .{ color: mix(k.tray, k.ink, 0.04 * d.hover + 0.05 * d.press), radius: 0.5 * r.h })
+    if d.ring { frame(mut p, mut t, r, 0.5 * r.h, 2.0, k.accent) }
+    let wide = ovel.pen.width(t, "Replace", strong(0u32))
+    let _ = p.text(mut t, r.x + 18.0, r.y + 0.5 * r.h, DOTS, ovel.pen.Type { room: std.f32.max(r.w - wide - 50.0, 1.0), ..plain(k.quiet) })
+    let _ = p.text(mut t, r.x + r.w - 18.0, r.y + 0.5 * r.h, "Replace", ovel.pen.Type { side: .Right, ..strong(k.accent) })
+    p.spot(r, move act, "Replace the secret value of $name")
+}

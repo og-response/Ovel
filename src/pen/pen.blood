@@ -139,6 +139,9 @@ pub struct Spot<A> {
     live: bool
 }
 
+/// A `hold` without a name is no thing of its own: it covers what lies below.
+fn Spot.only_covers<A>(s: Spot<A>) -> bool { !s.live && s.name.is_empty() }
+
 const EVERYWHERE: ovel.layout.Rect = ovel.layout.Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 }
 
 /// The middle of a line of text lies this part of its em above the baseline.
@@ -266,7 +269,7 @@ pub fn Pen.end<A: std.Eq + std.Clone>(mut p: Pen<A>, mut t: ovel.core.Tree) -> b
 /// How many of the first `k` spots mean what has the focus.
 fn Pen.same_before<A: std.Eq + std.Clone>(p: Pen<A>, k: u64) -> u64 {
     let n: u64 = 0u64
-    for s in p.spots[0u64..k] { if p.focus == .Some(s.act.clone()) { n = n + 1u64 } }
+    for s in p.spots[0u64..k] { if !s.only_covers() && p.focus == .Some(s.act.clone()) { n = n + 1u64 } }
     n
 }
 
@@ -275,7 +278,7 @@ fn Pen.focused_spot<A: std.Eq + std.Clone>(p: Pen<A>) -> Option<u64> {
     let n: u64 = 0u64
     let last: Option<u64> = .None
     for k in 0u64..p.spots.len() {
-        if p.focus != .Some(p.spots[k].act.clone()) { continue }
+        if p.spots[k].only_covers() || p.focus != .Some(p.spots[k].act.clone()) { continue }
         last = .Some(k)
         if n == p.nth { return last }
         n = n + 1u64
@@ -638,7 +641,8 @@ pub fn Pen.spot_as<A>(mut p: Pen<A>, r: ovel.layout.Rect, move act: A, name: str
 
 /// A place that does not answer now, such as a button that is off or at
 /// work. A press there reaches nothing below it, and the focus that `act` has
-/// stays where it is for Tab.
+/// stays where it is for Tab. Without a name it is no thing at all and only
+/// covers what lies below it.
 pub fn Pen.hold<A>(mut p: Pen<A>, r: ovel.layout.Rect, move act: A, name: str) {
     if p.mute { return }
     let place = shared(r, p.clip)
