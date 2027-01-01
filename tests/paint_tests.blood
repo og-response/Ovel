@@ -125,3 +125,48 @@ test "input: a soft node is only paint, and a press goes through it" {
     assert ovel.input.hit_test(t, 15.0, 15.0) == button
     assert ovel.input.hit_test(t, 2.0, 2.0) == ovel.core.NO_NODE
 }
+
+test "render: a soft edge is the same in columns as pixel by pixel, cut, narrow or under a fill" {
+    let bg = 0x102030FFu32
+    let stripe = 0xC0E040FFu32
+    let top = 0x7F7F7FFFu32
+    // The rect, its ink and its soft edge: plain, past two sides of the frame,
+    // narrower than both edges, see-through, and wider than a byte of columns.
+    let cases: [(f32, f32, f32, f32, u32, u32); 5] = [
+        (6.0, 4.0, 60.0, 30.0, 0xFFFFFFFFu32, 11u32),
+        (-9.0, -5.0, 47.0, 33.0, 0x3366CCB0u32, 13u32),
+        (70.0, 6.0, 11.0, 34.0, 0xFF000090u32, 9u32),
+        (83.0, 20.0, 31.0, 31.0, 0x00000030u32, 28u32),
+        (2.0, 2.0, 92.0, 44.0, 0x14122814u32, 3u32),
+    ]
+    for (x, y, w, h, ink, soft) in cases {
+        for covered in [false, true] {
+            let t = ovel.core.Tree.new()
+            let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 20.0, 0.0, 30.0, 48.0, stripe, 0u32)
+            let shadow = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, x, y, w, h, ink, 0u32)
+            t.set_soft(shadow, soft.to_f32())
+            // A fill over the middle and part of a side.
+            if covered { let _ = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, x + 5.0, y + 3.0, 22.0, 17.0, top, 0u32) }
+            let dl = ovel.render.DrawList.new()
+            let fb = ovel.render.FrameBuffer.new(96u32, 48u32, bg)
+            let (_, _) = t.commit_frame()
+            let _ = dl.sync(t)
+            let _ = ovel.render.repaint(mut dl, mut fb, bg)
+            let (left, high, wide, tall) = (x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32())
+            for sy in 0..48u32 {
+                for sx in 0..96u32 {
+                    let (px_, py_) = (sx.to_i32() - left, sy.to_i32() - high)
+                    let under = if sx >= 20u32 && sx < 50u32 { stripe } else { bg }
+                    let a = if px_ >= 0i32 && px_ < wide && py_ >= 0i32 && py_ < tall {
+                        ((ink & 255u32) * ovel.render.shape_cover(px_, py_, wide, tall, soft) + 127u32) / 255u32
+                    } else { 0u32 }
+                    let want = if covered && px_ >= 5i32 && px_ < 27i32 && py_ >= 3i32 && py_ < 20i32 { top }
+                        else if a == 0u32 { under }
+                        else if a >= 255u32 { ink }
+                        else { ovel.render.blend_rgba(under, ink, a) }
+                    assert px(fb, sx, sy) == want
+                }
+            }
+        }
+    }
+}
