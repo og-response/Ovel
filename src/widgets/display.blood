@@ -118,7 +118,12 @@ pub struct Callout {
     title: u32
     body: u32
     tone: u8
+    /// The bar is a tile behind the icon, tinted in the tone's color.
+    tile: bool
 }
+
+const TONE_TILE: f32 = 14.0
+const TONE_TINT: u32 = 36u32
 
 pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, tone: u8, title: str, body: str, x: f32, y: f32, w: f32) -> Callout {
     let text_w = w - 29.0
@@ -128,21 +133,26 @@ pub fn callout(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
     let color = tone_color(theme, tone)
     let box_id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(box_id, theme.radius + 1.0)
-    t.set_edge(box_id, theme.border)
-    let bar = t.add_node(box_id, ovel.core.KIND_BOX, layer, x + 5.0, y + 6.0, 2.0, h - 12.0, color, theme.text)
-    t.set_radius(bar, 100.0)
-    let icon_id = icon(mut t, box_id, layer, tone_icon(tone), x + 11.0, y + 5.0, color)
+    t.set_edge(box_id, theme.edge())
+    let tile = theme.bare
+    let bar = if tile {
+        t.add_node(box_id, ovel.core.KIND_BOX, layer, x + 6.0, y + 7.0, TONE_TILE, TONE_TILE, with_alpha(color, TONE_TINT), theme.text)
+    } else {
+        t.add_node(box_id, ovel.core.KIND_BOX, layer, x + 5.0, y + 6.0, 2.0, h - 12.0, color, theme.text)
+    }
+    t.set_radius(bar, if tile { 0.36 * TONE_TILE } else { 100.0 })
+    let icon_id = icon(mut t, box_id, layer, tone_icon(tone), if tile { x + 6.0 + 0.5 * (TONE_TILE - ICON_W) } else { x + 11.0 }, if tile { y + 7.0 + 0.5 * (TONE_TILE - ICON_H) } else { y + 5.0 }, color)
     let tl = ovel.widgets.label_in(mut t, box_id, layer, theme, ovel.core.FONT_STRONG, title, x + 23.0, y + 5.0)
     let bd = t.add_node(box_id, ovel.core.KIND_TEXT, layer, x + 23.0, y + 5.0 + ovel.font.box_height(1u64), text_w, body_h, 0u32, theme.text_muted)
     t.set_text(bd, body)
-    Callout { box_id, bar, icon_id, title: tl.node_id, body: bd, tone }
+    Callout { box_id, bar, icon_id, title: tl.node_id, body: bd, tone, tile }
 }
 
 /// Change the tone: the bar's and the icon's color, and the icon.
 pub fn Callout.set_tone(mut c: Callout, mut t: ovel.core.Tree, theme: ovel.visual.Theme, tone: u8) {
     c.tone = tone
     let color = tone_color(theme, tone)
-    t.set_bg(c.bar, color)
+    t.set_bg(c.bar, if c.tile { with_alpha(color, TONE_TINT) } else { color })
     t.set_fg(c.icon_id, color)
     set_icon(mut t, c.icon_id, tone_icon(tone))
 }
@@ -212,6 +222,7 @@ pub fn meter(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.
     }
     for i in 0..n {
         m.cells.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + i.to_f32() * (cw + 1.0), y, cw, 6.0, theme.surface_alt, theme.text))
+        if theme.bare { t.set_radius(m.cells[i], 100.0) }
     }
     m.set(mut t, value)
     m
@@ -246,7 +257,7 @@ pub struct Skeleton {
 }
 
 pub fn skeleton(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> Skeleton {
-    let s = Skeleton { blocks: Vec.with_capacity<u32>(6u64), at: 0u64, dim: theme.surface_alt, lit: theme.border }
+    let s = Skeleton { blocks: Vec.with_capacity<u32>(6u64), at: 0u64, dim: theme.surface_alt, lit: if theme.bare { ovel.render.lerp_rgba(theme.surface_alt, theme.text, 22u32) } else { theme.border } }
     let side = w - 26.0
     s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 20.0, 20.0, theme.surface_alt, theme.text))
     s.blocks.push(t.add_node(parent, ovel.core.KIND_BOX, layer, x + 26.0, y + 3.0, side * 0.7, 5.0, theme.surface_alt, theme.text))
@@ -294,7 +305,7 @@ pub fn empty_state(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     t.set_focusable(hn, false)
     t.set_text(hn, hint)
     let bw = ovel.widgets.text_width(t, action) + 12.0
-    let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.accent, theme.accent_ink())
+    let act = t.add_node(root, ovel.core.KIND_BUTTON, layer, x + 0.5 * (w - bw), y + 37.0 + line + hint_h, bw, 15.0, theme.main_fill(), theme.main_ink())
     t.set_radius(act, theme.radius)
     t.set_text(act, action)
     EmptyState { root, title: tl, hint: hn, action: act }
@@ -322,6 +333,7 @@ pub fn spinner(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visua
         let cx = x + RING_COL[i].to_f32() * 5.0
         let cy = y + RING_ROW[i].to_f32() * 5.0
         s.cells.push(t.add_node(parent, ovel.core.KIND_BOX, layer, cx, cy, 4.0, 4.0, theme.surface_alt, theme.text))
+        if theme.bare { t.set_radius(s.cells[i], 100.0) }
     }
     s.paint(mut t)
     s

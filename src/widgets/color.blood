@@ -118,9 +118,12 @@ fn knob(mut t: ovel.core.Tree, parent: u32, layer: u16) -> (u32, u32) {
 /// A panel `w` wide at (`x`, `y`) that shows the opaque color `rgba`, with a
 /// row of `ready` colors under it, if there are any.
 pub fn color_panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rgba: u32, ready: [u32]) -> ColorPanel {
+    let theme = theme.lifted()
     let h = panel_height(ready.len() > 0u64)
-    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 7.0, y - 4.0, w + 14.0, h + 14.0, 0x00000060u32, theme.text)
-    t.set_soft(shadow, 9.0)
+    if theme.bare { let _ = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h) } else {
+        let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 7.0, y - 4.0, w + 14.0, h + 14.0, 0x00000060u32, theme.text)
+        t.set_soft(shadow, 9.0)
+    }
     let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(panel, theme.radius)
     let (ix, iw) = (x + PAD, w - 2.0 * PAD)

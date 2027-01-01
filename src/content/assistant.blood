@@ -88,6 +88,8 @@ pub struct PromptBox {
 /// The box between `x` and `x + w`, with its lower edge at `bottom`.
 pub fn prompt_box(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, placeholder: str, x: f32, bottom: f32, w: f32) -> PromptBox requires w > 2.0 * PAD + 4.0 * BUTTON {
     let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, bottom, w, 10.0, 10.0, theme.surface).node_id
+    // In every theme: it may lie on a card of its own color.
+    t.set_edge(node, theme.border)
     let field = ovel.controls.text_area(mut t, node, layer, theme, placeholder, x + PAD - 2.0, bottom, w - 2.0 * PAD + 4.0, 2u64)
     t.set_bg(field.box_id, 0u32)
     t.set_edge(field.box_id, 0u32)
@@ -162,7 +164,7 @@ pub fn PromptBox.attach(mut p: PromptBox, mut t: ovel.core.Tree, icon: u32, name
         let from = t.len().to_u32()
         let node = t.add_node(p.node, ovel.core.KIND_BOX, p.layer, p.x, p.bottom, CHIP_W, CHIP_H, p.theme.surface_alt, p.theme.text)
         t.set_radius(node, 6.0)
-        t.set_edge(node, p.theme.border)
+        t.set_edge(node, p.theme.edge())
         let tile = t.add_node(node, ovel.core.KIND_BOX, p.layer, p.x, p.bottom, TILE, TILE, p.theme.surface, p.theme.text)
         t.set_radius(tile, 4.0)
         let sign = ovel.display.smooth_icon(mut t, tile, p.layer, icon, p.x, p.bottom, 9.0, p.theme.text)
@@ -296,8 +298,8 @@ pub fn PromptBox.finish(mut p: PromptBox, mut t: ovel.core.Tree) {
 fn PromptBox.paint(p: PromptBox, mut t: ovel.core.Tree) {
     let (x, y) = (p.x + p.w - PAD - BUTTON, p.bottom - PAD - BUTTON)
     let mixed = (p.ready.at * 255.0).to_u32()
-    let ink = ovel.render.lerp_rgba(p.theme.text_muted, p.theme.accent_ink(), mixed)
-    t.set_bg(p.button, ovel.render.lerp_rgba(p.theme.surface_alt, p.theme.accent, mixed))
+    let ink = ovel.render.lerp_rgba(p.theme.text_muted, p.theme.main_ink(), mixed)
+    t.set_bg(p.button, ovel.render.lerp_rgba(p.theme.surface_alt, p.theme.main_fill(), mixed))
     t.move_to(p.button, x, y)
     // The arrow leaves upwards while the square grows in its middle.
     t.move_to(p.arrow, x + 4.0, y + 4.0 - 3.0 * p.turn.at)

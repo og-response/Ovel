@@ -109,12 +109,12 @@ fn joined(parts: [str]) -> str {
 pub fn Plan.said(a: Plan) -> str {
     let at = clock_text(a.minute)
     match a.rhythm {
-        .Never => "Only when someone starts it."
+        .Never => ONLY_BY_HAND.clone()
         .Days => {
             let days: Vec<str> = []
             for i in 0u64..7u64 { if a.has_day(i) { days.push(DAY_NAMES[i].clone()) } }
             match a.days & 127u32 {
-                0 => "No day is chosen, so it never starts by itself."
+                0 => "No day is chosen yet."
                 127 => "Every day at $at."
                 31 => "Monday to Friday at $at."
                 _ => "Every ${joined(days)} at $at."
@@ -172,7 +172,15 @@ pub struct Times {
     now: Moment
     /// Whose clock it is, such as "Lisbon time", or "".
     clock: str = ""
+    /// The name for not by itself. An app where something else starts it too
+    /// says so here, and in `never_said`.
+    never: str = BY_HAND
+    /// What is said then, or "": it takes no room.
+    never_said: str = ONLY_BY_HAND
 }
+
+const BY_HAND: str = "By hand"
+const ONLY_BY_HAND: str = "Only when someone starts it."
 
 pub struct TimesActs<A> {
     /// Never, on days, every few hours.
@@ -193,9 +201,12 @@ fn hours_fit(w: f32) -> bool { w >= 7.0 * TOUCH + 8.0 }
 
 /// What is said about a plan, with the time that stands in its field.
 fn Times.words(s: Times, at: ovel.pen.Field) -> (str, str) {
-    if s.plan.rhythm == .Never { return (s.plan.said(), "") }
+    if s.plan.rhythm == .Never { return (one_line(s.never_said), "") }
     let .Some(minute) = clock_of(at.content()) else { return ("It needs a time first.", "") }
-    let plan = Plan { minute, ..s.plan }
+    s.words_of(Plan { minute, ..s.plan })
+}
+
+fn Times.words_of(s: Times, plan: Plan) -> (str, str) {
     let next = ""
     for m in plan.next(s.now, 3u64) {
         // A day and its time stay on one line.
@@ -206,6 +217,32 @@ fn Times.words(s: Times, at: ovel.pen.Field) -> (str, str) {
     (plan.said(), if next.is_empty() || clock.is_empty() { next } else { "$next. $clock" })
 }
 
+/// The most lines that the words take, whatever time is written: what stands
+/// below must not move while someone types. They differ only by whether the
+/// time is still to come, and by how wide the digits are.
+fn Times.most_lines(s: Times, t: ovel.core.Tree, w: f32) -> (u64, u64) {
+    let (said, next) = (1u64, 0u64)
+    let digit = "0"
+    for i in 1u64..10u64 { if ovel.pen.width(t, "$i", plain(0u32)) > ovel.pen.width(t, digit, plain(0u32)) { digit = "$i" } }
+    let last = if s.plan.rhythm == .Hours { 60u32 * s.plan.step() - 1u32 } else { DAY_MINUTES - 1u32 }
+    for minute in [0u32, last] {
+        let plan = Plan { minute, ..s.plan }
+        let (a, _) = s.words_of(plan)
+        // Without a day there is no next time, until one is chosen.
+        let (_, b) = s.words_of(if plan.days & 127u32 == 0u32 { Plan { days: 127u32, ..plan } } else { plan })
+        said = std.num.max(said, ovel.pen.lines_in(t, w, 4u64, all_digits(a, digit), plain(0u32)))
+        next = std.num.max(next, ovel.pen.lines_in(t, w, 4u64, all_digits(b, digit), small(0u32)))
+    }
+    (said, next)
+}
+
+/// `s` with every digit as `digit`.
+fn all_digits(s: str, digit: str) -> str {
+    let out = ""
+    for c in s.chars() { if c >= '0' && c <= '9' { out.push(digit) } else { out.push_char(c) } }
+    out
+}
+
 fn times_field(s: Times, at: ovel.pen.Field) -> Labelled {
     let wrong = if clock_of(at.content()) is .None { "Write it as 06:30" } else { "" }
     .{ name: if s.plan.rhythm == .Hours { "Counted from" } else { "At" }, hint: "06:30", wrong, help: "", tells: true }
@@ -214,15 +251,27 @@ fn times_field(s: Times, at: ovel.pen.Field) -> Labelled {
 /// Where its parts begin below its upper edge: the days or hours, the field,
 /// and the words; and where it ends.
 fn times_places(t: ovel.core.Tree, w: f32, s: Times, at: ovel.pen.Field) -> (f32, f32, f32, f32) {
-    let (said, next) = s.words(at)
-    let lines = 22.0 * ovel.pen.lines_in(t, w, 4u64, said, plain(0u32)).to_f32()
-    let more = if next.is_empty() { 0.0 } else { 6.0 + 20.0 * ovel.pen.lines_in(t, w, 4u64, next, small(0u32)).to_f32() }
-    if s.plan.rhythm == .Never { return (0.0, 0.0, 60.0, 60.0 + lines) }
+    if s.plan.rhythm == .Never {
+        let said = one_line(s.never_said)
+        let lines = 22.0 * ovel.pen.lines_in(t, w, 4u64, said, plain(0u32)).to_f32()
+        return if said.is_empty() { (0.0, 0.0, 44.0, 44.0) } else { (0.0, 0.0, 60.0, 60.0 + lines) }
+    }
+    let (said, next) = s.most_lines(t, w)
     let first: f32 = 44.0 + 20.0
     let days = LABEL + (if s.plan.rhythm == .Days || !hours_fit(w) { DAY_STEP * day_lines(w).to_f32() } else { 48.0 })
     let field = if w >= TIMES_WIDE { first } else { first + days + 14.0 }
     let words = field + labelled_height(48.0, times_field(s, at)) + 8.0
-    (first, field, words, words + lines + more)
+    (first, field, words, words + 22.0 * said.to_f32() + 6.0 + 20.0 * next.to_f32())
+}
+
+/// The names of the three rhythms. The last one has a short form, for when
+/// the long one leaves too little room for the others.
+fn times_names(t: ovel.core.Tree, w: f32, s: Times) -> [str; 3] {
+    let own = one_line(s.never)
+    let never = if own.is_empty() { BY_HAND.clone() } else { own }
+    let long = "Every few hours"
+    let short = w < 300.0 || segments_width_as(t, [never.clone(), "On days", long.clone()], .{ pad: LEAST_PAD }) > w
+    [never, "On days", if short { "Hours" } else { long }]
 }
 
 /// How high `times` is.
@@ -243,7 +292,7 @@ pub fn times<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tre
     let (first, field, words, end) = times_places(t, w, s, at)
     let how = SegmentsLook { room: w, on_card: true }
     let on: u64 = match s.plan.rhythm { .Never => 0u64, .Days => 1u64, .Hours => 2u64 }
-    let _ = segments_as(mut p, mut t, k, x, y + 22.0, ["By hand", "On days", if w < 300.0 { "Hours" } else { "Every few hours" }], .Some(on), acts.rhythms, how)
+    let _ = segments_as(mut p, mut t, k, x, y + 22.0, times_names(t, w, s), .Some(on), acts.rhythms, how)
     if s.plan.rhythm == .Days {
         let _ = p.text(mut t, x, y + first + 9.0, "Days", ovel.pen.Type { room: w, ..strong(k.ink) })
         for i in 0u64..7u64 {

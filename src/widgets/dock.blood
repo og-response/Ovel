@@ -112,7 +112,7 @@ pub struct Dock {
 /// first one showing. `Dock.split` and `Dock.set_layout` move them.
 pub fn dock(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, titles: [str], x: f32, y: f32, w: f32, h: f32, closable: bool) -> Dock requires titles.len() > 0u64 {
     let n = titles.len()
-    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.bg, theme.text)
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.floor(), theme.text)
     let d = Dock {
         root: 0u32
         layer
@@ -131,7 +131,7 @@ pub fn dock(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
         target: .None
         theme
     }
-    for _ in 0..n { d.bars.push(d.piece(mut t, view, theme.bg)) }
+    for _ in 0..n { d.bars.push(d.piece(mut t, view, theme.floor())) }
     for i in 0..n {
         let tab = d.piece(mut t, view, 0u32)
         t.set_radius(tab, theme.radius)
@@ -144,7 +144,7 @@ pub fn dock(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     }
     for _ in 0..n { d.marks.push(d.piece(mut t, view, theme.accent)) }
     for _ in 1..n {
-        let g = d.piece(mut t, view, theme.bg)
+        let g = d.piece(mut t, view, theme.floor())
         t.set_radius(g, 0.5 * GAP)
         t.set_focusable(g, true)
         d.grips.push(g)
@@ -152,6 +152,7 @@ pub fn dock(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     for i in 0..n {
         let v = ovel.widgets.scroll_view(mut t, view, layer, theme, 0.0, 0.0)
         t.set_bg(v.node_id, theme.surface)
+        if theme.bare { t.set_radius(v.node_id, theme.radius) }
         let p = d.panels[i]
         d.panels[i] = Panel { body: v.node_id, layer: v.layer_id, ..p }
     }
@@ -379,7 +380,7 @@ fn Dock.lay_tabs(mut d: Dock, mut t: ovel.core.Tree, place: u32, p: Place) {
     d.bars_used = d.bars_used + 1u64
     let high = std.f32.min(BAR, p.h)
     t.set_visible(bar, true)
-    t.set_visible(mark, p.shown != NONE)
+    t.set_visible(mark, p.shown != NONE && !d.theme.bare)
     let _ = t.set_rect(bar, p.x, p.y, p.w, high)
     let all: f32 = 0.0
     for q in d.panels { if q.place == place { all = all + q.wide } }
@@ -390,9 +391,11 @@ fn Dock.lay_tabs(mut d: Dock, mut t: ovel.core.Tree, place: u32, p: Place) {
         let q = d.panels[k.to_u64()]
         if q.place != place { continue }
         let w = q.wide * fit
-        let _ = t.set_rect(q.tab, pen, p.y, w, high + d.theme.radius)
+        // A theme without edges has tabs of their own over a round panel;
+        // else a tab and its panel are one piece.
+        if d.theme.bare { let _ = t.set_rect(q.tab, pen, p.y, w - 2.0, std.f32.max(high - 3.0, 0.0)) } else { let _ = t.set_rect(q.tab, pen, p.y, w, high + d.theme.radius) }
         let aside = if d.closable { ovel.display.ICON_W + 2.0 } else { 0.0 }
-        let (ty, room) = (p.y + ((high - t.h[q.title.to_u64()]) * 0.5).round(), std.f32.max(w - 2.0 * PAD * fit - aside, 0.0))
+        let (ty, room) = (p.y + ((high - (if d.theme.bare { 3.0 } else { 0.0 }) - t.h[q.title.to_u64()]) * 0.5).round(), std.f32.max(w - 2.0 * PAD * fit - aside, 0.0))
         let _ = t.set_rect(q.title, pen + PAD * fit, ty, if fit == 1.0 { q.wide - 2.0 * PAD - aside } else { room }, t.h[q.title.to_u64()])
         if d.closable {
             t.move_to(q.cross, pen + w - PAD * fit - ovel.display.ICON_W + 2.0, ty)
@@ -431,7 +434,7 @@ pub fn Dock.grip_at(d: Dock, node: u32) -> Option<bool> {
 
 /// Light up the gap under the pointer. `hovered` is the node there.
 pub fn Dock.on_move(d: Dock, mut t: ovel.core.Tree, hovered: u32) {
-    for g in d.grips { t.set_bg(g, if g == hovered { d.theme.accent } else { d.theme.bg }) }
+    for g in d.grips { t.set_bg(g, if g == hovered { d.theme.accent } else { d.theme.floor() }) }
 }
 
 /// The node to give the pointer to, and how far it goes before it drags.

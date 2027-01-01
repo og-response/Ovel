@@ -48,7 +48,8 @@ pub fn icon_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     let node = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, ICON_BUTTON, ICON_BUTTON, theme.surface_alt, theme.text)
     t.set_radius(node, theme.radius)
     let icon_id = ovel.display.icon(mut t, node, layer, code, x + 3.0, y + 2.0, theme.text)
-    IconButton { node, icon_id, toggle, pressed: false, on_bg: theme.accent, off_bg: theme.surface_alt, on_ink: theme.accent_ink(), ink: theme.text }
+    let (on_bg, on_ink) = theme.badge_pair()
+    IconButton { node, icon_id, toggle, pressed: false, on_bg, off_bg: theme.surface_alt, on_ink, ink: theme.text }
 }
 
 pub fn IconButton.set_pressed(mut b: IconButton, mut t: ovel.core.Tree, on: bool) {
@@ -104,9 +105,10 @@ pub fn segmented_wide(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ove
     for i in 0..n { total = total + (if each > 0.0 { each } else { ovel.widgets.text_width(t, names[i]) + 8.0 }) }
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, total, FIELD_H + 2.0, theme.surface_alt, theme.text)
     t.set_radius(track, theme.radius)
-    let pill = t.add_node(track, ovel.core.KIND_BOX, layer, x + 1.0, y + 1.0, 0.0, FIELD_H, theme.accent, theme.text)
+    let (chosen, on_ink) = theme.chosen_pair()
+    let pill = t.add_node(track, ovel.core.KIND_BOX, layer, x + 1.0, y + 1.0, 0.0, FIELD_H, chosen, theme.text)
     t.set_radius(pill, theme.radius)
-    let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_ink: theme.accent_ink(), off_ink: theme.text_muted, pill, left: ovel.motion.glide(0.0, 0.24), width: ovel.motion.glide(0.0, 0.24), smooth: false }
+    let g = Segmented { track, segs: Vec.with_capacity<u32>(n), selected: n, on_ink, off_ink: theme.text_muted, pill, left: ovel.motion.glide(0.0, 0.24), width: ovel.motion.glide(0.0, 0.24), smooth: false }
     let pen = x + 1.0
     for i in 0..n {
         let wide = if each > 0.0 { each } else { ovel.widgets.text_width(t, names[i]) + 8.0 }
@@ -356,14 +358,15 @@ pub fn pager_slot(k: u64, p: u64, n: u64) -> u64 {
 
 pub fn pager(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pages: u64, x: f32, y: f32, page: u64) -> Pager {
     let cell = FIELD_H + 4.0
+    let (on_bg, on_ink) = theme.badge_pair()
     let g = Pager {
         prev: t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
         next: NO_NODE
         slots: Vec.with_capacity<u32>(PAGER_SLOTS)
         page: 0u64
         pages
-        on_bg: theme.accent
-        on_ink: theme.accent_ink()
+        on_bg
+        on_ink
         off_bg: 0u32
         ink: theme.text
         muted: theme.text_muted
@@ -438,23 +441,31 @@ pub struct ListPopup {
     hot: u64
     hot_bg: u32
     open: bool
+    /// How far the shadow reaches past the frame, and how far it falls.
+    reach: f32
+    drop: f32
 }
 
 pub fn list_popup(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, rows: u64) -> ListPopup {
+    let theme = theme.lifted()
     let k = t.kit
-    let (row_h, reach, drop) = (ROW_H * k, SHADOW_W * k, SHADOW_DY * k)
+    let row_h = ROW_H * k
     let fh = rows.to_f32() * row_h + 4.0 * k
-    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - k - reach, y - k - reach + drop, w + 2.0 * k + 2.0 * reach, fh + 2.0 * reach, SHADOW_RGBA, theme.text)
-    t.set_soft(shadow, reach)
+    // Without an edge a wide shadow sets the popup apart, from under it.
+    let (reach, drop, soft): (f32, f32, f32) = if theme.bare { (9.0 * k, 4.0 * k, 18.0 * k) } else { (SHADOW_W * k, SHADOW_DY * k, SHADOW_W * k) }
+    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, x - k - reach, y - k - reach + drop, w + 2.0 * k + 2.0 * reach, fh + 2.0 * reach, theme.over_shadow(SHADOW_RGBA), theme.text)
+    t.set_soft(shadow, soft)
     t.set_visible(shadow, false)
+    // Words begin close to a row's left end: a full round would cut into them.
+    let round = if theme.bare { std.f32.min(theme.radius, ROW_ROUND * k) } else { theme.radius }
     let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x - k, y - k, w + 2.0 * k, fh, theme.surface, theme.text)
-    t.set_radius(frame, theme.radius + k)
-    t.set_edge(frame, theme.border)
+    t.set_radius(frame, if theme.bare { round + 3.0 * k } else { round + k })
+    t.set_edge(frame, theme.edge())
     let panel = t.add_node(frame, ovel.core.KIND_BOX, layer, x, y, w, rows.to_f32() * row_h + 2.0 * k, 0u32, theme.text)
-    let p = ListPopup { shadow, frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.hot(), open: false }
+    let p = ListPopup { shadow, frame, rows: Vec.with_capacity<u32>(rows), hot: rows, hot_bg: theme.hot(), open: false, reach, drop }
     for i in 0..rows {
         let row = t.add_node(panel, ovel.core.KIND_TEXT, layer, x + k, y + k + i.to_f32() * row_h, w - 2.0 * k, row_h, 0u32, theme.text)
-        t.set_radius(row, std.num.max(theme.radius - k, 0.0))
+        t.set_radius(row, std.num.max(round - k, 0.0))
         p.rows.push(row)
     }
     t.set_visible(frame, false)
@@ -488,10 +499,9 @@ pub fn ListPopup.show_rows(mut p: ListPopup, mut t: ovel.core.Tree, n: u64) {
     let f = p.frame.to_u64()
     let panel = p.frame + 1u32
     let k = t.kit
-    let (reach, drop) = (SHADOW_W * k, SHADOW_DY * k)
     let h = std.num.max(n, 1u64).to_f32() * ROW_H * k
     let _ = t.set_rect(p.frame, t.x[f], t.y[f], t.w[f], h + 4.0 * k)
-    if p.shadow != NO_NODE { let _ = t.set_rect(p.shadow, t.x[f] - reach, t.y[f] - reach + drop, t.w[f] + 2.0 * reach, h + 4.0 * k + 2.0 * reach) }
+    if p.shadow != NO_NODE { let _ = t.set_rect(p.shadow, t.x[f] - p.reach, t.y[f] - p.reach + p.drop, t.w[f] + 2.0 * p.reach, h + 4.0 * k + 2.0 * p.reach) }
     let _ = t.set_rect(panel, t.x[f] + k, t.y[f] + k, t.w[f] - 2.0 * k, h + 2.0 * k)
     if p.hot >= n { p.set_hot(mut t, p.rows.len()) }
 }
@@ -517,7 +527,7 @@ pub struct Select {
 pub fn select(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, options: [str], x: f32, y: f32, w: f32, selected: u64) -> Select {
     let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
     t.set_radius(field, theme.radius)
-    t.set_edge(field, theme.border)
+    t.set_edge(field, theme.edge())
     t.set_focusable(field, true)
     let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 4.0, y + 1.0, w - ovel.display.ICON_W - 8.0, ROW_H, 0u32, theme.text)
     let chevron = ovel.display.icon(mut t, field, layer, ovel.icons.CHEVRON_DOWN, x + w - ovel.display.ICON_W - 3.0, y + 1.0, theme.text_muted)
@@ -614,6 +624,8 @@ pub struct Menu {
 pub const MENU_MARGIN: f32 = 2.0
 const SHADOW_W: f32 = 4.0
 const SHADOW_DY: f32 = 2.0
+/// How round a popup of a theme without edges is, at most.
+const ROW_ROUND: f32 = 5.0
 const SHADOW_RGBA: u32 = 0x0000005Cu32
 
 pub fn menu(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, names: [str], shortcuts: [str], w: f32) -> Menu {
@@ -945,10 +957,11 @@ pub struct Palette {
 }
 
 pub fn palette(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, commands: [str], shortcuts: [str], x: f32, y: f32, w: f32, rows: u64) -> Palette {
+    let theme = theme.lifted()
     let n = commands.len()
     let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, line() + 8.0 + rows.to_f32() * ROW_H + 6.0, theme.surface, theme.text)
     t.set_radius(panel, theme.radius + 1.0)
-    t.set_edge(panel, theme.border)
+    t.set_edge(panel, theme.edge())
     let _ = ovel.display.icon(mut t, panel, layer, ovel.icons.SEARCH, x + 3.0, y + 3.0, theme.text_muted)
     let input = ovel.controls.text_input(mut t, panel, layer, theme, "Type a command", x + 13.0, y + 3.0, w - 16.0)
     let _ = t.add_node(panel, ovel.core.KIND_BOX, layer, x, y + line() + 6.0, w, 1.0, theme.border, theme.text)
@@ -1123,7 +1136,7 @@ pub const CALENDAR_H: f32 = 2.0 + FIELD_H + 2.0 + ROW_H + 6.0 * CELL_H + 2.0
 pub fn calendar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, year: u32, month: u32, day: u32) -> Calendar {
     let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, CALENDAR_W, CALENDAR_H, theme.surface, theme.text)
     t.set_radius(panel, theme.radius + 1.0)
-    t.set_edge(panel, theme.border)
+    t.set_edge(panel, theme.edge())
     let gx = x + 2.0
     let prev = t.add_node(panel, ovel.core.KIND_BUTTON, layer, gx, y + 2.0, FIELD_H, FIELD_H, theme.surface_alt, theme.text)
     t.set_radius(prev, theme.radius)
@@ -1285,11 +1298,11 @@ pub struct DatePicker {
 pub fn date_picker(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, year: u32, month: u32, day: u32) -> DatePicker {
     let field = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
     t.set_radius(field, theme.radius)
-    t.set_edge(field, theme.border)
+    t.set_edge(field, theme.edge())
     t.set_focusable(field, true)
     let text_id = t.add_node(field, ovel.core.KIND_TEXT, layer, x + 1.0, y + 1.0, w - ovel.display.ICON_W - 2.0, ROW_H, 0u32, theme.text)
     let icon_id = ovel.display.icon(mut t, field, layer, ovel.icons.CALENDAR, x + w - ovel.display.ICON_W - 1.0, y + 1.0, theme.text_muted)
-    let cal = calendar(mut t, NO_NODE, layer, theme, x, y + FIELD_H + 2.0, year, month, day)
+    let cal = calendar(mut t, NO_NODE, layer, theme.lifted(), x, y + FIELD_H + 2.0, year, month, day)
     t.set_visible(cal.panel, false)
     let (cy, cm, cd) = (cal.year, cal.month, cal.day)
     let p = DatePicker { field, text_id, icon_id, cal, open: false, year: cy, month: cm, day: cd }

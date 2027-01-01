@@ -197,6 +197,43 @@ A `KIND_MARKS` node is many lines and plain boxes that belong together, each in 
 
 `graphite` (dark) and `porcelain` (light) are the quiet pair: near-black or warm white, thin edges (`Tree.set_edge` draws one inside a box, round its corners, without a node of its own; `widgets.sheet` is a surface with one), a soft light on the top of buttons and tiles (`Theme.sheen`, `Tree.set_sheen`), and headings in a stronger font (`Tree.set_heading_fonts`, `widgets.label_in`).
 
+### One look for everything
+
+[`src/core/visual.blood`](../src/core/visual.blood), [`src/ledger/look.blood`](../src/ledger/look.blood)
+
+Every component takes its colors, corners and shadows from the `Theme` it is given, so one line changes all of them:
+
+```blood
+let theme = ovel.ledger.look(ovel.ledger.SAPPHIRE, false).theme()
+```
+
+It is the look of the [parts about money](#money), for a program about anything: cards without edges on a quiet ground, a black or white main button, one accent, and that in rings, sliders, switches and charts. The first argument is one of `SAPPHIRE`, `LAGOON`, `MEADOW`, `HEATHER`, `SAFFRON` and `GRAPHITE`, the second is true in the dark. Nothing else in the program changes, and words keep a contrast of 4.5 or more in all twelve.
+
+![Controls, messages, dates and a table in the light look](images/look.webp)
+
+![A sidebar, a chat, a chart and a log in the dark look](images/look-dark.webp)
+
+The light at the top of a page is a node of its own, made before what lies on it:
+
+```blood
+let look = ovel.ledger.look(ovel.ledger.SAPPHIRE, false)
+let light = ovel.ledger.ground(mut t, mut images, ovel.core.NO_NODE, 0u16, look, look.accent, 0.0, 0.0, w, h, 0.0)
+```
+
+A look of your own gives a `Theme` these roles. One left at 0 takes what the theme's other colors say, so a theme that names none is as it was:
+
+| Role | What it colors |
+| --- | --- |
+| `action`, `on_action` | the main button and the hint at the pointer, and the ink on them; with it a button that deletes is a quiet tint of `danger` |
+| `thumb` | the chosen part of a segmented control or a group of toggles, and the knob of a slider |
+| `fill` | what shows how much: sliders, switches, progress, rings, and the first color of a chart |
+| `soft` | badges, the page one is on, and the highlighted row of a list |
+| `raised`, `deep_shadow` | menus, dialogs, popovers and toasts, and the shadow under them |
+| `card_radius` | the corners of cards, dialogs and tables |
+| `bare` | cards, fields and popups without edges, a table as one card with lines between its rows, tabs of a dock as pills |
+
+A component of your own asks the theme the same way: `main_fill` and `main_ink`, `danger_pair`, `chosen_pair`, `badge_pair` and `hint_pair` (a fill and the ink on it), `level`, `edge`, `card_corner(usual)`, and `lifted`, the theme for what lies over the page.
+
 ## Widgets
 
 ### Basic pieces
@@ -323,7 +360,7 @@ Panels in places side by side or under each other. A tab that is dragged goes am
 
 [`src/ledger/`](../src/ledger)
 
-The parts of an app about money, or about anything one has a limit of, all in `ovel.ledger`. A `look` holds the colors of one of six themes, in light or in dark, and how many units a point has; every part takes it, and `Look.theme` gives the rest of the kit the same colors.
+The parts of an app about money, or about anything one has a limit of, all in `ovel.ledger`. A `look` holds the colors of one of six themes, in light or in dark, and how many units a point has; every part takes it, and `Look.theme` gives [the rest of the kit](#one-look-for-everything) the same look.
 
 - [`look.blood`](../src/ledger/look.blood): `ground`, a screen lit in one color from its top, which goes over to another with `shine`; `card`, `words` in ten styles, and `foot`, where a screen fades out under what floats.
 - [`tiles.blood`](../src/ledger/tiles.blood): `tile`, a glossy square with a glyph. `tile_colors` makes its gradient, its glyph and its quiet form from one color, and a `Gloss` keeps one picture for each color and size, however many tiles show it. `tile_wheel` chooses one by a drag, a click or the arrows.
@@ -539,7 +576,7 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`files`](../src/pen/files.blood) | `files`, files in folders that open, with their sizes and a button that fetches each; `size_text` |
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
 | [`pick`](../src/pen/pick.blood) | `choice`, a button that opens a list of names, `choice_list`, the list, and `Choices`, what it keeps; `labelled_choice`, the same with its name; `switch`, something that is on or off, as a row |
-| [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times |
+| [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times; `Times.never` and `never_said` are the app's own words for when it is not by itself |
 | [`pairs`](../src/pen/pairs.blood) | `pairs`, names with their values that are edited, added and taken away; `Pair`, one of them, whose value can be a secret |
 | [`find`](../src/pen/find.blood) | `finder`, a search over everything, with what was found in groups; `Finder`, what it keeps |
 | [`over`](../src/pen/over.blood) | `menu`, of an account; `ask`, a question about what cannot be undone; `toast`, what was done, with a way back; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
@@ -646,6 +683,12 @@ Or open them in a window, where the controls work:
 
 ```powershell
 blood run ovel_gallery.main --release -- --window
+```
+
+`--theme NAME` in front of either shows all pages in one of the looks, such as `meadow` or `heather-dark`:
+
+```powershell
+blood run ovel_gallery.main --release -- --theme heather-dark --window
 ```
 
 Inter has no Chinese, Japanese or Korean characters. Name font files after `--window` and the gallery takes what it lacks from them:

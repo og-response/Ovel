@@ -66,7 +66,7 @@ pub fn launch_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, bar_width(0u64), ICON_SIDE + 2.0 * EDGE)
     let plate = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, bar_width(0u64), ICON_SIDE + 2.0 * EDGE, theme.surface, theme.text)
     t.set_radius(plate, 10.0)
-    t.set_edge(plate, theme.border)
+    t.set_edge(plate, theme.edge())
     let label = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 10.0, 15.0, theme.surface_alt, theme.text)
     t.set_radius(label, 7.5)
     t.set_sheen(label, theme.sheen)
@@ -276,7 +276,7 @@ pub fn island(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, 0.0, 0.0)
     let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, theme.surface, theme.text)
     t.set_sheen(view, theme.sheen / 2u8)
-    t.set_edge(view, theme.border)
+    t.set_edge(view, theme.edge())
     t.set_focusable(view, true)
     let inner = t.add_scroll_layer(view)
     let face = t.add_node(view, ovel.core.KIND_BOX, inner, x - 0.5 * small.0, y, small.0, small.1, 0u32, theme.text)
@@ -388,7 +388,7 @@ pub fn opening_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
     let under = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h)
     let card = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
     t.set_radius(card, CARD_RADIUS)
-    t.set_edge(card, theme.border)
+    t.set_edge(card, theme.edge())
     t.set_focusable(card, true)
     OpeningCard { card, under, shade: NO_NODE, shadow: NO_NODE, panel: NO_NODE, page: NO_NODE, layer: 0u16, cut: 0u16, content_w: 0.0, content_h: 0.0, page_x: 0.0, page_y: 0.0, page_w: 0.0, page_h: 0.0, scrolled: 0.0, open: false, share: ovel.cards.spring(0.0, 0.48, 0.12) }
 }
@@ -397,11 +397,11 @@ pub fn opening_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
 /// `win_h` units. Its content is `w` x `h` units large.
 pub fn OpeningCard.lay_page(mut c: OpeningCard, mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, win_w: f32, win_h: f32, w: f32, h: f32) requires w > 0.0 {
     c.shade = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, win_w, win_h, 0u32, theme.text)
-    c.shadow = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, 0x00000080u32, theme.text)
+    c.shadow = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.over_shadow(0x00000080u32), theme.text)
     t.set_soft(c.shadow, 16.0)
     c.panel = t.add_node(c.shade, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
     t.set_radius(c.panel, CARD_RADIUS)
-    t.set_edge(c.panel, theme.border)
+    t.set_edge(c.panel, theme.edge())
     c.cut = t.add_scroll_layer(c.panel)
     c.layer = t.add_scroll_layer(c.shade)
     c.content_w = w

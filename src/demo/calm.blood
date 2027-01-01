@@ -1164,7 +1164,7 @@ fn Screen.oven(mut s: Screen, mut t: ovel.core.Tree, x0: f32, y0: f32, w0: f32) 
     for i in 0u64..flips.len() { gy = ovel.calm.switch(mut s.p, mut t, k, x, gy, w, flips[i], .Flip(i)) }
     y = g.y + g.h + 14.0
     // Friday, 1 January 2027, 13:05.
-    let when = ovel.calm.Times { plan: if d == .Empty { .{ rhythm: s.plan.rhythm } } else if worst { .{ rhythm: s.plan.rhythm, days: 0xFFFFFFFFu32, hours: 4000000000u32 } } else { s.plan }, now: .{ day: 20819i64, minute: 785u32 }, clock: if worst { bread(d, 9u64) } else { "On the clock of the bakery" } }
+    let when = ovel.calm.Times { plan: if d == .Empty { .{ rhythm: s.plan.rhythm } } else if worst { .{ rhythm: s.plan.rhythm, days: 0xFFFFFFFFu32, hours: 4000000000u32 } } else { s.plan }, now: .{ day: 20819i64, minute: 785u32 }, clock: if worst { bread(d, 9u64) } else { "On the clock of the bakery" }, never: if worst { bread(d, 3u64) } else { "By hand" }, never_said: if worst { bread(d, 9u64) } else { "Only when someone starts it." } }
     let th = ovel.calm.times_height(t, inner, when, s.fields[AT])
     let e = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + th + 26.0)
     let ey = ovel.calm.titled(mut s.p, mut t, k, e, "Starts by itself", .None)

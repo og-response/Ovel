@@ -50,18 +50,19 @@ pub fn build_clear(mut t: ovel.core.Tree, mut images: ovel.image.Images, theme: 
     t.set_radius(day, 10.0)
     let _ = ovel.widgets.label_in(mut t, day, layer, theme, ovel.core.FONT_TITLE, "Clear until evening", gx + 14.0, gy + 10.0)
     note(mut t, theme, day, layer, "The path to the hut is open", gx + 13.0, gy + 29.0)
+    let dim = theme.is_dark()
     let hours = ["07", "09", "11", "13", "15", "17", "19", "21"]
     let warm = [0.25f32, 0.45, 0.7, 0.95, 1.0, 0.75, 0.45, 0.3]
     let step = (gw - 30.0) / 8.0
     for i in 0..8u64 {
         let x = gx + 15.0 + step * i.to_f32()
         let h = 10.0 + 24.0 * warm[i]
-        let bar = t.add_node(day, ovel.core.KIND_BOX, layer, x, gy + 88.0 - h, step - 6.0, h, if i == 4u64 { theme.accent_2 } else { 0xFFFFFF38u32 }, theme.text)
+        let bar = t.add_node(day, ovel.core.KIND_BOX, layer, x, gy + 88.0 - h, step - 6.0, h, if i == 4u64 { theme.accent_2 } else if dim { 0xFFFFFF38u32 } else { ovel.display.with_alpha(theme.text, 30u32) }, theme.text)
         t.set_radius(bar, 4.0)
         t.set_sheen(bar, 30u8)
         let v = ovel.widgets.text_width(t, hours[i])
         let id = ovel.widgets.label(mut t, day, layer, theme, hours[i], x + 0.5 * (step - 6.0 - v), gy + 92.0).node_id
-        t.set_fg(id, if i == 4u64 { theme.text } else { 0xFFFFFFB0u32 })
+        t.set_fg(id, if i == 4u64 { theme.text } else if dim { 0xFFFFFFB0u32 } else { theme.text_muted })
     }
 
     // A pane that goes where one drags it.

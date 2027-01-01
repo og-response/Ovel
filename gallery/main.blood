@@ -1,6 +1,7 @@
 /// The kit on fourteen pages: a gallery of its components, for a look at them in a
 /// font and at a zoom. `main` draws them on the CPU into images, in the
 /// built-in bitmap font and in Inter at zoom 2, or opens them in a window.
+/// `--theme NAME` before the other arguments puts them all in one look.
 namespace ovel_gallery
 
 const NONE: u32 = 4294967295u32
@@ -22,12 +23,10 @@ fn page_title(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: st
     let _ = ovel.widgets.label_in(mut t, NONE, layer, theme, ovel.core.FONT_TITLE, s, 15.0, top + 5.0)
 }
 
-fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32, bg: u32) -> u32 {
+fn button(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16, s: str, x: f32, y: f32, tone: u8) -> u32 {
     let w = ovel.widgets.text_width(t, s) + 8.0
-    let b = ovel.widgets.button(mut t, NONE, layer, theme, s, w, 15.0)
+    let b = ovel.widgets.button_tone(mut t, NONE, layer, theme, s, w, 15.0, tone)
     t.move_to(b.node_id, x, y)
-    t.set_bg(b.node_id, bg)
-    t.set_fg(b.node_id, theme.ink_on(bg))
     b.node_id
 }
 
@@ -54,9 +53,9 @@ pub fn build(mut t: ovel.core.Tree, theme: ovel.visual.Theme, layer: u16) -> Con
     // Column one: actions and choices.
     let x = 16.0
     heading(mut t, theme, layer, "Buttons", x, 26.0)
-    let save = button(mut t, theme, layer, "Save", x, 40.0, theme.accent)
-    let new = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, theme.surface_alt)
-    let delete = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, theme.danger)
+    let save = button(mut t, theme, layer, "Save", x, 40.0, ovel.widgets.BUTTON_PRIMARY)
+    let new = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.PLUS)} New", x + 40.0, 40.0, ovel.widgets.BUTTON_SECONDARY)
+    let delete = button(mut t, theme, layer, "${ovel.icons.text(ovel.icons.TRASH)} Delete", x + 86.0, 40.0, ovel.widgets.BUTTON_DANGER)
     let star = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.STAR, x + 150.0, 40.0, true)
     let gear = ovel.pickers.icon_button(mut t, NONE, layer, theme, ovel.icons.GEAR, x + 170.0, 40.0, false)
     heading(mut t, theme, layer, "Choices", x, 62.0)
@@ -148,6 +147,24 @@ pub fn Fonts.wear(move f: Fonts, mut t: ovel.core.Tree) {
     t.set_heading_fonts(move strong, move title)
 }
 
+/// The look that `--theme NAME` asks for, for every page: one of `ovel.ledger`
+/// by its name in small letters, with `-dark` after it for the dark one.
+fn asked_look() -> Option<ovel.ledger.Look> needs { std.sys.Env } {
+    if (std.sys.Env.arg(0u64) ?? "") != "--theme" { return .None }
+    let name = std.sys.Env.arg(1u64) ?? ""
+    for i in 0..ovel.ledger.THEMES {
+        let plain = std.text.ascii_lower_str(ovel.ledger.THEME_NAMES[i])
+        if name == plain { return .Some(ovel.ledger.look(i.to_u8(), false)) }
+        if name == "${plain}-dark" { return .Some(ovel.ledger.look(i.to_u8(), true)) }
+    }
+    .None
+}
+
+/// Argument `i` after `--theme NAME`.
+fn arg(i: u64) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.arg(if (std.sys.Env.arg(0u64) ?? "") == "--theme" { i + 2u64 } else { i })
+}
+
 /// The theme of page `page`.
 fn theme_of(page: u32) -> ovel.visual.Theme {
     if page == 14u32 || page == 16u32 { money_look(page).theme() } else if page == 15u32 { ovel.visual.Theme.porcelain() } else { ovel.visual.Theme.graphite() }
@@ -158,18 +175,36 @@ fn money_look(page: u32) -> ovel.ledger.Look {
     if page == 16u32 { ovel.ledger.look(ovel.ledger.HEATHER, true) } else { ovel.ledger.look(ovel.ledger.SAPPHIRE, false) }
 }
 
+/// Grounds lit from their tops for `n` pages, one under the other, in a look
+/// that is worn. Returns where the pages' own nodes begin.
+fn light_pages(mut t: ovel.core.Tree, mut images: ovel.image.Images, l: ovel.ledger.Look, layer: u16, n: u64) -> u32 {
+    for k in 0..n { let _ = ovel.ledger.ground(mut t, mut images, NONE, layer, l, l.accent, 0.0, k.to_f32() * PAGE_H, PAGE_W, PAGE_H, 0.0) }
+    t.len().to_u32()
+}
+
+/// Let the light through the boxes the pages from node `first` on lie on.
+fn uncover(mut t: ovel.core.Tree, first: u32) {
+    for id in first..t.len().to_u32() {
+        let k = id.to_u64()
+        if t.w[k] == PAGE_W && t.h[k] == PAGE_H { t.set_bg(id, 0u32) }
+    }
+}
+
 /// Draw page `page` of 14, or 15 for the seventh in the light theme and 16
 /// for the fourteenth in a dark one, at `zoom` with `fonts`.
-pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.Clock } {
-    let theme = theme_of(page)
+pub fn render(page: u32, zoom: f32, move fonts: Fonts, worn: Option<ovel.ledger.Look> = .None) -> Page needs { std.sys.Clock } {
+    let look = worn ?? money_look(page)
+    let theme = if worn is .Some(l) { l.theme() } else { theme_of(page) }
     let w = (PAGE_W * zoom).to_u32()
     let h = (PAGE_H * zoom).to_u32()
     let t = ovel.core.Tree.with_capacity(1024u64)
     t.set_zoom(zoom)
     fonts.wear(mut t)
     let dl = ovel.render.DrawList.with_capacity(1024u64)
+    let first: u32 = 0u32
+    if page != 14u32 && page != 16u32 && worn is .Some(l) { first = light_pages(mut t, mut dl.images, l, 0u16, 1u64) }
     if page == 14u32 || page == 16u32 {
-        let p = build_money(mut t, mut dl.images, money_look(page), 0u16, 0.0)
+        let p = build_money(mut t, mut dl.images, look, 0u16, 0.0)
         p.pose(mut t)
     } else if page == 13u32 {
         let p = build_room(mut t, theme, 0u16, 0.0)
@@ -210,20 +245,21 @@ pub fn render(page: u32, zoom: f32, move fonts: Fonts) -> Page needs { std.sys.C
     } else {
         let _ = build(mut t, theme, 0u16)
     }
+    if first > 0u32 { uncover(mut t, first) }
     let (_, _) = t.commit_frame()
     let t0 = std.sys.Clock.now()
     let instances = dl.sync(t)
     let t1 = std.sys.Clock.now()
     let fb = ovel.render.FrameBuffer.new(w, h, theme.bg)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
-    // Patch one label (the title, node 1) and encode again.
+    // Patch one label (the title, a page's second node) and encode again.
     let title = ["Ovel kit", "Ovel kit in color and motion", "Ovel kit in depth", "Ovel kit at work", "Ovel kit for code", "Ovel kit for reading", "Ovel kit at a glance", "Moves for a reason", "Ovel kit in motion", "Ovel kit for an assistant", "Ovel kit in glass", "Ovel kit on the way", "Ovel kit in a window", "Ovel kit for money", "Ovel kit at a glance", "Ovel kit for money"][page.to_u64() - 1u64]
-    t.set_text(1u32, "Ovel kit, patched")
+    t.set_text(first + 1u32, "Ovel kit, patched")
     let (_, _) = t.commit_frame()
     let t2 = std.sys.Clock.now()
     let _ = dl.sync(t)
     let t3 = std.sys.Clock.now()
-    t.set_text(1u32, title)
+    t.set_text(first + 1u32, title)
     let (_, _) = t.commit_frame()
     let _ = dl.sync(t)
     let _ = ovel.render.repaint(mut dl, mut fb, theme.bg)
@@ -259,9 +295,9 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
         std.sys.Stdio.eprintln("fonts/${name} is not a font")
         return .None
     }
-    let first = std.sys.Env.arg(0u64) ?? ""
+    let first = arg(0u64) ?? ""
     let n: u64 = if first == "--readme" || first == "--calm" { 2u64 } else { 1u64 }
-    while std.sys.Env.arg(n) is .Some(path) {
+    while arg(n) is .Some(path) {
         let .Some(face) = ovel.ttf.Face.parse(read(path)?) else {
             std.sys.Stdio.eprintln("${path} is not a font with TrueType outlines")
             return .None
@@ -281,10 +317,11 @@ fn font(name: str, size_px: f32) -> Option<ovel.font.Font> needs { std.sys.Fs, s
 /// `fonts/`. Font files after that argument draw what those fonts lack:
 /// `-- --window C:/Windows/Fonts/YuGothM.ttc` shows typed Japanese.
 pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let dir = std.sys.Env.arg(0u64) ?? "."
+    let dir = arg(0u64) ?? "."
+    let worn = asked_look()
     if dir == "--window" {
         let .Some(fonts) = page_fonts(1.0)? else { return }
-        let opened = provide { ovel_window.Native } { run_window(move fonts) }
+        let opened = provide { ovel_window.Native } { run_window(move fonts, worn) }
         if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
         return
     }
@@ -294,14 +331,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fa
         if !opened { std.sys.Stdio.eprintln("no window: the system gave none") }
         return
     }
-    if dir == "--calm" { return draw_calm(std.sys.Env.arg(1u64) ?? ".")? }
-    if dir == "--readme" { return draw_readme(std.sys.Env.arg(1u64) ?? ".")? }
+    if dir == "--calm" { return draw_calm(arg(1u64) ?? ".")? }
+    if dir == "--readme" { return draw_readme(arg(1u64) ?? ".")? }
     for (page, name) in [(1u32, "gallery"), (2u32, "gallery-2"), (3u32, "gallery-3"), (4u32, "gallery-4"), (5u32, "gallery-5"), (6u32, "gallery-6"), (7u32, "gallery-7"), (8u32, "gallery-8"), (9u32, "gallery-9"), (10u32, "gallery-10"), (11u32, "gallery-11"), (12u32, "gallery-12"), (13u32, "gallery-13"), (14u32, "gallery-14"), (15u32, "gallery-7-light"), (16u32, "gallery-14-dark")] {
-        let plain = render(page, 1.0, plain_fonts())
+        let plain = render(page, 1.0, plain_fonts(), worn)
         report("${name}, bitmap", plain)
         std.sys.Fs.write("${dir}/${name}-bitmap.ppm", ppm(plain.fb))?
         let .Some(fonts) = page_fonts(1.0)? else { return }
-        let inter = render(page, 2.0, move fonts)
+        let inter = render(page, 2.0, move fonts, worn)
         report("${name}, Inter", inter)
         std.sys.Fs.write("${dir}/${name}-inter.ppm", ppm(inter.fb))?
     }

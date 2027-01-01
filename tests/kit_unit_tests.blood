@@ -5,14 +5,16 @@ namespace ovel
 /// A field with text and focus, a button, an open menu and a grid, laid out on
 /// a unit of `2 / d` pixels: `d` is 1 or 2, and every measure of the app's own
 /// is `d` times the same number.
-fn kit_picture(d: f32, scale: f32) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
+fn kit_picture(d: f32, scale: f32, bare: bool) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
     let h = ovel.host.HeadlessHost.new(ovel.host.WindowSpec { width: 400u32, height: 300u32, clear_rgba: 0x101018FFu32, transparent_glass: false })
     h.tree.set_kit_unit(d)
     h.tree.set_zoom(2.0 / d)
     h.tree.set_fonts(inter(13.0), inter(13.0))
     h.tree.set_scale(scale)
     let theme = ovel.visual.Theme.porcelain()
-    theme.radius = 4.0 * d
+    // A theme without edges has round corners and shadows of its own.
+    theme.bare = bare
+    theme.radius = if bare { 9.0 * d } else { 4.0 * d }
     let ring = ovel.controls.focus_ring(mut h.tree, theme)
     let tip = ovel.controls.tooltip(mut h.tree, theme)
     let field = ovel.controls.text_input(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Name", 5.0 * d, 5.0 * d, 60.0 * d)
@@ -35,8 +37,10 @@ fn kit_picture(d: f32, scale: f32) -> ovel.render.FrameBuffer needs { std.sys.Fs
 test "kit unit: one pixel a unit with the kit at two draws as two pixels a unit" { provide { std.sys.Host } { kit_same() } }
 
 fn kit_same() needs { std.sys.Fs } {
-    for scale in [1.0f32, 1.25, 1.5] {
-        assert ovel.render.diff_pixels(kit_picture(1.0, scale), kit_picture(2.0, scale)) == 0u64
+    for bare in [false, true] {
+        for scale in [1.0f32, 1.25, 1.5] {
+            assert ovel.render.diff_pixels(kit_picture(1.0, scale, bare), kit_picture(2.0, scale, bare)) == 0u64
+        }
     }
 }
 
