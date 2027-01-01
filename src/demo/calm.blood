@@ -31,6 +31,39 @@ pub enum Act {
     Fault(u64)
     Day(u64)
     Run { lane: u64, i: u64 }
+    Past { row: u64, i: u64 }
+    /// The choice `i`, one of its list, its field, and beside it.
+    List(u64)
+    Take { list: u64, i: u64 }
+    Find
+    Shut(u64)
+    Flip(u64)
+    Rhythm(u64)
+    Weekday(u64)
+    Every(u64)
+    /// A name with its value: make it a secret, replace the secret, take it away.
+    Lock(u64)
+    Replace(u64)
+    Away_(u64)
+    Another
+    Undo
+    /// Take the oven away: ask, beside the question, no and yes.
+    Ask
+    Beside
+    Keep
+    Sure
+    SaveOven
+    /// The search over everything, its field, and the two ways out of it.
+    /// A check that opens, a file, fetching it, and a point of the chart.
+    Said(u64)
+    AllSaid
+    Folder(u64)
+    Fetch(u64)
+    Took(u64)
+    Search
+    Seek
+    Beyond
+    Enough
     Try(u64)
     Motion(u64)
     Note(u64)
@@ -43,6 +76,7 @@ const PARTS: u64 = 3u64
 const PAGES: [str; 4] = ["Today", "Ovens", "Recipes", "Parts"]
 const RECIPE: u64 = 4u64
 const BATCH: u64 = 5u64
+const OVEN: u64 = 6u64
 
 /// The fields: the search, the name of a recipe, three that only show how a
 /// field looks, and two for each step.
@@ -51,7 +85,18 @@ const NAME: u64 = 1u64
 const SECRET: u64 = 2u64
 const WRONG: u64 = 3u64
 const OFF: u64 = 4u64
-const STEPS: u64 = 5u64
+/// When an oven starts by itself.
+const AT: u64 = 5u64
+/// The name that is written before an oven goes.
+const NAMED: u64 = 6u64
+const STEPS: u64 = 7u64
+/// The fields of the pairs are beside the others: two for each from here on.
+const PAIRS: u64 = 1000000u64
+
+/// The choices: where the flour is from, what is baked, and one that is off.
+const MILL: u64 = 0u64
+const BREAD: u64 = 1u64
+const DOOR: u64 = 2u64
 
 const MARK: str = "M12 3c3 3.2 7 4.4 7 9.5a7 7 0 0 1 -14 0C5 7.400 9 6.200 12 3z"
 
@@ -76,6 +121,30 @@ pub struct Screen {
     less: bool
     fields: Vec<ovel.pen.Field>
     kinds: Vec<u64>
+    lists: Vec<ovel.calm.Choices>
+    chosen: Vec<Option<u64>>
+    flips: Vec<bool>
+    /// The switch that is being saved.
+    flipping: Option<u64>
+    /// The oven is being saved.
+    keeps: bool
+    plan: ovel.calm.Plan
+    pairs: Vec<ovel.calm.Pair>
+    /// What was taken away last, where it was, and when.
+    gone: Option<(u64, ovel.calm.Pair)>
+    gone_at: f64
+    toasts: ovel.calm.Toasts
+    finder: ovel.calm.Finder
+    /// The check that is open, the folders that are shut, and what is fetched.
+    said: Option<u64>
+    shut: Vec<u64>
+    fetching: Option<u64>
+    /// What is searched for, and above 0 while it is.
+    sought: str
+    seeking: f32
+    /// The question that is open, as it was asked.
+    asks: bool
+    asked: ovel.calm.Ask
     icon: u64
     hue: u64
     /// Above 0 while something is being saved.
@@ -114,6 +183,24 @@ pub fn open(mut h: ovel.host.HeadlessHost, dark: bool, strip: bool) -> Screen {
         less: false
         fields: []
         kinds: []
+        lists: [ovel.calm.Choices.new(), ovel.calm.Choices.new(), ovel.calm.Choices.new()]
+        chosen: [.Some(1u64), .Some(0u64), .Some(0u64)]
+        flips: [true, false, false, true]
+        flipping: .None
+        keeps: false
+        plan: .{ rhythm: .Days, days: 0b0010101u32, hours: 6u32 }
+        pairs: []
+        gone: .None
+        gone_at: -9.0
+        toasts: ovel.calm.Toasts.new()
+        finder: ovel.calm.Finder.new()
+        said: .Some(0u64)
+        shut: [4u64]
+        fetching: .None
+        sought: ""
+        seeking: 0.0
+        asks: false
+        asked: .{}
         icon: 0u64
         hue: 0u64
         saving: 0.0
@@ -153,6 +240,7 @@ fn Screen.fill(mut s: Screen) {
     s.fields.push(move secret)
     s.fields.push(ovel.pen.Field.new(if d == .Worst { "-1e999 °C" } else if none { "" } else { "900" }, false))
     s.fields.push(ovel.pen.Field.new("Oven 1", false))
+    s.fields.push(ovel.pen.Field.new(if d == .Worst { "25:61 o'clock" } else if none { "" } else { "06:30" }, false))
     if none { add_step(mut s, "", 0u64, "") } else if d == .Worst {
         add_step(mut s, bread(d, 3u64), 1u64, "${"stir ".repeat(300u64)}\n\n\n${bread(d, 4u64)}")
         add_step(mut s, "", 2u64, "fold\n".repeat(60u64))
@@ -160,6 +248,15 @@ fn Screen.fill(mut s: Screen) {
         add_step(mut s, "Mix", 0u64, "500 g rye flour\n350 g water, 30 °C\n9 g salt")
         add_step(mut s, "Bake", 2u64, "240 °C for 10 min\n210 °C for 35 min")
     }
+    s.fields.push(ovel.pen.Field.new("", false))
+    s.pairs = match d {
+        .Empty => []
+        .Worst => [ovel.calm.Pair.plain(bread(d, 0u64), bread(d, 9u64)), ovel.calm.Pair.plain("J", ""), ovel.calm.Pair.sealed(bread(d, 3u64)), ovel.calm.Pair.plain("", "<b>1</b>\n2"), ovel.calm.Pair.sealed("J")]
+        _ => [ovel.calm.Pair.plain("OVEN_NAME", "Oven 1"), ovel.calm.Pair.plain("DISPLAY_LANGUAGE", "pt"), ovel.calm.Pair.sealed("MILL_KEY")]
+    }
+    s.toasts.close()
+    s.asks = false
+    s.chosen = if none { [.None, .None, .None] } else { [.Some(1u64), .Some(0u64), .Some(0u64)] }
     s.icon = 0u64
     s.hue = if d == .Worst { 5u64 } else { 0u64 }
 }
@@ -176,6 +273,9 @@ fn Screen.visit(mut s: Screen, page: u64) {
     s.page = page
     s.scroll = 0.0
     s.menu = false
+    for c in mut s.lists { c.hide() }
+    s.asks = false
+    s.finder.hide()
 }
 
 /// Set a part of the screen by name, as in `page=ovens&data=worst&theme=night`:
@@ -186,12 +286,21 @@ pub fn Screen.set(mut s: Screen, query: str) {
         if at.len() != 2u64 { continue }
         let (name, v) = (at[0u64].clone(), at[1u64].clone())
         match name {
-            "page" => match v { "today" => s.visit(TODAY), "ovens" => s.visit(OVENS), "recipes" => s.visit(RECIPES), "parts" => s.visit(PARTS), "recipe" => s.visit(RECIPE), "batch" => s.visit(BATCH), _ => {} }
+            "page" => match v { "today" => s.visit(TODAY), "ovens" => s.visit(OVENS), "recipes" => s.visit(RECIPES), "parts" => s.visit(PARTS), "recipe" => s.visit(RECIPE), "batch" => s.visit(BATCH), "oven" => s.visit(OVEN), _ => {} }
             "data" => match v { "worst" => s.show(.Worst), "empty" => s.show(.Empty), "many" => s.show(.Many), "demo" => s.show(.Demo), _ => {} }
             "theme" => match v { "light" => { s.theme = 1u64 }, "night" => { s.theme = 2u64 }, _ => { s.theme = 0u64 } }
             "menu" => { s.menu = v == "1" }
             "note" => { s.away = v == "1" }
             "less" => { s.less = v == "1" }
+            "list" => { for i in 0u64..3u64 { if v == "$i" { s.act(.List(i)) } } }
+            "find" => {
+                s.act(.Search)
+                s.finder.find.set(v)
+                s.sought = v.clone()
+            }
+            "ask" => { if v == "1" { s.act(.Ask) } }
+            "toast" => { if v == "1" { s.toasts.offer("${if s.data == .Worst { bread(s.data, 0u64) } else { "DISPLAY_LANGUAGE" }} was taken away", "Undo") } }
+            "plan" => { s.plan = ovel.calm.Plan { rhythm: match v { "never" => .Never, "hours" => .Hours, _ => .Days }, ..s.plan } }
             "wrong" => { s.refused = v == "1" }
             _ => {}
         }
@@ -203,12 +312,40 @@ pub fn Screen.step(mut s: Screen, dt: f32) {
     s.now = s.now + std.f32.max(dt, 0.0).to_f64()
     s.p.gentle = s.gentle || s.less
     s.p.step(dt)
+    // A made-up search takes a moment, and what is typed meanwhile begins a new one.
+    let typed = s.finder.typed()
+    if typed != s.sought {
+        s.sought = typed
+        s.seeking = 0.35
+    } else if s.seeking > 0.0 { s.seeking = s.seeking - dt }
+    if s.toasts.step(dt) { s.gone = .None }
     if s.saving > 0.0 {
         s.saving = s.saving - dt
         if s.saving <= 0.0 {
             s.saving = 0.0
             s.tried = true
             s.refused = s.fields[NAME].content().trim().is_empty() || s.data == .Worst
+            if s.flipping is .Some(i) { s.flips[i] = !s.flips[i] }
+            s.flipping = .None
+            if s.fetching is .Some(i) {
+                s.fetching = .None
+                s.toasts.say("${ovel.calm.named(trays(s.data)[i].name)} was fetched")
+                return
+            }
+            if s.asks && s.asked.busy {
+                s.asked = ovel.calm.Ask { busy: false, wrong: if s.data == .Worst { "The bakery refused it: ${bread(s.data, 9u64)} still bakes in it" } else { "" }, ..s.asked }
+                if s.data != .Worst {
+                    s.visit(OVENS)
+                    s.toasts.say("Oven 1 was taken away")
+                }
+                return
+            }
+            if s.keeps {
+                s.keeps = false
+                for a in mut s.pairs { a.saved() }
+                s.toasts.say("Oven 1 was saved")
+                return
+            }
             if s.starting is .Some(i) { s.did = "Started batch ${i + 1u64}" } else if !s.refused { s.did = "Saved" }
             s.starting = .None
         }
@@ -216,14 +353,15 @@ pub fn Screen.step(mut s: Screen, dt: f32) {
 }
 
 /// Another frame is wanted soon.
-pub fn Screen.moves(s: Screen) -> bool { s.p.moves() || s.saving > 0.0 }
+pub fn Screen.moves(s: Screen) -> bool { s.p.moves() || s.saving > 0.0 || s.seeking > 0.0 }
 
 /// What the screen does when `a` was pressed.
 pub fn Screen.act(mut s: Screen, a: Act) {
     match a {
         .Page(i) => s.visit(i)
         .Recipe => s.visit(RECIPE)
-        .Batch | .Dial(_) | .Run { .. } | .Day(_) | .Row(_) | .Oven(_) => s.visit(BATCH)
+        .Batch | .Took(_) | .Dial(_) | .Run { .. } | .Past { .. } | .Day(_) | .Row(_) => s.visit(BATCH)
+        .Oven(_) => s.visit(OVEN)
         .Account => {
             s.menu = true
             // With the keyboard the focus goes in, to the theme that is set.
@@ -271,18 +409,173 @@ pub fn Screen.act(mut s: Screen, a: Act) {
         .Try(i) => { s.did = "Pressed button ${i + 1u64}" }
         .Motion(i) => { s.less = i == 1u64 }
         .Note(i) => { s.away = i == 1u64 }
+        .List(i) => { if i < s.lists.len() {
+            s.lists[i].show(s.chosen[i])
+            s.p.focus = .Some(.List(i))
+        } }
+        .Take { list, i } => {
+            s.chosen[list] = .Some(i)
+            s.lists[list].hide()
+            s.p.focus = .Some(.List(list))
+        }
+        .Find => {}
+        .Shut(i) => {
+            s.lists[i].hide()
+            s.p.focus = .Some(.List(i))
+        }
+        .Flip(i) => {
+            // The second one takes a moment.
+            if i == 1u64 {
+                s.flipping = .Some(i)
+                s.saving = SAVE_S
+            } else { s.flips[i] = !s.flips[i] }
+        }
+        .Rhythm(i) => { s.plan = ovel.calm.Plan { rhythm: match i { 0 => .Never, 1 => .Days, _ => .Hours }, ..s.plan } }
+        .Weekday(i) => { s.plan = s.plan.turned(i) }
+        .Lock(i) => { if i < s.pairs.len() { s.pairs[i].turn() } }
+        .Replace(i) => { if i < s.pairs.len() {
+            let on = s.pairs[i].is_sealed()
+            s.pairs[i].replace(on)
+            s.p.focus = .Some(if on { .Field(PAIRS + 2u64 * i + 1u64) } else { .Replace(i) })
+        } }
+        .Away_(i) => {
+            // The next one is under the pointer now: a second press is not meant for it.
+            if i >= s.pairs.len() || s.now - s.gone_at < 0.5 { return }
+            let name = ovel.calm.named(s.pairs[i].name.content())
+            let blank = s.pairs[i].is_blank()
+            let one = s.pairs.remove(i) catch { std.NotFound { .. } => ovel.calm.Pair.fresh() }
+            s.gone_at = s.now
+            s.p.focus = .Some(.Another)
+            if blank { return }
+            s.gone = .Some((i, one))
+            s.toasts.offer("$name was taken away", "Undo")
+        }
+        .Another => {
+            if s.pairs.len() < 100u64 {
+                s.pairs.push(ovel.calm.Pair.fresh())
+                s.p.focus = .Some(.Field(PAIRS + 2u64 * s.pairs.len() - 2u64))
+            }
+        }
+        .Undo => {
+            s.toasts.close()
+            let was = s.gone.take()
+            if was is .Some((i, one)) {
+                let at = std.num.min(i, s.pairs.len())
+                s.pairs.insert(at, one) catch { std.NotFound { .. } => {} }
+                s.p.focus = .Some(.Field(PAIRS + 2u64 * at))
+            }
+        }
+        .Ask => {
+            let name = if s.data == .Worst { bread(s.data, 0u64) } else { "Oven 1" }
+            s.asked = ovel.calm.Ask { title: "Take ${ovel.calm.named(name)} away?", lost: if s.data == .Worst { "${bread(s.data, 9u64)} ${bread(s.data, 0u64)}" } else { "Its 214 batches, its times and its keys are deleted, and no one gets them back. The recipes stay." }, sure: if s.data == .Worst { "Take ${bread(s.data, 3u64)} away" } else { "Take it away" }, doing: "Taking it away…", name }
+            s.fields[NAMED].set("")
+            s.asks = true
+        }
+        .Beside | .Keep => {
+            s.asks = false
+            s.p.focus = .Some(.Ask)
+        }
+        .Sure => { if s.asked.is_sure(s.fields[NAMED].content()) {
+            s.asked = ovel.calm.Ask { busy: true, wrong: "", ..s.asked }
+            s.saving = SAVE_S
+        } }
+        .Said(i) => { s.said = if s.said == .Some(i) { .None } else { .Some(i) } }
+        .AllSaid => { s.did = "All of it, if this were real" }
+        .Folder(i) => {
+            let (left, was): (Vec<u64>, bool) = ([], false)
+            for j in s.shut { if j == i { was = true } else { left.push(j) } }
+            if !was { left.push(i) }
+            s.shut = left
+        }
+        .Fetch(i) => {
+            if s.fetching is .Some(_) { return }
+            s.fetching = .Some(i)
+            s.saving = SAVE_S
+        }
+        .Search => {
+            s.finder.show()
+            s.sought = ""
+            s.seeking = 0.0
+        }
+        .Seek => {}
+        .Beyond | .Enough => {
+            s.finder.hide()
+            s.p.focus = .Some(.Search)
+        }
+        .SaveOven => {
+            s.tried = true
+            if ovel.calm.pairs_wrong(s.pairs) is .None {
+                s.keeps = true
+                s.saving = SAVE_S
+            }
+        }
+        .Every(i) => { s.plan = ovel.calm.Plan { hours: ovel.calm.EVERY[i % 7u64], ..s.plan } }
     }
 }
 
 // ------------------------------------------------------------------ input
 
+/// The choice whose list is open.
+fn Screen.list_on(s: Screen) -> Option<u64> {
+    for i in 0u64..s.lists.len() { if s.lists[i].open { return .Some(i) } }
+    .None
+}
+
+/// What can be chosen in list `i`.
+fn Screen.names_of(s: Screen, i: u64) -> Vec<str> {
+    if i == MILL { return if s.data == .Worst { HARD.to_vec() } else if s.data == .Empty { [] } else { ["Any mill", "The mill by the lake", "Northern Mills", "Old windmill"] } }
+    let out: Vec<str> = []
+    for j in 0u64..(match s.data { .Many => MANY, .Worst => 60u64, .Empty => 0u64, _ => 24u64 }) { out.push(if s.data == .Demo && j >= 8u64 { "${bread(s.data, j)}, ${["small", "large"][j / 8u64 - 1u64]}" } else { bread(s.data, j) }) }
+    out
+}
+
+/// What the search has found, or what was opened lately.
+fn Screen.hits(s: Screen) -> Vec<ovel.calm.Hits<Act>> {
+    let (d, want) = (s.data, s.sought.clone())
+    let none = want.is_empty()
+    let (recipes, ovens, bakers) = (ovel.calm.Hits<Act> { name: if none { "Opened lately" } else { "Recipes" }, rows: [], acts: [] }, ovel.calm.Hits<Act> { name: "Ovens", rows: [], acts: [] }, ovel.calm.Hits<Act> { name: "Bakers", rows: [], acts: [] })
+    if d == .Empty || (d == .Worst && want == "x") { return [] }
+    for i in 0u64..(match d { .Many => MANY, .Worst => HARD.len(), _ => BREADS.len() }) {
+        if none && i >= 4u64 { break }
+        if none || ovel.calm.has(bread(d, i), want) {
+            recipes.rows.push(.{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: "${3u64 + i % 5u64} steps" })
+            recipes.acts.push(.Row(i))
+        }
+    }
+    if none { return [recipes] }
+    for i in 0u64..4u64 {
+        let name = if d == .Worst { bread(d, i + 2u64) } else { "Oven ${i + 1u64}" }
+        if ovel.calm.has(name, want) {
+            ovens.rows.push(.{ lead: .Under(if i == 1u64 { .Bad } else { .Good }), title: name, note: if i == 1u64 { "Stopped at 148 °C" } else { "Bakes at 240 °C" } })
+            ovens.acts.push(.Oven(i))
+        }
+        let (who, note) = baker(d, i)
+        if ovel.calm.has(who, want) {
+            bakers.rows.push(.{ lead: .Letters(ovel.calm.initials(who)), title: who, note })
+            bakers.acts.push(.Baker(i))
+        }
+    }
+    [recipes, ovens, bakers]
+}
+
 fn Screen.field_on(s: Screen) -> Option<u64> {
     let .Some(.Field(i)) = s.p.focus else { return .None }
+    if i >= PAIRS { return if (i - PAIRS) / 2u64 < s.pairs.len() { .Some(i) } else { .None } }
     if i < s.fields.len() && i != OFF { .Some(i) } else { .None }
 }
 
+/// Do something with field `i`, one of the screen or of a pair.
+fn Screen.on_field<R>(mut s: Screen, i: u64, does: (mut ovel.pen.Field) -> R) -> Option<R> {
+    if i >= PAIRS {
+        let at = (i - PAIRS) / 2u64
+        if at >= s.pairs.len() { return .None }
+        return .Some(if i % 2u64 == 0u64 { does(mut s.pairs[at].name) } else { does(mut s.pairs[at].value) })
+    }
+    if i < s.fields.len() { .Some(does(mut s.fields[i])) } else { .None }
+}
+
 /// The caret of the field that is written in, for the host.
-pub fn Screen.caret(s: Screen) -> Option<(f32, f32, f32)> { if s.field_on() is .Some(_) { s.p.caret } else { .None } }
+pub fn Screen.caret(s: Screen) -> Option<(f32, f32, f32)> { if s.list_on() is .Some(_) || s.finder.open { s.p.caret } else if s.field_on() is .Some(_) { s.p.caret } else { .None } }
 
 /// What the host does after an event.
 @derive(Eq, Show)
@@ -293,7 +586,7 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
     match e {
         .PointerMove { x, y } => {
             let _ = s.p.point(.Some((x, y)))
-            if s.dragged is .Some(i) { if i < s.fields.len() { s.fields[i].on_drag(h.tree, x, y) } }
+            if s.dragged is .Some(i) { let _ = s.on_field(i) { mut f => f.on_drag(h.tree, x, y) } }
         }
         .PointerLeave => { let _ = s.p.point(.None) }
         .PointerLost => {
@@ -307,11 +600,12 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
             let close = (x - px).abs() < 5.0 && (y - py).abs() < 5.0
             let clicks = if close && time >= was && time - was < 450u32 { n % 3u32 + 1u32 } else { 1u32 }
             s.last = (time, x, y, clicks)
-            if s.p.press() is .Some(.Field(i)) {
-                if i < s.fields.len() {
-                    s.fields[i].on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8)
-                    s.dragged = .Some(i)
-                }
+            let what = s.p.press()
+            if what is .Some(.Find) { if s.list_on() is .Some(l) { s.lists[l].on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) } }
+            if what is .Some(.Seek) { s.finder.find.on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) }
+            if what is .Some(.Field(i)) {
+                let _ = s.on_field(i) { mut f => f.on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) }
+                s.dragged = .Some(i)
             }
         }
         .PointerUp { x, y, button, .. } => {
@@ -321,12 +615,20 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
             if s.p.release() is .Some(a) { s.act(a) }
         }
         .Wheel { dy, .. } => {
-            if s.p.hot is .Some(.Field(i)) { if i < s.fields.len() && s.fields[i].on_wheel(dy) { return .Nothing } }
-            if !s.menu { s.scroll = s.scroll + dy }
+            if s.list_on() is .Some(l) {
+                s.lists[l].on_wheel(dy)
+                return .Nothing
+            }
+            if s.finder.open {
+                s.finder.on_wheel(dy)
+                return .Nothing
+            }
+            if s.p.hot is .Some(.Field(i)) { if (s.on_field(i) { mut f => f.on_wheel(dy) }) == .Some(true) { return .Nothing } }
+            if !s.menu && !s.asks { s.scroll = s.scroll + dy }
         }
         .KeyDown { key, mods, repeat } => return s.on_key(mut h, key, mods, repeat)
-        .Text(t) | .ImeCommit(t) => { if s.field_on() is .Some(i) { s.fields[i].on_text(h.tree, t) } }
-        .ImeMarked { text, lo, hi } => { if s.field_on() is .Some(i) { s.fields[i].set_marked(h.tree, text, lo, hi) } }
+        .Text(t) | .ImeCommit(t) => { if s.finder.open { s.finder.on_text(h.tree, t) } else if s.list_on() is .Some(l) { s.lists[l].on_text(h.tree, t, s.names_of(l), s.p.clock) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.on_text(h.tree, t) } } }
+        .ImeMarked { text, lo, hi } => { if s.finder.open { s.finder.set_marked(h.tree, text, lo, hi) } else if s.list_on() is .Some(l) { s.lists[l].set_marked(h.tree, text, lo, hi) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.set_marked(h.tree, text, lo, hi) } } }
         .Theme { dark } => { s.dark = dark }
         _ => {}
     }
@@ -335,20 +637,64 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
 
 fn Screen.on_key(mut s: Screen, mut h: ovel.host.HeadlessHost, key: u32, mods: u8, repeat: bool) -> Reply {
     s.p.keyed = true
+    if s.list_on() is .Some(l) {
+        return match s.lists[l].on_key(h.tree, key, mods) {
+            .Close => {
+                s.act(.Shut(l))
+                .Nothing
+            }
+            .Take(i) => {
+                s.act(.Take { list: l, i })
+                .Nothing
+            }
+            .Copy(t) => .Copy(t)
+            .Paste => .Paste
+            .Nothing => .Nothing
+        }
+    }
+    if s.finder.open {
+        return match s.finder.on_key(h.tree, key, mods) {
+            .Close => {
+                s.act(.Enough)
+                .Nothing
+            }
+            .Take(i) => {
+                if ovel.calm.hit_at(s.hits(), i) is .Some(a) {
+                    s.finder.hide()
+                    s.act(a)
+                }
+                .Nothing
+            }
+            .Copy(t) => .Copy(t)
+            .Paste => .Paste
+            .Nothing => .Nothing
+        }
+    }
+    // From anywhere on a page, but not over what has to be answered first.
+    if (key == 107u32 || key == 75u32) && (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 && !s.menu && !s.asks {
+        s.act(.Search)
+        return .Nothing
+    }
+    // Up and Down open a choice too, as they do elsewhere.
+    if s.p.focus is .Some(.List(i)) { if s.p.by_key && (key == ovel.input.KEY_DOWN || key == ovel.input.KEY_UP) {
+        s.act(.List(i))
+        return .Nothing
+    } }
     if key == ovel.input.KEY_ESCAPE {
-        if s.menu { s.act(.Away) } else { s.p.focus = .None }
+        if s.asks { if !s.asked.busy { s.act(.Keep) } } else if s.menu { s.act(.Away) } else { s.p.focus = .None }
         return .Nothing
     }
     if s.field_on() is .Some(i) {
         if key != ovel.input.KEY_TAB {
-            let enter = key == ovel.input.KEY_ENTER && s.fields[i].ed.single_line
+            let enter = key == ovel.input.KEY_ENTER && i < s.fields.len() && s.fields[i].ed.single_line
             if enter && s.page == RECIPE && !repeat && s.saving <= 0.0 { s.act(.Save) }
-            return match s.fields[i].on_key(h.tree, key, mods) { .Copy(t) | .Cut(t) => .Copy(t), .Paste => .Paste, _ => .Nothing }
+            let reply = (s.on_field(i) { mut f => f.on_key(h.tree, key, mods) }) ?? .Ignored
+            return match reply { .Copy(t) | .Cut(t) => .Copy(t), .Paste => .Paste, _ => .Nothing }
         }
     }
     if s.p.on_key(key, mods, repeat) is .Some(a) { s.act(a) }
     if key == ovel.input.KEY_TAB { s.reveal(h) }
-    if s.field_on() is .None && !s.menu {
+    if s.field_on() is .None && !s.menu && !s.asks {
         let (_, tall) = h.size()
         let by = match key { ovel.input.KEY_DOWN => 60.0f32, ovel.input.KEY_UP => -60.0f32, ovel.input.KEY_PAGE_DOWN => 0.85 * tall, ovel.input.KEY_PAGE_UP => -0.85 * tall, ovel.input.KEY_HOME => -1.0e9f32, ovel.input.KEY_END => 1.0e9f32, _ => 0.0f32 }
         s.scroll = s.scroll + by
@@ -358,7 +704,7 @@ fn Screen.on_key(mut s: Screen, mut h: ovel.host.HeadlessHost, key: u32, mods: u
 
 /// Scroll so that what has the focus is seen.
 fn Screen.reveal(mut s: Screen, h: ovel.host.HeadlessHost) {
-    if s.menu { return }
+    if s.menu || s.asks || s.finder.open { return }
     let .Some(r) = s.p.focused_place() else { return }
     let (_, tall) = h.size()
     let low = tall - (if s.strip { STRIP } else { 0.0 })
@@ -412,17 +758,69 @@ fn Screen.pass(mut s: Screen, mut t: ovel.core.Tree, w: f32, tall: f32) -> bool 
         PARTS => s.parts(mut t, x, y1, cw)
         RECIPE => s.recipe(mut t, x, y1, cw)
         BATCH => s.batch(mut t, x, y1, cw)
+        OVEN => s.oven(mut t, x, y1, cw)
         _ => s.today(mut t, x, y1, cw)
     }
     s.tall = end + s.scroll + 48.0
     s.scroll = std.f32.min(s.scroll, std.f32.max(s.tall - low, 0.0))
     ovel.calm.page_bar(mut s.p, mut t, k, w, low, s.tall, s.scroll)
     if s.strip { s.below(mut t, w, low) }
-    ovel.calm.pill(mut s.p, mut t, k, w, low, s.away, if s.data == .Worst { "Away since Tuesday, 31 December 2026. What is here may be old, and what is done now is sent once the bakery answers again" } else { "No answer from the bakery. This may be old" })
+    let gone = if s.data == .Worst { "Away since Tuesday, 31 December 2026. What is here may be old, and what is done now is sent once the bakery answers again" } else { "No answer from the bakery. This may be old" }
+    ovel.calm.pill(mut s.p, mut t, k, w, low, s.away, gone)
+    let under: f32 = if s.away { ovel.calm.pill_height(t, w, gone) } else { 0.0 }
+    ovel.calm.toast(mut s.p, mut t, k, w, low - under, mut s.toasts, Act.Undo)
     let (name, note) = baker(s.data, 0u64)
     let m = ovel.calm.Menu { name, note, choices: ["Auto", "Light", "Night"], chosen: s.theme, button: "Sign out" }
     ovel.calm.menu(mut s.p, mut t, k, w, tall, x + cw, 74.0, s.menu, m, .{ away: Act.Away, choices: [Act.Theme(0), Act.Theme(1), Act.Theme(2)], button: Act.Leave })
+    if s.page == OVEN { for i in 0u64..s.lists.len() {
+        let names = s.names_of(i)
+        let picks = Vec.with_capacity<Act>(names.len())
+        for j in 0u64..names.len() { picks.push(.Take { list: i, i: j }) }
+        ovel.calm.choice_list(mut s.p, mut t, k, w, tall, mut s.lists[i], names, s.chosen[i], .{ away: Act.Shut(i), find: Act.Find, picks })
+    } }
+    let found = if s.finder.open || s.p.moves() { s.hits() } else { [] }
+    ovel.calm.finder(mut s.p, mut t, k, w, tall, mut s.finder, found, .{ hint: "Search everything", start: "Nothing was opened yet", busy: s.seeking > 0.0, wrong: if s.data == .Worst && s.sought == "x" { "The bakery does not answer since Tuesday" } else { "" } }, .{ away: Act.Beyond, close: Act.Enough, field: Act.Seek })
+    ovel.calm.ask(mut s.p, mut t, k, w, tall, s.asks, s.asked, mut s.fields[NAMED], .{ away: Act.Beside, field: Act.Field(NAMED), safe: Act.Keep, sure: Act.Sure })
+    let said = s.words()
+    ovel.calm.tip(mut s.p, mut t, k, w, tall, said)
     s.p.end(mut t)
+}
+
+/// What the tip says about what is under the pointer or has the keyboard.
+fn Screen.words(s: Screen) -> ovel.calm.Tip {
+    let .Some(a) = s.p.about() else { return .{} }
+    let d = s.data
+    match a {
+        .Day(i) => {
+            let bad = i % 8u64 == 5u64
+            .{ title: if d == .Worst { bread(d, i) } else { "${DAYS[i % 7u64]}, ${11u64 + i % 21u64} December" }, line: if d == .Worst { bread(d, i + 3u64) } else if bad { "38 batches, 2 went cold" } else { "41 batches, all came out well" }, state: .Some(if bad { .Bad } else { .Good }) }
+        }
+        .Run { lane, i } => .{ title: bread(d, lane + i), line: if d == .Worst { bread(d, lane) } else if lane % 3u64 == 1u64 && i == 3u64 { "Batch ${30u64 + i}, went cold after 12 min" } else { "Batch ${30u64 + i}, ${36u64 + 3u64 * i} min" }, state: if lane % 3u64 == 1u64 && i == 3u64 { .Some(.Bad) } else { .None } }
+        .Past { row, i } => .{ title: if d == .Worst { bread(d, i) } else { "Batch ${12u64 + i}" }, line: if d == .Worst { bread(d, row + 4u64) } else if is_cold(row, i) { "Went cold after 12 min" } else { "${31u64 + (i * 7u64 + row) % 17u64} min, ${1u64 + i} Dec" }, state: .Some(if is_cold(row, i) { .Bad } else { .Good }) }
+        .Took(i) => {
+            let all = times_of(d)
+            .{ title: if i < all.len() { minutes(all[i]) } else { "" }, line: if d == .Worst { bread(d, i) } else { "Batch ${i + 1u64}, ${1u64 + i % 28u64} December" } }
+        }
+        .Account => .{ title: if s.menu { "" } else { baker(d, 0u64).0 }, line: "Your account" }
+        .Try(20) => .{ title: "Copy" }
+        .Try(21) => .{ title: "Add" }
+        _ => .{}
+    }
+}
+
+fn is_cold(row: u64, i: u64) -> bool { (row * 5u64 + i * 3u64) % 11u64 == 4u64 }
+
+/// The last batches of recipe `row`, up to `n` of them.
+fn past_of(d: Data, row: u64, n: u64) -> ovel.calm.Trail<Act> {
+    let g = ovel.calm.Trail<Act> { past: [], acts: [], names: [] }
+    for i in 0u64..n {
+        let high = if d == .Worst { [-4.0f32, 900.0f32, 0.0f32 / 0.0f32, 0.5f32][i % 4u64] } else { 0.35 + 0.6 * ((i * 7u64 + row) % 17u64).to_f32() / 17.0 }
+        let bad = is_cold(row, i)
+        g.past.push(.{ high, state: if bad { .Bad } else { .Good } })
+        g.acts.push(.Past { row, i })
+        g.names.push("Batch ${12u64 + i}, ${if bad { "went cold" } else { "came out well" }}")
+    }
+    g
 }
 
 fn Screen.mood(s: Screen) -> ovel.calm.State {
@@ -450,14 +848,14 @@ fn Screen.head(mut s: Screen, mut t: ovel.core.Tree, x: f32, y: f32, w: f32) -> 
         mark: MARK
         name: "Crumb"
         deep
-        here: if s.page == RECIPE { "Recipes" } else { bread(s.data, 0u64) }
-        more: if s.page == RECIPE { "new" } else { "batch 41" }
+        here: if s.page == RECIPE { "Recipes" } else if s.page == OVEN { "Ovens" } else { bread(s.data, 0u64) }
+        more: if s.page == RECIPE { "new" } else if s.page == OVEN { if s.data == .Worst { bread(s.data, 0u64) } else { "Oven 1" } } else { "batch 41" }
         pages: if deep { [] } else { PAGES.to_vec() }
         on: if deep { .None } else { .Some(s.page) }
         letters: ovel.calm.initials(name)
     }
-    let acts = ovel.calm.HeaderActs<Act> { back: Act.Page(if s.page == RECIPE { RECIPES } else { TODAY }), pages: if deep { [] } else { [Act.Page(0), Act.Page(1), Act.Page(2), Act.Page(3)] }, account: Act.Account }
-    ovel.calm.header(mut s.p, mut t, s.k, x, y, w, h, acts)
+    let acts = ovel.calm.HeaderActs<Act> { back: Act.Page(if s.page == RECIPE { RECIPES } else if s.page == OVEN { OVENS } else { TODAY }), pages: if deep { [] } else { [Act.Page(0), Act.Page(1), Act.Page(2), Act.Page(3)] }, account: Act.Account }
+    ovel.calm.header_with(mut s.p, mut t, s.k, x, y, w, h, acts, .Some(.{ act: Act.Search, keys: "Ctrl K" }))
 }
 
 /// The seconds that a count shows, which goes down and starts again.
@@ -605,7 +1003,8 @@ fn Screen.recipes(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32)
         let busy = s.starting == .Some(i)
         let b = ovel.calm.RowButton<Act> { label: "Bake", doing: "Starting…", act: Act.Start(i), busy, off: (s.starting is .Some(_) && !busy) || (d == .Demo && i == 5u64) }
         let state: ovel.calm.State = if i % 8u64 == 5u64 { .Idle } else if i % 8u64 == 0u64 { .Bad } else { .Good }
-        ovel.calm.row(mut s.p, mut t, k, r, .{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: if d == .Demo && i == 5u64 { "No flour for it until tomorrow" } else { "${3u64 + i % 5u64} steps" }, value: match state { .Good => "Came out well", .Bad => "Went cold", _ => "Never baked" }, when: if state == .Idle { "" } else { "${1u64 + i % 28u64} Dec" }, state: .Some(state) }, .Some(Act.Row(i)), .Some(b))
+        let past = past_of(d, i, if state == .Idle { 0u64 } else if d == .Worst { 200u64 } else { 14u64 - 4u64 * (i % 3u64) })
+        ovel.calm.row_with(mut s.p, mut t, k, r, .{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: if d == .Demo && i == 5u64 { "No flour for it until tomorrow" } else { "${3u64 + i % 5u64} steps" }, value: match state { .Good => "Came out well", .Bad => "Went cold", _ => "Never baked" }, when: if state == .Idle { "" } else { "${1u64 + i % 28u64} Dec" }, state: .Some(state) }, .Some(Act.Row(i)), .Some(b), .Some(past))
     }
     c.y + c.h
 }
@@ -642,6 +1041,7 @@ fn Screen.batch(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
         let _ = ovel.calm.quote(mut s.p, mut t, k, x + 20.0, ey, w - 40.0, lines, to, "Show this line")
         y = e.y + e.h + 14.0
     }
+    y = s.outcome(mut t, x, y, w)
     let (name, _) = baker(d, 1u64)
     let f = ovel.pen.rect(x, y, w, 24.0 + 2.0 * ovel.calm.FACT_H)
     ovel.calm.card(mut s.p, mut t, k, f)
@@ -649,6 +1049,46 @@ fn Screen.batch(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
     ovel.calm.rule(mut s.p, mut t, k, f, next)
     let _ = ovel.calm.fact(mut s.p, mut t, k, f, next, "Recipe", bread(d, 0u64), .Some(("Change it", Act.Recipe)))
     f.y + f.h
+}
+
+/// What came of a batch: how long it took beside the others, what was tasted,
+/// and what is there to take home.
+fn Screen.outcome(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -> f32 {
+    let (k, d) = (s.k, s.data)
+    let (values, took, names): (Vec<f32>, Vec<Act>, Vec<str>) = (times_of(d), [], [])
+    let th = ovel.calm.trend_height(values)
+    let g = ovel.pen.rect(x, y0, w, ovel.calm.CARD_TOP + th + 26.0)
+    let gy = ovel.calm.titled(mut s.p, mut t, k, g, "How long it takes", .None)
+    for i in 0u64..values.len() {
+        took.push(.Took(i))
+        names.push("Batch ${i + 1u64}, ${minutes(values[i])}")
+    }
+    ovel.calm.trend(mut s.p, mut t, k, ovel.pen.rect(x + 20.0, gy + 6.0, w - 40.0, th), values, took, names, .{ from: "1 December", to: "Today", none: "It was never baked", unit: 60.0 }, minutes)
+    let y = g.y + g.h + 14.0
+    let list = tastes(d)
+    for i in 0u64..list.len() { list[i].open = s.said == .Some(i) }
+    let all = count_of(d)
+    let acts: Vec<ovel.calm.CheckActs<Act>> = []
+    for i in 0u64..list.len() { acts.push(.{ open: .Said(i), all: .AllSaid }) }
+    let top = ovel.calm.results_height(t, w - 40.0, all)
+    let c = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + 8.0 + top + 14.0 + ovel.calm.checks_height(t, w, list) + 10.0)
+    let cy = ovel.calm.titled(mut s.p, mut t, k, c, "Tasted", .None) + 8.0
+    let _ = ovel.calm.results(mut s.p, mut t, k, x + 20.0, cy, w - 40.0, all)
+    let _ = ovel.calm.checks(mut s.p, mut t, k, x, cy + top + 14.0, w, list, acts)
+    y = c.y + c.h + 14.0
+    let goods = trays(d)
+    if goods.is_empty() { return y }
+    let does: Vec<ovel.calm.FileActs<Act>> = []
+    for i in 0u64..goods.len() {
+        let folder = goods[i].open is .Some(_)
+        if folder { goods[i].open = .Some(!s.shut.contains(i)) }
+        goods[i].busy = s.fetching == .Some(i)
+        does.push(.{ open: if folder { .Some(.Folder(i)) } else { .None }, fetch: .Some(.Fetch(i)) })
+    }
+    let f = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + ovel.calm.files_height(goods) + 12.0)
+    let fy = ovel.calm.titled(mut s.p, mut t, k, f, "To take home", .None)
+    let _ = ovel.calm.files(mut s.p, mut t, k, x, fy, w, goods, does)
+    f.y + f.h + 14.0
 }
 
 fn Screen.recipe(mut s: Screen, mut t: ovel.core.Tree, x0: f32, y0: f32, w0: f32) -> f32 {
@@ -683,6 +1123,70 @@ fn Screen.recipe(mut s: Screen, mut t: ovel.core.Tree, x0: f32, y0: f32, w0: f32
     y = y + 64.0
     let wrong = if !s.refused { "" } else if d == .Worst { "The bakery refused it: ${bread(d, 0u64)} is there already, and ${bread(d, 9u64)} cannot be reached from here. Nothing was changed, and what was typed is still here." } else if s.fields[NAME].content().trim().is_empty() { "It was not saved: a recipe needs a name." } else { "It was not saved: a recipe with this name is there already." }
     ovel.calm.form_end(mut s.p, mut t, k, x, y, w, .{ label: "Save", doing: "Saving…", busy: s.saving > 0.0, wrong }, Act.Save)
+}
+
+/// What one oven is set to.
+fn Screen.oven(mut s: Screen, mut t: ovel.core.Tree, x0: f32, y0: f32, w0: f32) -> f32 {
+    let (k, d) = (s.k, s.data)
+    let worst = d == .Worst
+    let w = std.f32.min(w0, 760.0)
+    let x = x0 + (0.5 * (w0 - w)).round()
+    let y = ovel.calm.heading(mut s.p, mut t, k, x, y0, w, if worst { bread(d, 0u64) } else { "Oven 1" }, .None)
+    let inner = w - 40.0
+    // What it bakes, in two columns if there is room.
+    let two = inner >= 520.0
+    let cw = if two { 0.5 * inner - 10.0 } else { inner }
+    let looks = [
+        ovel.calm.Labelled { name: "Flour", tells: true, help: "For all it bakes", wrong: if s.chosen[MILL] is .None { "Choose where it is from" } else { "" }, hint: "Choose a mill" },
+        ovel.calm.Labelled { name: if worst { bread(d, 3u64) } else { "First in the morning" }, tells: true, help: if worst { bread(d, 9u64) } else { "Of all recipes" } },
+        ovel.calm.Labelled { name: "Door", tells: true, help: "It has only one", off: true }
+    ]
+    let one = ovel.calm.labelled_height(48.0, looks[0u64]) + 14.0
+    let c = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + one * (if two { 2.0 } else { 3.0 }) + 10.0)
+    let cy = ovel.calm.titled(mut s.p, mut t, k, c, "What it bakes", .None)
+    for i in 0u64..3u64 {
+        let (col, line) = if two { (i % 2u64, i / 2u64) } else { (0u64, i) }
+        let names = s.names_of(i)
+        let value: Option<str> = if i == DOOR { .Some("The one at the front") } else if s.chosen[i] is .Some(j) { if j < names.len() { .Some(names[j].clone()) } else { .None } } else { .None }
+        let _ = ovel.calm.labelled_choice(mut s.p, mut t, k, x + 20.0 + (cw + 20.0) * col.to_f32(), cy + 8.0 + one * line.to_f32(), cw, 48.0, mut s.lists[i], value, .List(i), looks[i])
+    }
+    y = c.y + c.h + 14.0
+    let flips = [
+        ovel.calm.Switch { name: "Keep it warm", note: "Between two batches it stays at 90 °C", on: s.flips[0u64] },
+        ovel.calm.Switch { name: if worst { bread(d, 3u64) } else { "Say when it stops" }, note: if worst { bread(d, 9u64) } else { "To all who bake today" }, on: s.flips[1u64], busy: s.flipping == .Some(1u64) },
+        ovel.calm.Switch { name: "Light", on: s.flips[2u64] },
+        ovel.calm.Switch { name: "Lock the door while it is hot", note: "The law asks for it, so it cannot be turned off", on: s.flips[3u64], off: true }
+    ]
+    let all: f32 = 0.0
+    for f in flips { all = all + ovel.calm.switch_height(t, w, f) }
+    let g = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + all + 12.0)
+    let gy = ovel.calm.titled(mut s.p, mut t, k, g, "What it does", .None)
+    for i in 0u64..flips.len() { gy = ovel.calm.switch(mut s.p, mut t, k, x, gy, w, flips[i], .Flip(i)) }
+    y = g.y + g.h + 14.0
+    // Friday, 1 January 2027, 13:05.
+    let when = ovel.calm.Times { plan: if d == .Empty { .{ rhythm: s.plan.rhythm } } else if worst { .{ rhythm: s.plan.rhythm, days: 0xFFFFFFFFu32, hours: 4000000000u32 } } else { s.plan }, now: .{ day: 20819i64, minute: 785u32 }, clock: if worst { bread(d, 9u64) } else { "On the clock of the bakery" } }
+    let th = ovel.calm.times_height(t, inner, when, s.fields[AT])
+    let e = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + th + 26.0)
+    let ey = ovel.calm.titled(mut s.p, mut t, k, e, "Starts by itself", .None)
+    let _ = ovel.calm.times(mut s.p, mut t, k, x + 20.0, ey + 6.0, inner, mut s.fields[AT], when, .{ rhythms: [Act.Rhythm(0), Act.Rhythm(1), Act.Rhythm(2)], days: [Act.Weekday(0), Act.Weekday(1), Act.Weekday(2), Act.Weekday(3), Act.Weekday(4), Act.Weekday(5), Act.Weekday(6)], hours: [Act.Every(0), Act.Every(1), Act.Every(2), Act.Every(3), Act.Every(4), Act.Every(5), Act.Every(6)], at: Act.Field(AT) })
+    y = e.y + e.h + 14.0
+    let m = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + ovel.calm.pairs_height(inner, s.pairs.len()) + 18.0)
+    let my = ovel.calm.titled(mut s.p, mut t, k, m, "What its display is told", .None)
+    let each: Vec<ovel.calm.PairActs<Act>> = []
+    for i in 0u64..s.pairs.len() { each.push(.{ name: .Field(PAIRS + 2u64 * i), value: .Field(PAIRS + 2u64 * i + 1u64), lock: .Lock(i), replace: .Replace(i), drop: .Away_(i) }) }
+    let _ = ovel.calm.pairs(mut s.p, mut t, k, x + 20.0, my + 8.0, inner, mut s.pairs, .{ add: "Add a name" }, each, Act.Another)
+    y = m.y + m.h + 14.0
+    let wrong = if s.tried && ovel.calm.pairs_wrong(s.pairs) is .Some(_) { "It was not saved: see what its display is told." } else { "" }
+    y = ovel.calm.form_end(mut s.p, mut t, k, x, y, w, .{ label: "Save", doing: "Saving…", busy: s.keeps, wrong }, Act.SaveOven) + 14.0
+    let bw = ovel.calm.button_width(t, "Take away…", "", .{})
+    // Beside the words, or below them where there is no room.
+    let beside = inner - bw - 20.0 > 220.0
+    let z = ovel.pen.rect(x, y, w, if beside { 92.0 } else { 152.0 })
+    ovel.calm.card(mut s.p, mut t, k, z)
+    let _ = s.p.text(mut t, x + 20.0, y + 37.0, "No longer used", ovel.pen.Type { room: inner, ..ovel.calm.strong(k.ink) })
+    let _ = s.p.text(mut t, x + 20.0, y + 56.0, "The oven goes, with all it baked", ovel.pen.Type { room: inner, ..ovel.calm.small(k.quiet) })
+    let _ = ovel.calm.button(mut s.p, mut t, k, if beside { x + w - 20.0 - bw } else { x + 20.0 }, if beside { y + 46.0 } else { y + 106.0 }, "Take away…", "", Act.Ask, .{})
+    z.y + z.h
 }
 
 /// All states of the small parts, side by side.

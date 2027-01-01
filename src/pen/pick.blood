@@ -1,0 +1,360 @@
+/// Choosing in the calm look: one of several from a list that opens, and
+/// something that is on or off.
+namespace ovel.calm
+
+// ------------------------------------------------------------------ the list
+
+/// What a `choice` keeps between two frames: whether its list is open, what
+/// is lit in it and what was typed to find something. The app has one for
+/// each, and gives it the keys, the text and the wheel while it is open.
+pub struct Choices {
+    open: bool
+    /// What was typed, in a long list.
+    find: ovel.pen.Field
+    /// The row that Enter takes, of those that are shown.
+    lit: u64
+    /// Those that have what was typed, and whether that is not all of them.
+    hits: Vec<u64>
+    some: bool
+    count: u64
+    scroll: f32
+    follow: bool
+    /// Where the button is that it belongs to, and how high its rows are seen.
+    place: ovel.layout.Rect
+    seen: f32
+    /// A finger asked for the keyboard.
+    tapped: bool
+    /// The start of a name, in a short list, and when its last letter came.
+    typed: str
+    typed_at: f64
+}
+
+pub fn Choices.new() -> Choices {
+    let find = ovel.pen.Field.new("", false)
+    find.most = 200u64
+    Choices { open: false, find, lit: 0u64, hits: [], some: false, count: 0u64, scroll: 0.0, follow: false, place: ovel.pen.rect(0.0, 0.0, 0.0, 0.0), seen: 0.0, tapped: false, typed: "", typed_at: -1.0e9 }
+}
+
+/// Open the list, with the chosen one lit.
+pub fn Choices.show(mut c: Choices, on: Option<u64>) {
+    c.open = true
+    c.find.set("")
+    c.hits.clear()
+    c.some = false
+    c.lit = on ?? 0u64
+    c.scroll = 0.0
+    c.follow = true
+    c.tapped = false
+    c.typed = ""
+}
+
+pub fn Choices.hide(mut c: Choices) { c.open = false }
+
+/// What a key in an open list asks the app to do.
+@derive(Eq, Show)
+pub enum Picked {
+    Nothing
+    /// Close the list, and leave what is chosen.
+    Close
+    /// This one is chosen now, as its place in the names. Close the list.
+    Take(u64)
+    Copy(str)
+    Paste
+}
+
+/// A list of more than this many has a field to find something.
+const SHORT: u64 = 8
+
+fn Choices.is_long(c: Choices) -> bool { c.count > SHORT }
+fn Choices.rows(c: Choices) -> u64 { if c.some { c.hits.len() } else { c.count } }
+fn Choices.at(c: Choices, j: u64) -> Option<u64> { if j >= c.rows() { .None } else if c.some { .Some(c.hits[j]) } else { .Some(j) } }
+
+/// A key while the list is open. Up, Down, Home, End and the pages move what
+/// is lit, Enter takes it, Escape and Tab close the list.
+pub fn Choices.on_key(mut c: Choices, t: ovel.core.Tree, key: u32, mods: u8) -> Picked {
+    let n = c.rows()
+    let page = std.num.max((c.seen / TOUCH).to_u64(), 2u64) - 1u64
+    let last = if n == 0u64 { 0u64 } else { n - 1u64 }
+    let to: Option<u64> = match key {
+        ovel.input.KEY_UP => .Some(if c.lit == 0u64 { last } else { c.lit - 1u64 })
+        ovel.input.KEY_DOWN => .Some(if c.lit >= last { 0u64 } else { c.lit + 1u64 })
+        ovel.input.KEY_PAGE_UP => .Some(c.lit - std.num.min(c.lit, page))
+        ovel.input.KEY_PAGE_DOWN => .Some(std.num.min(c.lit + page, last))
+        // In the field they are for what is written there.
+        ovel.input.KEY_HOME => if c.some { .None } else { .Some(0u64) }
+        ovel.input.KEY_END => if c.some { .None } else { .Some(last) }
+        _ => .None
+    }
+    if to is .Some(i) {
+        c.lit = i
+        c.follow = true
+        return .Nothing
+    }
+    if key == ovel.input.KEY_ESCAPE || key == ovel.input.KEY_TAB { return .Close }
+    if key == ovel.input.KEY_ENTER || (key == ovel.input.KEY_SPACE && !c.is_long() && c.typed.is_empty()) { return if c.at(c.lit) is .Some(i) { .Take(i) } else { .Nothing } }
+    if !c.is_long() { return .Nothing }
+    let had = c.find.content()
+    let reply = c.find.on_key(t, key, mods)
+    if c.find.content() != had { c.found() }
+    match reply { .Copy(s) | .Cut(s) => .Copy(s), .Paste => .Paste, _ => .Nothing }
+}
+
+/// What was typed changed: the first one that has it is lit.
+fn Choices.found(mut c: Choices) {
+    c.lit = 0u64
+    c.scroll = 0.0
+    c.follow = true
+}
+
+/// Letters while the list is open, also those that were pasted. A long list
+/// shows what has them; in a short one the next name that begins with them is
+/// lit. `now` is the pen's `clock`.
+pub fn Choices.on_text(mut c: Choices, t: ovel.core.Tree, s: str, names: [str], now: f64) {
+    if c.is_long() {
+        c.find.on_text(t, s)
+        c.found()
+        return
+    }
+    if now - c.typed_at > 1.0 { c.typed = "" }
+    // A space alone takes what is lit, and is no name.
+    if c.typed.is_empty() && one_line(s).is_empty() { return }
+    c.typed_at = now
+    c.typed = "${c.typed}$s"
+    let want = folded_(c.typed)
+    let n = names.len()
+    // The same letter again means the next one, and a longer start this one too.
+    let from = if c.typed == s { 1u64 } else { 0u64 }
+    for i in from..n + from {
+        let at = (c.lit + i) % n
+        if folded_(names[at]).starts_with(want) {
+            c.lit = at
+            c.follow = true
+            return
+        }
+    }
+    c.typed = s.clone()
+}
+
+/// The text of an input method that is not finished, as `Field.set_marked`.
+pub fn Choices.set_marked(mut c: Choices, t: ovel.core.Tree, s: str, lo: u64, hi: u64) { if c.is_long() { c.find.set_marked(t, s, lo, hi) } }
+
+/// A press in the field of the list.
+pub fn Choices.on_press(mut c: Choices, t: ovel.core.Tree, x: f32, y: f32, clicks: u32, extend: bool) {
+    c.tapped = true
+    c.find.on_press(t, x, y, clicks, extend)
+}
+
+/// The wheel, or a finger that moves: it goes to the list wherever it is.
+pub fn Choices.on_wheel(mut c: Choices, dy: f32) {
+    c.scroll = c.scroll + dy
+    c.follow = false
+}
+
+/// A name for comparing: as it is shown, in small letters.
+fn folded_(s: str) -> str { one_line(s).lower() }
+
+/// Whether `name` has what was typed in it, as both are shown and in any case.
+pub fn has(name: str, typed: str) -> bool { folded_(name).contains(folded_(typed)) }
+
+/// What a press in an open list means.
+pub struct ListActs<A> {
+    /// A press beside it closes it. Each list needs one of its own, by which
+    /// it comes and goes.
+    away: A
+    /// The field of a long one.
+    find: A
+    /// One for each name.
+    picks: Vec<A>
+}
+
+// ------------------------------------------------------------------ choice
+
+/// How a choice looks while it is closed.
+@derive(Eq, Show)
+pub struct ChoiceLook {
+    /// Shown while nothing is chosen.
+    hint: str = "Choose"
+    bad: bool = false
+    off: bool = false
+}
+
+/// The button of a choice in the capsule `r`: what is chosen, or `.None`. A
+/// press on it opens the list; draw that with `choice_list` after the page.
+pub fn choice<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, mut c: Choices, value: Option<str>, move act: A, name: str, how: ChoiceLook) {
+    c.place = r
+    let radius = std.f32.min(0.5 * r.h, 24.0)
+    let d = if how.off { Touch { hover: 0.0, press: 0.0, ring: false } } else { touch(mut p, act) }
+    p.fill(mut t, r, .{ color: if how.off { mix(k.card, k.tray, 0.5) } else { mix(k.tray, k.ink, 0.04 * d.hover + 0.05 * d.press) }, radius })
+    let lit = p.ease(act, .Chosen, if c.open { 1.0 } else { 0.0 }, ovel.pen.HOVER_S)
+    if how.bad && lit < 1.0 { frame(mut p, mut t, r, radius, 2.0, k.bad) }
+    if d.ring || lit > 0.0 { frame(mut p, mut t, r, radius, 2.0, thin(k.accent, if d.ring { 1.0 } else { lit })) }
+    let said = if value is .Some(v) { named(v) } else { how.hint }
+    let color = if how.off { k.quiet } else if value is .Some(_) { k.ink } else { k.faint }
+    let _ = p.text(mut t, r.x + 18.0, r.y + 0.5 * r.h, said, ovel.pen.Type { room: std.f32.max(r.w - 60.0, 1.0), ..plain(color) })
+    p.icon(mut t, ovel.pen.rect(r.x + r.w - 34.0, r.y + 0.5 * r.h - 8.0, 16.0, 16.0), ICON_DOWN, 24.0, 2.2, if how.off { k.faint } else { k.quiet })
+    let place = ovel.pen.rect(r.x, r.y - 0.5 * std.f32.max(TOUCH - r.h, 0.0), r.w, std.f32.max(r.h, TOUCH))
+    let told = "${named(name)}, $said"
+    if how.off { p.hold(place, move act, told) } else { p.spot(place, move act, told) }
+}
+
+/// `choice` with its name above it, and below it help or what is wrong, as
+/// `labelled` is for a field and as high. Gives back where it ends.
+pub fn labelled_choice<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: f32, mut c: Choices, value: Option<str>, move act: A, how: Labelled) -> f32 {
+    around(mut p, mut t, k, x, y, w, h, how)
+    let look = ChoiceLook { hint: if how.hint.is_empty() { "Choose" } else { how.hint.clone() }, bad: !how.wrong.is_empty(), off: how.off }
+    choice(mut p, mut t, k, ovel.pen.rect(x, y + LABEL, w, h), mut c, value, move act, how.name, look)
+    y + labelled_height(h, how)
+}
+
+const LIST_PAD: f32 = 6.0
+/// The field of a long list, with the room around it.
+const LIST_HEAD: f32 = 52.0
+const LIST_MOST: f32 = 7.5 * TOUCH
+
+/// The list of a choice, in a window of `w` by `h`. Draw it after the page,
+/// also while it is closed: it then goes the way it came. It lies below its
+/// button, or above it where there is more room, and is as high as there is
+/// room for. The chosen one has a tick.
+pub fn choice_list<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, mut c: Choices, names: [str], on: Option<u64>, acts: ListActs<A>) requires names.len() == acts.picks.len() {
+    let see = p.ease(acts.away, .Open, if c.open { 1.0 } else { 0.0 }, if c.open { ovel.pen.COME_S } else { ovel.pen.GO_S })
+    if see <= 0.0 { return }
+    c.count = names.len()
+    let long = c.is_long()
+    let typed = one_line(c.find.content())
+    c.some = long && !typed.is_empty()
+    c.hits.clear()
+    if c.some {
+        let want = folded_(typed)
+        for i in 0u64..names.len() { if folded_(names[i]).contains(want) { c.hits.push(i) } }
+    }
+    let n = c.rows()
+    c.lit = if n == 0u64 { 0u64 } else { std.num.min(c.lit, n - 1u64) }
+    // As wide as its button, or as its longest name. Of thousands not all are measured.
+    let most = std.f32.max(w - 24.0, 1.0)
+    let need: f32 = 0.0
+    for i in 0u64..std.num.min(names.len(), 60u64) { need = std.f32.max(need, ovel.pen.width(t, named(names[i]), strong(k.ink))) }
+    let wide = std.f32.min(std.f32.max(c.place.w, std.f32.min(need + 72.0, 420.0)), most)
+    let head = if long { LIST_HEAD } else { 0.0 }
+    // The height is that of the whole list, so that it does not jump under the hand while one types.
+    let want = std.f32.min(TOUCH * names.len().to_f32(), LIST_MOST)
+    let (below, above) = (h - 12.0 - (c.place.y + c.place.h + 6.0), c.place.y - 6.0 - 12.0)
+    let full = head + want + 2.0 * LIST_PAD
+    let up = below < full && above > below
+    let fits = std.f32.max(if up { above } else { below }, std.f32.min(head + 2.5 * TOUCH + 2.0 * LIST_PAD, h - 24.0))
+    // The last row is cut in its middle, so that it is clear that there are more.
+    let rows = std.f32.max(((fits - head - 2.0 * LIST_PAD) / TOUCH - 0.5).floor(), 0.0) + 0.5
+    let tall = std.f32.max(if full <= fits { full } else { std.f32.min(head + 2.0 * LIST_PAD + rows * TOUCH, fits) }, 1.0)
+    let x = std.f32.max(std.f32.min(c.place.x, w - wide - 12.0), 12.0)
+    let at = if up { c.place.y - 6.0 - tall } else { c.place.y + c.place.h + 6.0 }
+    let way = if p.gentle { 0.0 } else if up { 6.0 * (1.0 - see) } else { -6.0 * (1.0 - see) }
+    let y = std.f32.max(std.f32.min(at, h - tall - 12.0), 12.0) + way
+    let (was, mute) = (p.veil, p.mute)
+    p.veil = was * see
+    p.mute = mute || !c.open
+    p.spot_as(ovel.pen.rect(0.0, 0.0, w, h), acts.away.clone(), "Close the list", .Default, false)
+    p.over()
+    let r = ovel.pen.rect(x, y, wide, tall)
+    shade(mut p, mut t, r, 20.0, OVER_SHADOW, 24.0)
+    p.fill(mut t, r, .{ color: raised(k), radius: 20.0, edge: k.line })
+    p.hold(r, acts.away.clone(), "")
+    // A finger sees the whole list first, and gets its keyboard on a press in the field.
+    let types = c.open && (p.keyed || p.pointer is .Some(_) || c.tapped)
+    if long {
+        let box_ = ovel.pen.rect(x + LIST_PAD, y + LIST_PAD, wide - 2.0 * LIST_PAD, TOUCH)
+        p.fill(mut t, box_, .{ color: if k.dark { mix(raised(k), k.ink, 0.08) } else { k.tray }, radius: 14.0 })
+        p.icon(mut t, ovel.pen.rect(box_.x + 12.0, box_.y + 14.0, 16.0, 16.0), ICON_SEARCH, 24.0, 2.2, k.quiet)
+        p.spot_as(box_, acts.find.clone(), "Find in the list", .Text, false)
+        p.field(mut t, mut c.find, ovel.pen.rect(box_.x + 36.0, box_.y, std.f32.max(box_.w - 50.0, 1.0), TOUCH), "Find", .{ size: BODY, ink: k.ink, muted: k.faint, select: (k.accent & 0xFFFFFF00u32) | 0x47u32, caret: k.accent, focused: types })
+    } else if types {
+        // Letters come by the field of the page, which needs a place.
+        p.caret = .Some((c.place.x + 18.0, c.place.y + 0.5 * c.place.h - 10.0, 20.0))
+    }
+    let area = ovel.pen.rect(x, y + LIST_PAD + head, wide, std.f32.max(tall - head - 2.0 * LIST_PAD, 1.0))
+    c.seen = area.h
+    let over = std.f32.max(TOUCH * n.to_f32() - area.h, 0.0)
+    if c.follow {
+        let top = TOUCH * c.lit.to_f32()
+        // One more row is seen beside it, so that it is clear that there are more.
+        c.scroll = std.f32.max(std.f32.min(c.scroll, top - 0.5 * TOUCH), top + 1.5 * TOUCH - area.h)
+        c.follow = false
+    }
+    c.scroll = std.f32.clamp(c.scroll, 0.0, over)
+    if n == 0u64 {
+        let _ = p.lines(mut t, x + 0.5 * wide, area.y + 12.0, std.f32.max(wide - 40.0, 1.0), 20.0, 2u64, "Nothing has “$typed” in its name", ovel.pen.Type { side: .Center, ..small(k.quiet) })
+    }
+    p.clip_to(mut t, area)
+    let first = (c.scroll / TOUCH).to_u64()
+    for j in first..std.num.min(first + (area.h / TOUCH).to_u64() + 2u64, n) {
+        let i = c.at(j) ?? 0u64
+        let act = acts.picks[i].clone()
+        if !p.keyed && p.is_hot(act) { c.lit = j }
+        let line = ovel.pen.rect(x + LIST_PAD, area.y - c.scroll + TOUCH * j.to_f32(), wide - 2.0 * LIST_PAD, TOUCH)
+        if j == c.lit { p.fill(mut t, line, .{ color: if p.is_held(act) { thin(k.hover, 1.8) } else { k.hover }, radius: 14.0 }) }
+        let chosen = on == .Some(i)
+        let set = if chosen { strong(k.ink) } else { plain(k.ink) }
+        let _ = p.text(mut t, line.x + 12.0, line.y + 0.5 * TOUCH, named(names[i]), ovel.pen.Type { room: std.f32.max(line.w - 44.0, 1.0), ..set })
+        if chosen { p.icon(mut t, ovel.pen.rect(line.x + line.w - 28.0, line.y + 13.0, 18.0, 18.0), ICON_CHECK, 24.0, 2.4, k.ink) }
+        p.spot_as(line, move act, if chosen { "${named(names[i])}, chosen" } else { named(names[i]) }, .Pointer, false)
+    }
+    p.unclip()
+    if over > 0.0 {
+        // How far it is, at the edge.
+        let bar = std.f32.max(area.h * area.h / (area.h + over), 24.0)
+        p.fill(mut t, ovel.pen.rect(x + wide - 5.0, area.y + (area.h - bar) * (c.scroll / over), 3.0, bar), .{ color: thin(k.ink, 0.3), radius: 1.5 })
+    }
+    p.veil = was
+    p.mute = mute
+}
+
+// ------------------------------------------------------------------ switch
+
+/// Something that is on or off.
+@derive(Eq, Show)
+pub struct Switch {
+    name: str
+    /// What it does, or why it cannot be changed.
+    note: str = ""
+    on: bool = false
+    off: bool = false
+    /// It was pressed and is being saved: it is not pressed again.
+    busy: bool = false
+}
+
+const SWITCH_W: f32 = 46.0
+
+fn switch_room(w: f32) -> f32 { std.f32.max(w - 2.0 * CARD_PAD - SWITCH_W - 20.0, 1.0) }
+
+/// How high `switch` is on a card `w` wide: its note takes up to three lines.
+pub fn switch_height(t: ovel.core.Tree, w: f32, s: Switch) -> f32 {
+    let n = ovel.pen.lines_in(t, switch_room(w), 3u64, one_line(s.note), small(0u32))
+    if n < 2u64 { ROW_H } else { ROW_H + 18.0 * (n - 1u64).to_f32() }
+}
+
+/// A row with the name of something, what it does, and a switch, on a card
+/// from `x`, `w` wide. The whole row is pressed. What is on is dark with its
+/// knob at the right, so that its color is not all that tells. Gives back
+/// where it ends.
+pub fn switch<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, s: Switch, act: A) -> f32 {
+    let tall = switch_height(t, w, s)
+    let back = ovel.pen.rect(x + 10.0, y, w - 20.0, tall)
+    let told = "${named(s.name)}, ${if s.on { "on" } else { "off" }}"
+    let still = s.off || s.busy
+    if still { p.hold(back, act.clone(), told) } else { row_back(mut p, mut t, k, back, act.clone(), told) }
+    let room = switch_room(w)
+    let note = one_line(s.note)
+    let first = if note.is_empty() { y + 0.5 * tall } else { y + 21.0 }
+    let _ = p.text(mut t, x + CARD_PAD, first, named(s.name), ovel.pen.Type { room, ..strong(if s.off { k.quiet } else { k.ink }) })
+    let _ = p.lines(mut t, x + CARD_PAD, y + 30.0, room, 18.0, 3u64, note, small(k.quiet))
+    let c = p.ease(act, .Chosen, if s.on { 1.0 } else { 0.0 }, ovel.pen.HOVER_S)
+    let at = p.slide(act, .Place, if s.on { 1.0 } else { 0.0 }, 0.16)
+    let press = if still || p.gentle { 0.0 } else { p.ease(act, .Press, if p.is_held(act) { 1.0 } else { 0.0 }, ovel.pen.PRESS_S) }
+    let track = ovel.pen.rect(x + w - CARD_PAD - SWITCH_W, y + 0.5 * tall - 14.0, SWITCH_W, 28.0)
+    let rest = mix(mix(k.tray, k.ink, 0.28), k.button, c)
+    p.fill(mut t, track, .{ color: if s.off { mix(rest, k.card, 0.55) } else { rest }, radius: 14.0 })
+    // Under a finger the knob gets a little longer, towards where it goes.
+    let long = 22.0 + 4.0 * press
+    let knob = ovel.pen.rect(track.x + 3.0 + at * (SWITCH_W - 6.0 - long), track.y + 3.0, long, 22.0)
+    p.fill(mut t, knob, .{ color: mix(if k.dark { k.ink } else { k.thumb }, k.on_button, c), radius: 11.0 })
+    if s.busy { arc(mut p, mut t, knob.x + 11.0, knob.y + 11.0, 6.5, 2.0, if s.on { k.button } else { mix(k.tray, k.ink, 0.6) }) }
+    y + tall
+}

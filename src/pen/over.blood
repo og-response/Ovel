@@ -25,6 +25,8 @@ pub struct MenuActs<A> {
 }
 
 const MENU_W: f32 = 264.0
+/// Under what lies over a page, light or dark.
+const OVER_SHADOW: u32 = 0x00000034
 
 /// A menu whose upper right corner is at (`right`, `top`), in a window of `w`
 /// by `h`. Draw it after the page, also while it is closed: it then goes the
@@ -46,7 +48,7 @@ pub fn menu<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree
     let x = std.f32.max(std.f32.min(right - wide, w - wide - 12.0), 12.0)
     let y = std.f32.max(std.f32.min(top, h - tall - 12.0), 12.0) - (if p.gentle { 0.0 } else { 6.0 * (1.0 - see) })
     let r = ovel.pen.rect(x, y, wide, tall)
-    p.soft(mut t, ovel.pen.rect(r.x - 24.0, r.y - 12.0, r.w + 48.0, r.h + 56.0), 0x0000003Cu32, 44.0)
+    shade(mut p, mut t, r, 22.0, OVER_SHADOW, 28.0)
     p.fill(mut t, r, .{ color: k.card, radius: 22.0, edge: k.line })
     p.hold(r, acts.away.clone(), "")
     let _ = p.text(mut t, x + CARD_PAD, y + 28.0, named(m.name), ovel.pen.Type { room: inner, ..strong(k.ink) })
@@ -84,6 +86,281 @@ pub fn pill<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree
     p.fill(mut t, ovel.pen.rect(0.5 * (w - wide), y, wide, tall), .{ color: k.button, radius: 24.0 })
     let _ = p.lines(mut t, 0.5 * w, y + 13.0, most, 22.0, 3u64, said, set)
     p.veil = was
+}
+
+/// The face of a small thing that lies over a card. In the dark no shadow
+/// sets it off, so it is a little lighter.
+fn raised(k: Look) -> u32 { if k.dark { mix(k.card, k.ink, 0.09) } else { k.card } }
+
+/// The look of what stands on such a thing: fields and buttons are set off
+/// from it as they are from a card.
+fn on_raised(k: Look) -> Look { if k.dark { Look { card: raised(k), tray: mix(raised(k), k.ink, 0.09), faint: k.quiet, ..k } } else { k } }
+
+/// A word about the thing under the pointer or with the keyboard.
+@derive(Eq, Show)
+pub struct Tip {
+    /// What it is. Nothing is drawn without it.
+    title: str = ""
+    line: str = ""
+    /// Its sign stands before the title.
+    state: Option<State> = .None
+}
+
+const TIP_W: f32 = 264.0
+/// Between a tip and what it is about, and the edge of the window.
+const TIP_GAP: f32 = 8.0
+
+/// A small bubble beside what `p.about()` gives, in a window of `w` by `h`.
+/// Draw it last: ask what it is about, and say it.
+///
+///     let said = match s.p.about() { .Some(.Day(i)) => day_tip(i), _ => .{} }
+///     ovel.calm.tip(mut s.p, mut t, k, w, h, said)
+///
+/// It lies above the thing, or where there is room: never over it. It takes
+/// no press, and a finger never sees it, so what it says has to stand
+/// somewhere else too.
+pub fn tip<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, about: Tip) {
+    let title = one_line(about.title)
+    if title.is_empty() { return }
+    let .Some((whole, see)) = p.tell() else { return }
+    let at = ovel.pen.shared(whole, ovel.pen.rect(0.0, 0.0, w, h))
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    let line = one_line(about.line)
+    let (a, b) = (ovel.pen.Type { size: SMALL, ..strong(k.ink) }, small(k.quiet))
+    let mark = if about.state is .Some(_) { 24.0 } else { 0.0 }
+    let most = std.f32.min(TIP_W, w - 2.0 * TIP_GAP) - 28.0
+    if most <= mark + 1.0 { return }
+    let n = ovel.pen.lines_in(t, most - mark, 2u64, title, a)
+    let m = if line.is_empty() { 0u64 } else { ovel.pen.lines_in(t, most, 3u64, line, b) }
+    // A hair more than they need, so that what fits is not cut.
+    let top = if n > 1u64 { most } else { std.f32.min(ovel.pen.width(t, title, a) + mark + 1.0, most) }
+    let low = if m > 1u64 { most } else if m == 0u64 { 0.0 } else { std.f32.min(ovel.pen.width(t, line, b) + 1.0, most) }
+    let inner = std.f32.ceil(std.f32.max(top, low))
+    let (wide, tall) = (inner + 28.0, 20.0 + 18.0 * (n + m).to_f32())
+    // Above it, below it, or at a side.
+    let mid_x = std.f32.clamp(at.x + 0.5 * (at.w - wide), TIP_GAP, std.f32.max(w - wide - TIP_GAP, TIP_GAP)).round()
+    let mid_y = std.f32.clamp(at.y + 0.5 * (at.h - tall), TIP_GAP, std.f32.max(h - tall - TIP_GAP, TIP_GAP)).round()
+    let up = at.y - TIP_GAP - tall
+    let down = at.y + at.h + TIP_GAP
+    let right = at.x + at.w + TIP_GAP
+    let left = at.x - TIP_GAP - wide
+    let (x, y) = if up >= TIP_GAP { (mid_x, up) } else if down + tall + TIP_GAP <= h { (mid_x, down) } else if right + wide + TIP_GAP <= w { (right, mid_y) } else if left >= TIP_GAP { (left, mid_y) } else { return }
+    let was = p.veil
+    p.veil = was * see
+    let r = ovel.pen.rect(x, y, wide, tall)
+    shade(mut p, mut t, r, 14.0, OVER_SHADOW, 18.0)
+    p.fill(mut t, r, .{ color: raised(k), radius: 14.0, edge: k.line })
+    if about.state is .Some(s) { badge(mut p, mut t, k, x + 22.0, y + 19.0, s) }
+    let _ = p.lines(mut t, x + 14.0 + mark, y + 10.0, inner - mark, 18.0, 2u64, title, a)
+    let _ = p.lines(mut t, x + 14.0, y + 10.0 + 18.0 * n.to_f32(), inner, 18.0, 3u64, line, b)
+    p.veil = was
+}
+
+/// How much of the window a `pill` with `text` takes at its lower edge, for
+/// what has to lie above it.
+pub fn pill_height(t: ovel.core.Tree, w: f32, text: str) -> f32 {
+    let most = std.f32.max(std.f32.min(w - 24.0, 560.0) - 40.0, 1.0)
+    46.0 + 22.0 * ovel.pen.lines_in(t, most, 3u64, named(text), strong(0u32)).to_f32()
+}
+
+// ------------------------------------------------------------------ ask
+
+/// A question about what cannot be undone. Keep it as it was when it was
+/// asked, together with what it is about, and act on that: what the page
+/// shows may have changed by the time of the answer.
+@derive(Eq, Show)
+pub struct Ask {
+    /// It names the thing, such as "Delete Oven 2?".
+    title: str = ""
+    /// What is lost.
+    lost: str = ""
+    /// The safe answer, and the other one in words, such as "Delete Oven 2".
+    safe: str = "Keep it"
+    sure: str = ""
+    /// While it is being done, and why it was not done.
+    doing: str = ""
+    busy: bool = false
+    wrong: str = ""
+    /// For the worst cases: the name that has to be written first, or "".
+    name: str = ""
+}
+
+pub struct AskActs<A> {
+    /// A press beside it, which is the safe answer too.
+    away: A
+    field: A
+    safe: A
+    sure: A
+}
+
+/// What has to be written before `sure` can be pressed. A name that no one can
+/// write, as it has no letters that are seen or too many, is a word in its place.
+pub fn Ask.word(a: Ask) -> str {
+    if a.name.is_empty() { return "" }
+    let word = one_line(a.name)
+    if word.is_empty() || ovel.text.count_chars(std.bytes.of_str(word), 0u64, word.len()) > 60u64 { "delete" } else { word }
+}
+
+/// Whether the other answer can be given, with `typed` in the field.
+pub fn Ask.is_sure(a: Ask, typed: str) -> bool { !a.busy && (a.name.is_empty() || one_line(typed) == a.word()) }
+
+/// A question over a window of `w` by `h`. Draw it after the page, also while
+/// it is closed. The focus starts on the safe answer and Tab stays inside; the
+/// app takes Escape as the safe answer, and gives the focus back to the button
+/// that asked. Of the two answers the safe one is the loud one.
+pub fn ask<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, open: bool, a: Ask, mut f: ovel.pen.Field, acts: AskActs<A>) {
+    let see = p.ease(acts.away, .Open, if open { 1.0 } else { 0.0 }, if open { ovel.pen.COME_S } else { ovel.pen.GO_S })
+    if see <= 0.0 { return }
+    let has = !a.name.is_empty()
+    if open && !(p.is_focused(acts.safe) || p.is_focused(acts.sure) || (has && p.is_focused(acts.field))) {
+        p.focus = .Some(acts.safe.clone())
+        p.nth = 0u64
+        p.by_key = p.keyed
+    }
+    let wide = std.f32.max(std.f32.min(w - 32.0, 460.0), 1.0)
+    let inner = std.f32.max(wide - 48.0, 1.0)
+    let heading = ovel.pen.Type { face: STRONG, size: HEADING, color: k.ink, track: -0.01 }
+    let (lost, wrong) = (one_line(a.lost), one_line(a.wrong))
+    let no = if wrong.is_empty() { 0.0 } else { 12.0 + refusal_height(t, inner, wrong) }
+    let word = a.word()
+    let field = if has { 18.0 + LABEL + 48.0 } else { 0.0 }
+    let typed = f.content()
+    let yes = ButtonLook { kind: .Bad, h: 46.0, pad: 20.0, off: !a.is_sure(typed) && !a.busy }
+    let keep = ButtonLook { kind: .Main, h: 46.0, pad: 20.0, off: a.busy }
+    let doing = if a.doing.is_empty() { a.sure.clone() } else { a.doing.clone() }
+    let (yw, kw) = (action_width(t, a.sure, doing, "", yes), button_width(t, a.safe, "", keep))
+    let stacked = yw + kw + 12.0 > inner || w < 420.0
+    let ends = if stacked { 102.0 } else { 46.0 }
+    // In a low window there are fewer lines of text, for the answers have to be seen.
+    let free = h - 32.0 - 72.0 - field - ends - no
+    let title = 26.0 * ovel.pen.lines_in(t, inner, if free < 120.0 { 1u64 } else { 3u64 }, named(a.title), heading).to_f32()
+    let many = std.num.min(std.f32.max((free - title - 8.0) / 22.0, 1.0).to_u64(), 6u64)
+    let more = 22.0 * ovel.pen.lines_in(t, inner, many, lost, plain(0u32)).to_f32()
+    let calm_h = 24.0 + title + (if more > 0.0 { 8.0 + more } else { 0.0 }) + field + 24.0 + ends + 24.0
+    let (was, mute) = (p.veil, p.mute)
+    let on = on_raised(k)
+    p.veil = was * see
+    p.mute = mute || !open
+    p.fill(mut t, ovel.pen.rect(0.0, 0.0, w, h), .{ color: scrim(k) })
+    p.spot_as(ovel.pen.rect(0.0, 0.0, w, h), acts.away.clone(), a.safe, .Default, false)
+    p.over()
+    // What was refused makes it grow upwards, so that the answers stay where
+    // they are. In a low window they are what is seen.
+    let low = std.f32.min(0.5 * (h + calm_h), h - 16.0) + (if p.gentle { 0.0 } else { 8.0 * (1.0 - see) })
+    let r = ovel.pen.rect((0.5 * (w - wide)).round(), (std.f32.min(low - calm_h - no, low - calm_h)).round(), wide, calm_h + no)
+    shade(mut p, mut t, r, CARD_RADIUS, OVER_SHADOW, 34.0)
+    p.fill(mut t, r, .{ color: on.card, radius: CARD_RADIUS, edge: k.line })
+    p.hold(r, acts.away.clone(), "")
+    let (x, y) = (r.x + 24.0, r.y + 24.0)
+    let _ = p.lines(mut t, x, y, inner, 26.0, (title / 26.0).to_u64(), named(a.title), heading)
+    y = y + title
+    if more > 0.0 { y = y + 8.0 + p.lines(mut t, x, y + 8.0, inner, 22.0, many, lost, plain(k.quiet)) }
+    if has {
+        let _ = labelled(mut p, mut t, on, x, y + 18.0, inner, 48.0, mut f, acts.field.clone(), .{ name: "Write “$word” to go on", off: a.busy })
+        y = y + field
+    }
+    if no > 0.0 {
+        refusal(mut p, mut t, on, x, y + 12.0 + 0.5 * (no - 12.0), inner, .Left, wrong)
+        y = y + no
+    }
+    let mid = y + 24.0 + 23.0
+    if stacked {
+        let _ = button(mut p, mut t, on, x, mid, a.safe, "", acts.safe.clone(), ButtonLook { room: inner, most: inner, ..keep })
+        let _ = action(mut p, mut t, on, x, mid + 56.0, a.sure, doing, "", acts.sure.clone(), a.busy, ButtonLook { room: inner, most: inner, ..yes })
+    } else {
+        let _ = action(mut p, mut t, on, x + inner - kw - 12.0 - yw, mid, a.sure, doing, "", acts.sure.clone(), a.busy, yes)
+        let _ = button(mut p, mut t, on, x + inner - kw, mid, a.safe, "", acts.safe.clone(), keep)
+    }
+    p.veil = was
+    p.mute = mute
+}
+
+// ------------------------------------------------------------------ toast
+
+/// What was done and is not seen elsewhere, one at a time: the app keeps one
+/// of these, says something with `say` or `offer`, and draws it with `toast`.
+pub struct Toasts {
+    open: bool
+    text: str
+    undo: str
+    /// How many seconds it stays.
+    left: f32
+    /// Under the pointer, or with the keyboard, it stays.
+    rests: bool
+}
+
+const SAY_S: f32 = 5.0
+/// Long enough to read it, to see that it was wrong, and to go there.
+const OFFER_S: f32 = 9.0
+
+pub fn Toasts.new() -> Toasts { Toasts { open: false, text: "", undo: "", left: 0.0, rests: false } }
+
+/// Say that something was done.
+pub fn Toasts.say(mut s: Toasts, text: str) { s.offer(text, "") }
+
+/// The same, with a button that takes it back, such as "Undo". What was said
+/// before goes, and with it what could be taken back there.
+pub fn Toasts.offer(mut s: Toasts, text: str, undo: str) {
+    s.open = true
+    s.text = text.clone()
+    s.undo = undo.clone()
+    s.left = if undo.is_empty() { SAY_S } else { OFFER_S }
+    s.rests = false
+}
+
+pub fn Toasts.close(mut s: Toasts) { s.open = false }
+
+/// `dt` seconds went by. True when it is over now, so that what could be
+/// taken back is done for good.
+pub fn Toasts.step(mut s: Toasts, dt: f32) -> bool {
+    if !s.open || s.rests || !(dt > 0.0) { return false }
+    s.left = s.left - dt
+    if s.left > 0.0 { return false }
+    s.open = false
+    true
+}
+
+/// What was done, over the lower edge of a window of `w` by `h`. Draw it after
+/// the page and before what covers the page, such as `menu` or `ask`, also
+/// while there is nothing. Where a `pill` is open, give it an `h` that is less
+/// by `pill_height`.
+pub fn toast<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, mut s: Toasts, undo: A) {
+    let see = p.ease(undo, .Open, if s.open { 1.0 } else { 0.0 }, if s.open { ovel.pen.COME_S } else { ovel.pen.GO_S })
+    if see <= 0.0 { return }
+    let said = named(s.text)
+    let has = !s.undo.is_empty()
+    let set = strong(k.on_button)
+    let bw = if has { std.f32.min(ovel.pen.width(t, s.undo, set) + 36.0, 0.4 * w) } else { 0.0 }
+    let side = 22.0 + 28.0 + (if has { bw + 16.0 + 6.0 } else { 22.0 })
+    let most = std.f32.max(std.f32.min(w - 24.0, 560.0) - side, 1.0)
+    let n = ovel.pen.lines_in(t, most, 2u64, said, set)
+    let text = if n > 1u64 { most } else { std.f32.min(ovel.pen.width(t, said, set) + 1.0, most) }
+    let wide = text + side
+    let tall: f32 = if n > 1u64 { 70.0 } else { 56.0 }
+    let r = ovel.pen.rect((0.5 * (w - wide)).round(), h - 20.0 - tall + (if p.gentle { 0.0 } else { 10.0 * (1.0 - see) }), wide, tall)
+    let (was, mute) = (p.veil, p.mute)
+    p.veil = was * see
+    p.mute = mute || !s.open
+    shade(mut p, mut t, r, 28.0, OVER_SHADOW, 20.0)
+    p.fill(mut t, r, .{ color: k.button, radius: 28.0, edge: mix(k.button, k.on_button, 0.14) })
+    p.hold(r, undo.clone(), "")
+    // Under the pointer it stays.
+    s.rests = s.open && (p.is_focused(undo) || (if p.pointer is .Some((x, y)) { ovel.pen.holds(r, x, y) } else { false }))
+    // It counts the time, for which it needs to be drawn.
+    if s.open && !s.rests && p.timed { p.turning = true }
+    let mid = r.y + 0.5 * tall
+    p.icon(mut t, ovel.pen.rect(r.x + 20.0, mid - 9.0, 18.0, 18.0), ICON_CHECK, 24.0, 2.6, k.on_button)
+    let _ = p.lines(mut t, r.x + 50.0, mid - 11.0 * n.to_f32(), most, 22.0, 2u64, said, set)
+    if has {
+        let d = touch(mut p, undo)
+        let b = ovel.pen.rect(r.x + wide - bw - 6.0, mid - 22.0, bw, TOUCH)
+        p.fill(mut t, pushed(p, b, d.press), .{ color: mix(k.button, k.on_button, 0.16 + 0.10 * d.hover + 0.06 * d.press), radius: 22.0 })
+        if d.ring { frame(mut p, mut t, ovel.pen.inset(b, 3.0), 19.0, 2.0, k.on_button) }
+        let _ = p.text(mut t, b.x + 0.5 * bw, mid, s.undo, ovel.pen.Type { side: .Center, room: std.f32.max(bw - 20.0, 1.0), ..set })
+        p.spot(b, undo.clone(), "${s.undo}: $said")
+    }
+    p.veil = was
+    p.mute = mute
 }
 
 /// How high `refusal` is, 0 for no text.

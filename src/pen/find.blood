@@ -1,0 +1,238 @@
+/// A search over everything in the calm look: a field over the page, and below
+/// it what was found, in groups and all by keys.
+namespace ovel.calm
+
+/// What a `finder` keeps between two frames. The app gives it the keys, the
+/// text and the wheel while it is open.
+pub struct Finder {
+    open: bool
+    find: ovel.pen.Field
+    /// The row that Enter takes, counted through all groups.
+    lit: u64
+    count: u64
+    scroll: f32
+    follow: bool
+    seen: f32
+    /// What is shown is for what is typed, so that Enter can take it.
+    ready: bool
+}
+
+pub fn Finder.new() -> Finder {
+    let find = ovel.pen.Field.new("", false)
+    find.most = 200u64
+    Finder { open: false, find, lit: 0u64, count: 0u64, scroll: 0.0, follow: false, seen: 0.0, ready: false }
+}
+
+/// Open it, with nothing typed.
+pub fn Finder.show(mut f: Finder) {
+    f.open = true
+    f.find.set("")
+    f.changed()
+}
+
+pub fn Finder.hide(mut f: Finder) { f.open = false }
+
+/// What to search for, or "" for nothing.
+pub fn Finder.typed(f: Finder) -> str { one_line(f.find.content()) }
+
+fn Finder.changed(mut f: Finder) {
+    f.lit = 0u64
+    f.scroll = 0.0
+    f.ready = false
+}
+
+/// A key while it is open. Up, Down, Tab and the pages move what is lit,
+/// Enter takes it, Escape closes. `.Take` counts through all groups, as
+/// `hit_at` does.
+pub fn Finder.on_key(mut f: Finder, t: ovel.core.Tree, key: u32, mods: u8) -> Picked {
+    let n = f.count
+    let last = if n == 0u64 { 0u64 } else { n - 1u64 }
+    let page = std.num.max((f.seen / ROW_H).to_u64(), 2u64) - 1u64
+    let back = key == ovel.input.KEY_TAB && (mods & ovel.input.MOD_SHIFT) != 0u8
+    let to: Option<u64> = if key == ovel.input.KEY_UP || back { .Some(if f.lit == 0u64 { last } else { f.lit - 1u64 }) } else if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_TAB { .Some(if f.lit >= last { 0u64 } else { f.lit + 1u64 }) } else if key == ovel.input.KEY_PAGE_UP { .Some(f.lit - std.num.min(f.lit, page)) } else if key == ovel.input.KEY_PAGE_DOWN { .Some(std.num.min(f.lit + page, last)) } else { .None }
+    if to is .Some(i) {
+        f.lit = i
+        f.follow = true
+        return .Nothing
+    }
+    if key == ovel.input.KEY_ESCAPE { return .Close }
+    if key == ovel.input.KEY_ENTER { return if f.ready && f.lit < n { .Take(f.lit) } else { .Nothing } }
+    let had = f.find.content()
+    let reply = f.find.on_key(t, key, mods)
+    if f.find.content() != had { f.changed() }
+    match reply { .Copy(s) | .Cut(s) => .Copy(s), .Paste => .Paste, _ => .Nothing }
+}
+
+/// Letters, also those that were pasted.
+pub fn Finder.on_text(mut f: Finder, t: ovel.core.Tree, s: str) {
+    f.find.on_text(t, s)
+    f.changed()
+}
+
+/// The text of an input method that is not finished, as `Field.set_marked`.
+pub fn Finder.set_marked(mut f: Finder, t: ovel.core.Tree, s: str, lo: u64, hi: u64) { f.find.set_marked(t, s, lo, hi) }
+
+pub fn Finder.on_wheel(mut f: Finder, dy: f32) {
+    f.scroll = f.scroll + dy
+    f.follow = false
+}
+
+/// What was found of one kind.
+pub struct Hits<A> {
+    name: str
+    rows: Vec<Row>
+    /// One for each row.
+    acts: Vec<A>
+}
+
+/// What row `i` means, counted through all groups.
+pub fn hit_at<A: std.Clone>(groups: [Hits<A>], i: u64) -> Option<A> {
+    let left = i
+    for g in groups {
+        if left < g.acts.len() { return .Some(g.acts[left].clone()) }
+        left = left - g.acts.len()
+    }
+    .None
+}
+
+/// What a `finder` says around what it found.
+@derive(Eq, Show)
+pub struct FinderLook {
+    /// In the empty field.
+    hint: str = "Search"
+    /// Below it, while nothing is typed and there is nothing to show.
+    start: str = ""
+    /// What to do when nothing was found.
+    none: str = "Try fewer letters, or another word"
+    /// It is still searching. What was found before can stay meanwhile.
+    busy: bool = false
+    /// Why it could not search.
+    wrong: str = ""
+}
+
+pub struct FinderActs<A> {
+    /// A press beside it, and the button that closes it: two of their own.
+    away: A
+    close: A
+    field: A
+}
+
+const FIND_HEAD: f32 = 60.0
+const GROUP_H: f32 = 36.0
+
+/// The search, in a window of `w` by `h`. Draw it after the page, also while
+/// it is closed. Its size does not follow what was found, so that nothing
+/// jumps while one types. Give it what was found for what is typed now, or
+/// what was found before with `busy`: an answer that comes too late is not
+/// for it.
+pub fn finder<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, mut f: Finder, groups: [Hits<A>], how: FinderLook, acts: FinderActs<A>) {
+    let see = p.ease(acts.away, .Open, if f.open { 1.0 } else { 0.0 }, if f.open { ovel.pen.COME_S } else { ovel.pen.GO_S })
+    if see <= 0.0 { return }
+    if f.open && !p.is_focused(acts.field) {
+        p.focus = .Some(acts.field.clone())
+        p.nth = 0u64
+    }
+    let n: u64 = 0u64
+    let high: f32 = 0.0
+    for g in groups { if !g.rows.is_empty() {
+        n = n + g.rows.len()
+        high = high + GROUP_H + ROW_H * g.rows.len().to_f32()
+    } }
+    f.count = n
+    f.ready = !how.busy
+    f.lit = if n == 0u64 { 0u64 } else { std.num.min(f.lit, n - 1u64) }
+    let on = on_raised(k)
+    let wide = std.f32.max(std.f32.min(w - 24.0, 640.0), 1.0)
+    let top = if w < 560.0 || h < 480.0 { 12.0 } else { std.f32.min((0.12 * h).round(), 110.0) }
+    let tall = std.f32.max(std.f32.min(h - top - 12.0, 540.0), FIND_HEAD)
+    let (x, y) = ((0.5 * (w - wide)).round(), top - (if p.gentle { 0.0 } else { 8.0 * (1.0 - see) }))
+    let (was, mute) = (p.veil, p.mute)
+    p.veil = was * see
+    p.mute = mute || !f.open
+    p.fill(mut t, ovel.pen.rect(0.0, 0.0, w, h), .{ color: scrim(k) })
+    p.spot_as(ovel.pen.rect(0.0, 0.0, w, h), acts.away.clone(), "Close the search", .Default, false)
+    p.over()
+    let r = ovel.pen.rect(x, y, wide, tall)
+    shade(mut p, mut t, r, CARD_RADIUS, OVER_SHADOW, 34.0)
+    p.fill(mut t, r, .{ color: on.card, radius: CARD_RADIUS, edge: k.line })
+    p.hold(r, acts.away.clone(), "")
+    let mid = y + 0.5 * FIND_HEAD
+    if how.busy { arc(mut p, mut t, x + 31.0, mid, 8.0, 2.2, k.quiet) } else { p.icon(mut t, ovel.pen.rect(x + 21.0, mid - 10.0, 20.0, 20.0), ICON_SEARCH, 24.0, 2.2, k.quiet) }
+    let line = ovel.pen.rect(x + 54.0, mid - 22.0, std.f32.max(wide - 116.0, 1.0), TOUCH)
+    p.spot_as(line, acts.field.clone(), named(how.hint), .Text, false)
+    p.field(mut t, mut f.find, line, how.hint, .{ size: 17.0, ink: k.ink, muted: on.faint, select: (k.accent & 0xFFFFFF00u32) | 0x47u32, caret: k.accent, focused: f.open })
+    round(mut p, mut t, on, x + wide - 52.0, mid, TOUCH, ICON_CLOSE, "", acts.close.clone(), "Close the search", .Link)
+    p.fill(mut t, ovel.pen.rect(x, y + FIND_HEAD, wide, 1.0), .{ color: mix(on.card, k.ink, 0.08) })
+    // It ends where the round corners leave a lit row alone.
+    let area = ovel.pen.rect(x, y + FIND_HEAD + 1.0, wide, std.f32.max(tall - FIND_HEAD - 9.0, 1.0))
+    let wrong = one_line(how.wrong)
+    let more = if wrong.is_empty() || n == 0u64 { 0.0 } else { refusal_height(t, wide - 40.0, wrong) + 20.0 }
+    if more > 0.0 { refusal(mut p, mut t, k, x + 20.0, area.y + 0.5 * more + 2.0, wide - 40.0, .Left, wrong) }
+    area.y = area.y + more
+    area.h = std.f32.max(area.h - more, 1.0)
+    f.seen = area.h
+    if n == 0u64 { f.say_none(mut p, mut t, on, area, wrong, how) } else { f.list(mut p, mut t, on, area, high, groups) }
+    p.veil = was
+    p.mute = mute
+}
+
+/// What lies over the page while something else is to be looked at.
+fn scrim(k: Look) -> u32 { if k.dark { 0x000000A6u32 } else { 0x14142866u32 } }
+
+/// What is said where there is nothing to show.
+fn Finder.say_none<A>(f: Finder, mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, area: ovel.layout.Rect, wrong: str, how: FinderLook) {
+    let typed = f.typed()
+    let (title, note) = if !wrong.is_empty() { ("It could not search", wrong.clone()) } else if how.busy { ("Searching…", "") } else if typed.is_empty() { ("", one_line(how.start)) } else { ("Nothing for “$typed”", one_line(how.none)) }
+    if area.h < 60.0 { return }
+    let (cx, room) = (area.x + 0.5 * area.w, std.f32.max(std.f32.min(area.w - 48.0, 420.0), 1.0))
+    let y = area.y + std.f32.min(0.3 * area.h, 130.0) - 20.0
+    let (head, body) = (ovel.pen.Type { side: .Center, ..strong(k.ink) }, ovel.pen.Type { side: .Center, ..plain(if wrong.is_empty() { k.quiet } else { k.bad }) })
+    if !title.is_empty() { y = y + p.lines(mut t, cx, y, room, 22.0, 2u64, title, head) + 4.0 }
+    let _ = p.lines(mut t, cx, y, room, 22.0, 2u64, note, body)
+}
+
+fn Finder.list<A: std.Eq + std.Clone>(mut f: Finder, mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, area: ovel.layout.Rect, high: f32, groups: [Hits<A>]) {
+    let over = std.f32.max(high - area.h, 0.0)
+    if f.follow {
+        // The first of a group is seen with the name of it.
+        let (top, i, head) = (0.0f32, 0u64, 0.0f32)
+        for g in groups { if !g.rows.is_empty() {
+            let n = g.rows.len()
+            if f.lit >= i && f.lit < i + n {
+                head = if f.lit == i { GROUP_H } else { 0.5 * ROW_H }
+                top = top + GROUP_H + ROW_H * (f.lit - i).to_f32()
+                break
+            }
+            top = top + GROUP_H + ROW_H * n.to_f32()
+            i = i + n
+        } }
+        f.scroll = std.f32.max(std.f32.min(f.scroll, top - head), top + 1.5 * ROW_H - area.h)
+        f.follow = false
+    }
+    f.scroll = std.f32.clamp(f.scroll, 0.0, over)
+    p.clip_to(mut t, area)
+    let (y, i) = (area.y - f.scroll, 0u64)
+    for g in groups { if !g.rows.is_empty() {
+        let n = g.rows.len()
+        let name = one_line(g.name)
+        if y + GROUP_H > area.y && y < area.y + area.h { let _ = p.text(mut t, area.x + 20.0, y + 22.0, name, .{ face: STRONG, size: SMALL, color: k.quiet, room: std.f32.max(area.w - 40.0, 1.0) }) }
+        y = y + GROUP_H
+        let first = (std.f32.max(area.y - y, 0.0) / ROW_H).to_u64()
+        let last = std.num.min((std.f32.max(area.y + area.h - y, 0.0) / ROW_H).to_u64() + 1u64, n)
+        for j in first..last {
+            let act = g.acts[j].clone()
+            if !p.keyed && p.is_hot(act) { f.lit = i + j }
+            let r = ovel.pen.rect(area.x, y + ROW_H * j.to_f32(), area.w, ROW_H)
+            if i + j == f.lit { p.fill(mut t, ovel.pen.rect(r.x + 8.0, r.y, std.f32.max(r.w - 16.0, 1.0), r.h), .{ color: if p.is_held(act) { thin(k.hover, 1.8) } else { k.hover }, radius: 18.0 }) }
+            row(mut p, mut t, k, r, g.rows[j], .None, .None)
+            p.spot_as(r, move act, "${named(g.rows[j].title)}, $name", .Pointer, false)
+        }
+        y = y + ROW_H * n.to_f32()
+        i = i + n
+    } }
+    p.unclip()
+    if over > 0.0 {
+        let bar = std.f32.max(area.h * area.h / (area.h + over), 24.0)
+        p.fill(mut t, ovel.pen.rect(area.x + area.w - 6.0, area.y + 4.0 + std.f32.max(area.h - bar - 16.0, 0.0) * (f.scroll / over), 3.0, bar), .{ color: thin(k.ink, 0.3), radius: 1.5 })
+    }
+}

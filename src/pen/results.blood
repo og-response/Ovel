@@ -1,0 +1,202 @@
+/// What came of many checks in the calm look: how many passed, failed and were
+/// left out, and below it each of them, the failed ones first.
+namespace ovel.calm
+
+/// How many of each. The words can be others.
+@derive(Eq, Show)
+pub struct Results {
+    passed: u64 = 0
+    failed: u64 = 0
+    skipped: u64 = 0
+    passed_word: str = "passed"
+    failed_word: str = "failed"
+    skipped_word: str = "skipped"
+    /// While there are none.
+    none: str = "Nothing was checked"
+}
+
+const RESULTS_BAR: f32 = 10.0
+
+fn Results.parts(a: Results) -> Vec<(u64, str, State)> {
+    let out: Vec<(u64, str, State)> = []
+    for (n, word, state) in [(a.passed, a.passed_word.clone(), State.Good), (a.failed, a.failed_word.clone(), State.Bad), (a.skipped, a.skipped_word.clone(), State.Idle)] { if n > 0u64 { out.push((n, "${grouped(n)} ${one_line(word)}", state)) } }
+    out
+}
+
+/// A number with a comma at each thousand.
+pub fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    let len = s.len()
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out = "$out," }
+        out = "$out${s[i..i + 1u64]}"
+    }
+    out
+}
+
+/// The words of `results` in lines of `w`: where each stands.
+fn results_lie(t: ovel.core.Tree, w: f32, parts: [(u64, str, State)]) -> (Vec<(f32, f32)>, f32) {
+    let out: Vec<(f32, f32)> = []
+    let (x, y) = (0.0f32, 0.0f32)
+    for a in parts {
+        let wide = 22.0 + ovel.pen.width(t, a.1, strong(0u32))
+        if x > 0.0 && x + wide > w {
+            x = 0.0
+            y = y + 26.0
+        }
+        out.push((x, y))
+        x = x + wide + 22.0
+    }
+    (out, y + 26.0)
+}
+
+pub fn results_height(t: ovel.core.Tree, w: f32, a: Results) -> f32 { RESULTS_BAR + 12.0 + results_lie(t, w, a.parts()).1 }
+
+/// The counts as one bar, each as wide as its share and never so narrow that
+/// it is not seen, and below it in words with their signs. Gives back where
+/// it ends.
+pub fn results<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, a: Results) -> f32 {
+    let parts = a.parts()
+    let n = parts.len()
+    if n == 0u64 {
+        p.fill(mut t, ovel.pen.rect(x, y, w, RESULTS_BAR), .{ color: k.track, radius: 0.5 * RESULTS_BAR })
+        let _ = p.text(mut t, x, y + RESULTS_BAR + 25.0, one_line(a.none), ovel.pen.Type { room: std.f32.max(w, 1.0), ..plain(k.quiet) })
+        return y + results_height(t, w, a)
+    }
+    let all: f32 = 0.0
+    for one in parts { all = all + one.0.to_f32() }
+    let room = std.f32.max(w - 3.0 * (n - 1u64).to_f32(), 1.0)
+    let least = std.f32.min(RESULTS_BAR, room / n.to_f32())
+    let (lie, _) = results_lie(t, w, parts)
+    let at = x
+    for i in 0u64..n {
+        let one = parts[i]
+        let wide = least + (room - least * n.to_f32()) * (one.0.to_f32() / all)
+        p.fill(mut t, ovel.pen.rect(at, y, wide, RESULTS_BAR), .{ color: match one.2 { .Idle => k.faint, _ => k.of(one.2) }, radius: 0.5 * std.f32.min(RESULTS_BAR, wide) })
+        at = at + wide + 3.0
+        let (tx, ty) = (x + lie[i].0, y + RESULTS_BAR + 25.0 + lie[i].1)
+        badge(mut p, mut t, k, tx + 8.0, ty, one.2)
+        let _ = p.text(mut t, tx + 22.0, ty, one.1, ovel.pen.Type { room: std.f32.max(w - 22.0, 1.0), ..strong(k.ink) })
+    }
+    y + results_height(t, w, a)
+}
+
+/// One check.
+@derive(Eq, Show)
+pub struct Check {
+    name: str
+    /// Bad ones come first, then those at work, those left out, and the good.
+    state: State
+    /// How long it took.
+    took: str = ""
+    /// What it said, in as many lines as it has. It opens to them.
+    text: str = ""
+    open: bool = false
+}
+
+pub struct CheckActs<A> {
+    /// Open it and shut it.
+    open: A
+    /// See all it said, where that is more than is shown here.
+    all: A
+}
+
+const CHECK_H: f32 = 48.0
+/// What is shown of a text: so many lines, and so many letters of each.
+const SAID_LINES: u64 = 12
+const SAID_MOST: u64 = 480
+const SAID_ROW: f32 = 20.0
+
+fn rank(s: State) -> u64 { match s { .Bad => 0u64, .Busy => 1u64, .Idle => 2u64, .Good => 3u64 } }
+
+/// In which order `checks` shows them: as they are given, but by state.
+pub fn checks_order(list: [Check]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(list.len())
+    for want in 0u64..4u64 { for i in 0u64..list.len() { if rank(list[i].state) == want { out.push(i) } } }
+    out
+}
+
+/// The first lines of what a check said, and whether there is more.
+fn said_of(c: Check) -> (Vec<str>, bool) {
+    let b = std.bytes.of_str(c.text)
+    let end = b.len()
+    // Breaks at the end are no lines.
+    while end > 0u64 && (b[end - 1u64] == 10u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 32u8) { end = end - 1u64 }
+    let (out, more): (Vec<str>, bool) = ([], false)
+    let lo: u64 = 0u64
+    while lo < end && out.len() < SAID_LINES {
+        let hi = lo
+        while hi < end && b[hi] != 10u8 && hi - lo < SAID_MOST { hi = hi + 1u64 }
+        let cut = hi
+        if hi < end && b[hi] != 10u8 {
+            // Longer than is read here: no letter is cut in two.
+            while cut > lo && !ovel.text.starts_char(b[cut]) { cut = cut - 1u64 }
+            more = true
+            while hi < end && hi - lo < 100000u64 && b[hi] != 10u8 { hi = hi + 1u64 }
+        }
+        out.push(std.text.from_utf8_lossy(b[lo..cut]))
+        lo = hi + 1u64
+    }
+    (out, more || lo < end)
+}
+
+const SAID: ovel.pen.Type = ovel.pen.Type { face: ovel.core.FONT_MONO, size: SMALL, color: 0u32 }
+
+/// How high what a check said is, with its box, or 0 while it is shut.
+fn said_height(t: ovel.core.Tree, w: f32, c: Check) -> f32 {
+    if !c.open || one_line(c.text).is_empty() { return 0.0 }
+    let (lines, more) = said_of(c)
+    let n: u64 = 0u64
+    for l in lines { n = n + std.num.max(ovel.pen.lines_in(t, std.f32.max(w - 28.0, 1.0), 3u64, l, SAID), 1u64) }
+    24.0 + SAID_ROW * n.to_f32() + (if more { 34.0 } else { 0.0 }) + 10.0
+}
+
+pub fn checks_height(t: ovel.core.Tree, w: f32, list: [Check]) -> f32 {
+    let h = CHECK_H * list.len().to_f32()
+    for c in list { if c.open { h = h + said_height(t, std.f32.max(w - 2.0 * CARD_PAD, 1.0), c) } }
+    h
+}
+
+/// The checks on a card that is `w` wide, from `x` and `y`. Each that said
+/// something opens to it. Gives back where it ends.
+pub fn checks<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, list: [Check], acts: [CheckActs<A>]) -> f32 requires list.len() == acts.len() {
+    let inner = std.f32.max(w - 2.0 * CARD_PAD, 1.0)
+    let at = y
+    for i in checks_order(list) {
+        let c = list[i]
+        let more = said_height(t, inner, c)
+        // Tab goes a few rows past the window.
+        if p.tall <= 0.0 || (at + CHECK_H + more > -4.0 * CHECK_H && at < p.tall + 4.0 * CHECK_H) { one_check(mut p, mut t, k, x, at, w, more, c, acts[i]) }
+        at = at + CHECK_H + more
+    }
+    at
+}
+
+fn one_check<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, more: f32, c: Check, acts: CheckActs<A>) {
+    let name = named(ends_of(c.name))
+    let mid = y + 0.5 * CHECK_H
+    let state = match c.state { .Bad => "failed", .Good => "passed", .Busy => "at work", .Idle => "left out" }
+    let opens = !one_line(c.text).is_empty()
+    if opens { row_back(mut p, mut t, k, ovel.pen.rect(x + 10.0, y + 2.0, std.f32.max(w - 20.0, 1.0), CHECK_H - 4.0), acts.open.clone(), "$name, $state, ${if c.open { "open" } else { "shut" }}") }
+    badge(mut p, mut t, k, x + CARD_PAD + 8.0, mid, c.state)
+    let right = x + w - CARD_PAD
+    if opens { p.icon(mut t, ovel.pen.rect(right - 16.0, mid - 8.0, 16.0, 16.0), if c.open { ICON_UP } else { ICON_DOWN }, 24.0, 2.2, k.quiet) }
+    right = right - 28.0
+    let took = one_line(c.took)
+    if !took.is_empty() {
+        let wide = std.f32.min(ovel.pen.width(t, took, small(0u32)), 0.3 * w)
+        let _ = p.text(mut t, right, mid, took, ovel.pen.Type { side: .Right, room: wide + 0.5, ..small(k.quiet) })
+        right = right - wide - 16.0
+    }
+    both_ends(mut p, mut t, x + CARD_PAD + 28.0, mid, std.f32.max(right - x - CARD_PAD - 28.0, 1.0), name, if c.state == .Bad { strong(k.ink) } else { plain(k.ink) })
+    if more <= 0.0 { return }
+    let r = ovel.pen.rect(x + CARD_PAD, y + CHECK_H, std.f32.max(w - 2.0 * CARD_PAD, 1.0), more - 10.0)
+    p.fill(mut t, r, .{ color: if c.state == .Bad { k.bad_soft } else { k.tray }, radius: 14.0 })
+    let (lines, rest) = said_of(c)
+    let to = r.y + 12.0
+    let room = std.f32.max(r.w - 28.0, 1.0)
+    let ink = if c.state == .Bad { k.bad } else { k.ink }
+    for l in lines { to = to + std.f32.max(p.lines(mut t, r.x + 14.0, to, room, SAID_ROW, 3u64, l, ovel.pen.Type { color: ink, ..SAID }), SAID_ROW) }
+    if rest { let _ = button_named(mut p, mut t, k, r.x + 14.0, to + 18.0, "See all of it", "", acts.all.clone(), .{ kind: .Link, most: room }, "See all that $name said") }
+}

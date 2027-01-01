@@ -86,7 +86,15 @@ pub fn avatar<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, cx: f32
 /// One row on a card: `r` is as wide as the card and `ROW_H` high. A press on
 /// it means `act`, unless there is none. On a phone, where a button takes the
 /// place of what stands at the right, that goes into the line of the note.
-pub fn row<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, w: Row, act: Option<A>, button_: Option<RowButton<A>>) {
+pub fn row<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, w: Row, act: Option<A>, button_: Option<RowButton<A>>) { row_with(mut p, mut t, k, r, w, act, button_, .None) }
+
+/// The least that a name keeps beside a trail.
+const NAME_ROOM: f32 = 200.0
+
+/// `row` with the last results of the thing between its text and its right
+/// side, in the same place in every row of a list. Where there is no room for
+/// them, as on a phone, they are left out.
+pub fn row_with<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, w: Row, act: Option<A>, button_: Option<RowButton<A>>, trail_: Option<Trail<A>>) {
     let title = named(w.title)
     let (note, value, when) = (one_line(w.note), one_line(w.value), one_line(w.when))
     if act is .Some(go) {
@@ -139,6 +147,15 @@ pub fn row<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree,
         if !value.is_empty() { mark_of(mut p, mut t, k, w, right - vw - 14.0, vy) }
         right = right - std.f32.max(if value.is_empty() { 0.0 } else { vw + mark }, ww) - 20.0
     }
+    if trail_ is .Some(g) { if !g.past.is_empty() {
+        // At seven tenths of the row, or where its right side begins.
+        let end = std.f32.min(r.x + (0.7 * r.w).round(), right)
+        let from = end - trail_width(TRAIL_MOST)
+        if !fold && from - 24.0 - x >= NAME_ROOM {
+            trail(mut p, mut t, k, end, mid, g)
+            right = from - 24.0
+        }
+    } }
     let room = std.f32.max(right - x, 1.0)
     let _ = p.text(mut t, x, top, title, ovel.pen.Type { room, ..strong(k.ink) })
     if fold && !value.is_empty() {

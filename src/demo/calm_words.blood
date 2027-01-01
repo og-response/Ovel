@@ -76,3 +76,72 @@ fn faults(d: Data) -> Vec<str> {
     }
     ["Oven 2: the door was open for 4 min 12 s", "Oven 2: 148 °C, and 210 °C are needed", "Batch 41 was taken out"]
 }
+
+/// How long the last batches took, in seconds.
+fn times_of(d: Data) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if d == .Empty { return out }
+    if d == .Worst { return [0.0f32 / 0.0, -5.0, 1.0e38, 86400.0, 0.0, 3.0e6, 0.0f32 / 0.0, 9.0e5] }
+    for i in 0u64..(if d == .Many { MANY } else { 30u64 }) { out.push(if i == 21u64 { 3180.0 } else { 2100.0 + 47.0 * ((i * 7u64 + i / 5u64) % 13u64).to_f32() - 9.0 * std.num.min(i, 60u64).to_f32() }) }
+    out
+}
+
+/// Seconds in words.
+fn minutes(s: f32) -> str {
+    if !(s >= 0.0) { return "–" }
+    if s < 60.0 { return "${s.round().to_u64()} s" }
+    if s < 7200.0 { return "${(s / 60.0).round().to_u64()} min" }
+    "${ovel.calm.grouped(std.f32.min(s / 3600.0, 1.0e15).round().to_u64())} h"
+}
+
+fn count_of(d: Data) -> ovel.calm.Results {
+    match d {
+        .Demo => .{ passed: 212, failed: 2, skipped: 4 }
+        .Worst => .{ passed: 18446744073709551615, failed: 1284007, skipped: 1, skipped_word: bread(d, 3u64) }
+        .Empty => .{ none: "No one has tasted it yet" }
+        .Many => .{ passed: 5000 }
+    }
+}
+
+/// What was tasted, as it came.
+fn tastes(d: Data) -> Vec<ovel.calm.Check> {
+    let out: Vec<ovel.calm.Check> = []
+    if d == .Empty { return out }
+    if d == .Worst {
+        out.push(.{ name: "bakery/shelf-3/tray-12/${bread(d, 3u64)}_crumb_is_even", state: .Bad, took: bread(d, 9u64), text: "${"heat ".repeat(4000u64)}\n\u{202E}rorre ton\n\t\tat shelf 3\n${"x".repeat(9000u64)}\n${"and so on\n".repeat(900u64)}" })
+        out.push(.{ name: "", state: .Busy })
+        out.push(.{ name: bread(d, 0u64), state: .Good, text: " \n\n " })
+        return out
+    }
+    let names = ["The crust cracks", "The crumb is even", "It smells of rye", "Salt is there, and not too much", "It stands by itself", "It keeps for three days"]
+    for i in 0u64..(if d == .Many { MANY } else { 6u64 }) {
+        let bad = d == .Demo && (i == 1u64 || i == 3u64)
+        out.push(.{ name: if i < 6u64 { names[i].clone() } else { "Loaf ${i + 1u64} is baked through" }, state: if bad { .Bad } else if i == 5u64 { .Idle } else { .Good }, took: if i == 5u64 { "" } else { "${1u64 + i * 3u64 % 7u64} s" }, text: if i == 1u64 && bad { "Expected holes of 2 to 6 mm\nFound one of 31 mm at the lower crust\n  at the third cut, 12 cm from the left" } else if bad { "Expected 1.8 % salt, found 2.6 %" } else { "" } })
+    }
+    out
+}
+
+/// What is there to take home. A folder comes before what is in it.
+fn trays(d: Data) -> Vec<ovel.calm.File> {
+    if d == .Empty { return [] }
+    if d == .Worst {
+        return [
+            .{ name: "../../${bread(d, 3u64)}", open: .Some(true), size: .Some(18446744073709551615u64) },
+            .{ name: "\u{202E}gpj.exe", deep: 1, size: .Some(0u64), wrong: "The bakery refused it: ${bread(d, 9u64)}" },
+            .{ name: bread(d, 9u64), deep: 900, size: .Some(999999u64) },
+            .{ name: "", deep: 900 },
+            .{ name: bread(d, 0u64), open: .Some(true) }
+        ]
+    }
+    let out: Vec<ovel.calm.File> = [
+        .{ name: "pictures", open: .Some(true), size: .Some(48200000u64) },
+        .{ name: "crumb-at-the-third-cut.jpg", deep: 1, size: .Some(31400000u64) },
+        .{ name: "crust.jpg", deep: 1, size: .Some(16800000u64) },
+        .{ name: "rye-loaf-batch-41-label-for-the-shelf-by-the-window.pdf", size: .Some(412000u64) },
+        .{ name: "temperatures", open: .Some(true), size: .Some(9400u64) },
+        .{ name: "oven-2.csv", deep: 1, size: .Some(9400u64) },
+        .{ name: "notes.txt", size: .Some(640u64) }
+    ]
+    if d == .Many { for i in 0u64..MANY { out.push(.{ name: "loaf-${i + 1u64}.jpg", size: .Some(1000u64 + i * 7919u64) }) } }
+    out
+}

@@ -82,7 +82,7 @@ fn is_none(page: str, wrong: str) -> bool needs { std.sys.Stdio } {
 }
 
 const SIZES: [f32; 7] = [320.0, 390.0, 460.0, 700.0, 768.0, 1000.0, 1440.0]
-const PAGES: [str; 6] = ["today", "ovens", "recipes", "parts", "recipe", "batch"]
+const PAGES: [str; 8] = ["today", "ovens", "recipes", "parts", "recipe", "batch", "oven", "oven&plan=hours"]
 
 /// Every page with `data` on every size.
 fn all_pages(data: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -135,7 +135,7 @@ fn a_list_of_thousands_costs_no() needs { std.sys.Fs } {
             s.scroll = to
             s.draw(mut h)
             assert s.p.used() < 1500u64
-            assert s.p.spots.len() < 400u64
+            assert s.p.spots.len() < 500u64
         }
     }
     // And the last one is there.
@@ -418,12 +418,15 @@ fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
         let h = ovel.host.HeadlessHost.new(spec)
         wear(mut h.tree)
         let s = ovel.calm_demo.open(mut h, false, false)
-        for page in PAGES {
+        let pages = PAGES.to_vec()
+        for over in ["oven&toast=1", "oven&ask=1", "today&menu=1", "today&find=oven"] { pages.push(over.clone()) }
+        for page in pages {
             s.set("page=$page")
+            s.step(1.0)
             s.draw(mut h)
             for p in s.p.spots {
                 // Bars of a day, spans and quoted lines are as small as what they show.
-                let small = match p.act { .Day(_) | .Run { .. } | .Fault(_) | .Leg(_) => true, _ => false }
+                let small = match p.act { .Day(_) | .Took(_) | .Run { .. } | .Fault(_) | .Leg(_) | .Past { .. } => true, _ => false }
                 if !small { assert is_none(page, if p.place.w >= 43.9 && p.place.h >= 43.9 { "" } else { "'${p.name}' is ${p.place.w} by ${p.place.h}" }) }
             }
         }
@@ -582,3 +585,749 @@ fn every_text_has_a_contrast_of() needs { std.sys.Stdio } {
 }
 
 test "calm: every text has a contrast of 4.5 to 1" { provide { std.sys.Host } { every_text_has_a_contrast_of() } }
+
+/// Draw one bar at `r` and the tip about it, in a window of 400 by 300.
+fn show_tip(mut s: Stage, r: ovel.layout.Rect, said: str) {
+    s.p.begin()
+    s.p.spot_as(r, .One(1), "a", .Pointer, true)
+    s.p.spot_as(ovel.pen.rect(r.x + r.w, r.y, 20.0, r.h), .One(2), "b", .Pointer, true)
+    s.p.at = 0u64
+    ovel.calm.tip(mut s.p, mut s.t, s.k, 400.0, 300.0, .{ title: if s.p.about() is .Some(.One(_)) { said.clone() } else { "" }, line: "went cold", state: .Some(.Bad) })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_tip_rests_and_then_comes() needs { std.sys.Fs } {
+    let s = stage()
+    let r = ovel.pen.rect(100.0, 150.0, 20.0, 40.0)
+    s.p.step(0.0)
+    show_tip(mut s, r, "Monday")
+    let _ = s.p.point(.Some((110.0, 160.0)))
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64 && s.p.moves()
+    s.p.step(ovel.pen.REST_S + 0.01)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() > 0u64
+    s.p.step(ovel.pen.HOVER_S)
+    show_tip(mut s, r, "Monday")
+    assert !s.p.moves()
+    // It answers no press and is no stop for Tab.
+    assert s.p.spots.len() == 2u64
+    // The next one is there at once, and after a while it rests again.
+    let _ = s.p.point(.Some((130.0, 160.0)))
+    s.p.step(0.016)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() > 0u64 && !s.p.moves()
+    let _ = s.p.point(.None)
+    s.p.step(0.016)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64
+    s.p.step(0.9)
+    show_tip(mut s, r, "Monday")
+    let _ = s.p.point(.Some((110.0, 160.0)))
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64
+    // With the keyboard it is about what Tab is at, and not the pointer's.
+    s.p.tab(false)
+    s.p.tab(false)
+    assert s.p.about() == s.p.focus && s.p.focus is .Some(_)
+    // And while something is typed about nothing.
+    s.p.by_key = false
+    assert s.p.about() is .None
+}
+
+test "calm: a tip rests, and then comes at once" { provide { std.sys.Host } { a_tip_rests_and_then_comes() } }
+
+fn a_tip_stays_in_the_window() needs { std.sys.Fs } {
+    let s = stage()
+    for said in ["J", "Grandmother's twelve-hour fermented wholegrain sourdough with poppy seeds", "x".repeat(9000u64), "\u{202E}gnorw\u{202C}\n\nAll fine"] {
+        for x in [0.0f32, 190.0, 380.0] { for y in [0.0f32, 30.0, 150.0, 280.0] { for size in [(20.0f32, 20.0f32), (9.0f32, 120.0f32), (20.0f32, 300.0f32), (400.0f32, 40.0f32)] {
+            let r = ovel.pen.rect(x, y, size.0, size.1)
+            let _ = s.p.point(.Some((r.x + 1.0, r.y + 1.0)))
+            show_tip(mut s, r, said)
+            show_tip(mut s, r, said)
+            for i in 0u64..s.p.used() {
+                if s.p.slots[i].sort == .Soft { continue }
+                let n = s.p.slots[i].id.to_u64()
+                let at = ovel.pen.rect(s.t.x[n], s.t.y[n], s.t.w[n], s.t.h[n])
+                assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= 400.0 && at.y + at.h <= 300.0
+                let both = ovel.pen.shared(at, r)
+                assert both.w * both.h <= 0.0
+            }
+        } } }
+    }
+}
+
+test "calm: a tip stays in the window and covers nothing it is about" { provide { std.sys.Host } { a_tip_stays_in_the_window() } }
+
+fn a_trail_goes_first() needs { std.sys.Fs } {
+    let s = stage()
+    let none: f32 = 0.0
+    for (w, n, want) in [(1000.0f32, 40u64, 14u64), (1000.0f32, 3u64, 3u64), (1000.0f32, 0u64, 0u64), (390.0f32, 14u64, 0u64), (460.0f32, 14u64, 0u64)] {
+        let g = ovel.calm.Trail<Act> { past: [], acts: [], names: [] }
+        for i in 0u64..n {
+            g.past.push(.{ high: [-4.0f32, 900.0f32, none / none, 0.5f32][i % 4u64], state: if i % 2u64 == 0u64 { .Bad } else { .Good } })
+            g.acts.push(.One(i))
+            g.names.push("Batch $i")
+        }
+        s.p.begin()
+        ovel.calm.row_with(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, w, ovel.calm.ROW_H), .{ title: "Rye loaf", value: "Done" }, .None, .Some(.{ label: "Bake", act: Act.Away }), .Some(g))
+        let _ = s.p.end(mut s.t)
+        // The newest ones, and the button.
+        assert s.p.spots.len() == want + 1u64
+        for spot in s.p.spots { if spot.act is .One(i) { assert i + want >= n && spot.place.y >= 0.0 && spot.place.h <= ovel.calm.ROW_H } }
+        for i in 0u64..s.p.used() {
+            let id = s.p.slots[i].id.to_u64()
+            assert s.t.y[id] >= 0.0 && s.t.y[id] + s.t.h[id] <= ovel.calm.ROW_H
+        }
+    }
+}
+
+test "calm: a row without room leaves its trail out" { provide { std.sys.Host } { a_trail_goes_first() } }
+
+fn a_list_takes_keys_and_letters() needs { std.sys.Fs } {
+    let s = stage()
+    let c = ovel.calm.Choices.new()
+    let short = ["Any mill", "The mill by the lake", "Northern Mills", "Old windmill"]
+    c.show(.Some(1u64))
+    show_list(mut s, mut c, short)
+    assert c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(2u64)
+    assert c.on_key(s.t, ovel.input.KEY_END, 0u8) == .Nothing
+    // Past the end is the first one again.
+    assert c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing && c.lit == 0u64
+    c.on_text(s.t, "o", short, 1.0)
+    assert c.lit == 3u64
+    c.on_text(s.t, "T", short, 9.0)
+    c.on_text(s.t, "HE", short, 9.2)
+    assert c.lit == 1u64
+    c.on_text(s.t, "\u{202E}\u{0}", short, 20.0)
+    assert c.lit == 1u64
+    assert c.on_key(s.t, ovel.input.KEY_ESCAPE, 0u8) == .Close && c.on_key(s.t, ovel.input.KEY_TAB, 0u8) == .Close
+    // A long one shows what has the letters, in any case.
+    let long: Vec<str> = []
+    for i in 0u64..5000u64 { long.push("Sauerteig Übergröße ${i + 1u64}") }
+    c.show(.Some(4321u64))
+    show_list(mut s, mut c, long)
+    assert s.p.spots.len() < 20u64
+    assert s.p.spots[s.p.spots.len() - 1u64].name.contains("432")
+    c.on_text(s.t, "übergröße 4999", long, 30.0)
+    show_list(mut s, mut c, long)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(4998u64)
+    c.on_text(s.t, "x", long, 30.0)
+    show_list(mut s, mut c, long)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing && c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing
+    let none: Vec<str> = []
+    c.show(.Some(7u64))
+    show_list(mut s, mut c, none)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    c.on_text(s.t, "a", none, 40.0)
+}
+
+fn show_list(mut s: Stage, mut c: ovel.calm.Choices, names: [str]) {
+    let picks: Vec<Act> = []
+    for i in 0u64..names.len() { picks.push(.Two(i)) }
+    s.p.begin()
+    ovel.calm.choice(mut s.p, mut s.t, s.k, ovel.pen.rect(20.0, 300.0, 200.0, 48.0), mut c, .None, .One(1), "Flour", .{})
+    ovel.calm.choice_list(mut s.p, mut s.t, s.k, 400.0, 500.0, mut c, names, .Some(1u64), .{ away: Act.Away, find: Act.None, picks })
+    let _ = s.p.end(mut s.t)
+}
+
+test "calm: a list takes keys and letters" { provide { std.sys.Host } { a_list_takes_keys_and_letters() } }
+
+fn a_list_stays_in_the_window() needs { std.sys.Fs } {
+    let s = stage()
+    let names: Vec<str> = []
+    for i in 0u64..40u64 { names.push("${"long ".repeat(i)}$i") }
+    let picks: Vec<Act> = []
+    for i in 0u64..40u64 { picks.push(.Two(i)) }
+    for h in [140.0f32, 300.0, 900.0] { for w in [320.0f32, 1440.0] { for at in [0.0f32, 0.5, 1.0] {
+        let c = ovel.calm.Choices.new()
+        let r = ovel.pen.rect(at * (w - 200.0), at * (h - 48.0), 200.0, 48.0)
+        s.p.begin()
+        ovel.calm.choice(mut s.p, mut s.t, s.k, r, mut c, .None, .One(1), "Flour", .{})
+        c.show(.Some(39u64))
+        let from = s.p.used()
+        ovel.calm.choice_list(mut s.p, mut s.t, s.k, w, h, mut c, names, .Some(39u64), .{ away: Act.Away, find: Act.None, picks: picks.clone() })
+        for i in from..s.p.used() {
+            let slot = s.p.slots[i]
+            if slot.sort == .Soft || slot.sort == .Text || slot.layer != 0u16 { continue }
+            let n = slot.id.to_u64()
+            assert s.t.x[n] >= 0.0 && s.t.y[n] >= 0.0 && s.t.x[n] + s.t.w[n] <= w + 0.1 && s.t.y[n] + s.t.h[n] <= h + 0.1
+        }
+        let _ = s.p.end(mut s.t)
+    } } }
+}
+
+test "calm: a list stays in the window" { provide { std.sys.Host } { a_list_stays_in_the_window() } }
+
+test "calm: a time is read as people write it" {
+    for (s, want) in [("6", 360u32), ("06", 360u32), ("6:30", 390u32), ("06.30", 390u32), ("0630", 390u32), ("630", 390u32), (" 23:59 ", 1439u32), ("00:00", 0u32)] { assert ovel.calm.clock_of(s) == .Some(want) }
+    for s in ["", "24:00", "6:60", "6:3", "6:", ":30", "6:30:1", "-6", "6 pm", "١٢", "99999", "9".repeat(9000u64), "1:2:3", "6.:30"] { assert ovel.calm.clock_of(s) is .None }
+    assert ovel.calm.clock_text(390u32) == "06:30" && ovel.calm.clock_text(4000000000u32).len() == 5u64
+}
+
+test "calm: days and months are those of a calendar" {
+    for (day, week, date, month) in [(0i64, 3u64, 1u64, 1u64), (20819i64, 4u64, 1u64, 1u64), (-1i64, 2u64, 31u64, 12u64), (11016i64, 1u64, 29u64, 2u64), (11017i64, 2u64, 1u64, 3u64), (47540i64, 6u64, 28u64, 2u64), (47541i64, 0u64, 1u64, 3u64)] {
+        let m = ovel.calm.Moment { day, minute: 0u32 }
+        assert m.weekday() == week && m.date() == (date, month)
+    }
+}
+
+test "calm: a plan says what it means, and when it is next" {
+    // Friday, 1 January 2027, 13:05.
+    let now = ovel.calm.Moment { day: 20819i64, minute: 785u32 }
+    let days = ovel.calm.Plan { rhythm: .Days, days: 0b0010101u32, minute: 390u32 }
+    assert days.said() == "Every Monday, Wednesday and Friday at 06:30."
+    assert next_of(days, now) == "Monday, 06:30|Wednesday, 06:30|Friday 8 Jan, 06:30"
+    assert next_of(ovel.calm.Plan { days: 16u32, minute: 785u32, ..days }, now) == "Friday 8 Jan, 13:05|Friday 15 Jan, 13:05|Friday 22 Jan, 13:05"
+    assert next_of(ovel.calm.Plan { days: 127u32, minute: 786u32, ..days }, now) == "Today, 13:06|Tomorrow, 13:06|Sunday, 13:06"
+    assert ovel.calm.Plan { days: 31u32, ..days }.said() == "Monday to Friday at 06:30."
+    assert ovel.calm.Plan { days: 0u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0u32, ..days }, now).is_empty()
+    assert ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }, now).is_empty()
+    let hours = ovel.calm.Plan { rhythm: .Hours, hours: 6u32, minute: 1110u32 }
+    assert hours.said() == "Every 6 hours, at 00:30, 06:30, 12:30 and 18:30."
+    assert next_of(hours, now) == "Today, 18:30|Tomorrow, 00:30|Tomorrow, 06:30"
+    assert ovel.calm.Plan { hours: 1u32, ..hours }.said() == "Every hour, 30 min past."
+    // Hours that do not go into a day, and none.
+    assert ovel.calm.Plan { hours: 7u32, ..hours }.said() == hours.said()
+    assert ovel.calm.Plan { hours: 0u32, ..hours }.said().starts_with("Every hour")
+    assert next_of(ovel.calm.Plan {}, now).is_empty()
+    assert days.turned(0u64).has_day(0u64) == false && days.turned(900u64) == days
+}
+
+fn next_of(a: ovel.calm.Plan, now: ovel.calm.Moment) -> str {
+    let out = ""
+    for m in a.next(now, 3u64) { out = if out.is_empty() { m.said(now) } else { "$out|${m.said(now)}" } }
+    out
+}
+
+fn a_switch_says_what_it_is() needs { std.sys.Fs } {
+    let s = stage()
+    for w in [280.0f32, 720.0] {
+        for (on, off, busy) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let one = ovel.calm.Switch { name: "Keep it warm", note: "Between two batches ".repeat(40u64), on, off, busy }
+            s.p.begin()
+            let end = ovel.calm.switch(mut s.p, mut s.t, s.k, 0.0, 0.0, w, one, .One(1))
+            let _ = s.p.end(mut s.t)
+            assert end == ovel.calm.switch_height(s.t, w, one) && end <= 100.0
+            assert s.p.spots.len() == 1u64 && s.p.spots[0u64].live == !(off || busy)
+            assert s.p.spots[0u64].name == (if on { "Keep it warm, on" } else { "Keep it warm, off" })
+        }
+    }
+}
+
+test "calm: a switch says what it is, and is off while it is saved" { provide { std.sys.Host } { a_switch_says_what_it_is() } }
+
+fn a_saved_secret_is_gone() needs { std.sys.Fs } {
+    let s = stage()
+    let typed = "s3cret of the mill"
+    let list: Vec<ovel.calm.Pair> = [ovel.calm.Pair.plain("LANGUAGE", "pt"), ovel.calm.Pair.fresh(), ovel.calm.Pair.sealed("KEY")]
+    list[1u64].name.set("MILL")
+    list[1u64].value.set(typed)
+    // Once it is a secret it is no longer seen, also not by taking it back.
+    list[1u64].turn()
+    assert list[1u64].wanted() == .Secret(typed.clone())
+    for w in [280.0f32, 720.0] { assert !told(mut s, mut list, w, typed) }
+    assert list[1u64].value.on_key(s.t, 97u32, ovel.input.MOD_CTRL) == .Done
+    for key in [99u32, 120u32] { assert list[1u64].value.on_key(s.t, key, ovel.input.MOD_CTRL) == .Done }
+    list[1u64].turn()
+    assert list[1u64].wanted() == .Plain("")
+    let _ = list[1u64].value.on_key(s.t, 122u32, ovel.input.MOD_CTRL)
+    assert list[1u64].value.content().is_empty()
+    // Saved, nothing of it is left: neither the text nor how long it was.
+    list[1u64].turn()
+    list[1u64].value.set(typed)
+    for a in mut list { a.saved() }
+    assert list[0u64].value.content() == "pt" && list[0u64].wanted() == .Plain("pt")
+    assert list[1u64].value.content().is_empty() && list[1u64].wanted() == .Kept && list[1u64].is_sealed()
+    for w in [280.0f32, 720.0] { assert !told(mut s, mut list, w, typed) && dots(s) == [10u64, 10u64] }
+    // It stays a secret, and an empty new value does not take the old one away.
+    list[1u64].turn()
+    assert list[1u64].secret && list[1u64].is_sealed()
+    list[1u64].replace(true)
+    assert list[1u64].wanted() == .Kept
+    list[1u64].value.set("new")
+    assert list[1u64].wanted() == .Secret("new")
+    list[1u64].replace(false)
+    assert list[1u64].wanted() == .Kept && list[1u64].value.content().is_empty()
+}
+
+fn show_pairs(mut s: Stage, mut list: Vec<ovel.calm.Pair>, w: f32) -> f32 {
+    let acts: Vec<ovel.calm.PairActs<Act>> = []
+    for i in 0u64..list.len() { acts.push(.{ name: .One(4u64 * i), value: .One(4u64 * i + 1u64), lock: .One(4u64 * i + 2u64), replace: .One(4u64 * i + 3u64), drop: .Two(i) }) }
+    s.p.begin()
+    let end = ovel.calm.pairs(mut s.p, mut s.t, s.k, 0.0, 0.0, w, mut list, .{}, acts, .Away)
+    let _ = s.p.end(mut s.t)
+    end
+}
+
+/// Whether `word` is anywhere on the screen or in what a reader is told.
+fn told(mut s: Stage, mut list: Vec<ovel.calm.Pair>, w: f32, word: str) -> bool {
+    let _ = show_pairs(mut s, mut list, w)
+    for i in 0u64..s.p.used() { if s.p.slots[i].sort == .Text && s.t.text_str(s.p.slots[i].id).contains(word) { return true } }
+    for spot in s.p.spots { if spot.name.contains(word) { return true } }
+    false
+}
+
+/// How many dots stand in each text that has some.
+fn dots(s: Stage) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..s.p.used() {
+        if s.p.slots[i].sort != .Text { continue }
+        let n = s.t.text_str(s.p.slots[i].id).split("•").len() - 1u64
+        if n > 0u64 { out.push(n) }
+    }
+    out
+}
+
+test "calm: a secret that is saved is nowhere" { provide { std.sys.Host } { a_saved_secret_is_gone() } }
+
+fn names_are_there_once() needs { std.sys.Fs } {
+    let s = stage()
+    let list: Vec<ovel.calm.Pair> = [ovel.calm.Pair.plain("A", ""), ovel.calm.Pair.fresh(), ovel.calm.Pair.plain("B", "1")]
+    assert ovel.calm.pairs_wrong(list) is .None
+    // What looks the same is the same.
+    list.push(ovel.calm.Pair.plain(" A\u{200B} ", "2"))
+    assert ovel.calm.pairs_wrong(list) == .Some((3u64, "Two are called A"))
+    list.push(ovel.calm.Pair.plain("\u{202E}", "3"))
+    list[3u64].name.set("C")
+    assert ovel.calm.pairs_wrong(list) == .Some((4u64, "A value needs a name"))
+    // A break that came with a value stays in it, and the field has one line.
+    list[4u64] = ovel.calm.Pair.plain("D".repeat(9000u64), "1\n2\r\n3")
+    for w in [1.0f32, 280.0, 559.0, 560.0, 720.0] { assert show_pairs(mut s, mut list, w) == ovel.calm.pairs_height(w, 5u64) }
+    assert list[4u64].wanted() == .Plain("1\n2\r\n3") && list[4u64].value.line_count() == 1u64
+    let all: Vec<ovel.calm.Pair> = []
+    s.p.tall = 900.0
+    for i in 0u64..3000u64 { all.push(ovel.calm.Pair.plain("N$i", "$i")) }
+    let _ = show_pairs(mut s, mut all, 720.0)
+    assert s.p.spots.len() < 200u64
+    let none: Vec<ovel.calm.Pair> = []
+    assert show_pairs(mut s, mut none, 720.0) == ovel.calm.pairs_height(720.0, 0u64)
+}
+
+test "calm: a name is there once, and a value has one" { provide { std.sys.Host } { names_are_there_once() } }
+
+const SAFE: Act = Act.One(1u64)
+const SURE: Act = Act.One(2u64)
+const WORD: Act = Act.One(3u64)
+const ASKS: Act = Act.One(9u64)
+
+fn show_ask(mut s: Stage, w: f32, h: f32, open: bool, a: ovel.calm.Ask, mut f: ovel.pen.Field) {
+    s.p.begin()
+    let _ = ovel.calm.button(mut s.p, mut s.t, s.k, 20.0, 40.0, "Delete…", "", ASKS, .{})
+    ovel.calm.ask(mut s.p, mut s.t, s.k, w, h, open, a, mut f, .{ away: .Away, field: WORD, safe: SAFE, sure: SURE })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_question_starts_safe() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    let f = ovel.pen.Field.new("", false)
+    let a = ovel.calm.Ask { title: "Delete Oven 2?", lost: "All it baked.", sure: "Delete Oven 2", name: "Oven 2" }
+    s.p.focus = .Some(ASKS)
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    s.p.step(1.0)
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    assert s.p.focus == .Some(SAFE)
+    // Tab goes round inside, and past the answer that cannot be given yet.
+    let seen: Vec<Act> = []
+    for _ in 0u64..6u64 {
+        let _ = s.p.on_key(ovel.input.KEY_TAB, 0u8, false)
+        show_ask(mut s, 800.0, 600.0, true, a, mut f)
+        seen.push(s.p.focus ?? .None)
+    }
+    for on in seen { assert on == SAFE || on == WORD }
+    assert seen.contains(WORD)
+    assert !is_live(s, SURE)
+    for typed in ["oven 2", "Oven", "Oven 22", ""] {
+        f.set(typed)
+        show_ask(mut s, 800.0, 600.0, true, a, mut f)
+        assert !is_live(s, SURE)
+    }
+    f.set(" Oven 2 ")
+    show_ask(mut s, 800.0, 600.0, true, a, mut f)
+    assert is_live(s, SURE)
+    // A press beside it is the safe answer, and one on it is none.
+    let _ = s.p.point(.Some((5.0f32, 595.0f32)))
+    assert s.p.press() == .Some(.Away) && s.p.release() == .Some(.Away)
+    let _ = s.p.point(.Some((400.0f32, 190.0f32)))
+    let _ = s.p.press()
+    assert s.p.release() is .None
+    // While it is done neither can be given.
+    show_ask(mut s, 800.0, 600.0, true, ovel.calm.Ask { busy: true, ..a.clone() }, mut f)
+    assert !is_live(s, SURE) && !is_live(s, SAFE)
+    // Closed, it is not there.
+    show_ask(mut s, 800.0, 600.0, false, a, mut f)
+    s.p.step(1.0)
+    show_ask(mut s, 800.0, 600.0, false, a, mut f)
+    assert s.p.spots.len() == 1u64 && is_live(s, ASKS)
+}
+
+fn is_live(s: Stage, act: Act) -> bool {
+    for spot in s.p.spots { if spot.act == act && spot.live { return true } }
+    false
+}
+
+test "calm: a question starts at the safe answer and keeps Tab" { provide { std.sys.Host } { a_question_starts_safe() } }
+
+fn a_question_is_seen_whole() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    let long = "Grandmother's twelve-hour sourdough ".repeat(60u64)
+    for w in [320.0f32, 460.0, 1440.0] { for h in [340.0f32, 500.0, 900.0] { for name in ["", "Oven 2"] { for wrong in ["", "The bakery did not answer"] {
+        let f = ovel.pen.Field.new("", false)
+        let a = ovel.calm.Ask { title: long.clone(), lost: long.clone(), sure: long.clone(), name: name.clone(), wrong: wrong.clone() }
+        show_ask(mut s, w, h, true, a, mut f)
+        s.p.step(1.0)
+        show_ask(mut s, w, h, true, a, mut f)
+        assert is_live(s, SAFE)
+        for spot in s.p.spots { if spot.act == SAFE || spot.act == SURE {
+            let r = spot.place
+            assert r.x >= 0.0 && r.x + r.w <= w && r.y >= 0.0 && r.y + r.h <= h && r.h >= 44.0
+        } }
+        for l in lines_of(s.p, s.t) { if l.s.starts_with("Grandmother") { assert l.y >= 0.0 } }
+    } } } }
+}
+
+test "calm: a question is seen whole in a low window" { provide { std.sys.Host } { a_question_is_seen_whole() } }
+
+test "calm: a name that no one can write is a word" {
+    for name in ["\u{200B}\u{202E}", "x".repeat(5000u64), " \n "] {
+        let a = ovel.calm.Ask { name: name.clone() }
+        assert a.word() == "delete" && a.is_sure("delete") && !a.is_sure("")
+    }
+    let b = ovel.calm.Ask { name: "a\nb" }
+    assert b.is_sure("a b")
+    assert ovel.calm.Ask {}.is_sure("") && !(ovel.calm.Ask { busy: true }.is_sure(""))
+}
+
+fn what_was_done_can_be_undone() needs { std.sys.Fs, std.sys.Stdio } {
+    let s = stage()
+    s.p.step(0.01)
+    let b = ovel.calm.Toasts.new()
+    assert !b.step(100.0)
+    b.offer("Oven 2 was taken away", "Undo")
+    show_toast(mut s, mut b, 800.0)
+    s.p.step(1.0)
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(5.0) && is_live(s, SAFE)
+    // Under the pointer it waits, however long that is.
+    let _ = s.p.point(.Some((400.0f32, 560.0f32)))
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(1000.0) && b.open
+    let _ = s.p.point(.None)
+    // With the keyboard on it too.
+    s.p.focus = .Some(SAFE)
+    show_toast(mut s, mut b, 800.0)
+    assert !b.step(1000.0) && b.open
+    s.p.focus = .None
+    show_toast(mut s, mut b, 800.0)
+    // No time and no number do nothing.
+    assert !b.step(0.0) && !b.step(-5.0) && !b.step(0.0f32 / 0.0f32)
+    assert b.step(5.0) && !b.step(5.0)
+    show_toast(mut s, mut b, 800.0)
+    s.p.step(1.0)
+    show_toast(mut s, mut b, 800.0)
+    assert s.p.spots.is_empty()
+    // What is only said has no button, and no name makes it leave the window.
+    for w in [320.0f32, 1440.0] { for undo in ["", "Undo", "Take all of it back again please, now"] {
+        b.offer("\u{202E}${"Donaudampfschifffahrt".repeat(300u64)}\n", undo)
+        show_toast(mut s, mut b, w)
+        s.p.step(1.0)
+        show_toast(mut s, mut b, w)
+        assert is_live(s, SAFE) == !undo.is_empty()
+        for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.x + spot.place.w <= w }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
+    } }
+}
+
+fn show_toast(mut s: Stage, mut b: ovel.calm.Toasts, w: f32) {
+    s.p.begin()
+    ovel.calm.toast(mut s.p, mut s.t, s.k, w, 600.0, mut b, SAFE)
+    let _ = s.p.end(mut s.t)
+}
+
+test "calm: what was done waits under the pointer, and can be undone" { provide { std.sys.Host } { what_was_done_can_be_undone() } }
+
+fn what_was_taken_comes_back() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 1000u32, height: 900u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.set("page=oven")
+    s.step(1.0)
+    s.draw(mut h)
+    s.act(.Away_(1u64))
+    // The second press of a double one is not for the next.
+    s.act(.Away_(1u64))
+    assert s.pairs.len() == 2u64 && s.pairs[1u64].name.content() == "MILL_KEY"
+    s.act(.Undo)
+    assert s.pairs.len() == 3u64 && s.pairs[1u64].name.content() == "DISPLAY_LANGUAGE" && s.pairs[1u64].value.content() == "pt"
+    s.act(.Undo)
+    assert s.pairs.len() == 3u64
+    // Escape is the safe answer, and the focus is back where it was asked.
+    s.act(.Ask)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, .KeyDown { key: ovel.input.KEY_ESCAPE, mods: 0u8, repeat: false })
+    s.draw(mut h)
+    assert !s.asks && s.p.focus == .Some(.Ask)
+    // Without the name nothing happens, whatever is pressed.
+    s.act(.Ask)
+    s.act(.Sure)
+    assert s.saving == 0.0
+}
+
+test "calm: what was taken away comes back once, where it was" { provide { std.sys.Host } { what_was_taken_comes_back() } }
+
+fn hits_of(sizes: [u64]) -> Vec<ovel.calm.Hits<Act>> {
+    let (out, n): (Vec<ovel.calm.Hits<Act>>, u64) = ([], 0u64)
+    for size in sizes {
+        let g = ovel.calm.Hits<Act> { name: "Group of $size", rows: [], acts: [] }
+        for _ in 0u64..size {
+            g.rows.push(.{ title: "Row $n" })
+            g.acts.push(.Two(n))
+            n = n + 1u64
+        }
+        out.push(g)
+    }
+    out
+}
+
+fn show_finder(mut s: Stage, mut f: ovel.calm.Finder, w: f32, h: f32, groups: [ovel.calm.Hits<Act>], how: ovel.calm.FinderLook) {
+    s.p.begin()
+    ovel.calm.finder(mut s.p, mut s.t, s.k, w, h, mut f, groups, how, .{ away: .Away, close: .One(1), field: .One(2) })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_search_is_done_by_keys() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    s.p.keyed = true
+    let f = ovel.calm.Finder.new()
+    let found = hits_of([2u64, 0u64, 3u64])
+    f.show()
+    // Nothing is there yet, so Enter takes nothing.
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+    assert s.p.focus == .Some(.One(2))
+    for want in [1u64, 2u64, 3u64, 4u64, 0u64] {
+        assert f.on_key(s.t, if want % 2u64 == 0u64 { ovel.input.KEY_DOWN } else { ovel.input.KEY_TAB }, 0u8) == .Nothing
+        show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+        assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(want) && ovel.calm.hit_at(found, want) == .Some(.Two(want))
+    }
+    let _ = f.on_key(s.t, ovel.input.KEY_TAB, ovel.input.MOD_SHIFT)
+    assert f.lit == 4u64 && ovel.calm.hit_at(found, 5u64) is .None && ovel.calm.hit_at(found, 900u64) is .None
+    // What was found for other letters is not taken by mistake.
+    f.on_text(s.t, "r")
+    assert f.typed() == "r" && f.lit == 0u64 && f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{ busy: true })
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(0u64)
+    // Fewer were found than what was lit.
+    f.lit = 4u64
+    show_finder(mut s, mut f, 800.0, 700.0, hits_of([1u64]), .{})
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(0u64)
+    show_finder(mut s, mut f, 800.0, 700.0, [], .{})
+    for key in [ovel.input.KEY_DOWN, ovel.input.KEY_UP, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_PAGE_UP, ovel.input.KEY_TAB, ovel.input.KEY_ENTER] { assert f.on_key(s.t, key, 0u8) == .Nothing }
+    assert f.on_key(s.t, ovel.input.KEY_ESCAPE, 0u8) == .Close
+}
+
+test "calm: a search is done by keys, and takes only what was asked for" { provide { std.sys.Host } { a_search_is_done_by_keys() } }
+
+fn a_search_fits_and_is_never_long() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    s.p.keyed = true
+    let long = "\u{202E}Donaudampfschifffahrt\n".repeat(400u64)
+    let many = hits_of([3000u64, 7000u64])
+    many[0u64].name = long.clone()
+    many[1u64].rows[6999u64] = ovel.calm.Row { title: long.clone(), note: long.clone(), value: long.clone() }
+    for (w, h) in [(320.0f32, 300.0f32), (390.0, 760.0), (1440.0, 900.0), (1.0, 1.0)] { for wrong in ["", "No answer", long.clone()] {
+        let f = ovel.calm.Finder.new()
+        f.show()
+        f.on_text(s.t, long)
+        for to in [0u64, 2999u64, 3000u64, 9999u64] {
+            f.lit = to
+            f.follow = true
+            show_finder(mut s, mut f, w, h, many, .{ hint: long.clone(), wrong: wrong.clone() })
+            assert s.p.spots.len() < 30u64
+            // What is lit is seen whole, where there is the room.
+            if h >= 760.0 {
+                let seen = false
+                for spot in s.p.spots { if spot.act == .Two(to) { seen = spot.place.h >= ovel.calm.ROW_H - 0.5 } }
+                assert seen
+                for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.y >= 0.0 && spot.place.x + spot.place.w <= w && spot.place.y + spot.place.h <= h }
+            }
+        }
+        show_finder(mut s, mut f, w, h, [], .{ none: long.clone(), wrong: wrong.clone() })
+    } }
+}
+
+test "calm: a search fits its window, whatever was found" { provide { std.sys.Host } { a_search_fits_and_is_never_long() } }
+
+fn the_search_opens_by_keys() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 1000u32, height: 700u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.step(0.01)
+    s.draw(mut h)
+    let open = ovel.host.Event.KeyDown { key: 107u32, mods: ovel.input.MOD_CTRL, repeat: false }
+    let _ = s.on_event(mut h, open)
+    s.step(1.0)
+    s.draw(mut h)
+    assert s.finder.open
+    // The wheel is for what was found, and not for the page below.
+    let at = s.scroll
+    let _ = s.on_event(mut h, .Wheel { dx: 0.0, dy: 300.0, x: 500.0, y: 400.0, mods: 0u8 })
+    s.draw(mut h)
+    assert s.scroll == at
+    for c in ["p", "l", "u", "m"] { let _ = s.on_event(mut h, .Text(c.clone())) }
+    let enter = ovel.host.Event.KeyDown { key: ovel.input.KEY_ENTER, mods: 0u8, repeat: false }
+    // It is still searching.
+    s.step(0.01)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, enter)
+    assert s.finder.open && s.page == 0u64
+    for _ in 0u64..3u64 { s.step(0.3) }
+    s.draw(mut h)
+    let _ = s.on_event(mut h, enter)
+    assert !s.finder.open && s.page != 0u64
+    let _ = s.on_event(mut h, open)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, .KeyDown { key: ovel.input.KEY_ESCAPE, mods: 0u8, repeat: false })
+    assert !s.finder.open && s.p.focus == .Some(.Search)
+    // Over a question it does not open.
+    s.act(.Ask)
+    let _ = s.on_event(mut h, open)
+    assert !s.finder.open && s.asks
+}
+
+test "calm: the search opens by keys and gives the focus back" { provide { std.sys.Host } { the_search_opens_by_keys() } }
+
+test "calm: a size is told as people read it" {
+    for (n, want) in [(0u64, "0 B"), (999u64, "999 B"), (1000u64, "1 kB"), (9400u64, "9.4 kB"), (9990u64, "10 kB"), (412000u64, "412 kB"), (999999u64, "1 MB"), (31400000u64, "31.4 MB"), (18446744073709551615u64, "18.4 EB")] { assert ovel.calm.size_text(n) == want }
+    for (n, want) in [(0u64, "0"), (999u64, "999"), (1000u64, "1,000"), (1284007u64, "1,284,007"), (18446744073709551615u64, "18,446,744,073,709,551,615")] { assert ovel.calm.grouped(n) == want }
+}
+
+fn folder(name: str, deep: u64, open: bool) -> ovel.calm.File { ovel.calm.File { name: name.clone(), deep, open: .Some(open) } }
+fn file(name: str, deep: u64) -> ovel.calm.File { ovel.calm.File { name: name.clone(), deep, size: .Some(1234567u64) } }
+
+fn a_folder_that_is_shut_hides() needs { std.sys.Fs, std.sys.Stdio } {
+    let list = [folder("a", 0u64, false), folder("b", 1u64, true), file("c", 2u64), file("d", 1u64), folder("e", 0u64, true), folder("f", 1u64, false), file("g", 2u64), file("h", 1u64), file("i", 0u64)]
+    assert ovel.calm.files_seen(list) == [0u64, 4u64, 5u64, 7u64, 8u64]
+    // What no one writes: depths that jump, names that hide something, no end.
+    let bad = [file("\u{202E}gpj.exe", 18446744073709551615u64), folder("../../etc", 7u64, true), file("x".repeat(9000u64), 0u64), file("", 3u64), file("${"long ".repeat(900u64)}.tar.gz", 40u64)]
+    let s = stage()
+    for w in [1.0f32, 280.0, 459.0, 460.0, 1000.0] {
+        let acts: Vec<ovel.calm.FileActs<Act>> = []
+        for i in 0u64..bad.len() { acts.push(.{ open: .Some(.One(i)), fetch: .Some(.Two(i)) }) }
+        s.p.begin()
+        assert ovel.calm.files(mut s.p, mut s.t, s.k, 0.0, 0.0, w, bad, acts) == ovel.calm.files_height(bad)
+        let _ = s.p.end(mut s.t)
+        if w < 280.0 { continue }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
+        let (ends, hides, all) = (false, false, "")
+        for l in lines_of(s.p, s.t) {
+            all = "$all|${l.s}"
+            if l.s.ends_with("gz") { ends = true }
+            if l.s.contains("\u{202E}") { hides = true }
+        }
+        // The end of a name is seen, since it says what the file is.
+        assert is_none("$w", if ends && !hides { "" } else { all })
+    }
+}
+
+test "calm: a folder that is shut hides what is in it, and a name its middle" { provide { std.sys.Host } { a_folder_that_is_shut_hides() } }
+
+fn the_failed_ones_come_first() needs { std.sys.Fs } {
+    let s = stage()
+    let list: Vec<ovel.calm.Check> = []
+    for state in [ovel.calm.State.Good, .Bad, .Idle, .Busy, .Bad, .Good] { list.push(.{ name: "n", state }) }
+    assert ovel.calm.checks_order(list) == [1u64, 4u64, 3u64, 2u64, 0u64, 5u64]
+    // What it said has an end here, however long it is.
+    let none = ovel.calm.checks_height(s.t, 720.0, list)
+    list[1u64].open = true
+    assert ovel.calm.checks_height(s.t, 720.0, list) == none
+    for text in ["one", "one\ntwo", "\n\n\n", "é".repeat(200000u64), "line\n".repeat(50000u64), "\u{202E}\u{0}\r\n\t", "\u{1F600}".repeat(5000u64)] {
+        list[1u64].text = text.clone()
+        for w in [1.0f32, 280.0, 720.0] {
+            let acts: Vec<ovel.calm.CheckActs<Act>> = []
+            for i in 0u64..list.len() { acts.push(.{ open: .One(i), all: .Two(i) }) }
+            s.p.begin()
+            let end = ovel.calm.checks(mut s.p, mut s.t, s.k, 0.0, 0.0, w, list, acts)
+            let _ = s.p.end(mut s.t)
+            assert std.f32.abs(end - ovel.calm.checks_height(s.t, w, list)) < 0.1 && end - none < 900.0
+            // All of it can be seen elsewhere, if this is not all.
+            if w > 1.0 { assert is_live(s, .Two(1u64)) == (text.len() > 1000u64) }
+            if w > 1.0 { for l in lines_of(s.p, s.t) { assert l.x >= 0.0 && l.x + l.w <= w && !l.s.contains("\u{202E}") } }
+        }
+    }
+    list[1u64].text = "one"
+    assert ovel.calm.checks_height(s.t, 720.0, list) == none + 54.0
+}
+
+test "calm: the failed ones come first, and open to what they said" { provide { std.sys.Host } { the_failed_ones_come_first() } }
+
+fn the_bar_shows_each_of_them() needs { std.sys.Fs } {
+    let s = stage()
+    let max: u64 = 18446744073709551615u64
+    for (passed, failed, skipped) in [(0u64, 0u64, 0u64), (1u64, 0u64, 0u64), (5000000u64, 1u64, 1u64), (max, max, max), (0u64, 0u64, 7u64)] { for w in [1.0f32, 200.0, 700.0] {
+        let a = ovel.calm.Results { passed, failed, skipped }
+        s.p.begin()
+        let end = ovel.calm.results(mut s.p, mut s.t, s.k, 0.0, 0.0, w, a)
+        let _ = s.p.end(mut s.t)
+        assert end == ovel.calm.results_height(s.t, w, a)
+        // One that failed among millions is still seen.
+        let n: u64 = 0u64
+        for i in 0u64..s.p.used() { if s.p.slots[i].sort == .Fill {
+            let id = s.p.slots[i].id.to_u64()
+            if s.t.y[id] == 0.0 && s.t.h[id] == 10.0 {
+                n = n + 1u64
+                if w >= 200.0 { assert s.t.w[id] >= 9.9 && s.t.x[id] >= 0.0 && s.t.x[id] + s.t.w[id] <= w + 0.1 }
+            }
+        } }
+        let want: u64 = 0u64
+        for v in [passed, failed, skipped] { if v > 0u64 { want = want + 1u64 } }
+        assert n == std.num.max(want, 1u64)
+    } }
+}
+
+test "calm: one that failed among millions is seen" { provide { std.sys.Host } { the_bar_shows_each_of_them() } }
+
+fn say_it(v: f32) -> str { "${v.round()} s" }
+
+fn show_trend(mut s: Stage, w: f32, h: f32, values: [f32]) {
+    let (acts, names): (Vec<Act>, Vec<str>) = ([], [])
+    for i in 0u64..values.len() {
+        acts.push(.One(i))
+        names.push("$i")
+    }
+    s.p.begin()
+    ovel.calm.trend(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, w, h), values, acts, names, .{ from: "First", to: "Last" }, say_it)
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_line_takes_any_number() needs { std.sys.Fs, std.sys.Stdio } {
+    let none = 0.0f32 / 0.0
+    assert ovel.calm.usual_of([]) is .None && ovel.calm.usual_of([none, -1.0]) is .None
+    assert ovel.calm.usual_of([5.0f32, none, 1.0, 900.0]) == .Some(5.0f32) && ovel.calm.usual_of([1.0f32, 3.0]) == .Some(2.0f32)
+    let s = stage()
+    let many: Vec<f32> = []
+    for i in 0u64..20000u64 { many.push(if i == 12345u64 { 999.0 } else { 10.0 + (i % 3u64).to_f32() }) }
+    for (w, h) in [(0.0f32, 0.0f32), (1.0, 196.0), (240.0, 196.0), (720.0, 196.0), (3000.0, 196.0)] {
+        for values in [[none, none], [0.0f32, 0.0], [1.0e38f32, 1.0e-38], [-5.0f32, 7.0], [1.0f32 / 0.0, 3.0]] { show_trend(mut s, w, h, values) }
+        show_trend(mut s, w, h, [])
+        show_trend(mut s, w, h, [42.0f32])
+        show_trend(mut s, w, h, many)
+        assert s.p.spots.len() <= 510u64
+        if w < 240.0 { continue }
+        // Of many the highest one is there, and the newest.
+        assert is_live(s, .One(12345u64)) && is_live(s, .One(19999u64))
+        for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.x + spot.place.w <= w }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
+    }
+}
+
+test "calm: a line over time takes any number, and loses none that counts" { provide { std.sys.Host } { a_line_takes_any_number() } }

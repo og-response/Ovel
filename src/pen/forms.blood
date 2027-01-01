@@ -30,16 +30,22 @@ pub fn labelled_height(h: f32, how: Labelled) -> f32 { LABEL + h + (if how.tells
 /// there is no line below, something wrong shows at its edge alone: say what
 /// beside the button. Gives back where it ends.
 pub fn labelled<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: f32, mut f: ovel.pen.Field, move act: A, how: Labelled) -> f32 {
-    let _ = p.text(mut t, x, y + 9.0, named(how.name), ovel.pen.Type { room: w, ..strong(if how.off { k.quiet } else { k.ink }) })
+    around(mut p, mut t, k, x, y, w, h, how)
     let bad = !how.wrong.is_empty()
     entry_as(mut p, mut t, k, ovel.pen.rect(x, y + LABEL, w, h), mut f, move act, named(how.name), .{ hint: how.hint.clone(), icon: how.icon.clone(), bad, off: how.off })
-    if how.tells || !how.help.is_empty() {
-        let mid = y + LABEL + h + 15.0
-        if bad { badge(mut p, mut t, k, x + 8.0, mid, .Bad) }
-        let in_ = if bad { 22.0 } else { 0.0 }
-        let _ = p.text(mut t, x + in_, mid, one_line(if bad { how.wrong } else { how.help }), ovel.pen.Type { room: std.f32.max(w - in_, 1.0), ..small(if bad { k.bad } else { k.quiet }) })
-    }
     y + labelled_height(h, how)
+}
+
+/// The name above something that is filled in, `h` high, and what is said
+/// below it.
+fn around<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: f32, how: Labelled) {
+    let _ = p.text(mut t, x, y + 9.0, named(how.name), ovel.pen.Type { room: w, ..strong(if how.off { k.quiet } else { k.ink }) })
+    if !how.tells && how.help.is_empty() { return }
+    let bad = !how.wrong.is_empty()
+    let mid = y + LABEL + h + 15.0
+    if bad { badge(mut p, mut t, k, x + 8.0, mid, .Bad) }
+    let in_ = if bad { 22.0 } else { 0.0 }
+    let _ = p.text(mut t, x + in_, mid, one_line(if bad { how.wrong } else { how.help }), ovel.pen.Type { room: std.f32.max(w - in_, 1.0), ..small(if bad { k.bad } else { k.quiet }) })
 }
 
 const PICK: f32 = 44.0

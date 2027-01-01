@@ -515,6 +515,8 @@ For an app whose screens follow from its state. `Pen.begin`, then draw the whole
 
 Motion needs no objects of its own. `ease(act, way, to, secs)` gives the value between where it was and `to`, `slide` the same for a place, and `turn` the angle of something that goes round. Call `step` with the seconds since the last frame before `begin`, and draw again while `moves` is true. A change in the middle goes on from where it is, and after a press of a key it is there at once. With `gentle` set, nothing slides or turns; colors still fade. A window does not know yet whether the system asks for that, so an app sets it itself; a web page has it from `WebHost.gentle`.
 
+`about` gives what the pointer or the keyboard is at once all is drawn, for a word about it, and `tell` where that is and how much of it is seen: nothing during the first short rest, and all of it at once for the next thing.
+
 Text is shown as text: characters that are not seen but change what is, such as those that turn the direction around, join letters or are icons of Ovel's own, are left out, and a text is read only as far as it can be seen, so 10 MB in one line cost no more than a line. `seen` gives what is shown. `near` says which of many rows are in sight, so a list of thousands draws as much as a window holds.
 
 `Field` is a text field for it, on one line or on many, with the keys, the undo and the selection of `TextInput`. A `hidden` one shows dots and gives nothing to copy, and its words are not told by the word keys either. It takes as much as it has room for, and shows its beginning while it has no focus.
@@ -528,12 +530,19 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | File | Parts |
 | --- | --- |
 | [`calm`](../src/pen/calm.blood) | `card`, `button`, `action`, `round`, `segments`, `entry`, `tile`, `ring`, `badge` |
-| [`page`](../src/pen/page.blood) | `column`, `page_light`, `header`, `hero`, `heading`, `page_bar` |
+| [`page`](../src/pen/page.blood) | `column`, `page_light`, `header`, `header_with`, the same with a search; `hero`, `heading`, `page_bar` |
 | [`cards`](../src/pen/cards.blood) | `titled`, a card with a title and a link; `notice`, what needs someone, with one or two buttons; `empty` and `nothing`; `quote`, lines of a log; `rule` |
-| [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `avatar`; `fact`, a label with its value and a link |
-| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `row_with`, the same with a `trail`; `avatar`; `fact`, a label with its value and a link |
+| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`trend`](../src/pen/trend.blood) | `trend`, one value over time as a line, with the last one and the usual one |
+| [`results`](../src/pen/results.blood) | `results`, how many checks passed, failed and were left out, as one bar; `checks`, each of them, the failed ones first, which opens to what it said |
+| [`files`](../src/pen/files.blood) | `files`, files in folders that open, with their sizes and a button that fetches each; `size_text` |
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
-| [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `refusal`, why something did not work |
+| [`pick`](../src/pen/pick.blood) | `choice`, a button that opens a list of names, `choice_list`, the list, and `Choices`, what it keeps; `labelled_choice`, the same with its name; `switch`, something that is on or off, as a row |
+| [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times |
+| [`pairs`](../src/pen/pairs.blood) | `pairs`, names with their values that are edited, added and taken away; `Pair`, one of them, whose value can be a secret |
+| [`find`](../src/pen/find.blood) | `finder`, a search over everything, with what was found in groups; `Finder`, what it keeps |
+| [`over`](../src/pen/over.blood) | `menu`, of an account; `ask`, a question about what cannot be undone; `toast`, what was done, with a way back; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
 | [`art`](../src/pen/art.blood) | `Art`, the pictures of the lights and the tiles, made once; `TILE_ICONS`, `TILE_HUES` |
 
 ```blood
@@ -551,6 +560,35 @@ fn draw(mut h: ovel.host.HeadlessHost, mut p: ovel.pen.Pen<Act>, k: ovel.calm.Lo
     let _ = p.end(mut h.tree)
 }
 ```
+
+A `choice` needs a little more of the app, since its list lies over the page and takes the keys. Keep a `Choices` for each, open it with `show` when its button is pressed, and draw `choice_list` after the page, also while it is closed. While it is `open` send it the keys, the text and the wheel first:
+
+```blood
+match c.on_key(h.tree, key, mods) {
+    .Take(i) => { chosen = .Some(i), c.hide() }
+    .Close => c.hide()
+    .Copy(s) => return .Copy(s)
+    .Paste => return .Paste
+    .Nothing => {}
+}
+```
+
+A list of more than eight names has a field that finds the ones with what is typed; in a shorter one a letter goes to the next name that begins with it.
+
+A `finder` works the same way: keep a `Finder`, draw it after the page, and while it is `open` send it the keys, the text and the wheel first. Search for `Finder.typed` when it changes, and say `busy` until the answer is there. What was found before may stay meanwhile, and Enter takes nothing of it. An answer that comes when something else is typed already is not for it, so leave it out. `hit_at` says what the row means that `.Take` names.
+
+A value that is saved as a secret never comes back to the page. Send its name alone and make it with `Pair.sealed(name)`: it shows ten dots whatever its length, has nothing to copy, and can only be replaced. `Pair.wanted` says what to save, which is `.Kept` for a secret that stays, and after a save `Pair.saved` forgets what was typed.
+
+An `ask` comes before what cannot be undone. Keep the `Ask` as it was when it was asked, together with what it is about, and act on that at the answer, since the page may show something else by then. The focus starts on the safe answer and Tab stays inside. The app takes Escape as the safe answer, and gives the focus back to the button that asked. With a `name` it has to be written first: check `Ask.is_sure` again when the answer comes. For what can be undone do it at once and say so with a `Toasts`:
+
+```blood
+toasts.offer("Oven 2 was taken away", "Undo")
+// In each frame. True once it can no longer be taken back.
+if toasts.step(dt) { gone = .None }
+ovel.calm.toast(mut p, mut h.tree, k, w, tall, mut toasts, Act.Undo)
+```
+
+`files` and `checks` show a name as it came, without what hides in it, and never use it as a path. What is fetched is known by its act, so look up where it lies by that, and not by the name.
 
 What a press means comes back from `Pen.release` and `Pen.on_key` as the app's own value, here an `Act`.
 

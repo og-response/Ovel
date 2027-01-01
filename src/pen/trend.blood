@@ -1,0 +1,179 @@
+/// One value over time in the calm look, such as how long something takes.
+namespace ovel.calm
+
+/// What is said around a `trend`.
+@derive(Eq, Show)
+pub struct Trend {
+    /// At the line of the usual value, and before it beside the last one.
+    usual: str = "Usual"
+    usually: str = "Usually"
+    /// Below it: when the first one was, and the last one.
+    from: str = ""
+    to: str = ""
+    /// While there are none.
+    none: str = "Nothing yet"
+    /// What is counted in: 60 for seconds that are told in minutes. The axis
+    /// then ends at a whole number of them.
+    unit: f32 = 1.0
+}
+
+const TREND_H: f32 = 196.0
+
+/// How high a `trend` of `values` is at its best: one line while there are none.
+pub fn trend_height(values: [f32]) -> f32 {
+    for v in values { if is_value(v) { return TREND_H } }
+    28.0
+}
+
+/// The least room of a point; of more points each stands for several.
+const POINT_W: f32 = 8.0
+
+fn is_value(v: f32) -> bool { v >= 0.0 && v < 1.0e30 }
+
+/// The middle one of `values`, which a few that are far off do not move.
+pub fn usual_of(values: [f32]) -> Option<f32> {
+    let all: Vec<f32> = []
+    for v in values { if is_value(v) { all.push(v) } }
+    if all.is_empty() { return .None }
+    all.sort_by { (a: f32, b: f32) -> std.Ordering => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let n = all.len()
+    .Some(if n % 2u64 == 1u64 { all[n / 2u64] } else { 0.5 * all[n / 2u64 - 1u64] + 0.5 * all[n / 2u64] })
+}
+
+/// A round number that is not less than `v`, whose half is one too.
+fn round_up(v: f32) -> f32 {
+    if !(v > 0.0) { return 1.0 }
+    let by: f32 = 1.0
+    while by * 10.0 < v { by = by * 10.0 }
+    while by >= v && by > 1.0e-30 { by = by * 0.1 }
+    for n in [1.0f32, 2.0, 4.0, 6.0, 8.0] { if v <= n * by * 1.0001 { return n * by } }
+    10.0 * by
+}
+
+/// The value of one thing over time in `r`, best `trend_height` high, the newest at
+/// the right: the last one in large, the usual one, which is the middle of
+/// all, and a line from 0 up. `say` puts a value into words. A number that is
+/// none, or less than 0, leaves a gap. Of more points than there is room for
+/// each stands for a few, with the highest of them.
+///
+/// Under the pointer a point is marked and is what `Pen.about` tells, for a
+/// `tip`. A press on it means its act; Tab passes by them as in `day`.
+pub fn trend<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, values: [f32], acts: [A], names: [str], how: Trend, say: (f32) -> str) requires values.len() == acts.len() && values.len() == names.len() {
+    let (w, h) = (std.f32.clamp(r.w, 1.0, 4000.0), r.h)
+    let usual_ = usual_of(values)
+    let .Some(usual) = usual_ else {
+        let _ = p.text(mut t, r.x, r.y + 14.0, one_line(how.none), ovel.pen.Type { room: w, ..plain(k.quiet) })
+        return
+    }
+    let (high, last, some) = (0.0f32, usual, 0u64)
+    for v in values { if is_value(v) {
+        high = std.f32.max(high, v)
+        last = v
+        some = some + 1u64
+    } }
+    let quiet = small(k.quiet)
+    let big = ovel.pen.Type { face: STRONG, size: HEADING, color: k.ink, track: -0.01 }
+    let n = p.text(mut t, r.x, r.y + 14.0, one_line(say(last)), ovel.pen.Type { room: 0.6 * w, ..big })
+    let word = one_line(how.usual)
+    if some > 1u64 && w - n > 60.0 { let _ = p.text(mut t, r.x + n + 12.0, r.y + 15.0, "${one_line(how.usually)} ${one_line(say(usual))}", ovel.pen.Type { room: w - n - 12.0, ..quiet }) }
+    let unit: f32 = if how.unit > 0.0 && how.unit < 1.0e20 { how.unit } else { 1.0 }
+    let top = round_up(high / unit) * unit
+    let ends = !(how.from.is_empty() && how.to.is_empty())
+    let (y0, y1) = (r.y + 46.0, r.y + h - (if ends { 26.0 } else { 6.0 }))
+    if y1 - y0 < 20.0 { return }
+    // The numbers at the left, and the word for the usual one at the right.
+    let left: f32 = 0.0
+    for v in [0.0f32, 0.5 * top, top] { left = std.f32.max(left, ovel.pen.width(t, one_line(say(v)), quiet)) }
+    left = std.f32.min(left, 0.25 * w) + 12.0
+    let right = if some > 1u64 { std.f32.min(ovel.pen.width(t, word, quiet), 0.25 * w) + 10.0 } else { 6.0 }
+    let (x0, wide) = (r.x + left, std.f32.max(w - left - right, 1.0))
+    for v in [0.0f32, 0.5 * top, top] {
+        let y = y1 - (y1 - y0) * (v / top)
+        p.fill(mut t, ovel.pen.rect(x0, y.round(), wide, 1.0), .{ color: k.line })
+        let _ = p.text(mut t, x0 - 12.0, y, one_line(say(v)), ovel.pen.Type { side: .Right, room: std.f32.max(left - 12.0, 1.0), ..quiet })
+    }
+    if some > 1u64 {
+        let y = (y1 - (y1 - y0) * (usual / top)).round()
+        // In pieces, since a shape has an end.
+        let at = 0.0f32
+        while at + 4.0 <= wide {
+            let n = std.num.min(((wide - at + 4.0) / 8.0).to_u64(), 40u64)
+            let dash = ovel.path.Path.new()
+            dash.stroke(0.0, 1.0, 4.0, 1.0, 1.5, 0.0)
+            if n > 1u64 { dash.again(n.to_u32(), 1u32, 8.0 * (n - 1u64).to_f32(), 0.0) }
+            p.shape(mut t, ovel.pen.rect(x0 + at, y - 1.0, 320.0, 2.0), dash, k.quiet)
+            at = at + 320.0
+        }
+        let _ = p.text(mut t, x0 + wide + 10.0, y, word, ovel.pen.Type { room: right - 10.0, ..quiet })
+    }
+    // Which point each place shows.
+    let many = values.len()
+    let most = std.num.max((wide / POINT_W).to_u64(), 1u64)
+    let each = (many + most - 1u64) / most
+    let count = (many + each - 1u64) / each
+    let step = if count > 1u64 { wide / (count - 1u64).to_f32() } else { 0.0 }
+    let dots: Vec<Option<(f32, f32, u64)>> = []
+    for c in 0u64..count {
+        let best: Option<u64> = .None
+        for i in c * each..std.num.min((c + 1u64) * each, many) { if is_value(values[i]) {
+            // The last place ends with the last value, which is the large one.
+            if c + 1u64 == count || best is .None || values[i] > values[best ?? i] { best = .Some(i) }
+        } }
+        dots.push(if best is .Some(i) { .Some((x0 + (if count > 1u64 { step * c.to_f32() } else { 0.5 * wide }), y1 - (y1 - y0) * (values[i] / top), i)) } else { .None })
+    }
+    line_of(mut p, mut t, dots, k.accent)
+    let end: Option<(f32, f32)> = .None
+    for c in 0u64..count {
+        let .Some((x, y, i)) = dots[c] else { continue }
+        end = .Some((x, y))
+        // One alone between two gaps has no line.
+        if (c == 0u64 || dots[c - 1u64] is .None) && (c + 1u64 == count || dots[c + 1u64] is .None) { dot(mut p, mut t, k, x, y, 3.0, 0.0) }
+        let d = touch(mut p, acts[i])
+        if d.hover > 0.0 {
+            p.fill(mut t, ovel.pen.rect(x.round() - 0.5, y0, 1.0, y1 - y0), .{ color: thin(k.quiet, 0.5 * d.hover) })
+            dot(mut p, mut t, k, x, y, 4.0 + d.press, 2.0)
+        }
+        let half = std.f32.max(0.5 * step, 3.0)
+        let (a, b) = (std.f32.max(x - half, x0 - 6.0), std.f32.min(x + half, x0 + wide + 6.0))
+        p.spot_as(ovel.pen.rect(a, y0 - 4.0, std.f32.max(b - a, 1.0), y1 - y0 + 8.0), acts[i].clone(), names[i], .Pointer, false)
+    }
+    if end is .Some((x, y)) { dot(mut p, mut t, k, x, y, 4.5, 2.0) }
+    if ends {
+        let _ = p.text(mut t, x0, r.y + h - 8.0, one_line(how.from), ovel.pen.Type { room: std.f32.max(0.45 * wide, 1.0), ..quiet })
+        let _ = p.text(mut t, x0 + wide, r.y + h - 8.0, one_line(how.to), ovel.pen.Type { side: .Right, room: std.f32.max(0.45 * wide, 1.0), ..quiet })
+    }
+}
+
+/// A point, with a ring of the card around it so that it is set off.
+fn dot<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, r: f32, ring_: f32) {
+    let all = r + ring_
+    if ring_ > 0.0 { p.fill(mut t, ovel.pen.rect(x - all, y - all, 2.0 * all, 2.0 * all), .{ color: k.card, radius: all }) }
+    p.fill(mut t, ovel.pen.rect(x - r, y - r, 2.0 * r, 2.0 * r), .{ color: k.accent, radius: r })
+}
+
+/// A line through the points, in a few shapes one after the other.
+fn line_of<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, dots: [Option<(f32, f32, u64)>], color: u32) {
+    let (top, low) = (1.0e30f32, -1.0e30f32)
+    for d in dots { if d is .Some((_, y, _)) {
+        top = std.f32.min(top, y - 3.0)
+        low = std.f32.max(low, y + 3.0)
+    } }
+    let path = ovel.path.Path.new()
+    let (from, any) = (0.0f32, false)
+    for c in 1u64..std.num.max(dots.len(), 1u64) {
+        let .Some((ax, ay, _)) = dots[c - 1u64] else { continue }
+        let .Some((bx, by, _)) = dots[c] else { continue }
+        if !any {
+            any = true
+            from = ax - 2.0
+            path.sector(ax - from, ay - top, 0.0, 1.0, 0.0, 1.0)
+        }
+        path.stroke(ax - from, ay - top, bx - from, by - top, 2.0, 0.0)
+        path.sector(bx - from, by - top, 0.0, 1.0, 0.0, 1.0)
+        if bx - from > 240.0 || c + 1u64 == dots.len() || dots[c + 1u64] is .None {
+            p.shape(mut t, ovel.pen.rect(from, top, bx - from + 2.0, low - top), path, color)
+            path = ovel.path.Path.new()
+            any = false
+        }
+    }
+}
