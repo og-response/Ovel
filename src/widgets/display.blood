@@ -55,7 +55,8 @@ pub fn smooth_icon(mut t: ovel.core.Tree, parent: u32, layer: u16, code: u32, x:
 
 /// Change the icon a node from `smooth_icon` shows; the same icon writes nothing.
 pub fn set_smooth_icon(mut t: ovel.core.Tree, id: u32, code: u32) {
-    t.set_path(id, ovel.icons.shape(code, t.w[id.to_u64()]) ?? ovel.path.Path.new())
+    let side = t.w[id.to_u64()] / t.kit
+    t.set_path(id, (ovel.icons.shape(code, side) ?? ovel.path.Path.new()).times(t.kit))
 }
 
 // ------------------------------------------------------------------ big glyph
