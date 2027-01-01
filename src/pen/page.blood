@@ -64,6 +64,16 @@ pub struct HeaderActs<A> {
     account: A
 }
 
+/// The search of a header, which opens a `finder`.
+pub struct HeaderFind<A> {
+    act: A
+    hint: str = "Search"
+    /// The keys that open it too, such as "Ctrl K".
+    keys: str = ""
+}
+
+const FIND_W: f32 = 220.0
+
 /// Whether the pages get a line of their own.
 fn is_folded(t: ovel.core.Tree, h: Header, w: f32) -> bool { w < 820.0 || 0.5 * (w - segments_width(t, h.pages, 18.0)) < 190.0 }
 
@@ -72,12 +82,19 @@ pub fn header_height(t: ovel.core.Tree, h: Header, w: f32) -> f32 { if !h.pages.
 
 /// The header of a page in the column from `x`, `w` wide, with its upper
 /// edge at `y`. Gives back where the page goes on.
-pub fn header<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: Header, acts: HeaderActs<A>) -> f32 requires h.pages.len() == acts.pages.len() {
+pub fn header<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: Header, acts: HeaderActs<A>) -> f32 requires h.pages.len() == acts.pages.len() { header_with(mut p, mut t, k, x, y, w, h, acts, .None) }
+
+/// `header` with a search beside the account: a field, or a round button
+/// where there is no room for one, as on a phone.
+pub fn header_with<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: Header, acts: HeaderActs<A>, find: Option<HeaderFind<A>>) -> f32 requires h.pages.len() == acts.pages.len() {
     let mid = y + 42.0
     let folded = is_folded(t, h, w)
     let some = !h.pages.is_empty()
     let account = if h.letters.is_empty() { 0.0 } else { 60.0 }
-    let room = if folded || !some { w - account } else { 0.5 * (w - segments_width(t, h.pages, 18.0)) - 20.0 }
+    // What is free at the right of the pages.
+    let free = if w < 720.0 { 0.0 } else if folded || !some { 0.4 * w } else { 0.5 * (w - segments_width(t, h.pages, 18.0)) - account - 20.0 }
+    let finds: f32 = if find is .None { 0.0 } else if free >= 160.0 { std.f32.min(free, FIND_W) } else { TOUCH }
+    let room = if folded || !some { w - account - (if finds > 0.0 { finds + 16.0 } else { 0.0 }) } else { 0.5 * (w - segments_width(t, h.pages, 18.0)) - 20.0 }
     if h.deep {
         round(mut p, mut t, k, x, mid, 44.0, ICON_BACK, "", acts.back.clone(), "Back", .Glass)
         let (here, more) = (one_line(h.here), one_line(h.more))
@@ -93,14 +110,34 @@ pub fn header<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tr
         let _ = p.text(mut t, at, mid, one_line(h.name), .{ face: STRONG, size: HEADING, color: k.ink, track: -0.02, room: std.f32.max(room - (at - x), 1.0) })
     }
     // Tab goes through them as they are read: across, and then down.
+    let right = x + w - account - finds + (if account > 0.0 { 4.0 } else { 0.0 })
+    if folded || !some { head_find(mut p, mut t, k, right, mid, finds, find) }
     if account > 0.0 && (folded || !some) { round(mut p, mut t, k, x + w - 44.0, mid, 44.0, "", h.letters, acts.account.clone(), "Your account", .Glass) }
     if some {
         let how = SegmentsLook { room: w }
         let wide = segments_width_as(t, h.pages, how)
         let _ = segments_as(mut p, mut t, k, x + 0.5 * (w - wide), if folded { mid + 54.0 } else { mid }, h.pages, h.on, acts.pages, how)
+        if !folded { head_find(mut p, mut t, k, right, mid, finds, find) }
         if account > 0.0 && !folded { round(mut p, mut t, k, x + w - 44.0, mid, 44.0, "", h.letters, acts.account.clone(), "Your account", .Glass) }
     }
     if some && folded { y + 118.0 } else { y + 64.0 }
+}
+
+fn head_find<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, w: f32, find: Option<HeaderFind<A>>) {
+    let .Some(f) = find else { return }
+    let name = if f.keys.is_empty() { named(f.hint) } else { "${named(f.hint)}, ${one_line(f.keys)}" }
+    if w <= TOUCH { return round(mut p, mut t, k, x, mid, TOUCH, ICON_SEARCH, "", f.act.clone(), name, .Glass) }
+    // It looks like a field, and is the button that opens one.
+    let d = touch(mut p, f.act)
+    let r = ovel.pen.rect(x, mid - 22.0, w, TOUCH)
+    p.fill(mut t, r, .{ color: mix_over(blend(k.glass, k.thumb, d.hover), k.ink, 0.07 * d.press), radius: 22.0, edge: k.glass_edge })
+    if d.ring { focus_ring(mut p, mut t, k, r, 22.0) }
+    p.icon(mut t, ovel.pen.rect(x + 16.0, mid - 8.0, 16.0, 16.0), ICON_SEARCH, 24.0, 2.4, k.quiet)
+    let keys = one_line(f.keys)
+    let kw = if keys.is_empty() { 0.0 } else { ovel.pen.width(t, keys, small(0u32)) + 12.0 }
+    let _ = p.text(mut t, x + 42.0, mid, one_line(f.hint), ovel.pen.Type { room: std.f32.max(w - 60.0 - kw, 1.0), ..plain(k.quiet) })
+    if kw > 0.0 { let _ = p.text(mut t, x + w - 18.0, mid, keys, ovel.pen.Type { side: .Right, room: std.f32.max(0.5 * w, 1.0), ..small(k.quiet) }) }
+    p.spot(r, f.act.clone(), name)
 }
 
 /// One large phrase, with a line above it and one below.

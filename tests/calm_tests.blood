@@ -419,7 +419,7 @@ fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
         wear(mut h.tree)
         let s = ovel.calm_demo.open(mut h, false, false)
         let pages = PAGES.to_vec()
-        for over in ["oven&toast=1", "oven&ask=1", "today&menu=1"] { pages.push(over.clone()) }
+        for over in ["oven&toast=1", "oven&ask=1", "today&menu=1", "today&find=oven"] { pages.push(over.clone()) }
         for page in pages {
             s.set("page=$page")
             s.step(1.0)
@@ -1078,3 +1078,130 @@ fn what_was_taken_comes_back() needs { std.sys.Fs } {
 }
 
 test "calm: what was taken away comes back once, where it was" { provide { std.sys.Host } { what_was_taken_comes_back() } }
+
+fn hits_of(sizes: [u64]) -> Vec<ovel.calm.Hits<Act>> {
+    let (out, n): (Vec<ovel.calm.Hits<Act>>, u64) = ([], 0u64)
+    for size in sizes {
+        let g = ovel.calm.Hits<Act> { name: "Group of $size", rows: [], acts: [] }
+        for _ in 0u64..size {
+            g.rows.push(.{ title: "Row $n" })
+            g.acts.push(.Two(n))
+            n = n + 1u64
+        }
+        out.push(g)
+    }
+    out
+}
+
+fn show_finder(mut s: Stage, mut f: ovel.calm.Finder, w: f32, h: f32, groups: [ovel.calm.Hits<Act>], how: ovel.calm.FinderLook) {
+    s.p.begin()
+    ovel.calm.finder(mut s.p, mut s.t, s.k, w, h, mut f, groups, how, .{ away: .Away, close: .One(1), field: .One(2) })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_search_is_done_by_keys() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    s.p.keyed = true
+    let f = ovel.calm.Finder.new()
+    let found = hits_of([2u64, 0u64, 3u64])
+    f.show()
+    // Nothing is there yet, so Enter takes nothing.
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+    assert s.p.focus == .Some(.One(2))
+    for want in [1u64, 2u64, 3u64, 4u64, 0u64] {
+        assert f.on_key(s.t, if want % 2u64 == 0u64 { ovel.input.KEY_DOWN } else { ovel.input.KEY_TAB }, 0u8) == .Nothing
+        show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+        assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(want) && ovel.calm.hit_at(found, want) == .Some(.Two(want))
+    }
+    let _ = f.on_key(s.t, ovel.input.KEY_TAB, ovel.input.MOD_SHIFT)
+    assert f.lit == 4u64 && ovel.calm.hit_at(found, 5u64) is .None && ovel.calm.hit_at(found, 900u64) is .None
+    // What was found for other letters is not taken by mistake.
+    f.on_text(s.t, "r")
+    assert f.typed() == "r" && f.lit == 0u64 && f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{ busy: true })
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    show_finder(mut s, mut f, 800.0, 700.0, found, .{})
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(0u64)
+    // Fewer were found than what was lit.
+    f.lit = 4u64
+    show_finder(mut s, mut f, 800.0, 700.0, hits_of([1u64]), .{})
+    assert f.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(0u64)
+    show_finder(mut s, mut f, 800.0, 700.0, [], .{})
+    for key in [ovel.input.KEY_DOWN, ovel.input.KEY_UP, ovel.input.KEY_PAGE_DOWN, ovel.input.KEY_PAGE_UP, ovel.input.KEY_TAB, ovel.input.KEY_ENTER] { assert f.on_key(s.t, key, 0u8) == .Nothing }
+    assert f.on_key(s.t, ovel.input.KEY_ESCAPE, 0u8) == .Close
+}
+
+test "calm: a search is done by keys, and takes only what was asked for" { provide { std.sys.Host } { a_search_is_done_by_keys() } }
+
+fn a_search_fits_and_is_never_long() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.step(0.01)
+    s.p.keyed = true
+    let long = "\u{202E}Donaudampfschifffahrt\n".repeat(400u64)
+    let many = hits_of([3000u64, 7000u64])
+    many[0u64].name = long.clone()
+    many[1u64].rows[6999u64] = ovel.calm.Row { title: long.clone(), note: long.clone(), value: long.clone() }
+    for (w, h) in [(320.0f32, 300.0f32), (390.0, 760.0), (1440.0, 900.0), (1.0, 1.0)] { for wrong in ["", "No answer", long.clone()] {
+        let f = ovel.calm.Finder.new()
+        f.show()
+        f.on_text(s.t, long)
+        for to in [0u64, 2999u64, 3000u64, 9999u64] {
+            f.lit = to
+            f.follow = true
+            show_finder(mut s, mut f, w, h, many, .{ hint: long.clone(), wrong: wrong.clone() })
+            assert s.p.spots.len() < 30u64
+            // What is lit is seen whole, where there is the room.
+            if h >= 760.0 {
+                let seen = false
+                for spot in s.p.spots { if spot.act == .Two(to) { seen = spot.place.h >= ovel.calm.ROW_H - 0.5 } }
+                assert seen
+                for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.y >= 0.0 && spot.place.x + spot.place.w <= w && spot.place.y + spot.place.h <= h }
+            }
+        }
+        show_finder(mut s, mut f, w, h, [], .{ none: long.clone(), wrong: wrong.clone() })
+    } }
+}
+
+test "calm: a search fits its window, whatever was found" { provide { std.sys.Host } { a_search_fits_and_is_never_long() } }
+
+fn the_search_opens_by_keys() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 1000u32, height: 700u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.step(0.01)
+    s.draw(mut h)
+    let open = ovel.host.Event.KeyDown { key: 107u32, mods: ovel.input.MOD_CTRL, repeat: false }
+    let _ = s.on_event(mut h, open)
+    s.step(1.0)
+    s.draw(mut h)
+    assert s.finder.open
+    // The wheel is for what was found, and not for the page below.
+    let at = s.scroll
+    let _ = s.on_event(mut h, .Wheel { dx: 0.0, dy: 300.0, x: 500.0, y: 400.0, mods: 0u8 })
+    s.draw(mut h)
+    assert s.scroll == at
+    for c in ["p", "l", "u", "m"] { let _ = s.on_event(mut h, .Text(c.clone())) }
+    let enter = ovel.host.Event.KeyDown { key: ovel.input.KEY_ENTER, mods: 0u8, repeat: false }
+    // It is still searching.
+    s.step(0.01)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, enter)
+    assert s.finder.open && s.page == 0u64
+    for _ in 0u64..3u64 { s.step(0.3) }
+    s.draw(mut h)
+    let _ = s.on_event(mut h, enter)
+    assert !s.finder.open && s.page != 0u64
+    let _ = s.on_event(mut h, open)
+    s.draw(mut h)
+    let _ = s.on_event(mut h, .KeyDown { key: ovel.input.KEY_ESCAPE, mods: 0u8, repeat: false })
+    assert !s.finder.open && s.p.focus == .Some(.Search)
+    // Over a question it does not open.
+    s.act(.Ask)
+    let _ = s.on_event(mut h, open)
+    assert !s.finder.open && s.asks
+}
+
+test "calm: the search opens by keys and gives the focus back" { provide { std.sys.Host } { the_search_opens_by_keys() } }

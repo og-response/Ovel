@@ -241,7 +241,7 @@ pub fn ask<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree,
     let on = on_raised(k)
     p.veil = was * see
     p.mute = mute || !open
-    p.fill(mut t, ovel.pen.rect(0.0, 0.0, w, h), .{ color: if k.dark { 0x000000A6u32 } else { 0x14142866u32 } })
+    p.fill(mut t, ovel.pen.rect(0.0, 0.0, w, h), .{ color: scrim(k) })
     p.spot_as(ovel.pen.rect(0.0, 0.0, w, h), acts.away.clone(), a.safe, .Default, false)
     p.over()
     // What was refused makes it grow upwards, so that the answers stay where

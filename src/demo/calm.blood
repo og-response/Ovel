@@ -53,6 +53,11 @@ pub enum Act {
     Keep
     Sure
     SaveOven
+    /// The search over everything, its field, and the two ways out of it.
+    Search
+    Seek
+    Beyond
+    Enough
     Try(u64)
     Motion(u64)
     Note(u64)
@@ -123,6 +128,10 @@ pub struct Screen {
     gone: Option<(u64, ovel.calm.Pair)>
     gone_at: f64
     toasts: ovel.calm.Toasts
+    finder: ovel.calm.Finder
+    /// What is searched for, and above 0 while it is.
+    sought: str
+    seeking: f32
     /// The question that is open, as it was asked.
     asks: bool
     asked: ovel.calm.Ask
@@ -174,6 +183,9 @@ pub fn open(mut h: ovel.host.HeadlessHost, dark: bool, strip: bool) -> Screen {
         gone: .None
         gone_at: -9.0
         toasts: ovel.calm.Toasts.new()
+        finder: ovel.calm.Finder.new()
+        sought: ""
+        seeking: 0.0
         asks: false
         asked: .{}
         icon: 0u64
@@ -250,6 +262,7 @@ fn Screen.visit(mut s: Screen, page: u64) {
     s.menu = false
     for c in mut s.lists { c.hide() }
     s.asks = false
+    s.finder.hide()
 }
 
 /// Set a part of the screen by name, as in `page=ovens&data=worst&theme=night`:
@@ -267,6 +280,11 @@ pub fn Screen.set(mut s: Screen, query: str) {
             "note" => { s.away = v == "1" }
             "less" => { s.less = v == "1" }
             "list" => { for i in 0u64..3u64 { if v == "$i" { s.act(.List(i)) } } }
+            "find" => {
+                s.act(.Search)
+                s.finder.find.set(v)
+                s.sought = v.clone()
+            }
             "ask" => { if v == "1" { s.act(.Ask) } }
             "toast" => { if v == "1" { s.toasts.offer("${if s.data == .Worst { bread(s.data, 0u64) } else { "DISPLAY_LANGUAGE" }} was taken away", "Undo") } }
             "plan" => { s.plan = ovel.calm.Plan { rhythm: match v { "never" => .Never, "hours" => .Hours, _ => .Days }, ..s.plan } }
@@ -281,6 +299,12 @@ pub fn Screen.step(mut s: Screen, dt: f32) {
     s.now = s.now + std.f32.max(dt, 0.0).to_f64()
     s.p.gentle = s.gentle || s.less
     s.p.step(dt)
+    // A made-up search takes a moment, and what is typed meanwhile begins a new one.
+    let typed = s.finder.typed()
+    if typed != s.sought {
+        s.sought = typed
+        s.seeking = 0.35
+    } else if s.seeking > 0.0 { s.seeking = s.seeking - dt }
     if s.toasts.step(dt) { s.gone = .None }
     if s.saving > 0.0 {
         s.saving = s.saving - dt
@@ -311,7 +335,7 @@ pub fn Screen.step(mut s: Screen, dt: f32) {
 }
 
 /// Another frame is wanted soon.
-pub fn Screen.moves(s: Screen) -> bool { s.p.moves() || s.saving > 0.0 }
+pub fn Screen.moves(s: Screen) -> bool { s.p.moves() || s.saving > 0.0 || s.seeking > 0.0 }
 
 /// What the screen does when `a` was pressed.
 pub fn Screen.act(mut s: Screen, a: Act) {
@@ -437,6 +461,16 @@ pub fn Screen.act(mut s: Screen, a: Act) {
             s.asked = ovel.calm.Ask { busy: true, wrong: "", ..s.asked }
             s.saving = SAVE_S
         } }
+        .Search => {
+            s.finder.show()
+            s.sought = ""
+            s.seeking = 0.0
+        }
+        .Seek => {}
+        .Beyond | .Enough => {
+            s.finder.hide()
+            s.p.focus = .Some(.Search)
+        }
         .SaveOven => {
             s.tried = true
             if ovel.calm.pairs_wrong(s.pairs) is .None {
@@ -464,6 +498,35 @@ fn Screen.names_of(s: Screen, i: u64) -> Vec<str> {
     out
 }
 
+/// What the search has found, or what was opened lately.
+fn Screen.hits(s: Screen) -> Vec<ovel.calm.Hits<Act>> {
+    let (d, want) = (s.data, s.sought.clone())
+    let none = want.is_empty()
+    let (recipes, ovens, bakers) = (ovel.calm.Hits<Act> { name: if none { "Opened lately" } else { "Recipes" }, rows: [], acts: [] }, ovel.calm.Hits<Act> { name: "Ovens", rows: [], acts: [] }, ovel.calm.Hits<Act> { name: "Bakers", rows: [], acts: [] })
+    if d == .Empty || (d == .Worst && want == "x") { return [] }
+    for i in 0u64..(match d { .Many => MANY, .Worst => HARD.len(), _ => BREADS.len() }) {
+        if none && i >= 4u64 { break }
+        if none || ovel.calm.has(bread(d, i), want) {
+            recipes.rows.push(.{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: "${3u64 + i % 5u64} steps" })
+            recipes.acts.push(.Row(i))
+        }
+    }
+    if none { return [recipes] }
+    for i in 0u64..4u64 {
+        let name = if d == .Worst { bread(d, i + 2u64) } else { "Oven ${i + 1u64}" }
+        if ovel.calm.has(name, want) {
+            ovens.rows.push(.{ lead: .Under(if i == 1u64 { .Bad } else { .Good }), title: name, note: if i == 1u64 { "Stopped at 148 °C" } else { "Bakes at 240 °C" } })
+            ovens.acts.push(.Oven(i))
+        }
+        let (who, note) = baker(d, i)
+        if ovel.calm.has(who, want) {
+            bakers.rows.push(.{ lead: .Letters(ovel.calm.initials(who)), title: who, note })
+            bakers.acts.push(.Baker(i))
+        }
+    }
+    [recipes, ovens, bakers]
+}
+
 fn Screen.field_on(s: Screen) -> Option<u64> {
     let .Some(.Field(i)) = s.p.focus else { return .None }
     if i >= PAIRS { return if (i - PAIRS) / 2u64 < s.pairs.len() { .Some(i) } else { .None } }
@@ -481,7 +544,7 @@ fn Screen.on_field<R>(mut s: Screen, i: u64, does: (mut ovel.pen.Field) -> R) ->
 }
 
 /// The caret of the field that is written in, for the host.
-pub fn Screen.caret(s: Screen) -> Option<(f32, f32, f32)> { if s.list_on() is .Some(_) { s.p.caret } else if s.field_on() is .Some(_) { s.p.caret } else { .None } }
+pub fn Screen.caret(s: Screen) -> Option<(f32, f32, f32)> { if s.list_on() is .Some(_) || s.finder.open { s.p.caret } else if s.field_on() is .Some(_) { s.p.caret } else { .None } }
 
 /// What the host does after an event.
 @derive(Eq, Show)
@@ -508,6 +571,7 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
             s.last = (time, x, y, clicks)
             let what = s.p.press()
             if what is .Some(.Find) { if s.list_on() is .Some(l) { s.lists[l].on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) } }
+            if what is .Some(.Seek) { s.finder.find.on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) }
             if what is .Some(.Field(i)) {
                 let _ = s.on_field(i) { mut f => f.on_press(h.tree, x, y, clicks, (mods & ovel.input.MOD_SHIFT) != 0u8) }
                 s.dragged = .Some(i)
@@ -524,12 +588,16 @@ pub fn Screen.on_event(mut s: Screen, mut h: ovel.host.HeadlessHost, e: ovel.hos
                 s.lists[l].on_wheel(dy)
                 return .Nothing
             }
+            if s.finder.open {
+                s.finder.on_wheel(dy)
+                return .Nothing
+            }
             if s.p.hot is .Some(.Field(i)) { if (s.on_field(i) { mut f => f.on_wheel(dy) }) == .Some(true) { return .Nothing } }
             if !s.menu && !s.asks { s.scroll = s.scroll + dy }
         }
         .KeyDown { key, mods, repeat } => return s.on_key(mut h, key, mods, repeat)
-        .Text(t) | .ImeCommit(t) => { if s.list_on() is .Some(l) { s.lists[l].on_text(h.tree, t, s.names_of(l), s.p.clock) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.on_text(h.tree, t) } } }
-        .ImeMarked { text, lo, hi } => { if s.list_on() is .Some(l) { s.lists[l].set_marked(h.tree, text, lo, hi) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.set_marked(h.tree, text, lo, hi) } } }
+        .Text(t) | .ImeCommit(t) => { if s.finder.open { s.finder.on_text(h.tree, t) } else if s.list_on() is .Some(l) { s.lists[l].on_text(h.tree, t, s.names_of(l), s.p.clock) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.on_text(h.tree, t) } } }
+        .ImeMarked { text, lo, hi } => { if s.finder.open { s.finder.set_marked(h.tree, text, lo, hi) } else if s.list_on() is .Some(l) { s.lists[l].set_marked(h.tree, text, lo, hi) } else if s.field_on() is .Some(i) { let _ = s.on_field(i) { mut f => f.set_marked(h.tree, text, lo, hi) } } }
         .Theme { dark } => { s.dark = dark }
         _ => {}
     }
@@ -552,6 +620,29 @@ fn Screen.on_key(mut s: Screen, mut h: ovel.host.HeadlessHost, key: u32, mods: u
             .Paste => .Paste
             .Nothing => .Nothing
         }
+    }
+    if s.finder.open {
+        return match s.finder.on_key(h.tree, key, mods) {
+            .Close => {
+                s.act(.Enough)
+                .Nothing
+            }
+            .Take(i) => {
+                if ovel.calm.hit_at(s.hits(), i) is .Some(a) {
+                    s.finder.hide()
+                    s.act(a)
+                }
+                .Nothing
+            }
+            .Copy(t) => .Copy(t)
+            .Paste => .Paste
+            .Nothing => .Nothing
+        }
+    }
+    // From anywhere on a page, but not over what has to be answered first.
+    if (key == 107u32 || key == 75u32) && (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 && !s.menu && !s.asks {
+        s.act(.Search)
+        return .Nothing
     }
     // Up and Down open a choice too, as they do elsewhere.
     if s.p.focus is .Some(.List(i)) { if s.p.by_key && (key == ovel.input.KEY_DOWN || key == ovel.input.KEY_UP) {
@@ -582,7 +673,7 @@ fn Screen.on_key(mut s: Screen, mut h: ovel.host.HeadlessHost, key: u32, mods: u
 
 /// Scroll so that what has the focus is seen.
 fn Screen.reveal(mut s: Screen, h: ovel.host.HeadlessHost) {
-    if s.menu || s.asks { return }
+    if s.menu || s.asks || s.finder.open { return }
     let .Some(r) = s.p.focused_place() else { return }
     let (_, tall) = h.size()
     let low = tall - (if s.strip { STRIP } else { 0.0 })
@@ -656,6 +747,8 @@ fn Screen.pass(mut s: Screen, mut t: ovel.core.Tree, w: f32, tall: f32) -> bool 
         for j in 0u64..names.len() { picks.push(.Take { list: i, i: j }) }
         ovel.calm.choice_list(mut s.p, mut t, k, w, tall, mut s.lists[i], names, s.chosen[i], .{ away: Act.Shut(i), find: Act.Find, picks })
     } }
+    let found = if s.finder.open || s.p.moves() { s.hits() } else { [] }
+    ovel.calm.finder(mut s.p, mut t, k, w, tall, mut s.finder, found, .{ hint: "Search everything", start: "Nothing was opened yet", busy: s.seeking > 0.0, wrong: if s.data == .Worst && s.sought == "x" { "The bakery does not answer since Tuesday" } else { "" } }, .{ away: Act.Beyond, close: Act.Enough, field: Act.Seek })
     ovel.calm.ask(mut s.p, mut t, k, w, tall, s.asks, s.asked, mut s.fields[NAMED], .{ away: Act.Beside, field: Act.Field(NAMED), safe: Act.Keep, sure: Act.Sure })
     let said = s.words()
     ovel.calm.tip(mut s.p, mut t, k, w, tall, said)
@@ -727,7 +820,7 @@ fn Screen.head(mut s: Screen, mut t: ovel.core.Tree, x: f32, y: f32, w: f32) -> 
         letters: ovel.calm.initials(name)
     }
     let acts = ovel.calm.HeaderActs<Act> { back: Act.Page(if s.page == RECIPE { RECIPES } else if s.page == OVEN { OVENS } else { TODAY }), pages: if deep { [] } else { [Act.Page(0), Act.Page(1), Act.Page(2), Act.Page(3)] }, account: Act.Account }
-    ovel.calm.header(mut s.p, mut t, s.k, x, y, w, h, acts)
+    ovel.calm.header_with(mut s.p, mut t, s.k, x, y, w, h, acts, .Some(.{ act: Act.Search, keys: "Ctrl K" }))
 }
 
 /// The seconds that a count shows, which goes down and starts again.
