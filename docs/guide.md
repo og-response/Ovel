@@ -534,7 +534,7 @@ Its tests draw scenes on Windows' software rasterizer (WARP) and compare every p
 
 Typing goes through a field of the page's own that lies under the caret (`set_text_caret`), so input methods, the keyboard of a phone and the clipboard work. A copy and a paste are answered inside the browser's own events, the only time it gives the clipboard. A finger that moves scrolls, and one that stays presses.
 
-`ask` sends a request and its answer comes as a `Reply` event, `listen` opens a stream of events, `go` and `path` are the address and its history, and `keep` and `kept` a small store. An address has to be on the page's own site, and text of the app is never read as HTML. The page needs only `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'` of its Content-Security-Policy. A module that stops shows a message and a button that loads the page again.
+`ask` sends a request and its answer comes as a `Reply` event, `listen` opens a stream of events, `go` and `path` are the address and its history, `save` gives a file of the site to the browser's downloads, and `keep` and `kept` are a small store. An address has to be on the page's own site, and text of the app is never read as HTML. The page needs only `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'` of its Content-Security-Policy. A module that stops shows a message and a button that loads the page again.
 
 `gentle` is true while the system asks for less motion, and follows it, and `elapsed` is the time since the last turn. `page.js` belongs to the host it came with: take both from one version of Ovel.
 

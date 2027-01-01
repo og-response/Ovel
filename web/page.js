@@ -385,6 +385,15 @@ const page = {
     history[replace ? "replaceState" : "pushState"](null, "", url);
     return 1;
   },
+  ovel_web_save(ptr, len) {
+    const url = own(read(ptr, len));
+    if (!url) return 0;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "";
+    link.click();
+    return 1;
+  },
   ovel_web_keep(k, kn, v, vn) { try { localStorage.setItem(read(k, kn), read(v, vn)); } catch { /* A private window keeps nothing. */ } },
   ovel_web_kept(k, kn) {
     let v = null;
