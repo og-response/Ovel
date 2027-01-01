@@ -99,7 +99,7 @@ Organza is retained too. In its own scenes Ovel's median frame is 2.8Ã— to 16.6Ã
 
 ## Quick start
 
-With [Blood](https://github.com/anomalyco/blood) 0.0.29:
+With [Blood](https://github.com/anomalyco/blood) 0.0.30:
 
 ```sh
 git clone https://github.com/og-response/Ovel
