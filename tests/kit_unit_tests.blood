@@ -53,6 +53,12 @@ test "kit unit: a drag, a double click and the floor follow it" {
     let _ = st.pointer_down(t, 10.0, 10.0, .Left, 0u8, 0u32)
     let _ = st.pointer_down(t, 17.0, 10.0, .Left, 0u8, 10u32)
     assert st.clicks == 2u32
+    // A drag starts twice as far too.
+    let node = t.add_node(ovel.core.NO_NODE, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 40.0, 20.0, 0u32, 0u32)
+    st.capture(node, ovel.input.DRAG_START)
+    assert st.pointer_move(t, 23.0, 10.0) == .Nothing && !st.dragging
+    let _ = st.pointer_move(t, 26.0, 10.0)
+    assert st.dragging
 }
 
 test "kit unit: a shape made in the larger unit and grown is the same shape" {
