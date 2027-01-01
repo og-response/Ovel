@@ -1,0 +1,368 @@
+/// Ovel Ledger — the parts of an app about money, or about anything one has
+/// a limit of: one large figure on a lit ground, cards without edges, tiles
+/// with a gloss, bars and rings that also say how much of the time is gone.
+/// A `Look` has the colors and the scale that all of them take.
+namespace ovel.ledger
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+// ------------------------------------------------------------------ look
+
+pub const SAPPHIRE: u8 = 0u8
+pub const LAGOON: u8 = 1u8
+pub const MEADOW: u8 = 2u8
+pub const HEATHER: u8 = 3u8
+pub const SAFFRON: u8 = 4u8
+pub const GRAPHITE: u8 = 5u8
+pub const THEMES: u64 = 6u64
+pub const THEME_NAMES: [str; 6] = ["Sapphire", "Lagoon", "Meadow", "Heather", "Saffron", "Graphite"]
+
+/// What a theme changes: its accent, the fill of its bars and the soft
+/// ground of a chip, each in light and in dark.
+const ACCENTS: [[u32; 6]; 6] = [
+    [0x1F62EEFF, 0x5C9DFFFF, 0x2467F0FF, 0x5C9DFFFF, 0xE8F0FFFF, 0x14233FFF],
+    [0x0B6E88FF, 0x5FD8EAFF, 0x0C8FB0FF, 0x3FC3DAFF, 0xDDF1F6FF, 0x0E2C33FF],
+    [0x22752FFF, 0x8FE388FF, 0x2F9E44FF, 0x5FCB58FF, 0xE0F4E3FF, 0x14301AFF],
+    [0x6438DCFF, 0xB9A2FFFF, 0x7446EAFF, 0x9C7BFFFF, 0xECE5FDFF, 0x271C47FF],
+    [0x9A4B00FF, 0xFFB84DFF, 0xD96400FF, 0xFF9F2EFF, 0xFFEBD6FF, 0x3A2409FF],
+    [0x3C3C42FF, 0xD4D4DAFF, 0x6C6C78FF, 0xB4B4BEFF, 0xE4E4EAFF, 0x2C2C31FF],
+]
+
+/// The colors of all parts, and how large they are.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    dark: bool
+    /// Units to a point. The sizes here are in points, those of a phone at
+    /// arm's length; the kit's own units are two pixels on such a screen.
+    pt: f32
+    ground: u32
+    card: u32
+    raised: u32
+    pill: u32
+    tray: u32
+    thumb: u32
+    text: u32
+    text2: u32
+    text3: u32
+    line: u32
+    /// The main button and what is on it.
+    action: u32
+    on_action: u32
+    /// For text and glyphs, for bars and lines, and for the ground of a chip.
+    accent: u32
+    fill: u32
+    soft: u32
+    /// What came in, or is done; what went out, or is over the limit.
+    income: u32
+    spent: u32
+    warn: u32
+    /// Under cards, and under what floats.
+    shade: u32
+    deep_shade: u32
+}
+
+/// Theme `theme` in light or in dark, `pt` units to a point.
+pub fn look(theme: u8, dark: bool, pt: f32 = 0.5) -> Look requires theme.to_u64() < THEMES && pt > 0.0 {
+    let hue = ACCENTS[theme.to_u64()]
+    if dark {
+        Look {
+            dark, pt
+            ground: 0x000000FF, card: 0x161618FF, raised: 0x242428FF, pill: 0x1C1C1FFF, tray: 0x29292DFF, thumb: 0x48484EFF
+            text: 0xFFFFFFFF, text2: 0xB4B4BCFF, text3: 0x98989FFF, line: 0xFFFFFF17
+            action: 0xFFFFFFFF, on_action: 0x0B0B0FFF
+            accent: hue[1], fill: hue[3], soft: hue[5]
+            income: 0x4ADE94FF, spent: 0xFF9D73FF, warn: 0xF0A548FF
+            shade: 0u32, deep_shade: 0x00000080
+        }
+    } else {
+        Look {
+            dark, pt
+            ground: 0xF2F2F6FF, card: 0xFFFFFFFF, raised: 0xFFFFFFFF, pill: 0xFFFFFFFF, tray: 0xE7E7ECFF, thumb: 0xFFFFFFFF
+            text: 0x0B0B0FFF, text2: 0x56565EFF, text3: 0x66666EFF, line: 0x0B0B0F12
+            action: 0x0B0B0FFF, on_action: 0xFFFFFFFF
+            accent: hue[0], fill: hue[2], soft: hue[4]
+            income: 0x0B7446FF, spent: 0xB23B12FF, warn: 0xC06F0EFF
+            shade: 0x1414280E, deep_shade: 0x14142821
+        }
+    }
+}
+
+/// The theme for the rest of the kit beside these parts.
+pub fn Look.theme(l: Look) -> ovel.visual.Theme {
+    ovel.visual.Theme {
+        name_id: if l.dark { 10u8 } else { 9u8 }
+        bg: l.ground
+        surface: l.card
+        surface_alt: l.tray
+        border: l.line
+        text: l.text
+        text_muted: l.text2
+        accent: l.accent
+        accent_2: l.fill
+        glass_blur: 20u16
+        glass_tint: ovel.display.with_alpha(l.card, if l.dark { 140u32 } else { 178u32 })
+        ok: l.income
+        warn: l.warn
+        danger: l.spent
+        radius: 18.0 * l.pt
+        on_accent: if l.dark { l.on_action } else { 0xFFFFFFFFu32 }
+        shadow: l.shade
+    }
+}
+
+// ------------------------------------------------------------------ type
+
+/// A size in points and the font it is in.
+@derive(Copy, Eq, Show)
+pub struct Style {
+    size: f32
+    face: u64
+}
+
+const STRONG: u64 = ovel.core.FONT_STRONG
+const TITLE: u64 = ovel.core.FONT_TITLE
+
+/// The one figure of a screen, and one that is being typed.
+pub const HERO: Style = Style { size: 52.0, face: TITLE }
+pub const ENTRY: Style = Style { size: 64.0, face: TITLE }
+/// The figure in a large ring.
+pub const GAUGE: Style = Style { size: 36.0, face: TITLE }
+pub const KEY: Style = Style { size: 24.0, face: STRONG }
+pub const HEADING: Style = Style { size: 20.0, face: STRONG }
+/// The name of a screen, a main button, and an amount in a row.
+pub const HEADLINE: Style = Style { size: 17.0, face: STRONG }
+pub const BODY: Style = Style { size: 17.0, face: ovel.core.FONT_UI }
+/// The heading over a card, a chip, and the line under a figure.
+pub const LABEL: Style = Style { size: 15.0, face: STRONG }
+pub const CAPTION: Style = Style { size: 13.0, face: ovel.core.FONT_UI }
+/// The name under a tile.
+pub const TAG: Style = Style { size: 11.0, face: ovel.core.FONT_UI }
+
+/// Where the words of a line are from the x that is given for them.
+pub const START: f32 = 0.0
+pub const MIDDLE: f32 = 0.5
+pub const END: f32 = 1.0
+
+/// `size` points in font `f`, as `Tree.set_text_size` takes it.
+fn text_k(t: ovel.core.Tree, l: Look, face: u64, size: f32) -> f32 {
+    std.f32.clamp(size * l.pt * t.zoom / t.fonts[t.face(face)].size, 0.05, ovel.core.MAX_TEXT_SIZE)
+}
+
+/// How wide `s` is in `style`, without the inset of its box.
+pub fn words_width(t: ovel.core.Tree, l: Look, style: Style, s: [u8]) -> f32 {
+    let f = t.fonts[t.face(style.face)]
+    f.box_w_at(s, text_k(t, l, style.face, style.size)) - 2.0 * f.pad
+}
+
+/// One line in `style`. `x` is where it starts, its middle or its end, as
+/// `align` says, and `y` is the middle of its height.
+pub fn words(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, style: Style, s: str, x: f32, y: f32, align: f32, ink: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, 0.0, 0.0, 0u32, ink)
+    t.set_face(id, style.face)
+    t.set_text_size(id, text_k(t, l, style.face, style.size))
+    put_words(mut t, id, l, style, s, x, y, align)
+    id
+}
+
+/// Write `s` into a line that `words` made; `x` and `y` are as there.
+pub fn put_words(mut t: ovel.core.Tree, id: u32, l: Look, style: Style, s: str, x: f32, y: f32, align: f32) {
+    t.set_text(id, s)
+    let f = t.fonts[t.face(style.face)]
+    let k = text_k(t, l, style.face, style.size)
+    let (w, h) = (f.box_w_at(s, k), f.box_h_at(1u64, k))
+    let _ = t.set_rect(id, x - f.pad - align * (w - 2.0 * f.pad), y - 0.5 * h, w, h)
+}
+
+/// The longest beginning of `s` that is at most `w` wide in `style`, with an
+/// ellipsis when it is cut.
+pub fn fitted(t: ovel.core.Tree, l: Look, style: Style, s: str, w: f32) -> str {
+    if words_width(t, l, style, s) <= w { return s.clone() }
+    let b: [u8] = s
+    let (lo, hi) = (0u64, b.len())
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if words_width(t, l, style, cut_at(b, mid)) <= w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { "" } else { cut_at(b, lo) }
+}
+
+fn cut_at(b: [u8], n: u64) -> str {
+    let end = n
+    while end > 0u64 && end < b.len() && !ovel.text.starts_char(b[end]) { end = end - 1u64 }
+    while end > 0u64 && b[end - 1u64] <= 32u8 { end = end - 1u64 }
+    let head = std.text.from_utf8_lossy(b[0u64..end])
+    "${head}\u{2026}"
+}
+
+// ------------------------------------------------------------------ surfaces
+
+/// A box that is filled with `fill`, its corners `r` units round.
+fn plate(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, fill: u32, x: f32, y: f32, w: f32, h: f32, r: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, fill, l.text)
+    t.set_radius(id, r)
+    id
+}
+
+/// How far the shadow of a card reaches past it and how far it falls, in
+/// points, and the same for what floats.
+const SHADE: (f32, f32) = (20.0, 6.0)
+const DEEP_SHADE: (f32, f32) = (28.0, 10.0)
+
+fn place_shade(mut t: ovel.core.Tree, id: u32, l: Look, by: (f32, f32), x: f32, y: f32, w: f32, h: f32) {
+    if id == NO_NODE { return }
+    let r = by.0 * l.pt
+    let _ = t.set_rect(id, x - r, y - r + by.1 * l.pt, w + 2.0 * r, h + 2.0 * r)
+}
+
+fn shade_under(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, by: (f32, f32), ink: u32, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    if ink == 0u32 { return NO_NODE }
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, ink, l.text)
+    t.set_soft(id, 2.0 * by.0 * l.pt)
+    place_shade(mut t, id, l, by, x, y, w, h)
+    id
+}
+
+/// A card: no edge, large corners, and in light a shadow one hardly sees.
+pub fn card(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    let _ = shade_under(mut t, parent, layer, l, SHADE, l.shade, x, y, w, h)
+    plate(mut t, parent, layer, l, l.card, x, y, w, h, std.f32.min(26.0 * l.pt, 0.5 * std.f32.min(w, h)))
+}
+
+/// Frosted glass, as for what floats over the content or stands in the light.
+fn pane(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, x, y, w, h, ovel.display.with_alpha(if l.dark { l.raised } else { l.card }, if l.dark { 150u32 } else { 178u32 }), l.text)
+    t.set_blur(id, 20.0 * l.pt)
+    t.set_radius(id, 0.5 * h)
+    t.set_edge(id, if l.dark { 0xFFFFFF1Fu32 } else { 0xFFFFFF80u32 })
+    id
+}
+
+/// Opaque `over` laid on opaque `under`, `k` of 1 of it.
+fn mix(under: u32, over: u32, k: f32) -> u32 {
+    ovel.render.lerp_rgba(under, over, (clamp01(k) * 255.0 + 0.5).to_u32())
+}
+
+/// `v` between 0 and 1; what is not a number is 0.
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn smooth(k: f32) -> f32 {
+    let v = clamp01(k)
+    v * v * (3.0 - 2.0 * v)
+}
+
+/// The place of `node` in `list`, or its length.
+fn index_of(list: Vec<u32>, node: u32) -> u64 {
+    for i in 0..list.len() { if list[i] == node { return i } }
+    list.len()
+}
+
+/// Where an arrow, Home or End takes the focus from place `i` of `n`.
+fn step_to(i: u64, n: u64, key: u32) -> Option<u64> {
+    if i >= n { return .None }
+    if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_DOWN {
+        .Some((i + 1u64) % n)
+    } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_UP {
+        .Some((i + n - 1u64) % n)
+    } else if key == ovel.input.KEY_HOME {
+        .Some(0u64)
+    } else if key == ovel.input.KEY_END {
+        .Some(n - 1u64)
+    } else {
+        .None
+    }
+}
+
+// ------------------------------------------------------------------ ground
+
+/// How high the light reaches, how far it goes past the sides, in points,
+/// and how strong it is at its middle, in light and in dark.
+const LIGHT_H: f32 = 440.0
+const LIGHT_OUT: f32 = 120.0
+const LIGHT_PEAK: (f32, f32) = (0.26, 0.34)
+/// The pixels of its picture: it has no detail, so a few do.
+const LIGHT_PX: (u64, u64) = (96u64, 108u64)
+const CROSS_S: f32 = 0.28
+
+/// A screen's ground with a light in a color at its top. The light stands
+/// still; a new color takes the place of the old one in a moment.
+pub struct Ground {
+    node: u32
+    light: u32
+    /// The color on its way, and the two it is between.
+    shown: u32
+    from: u32
+    to: u32
+    at: ovel.motion.Glide
+    look: Look
+    size: (f32, f32)
+}
+
+/// The ground of a screen, its corners `r` round, lit in `color`.
+pub fn ground(mut t: ovel.core.Tree, mut images: ovel.image.Images, parent: u32, layer: u16, l: Look, color: u32, x: f32, y: f32, w: f32, h: f32, r: f32) -> Ground requires w > 0.0 && h > 0.0 && r >= 0.0 {
+    let node = plate(mut t, parent, layer, l, l.ground, x, y, w, h, r)
+    let high = std.f32.min(LIGHT_H * l.pt, h)
+    let light = t.add_node(node, ovel.core.KIND_IMAGE, layer, x, y, w, high, 0u32, 0xFFFFFFFFu32)
+    t.set_radius(light, r)
+    t.set_paint_only(light, true)
+    let g = Ground { node, light, shown: 0u32, from: color, to: color, at: ovel.motion.glide(1.0, CROSS_S), look: l, size: (w, high) }
+    g.paint(mut t, mut images, color)
+    g
+}
+
+/// How strong the light is `d` of the way to its edge.
+fn light_at(d: f32) -> f32 {
+    let curve = [1.0f32, 0.82, 0.5, 0.23, 0.06, 0.0, 0.0]
+    let k = std.f32.clamp(d, 0.0, 1.0) * 5.0
+    let i = k.floor()
+    let n = i.to_u64()
+    curve[n] + (curve[n + 1u64] - curve[n]) * (k - i)
+}
+
+fn Ground.paint(mut g: Ground, mut t: ovel.core.Tree, mut images: ovel.image.Images, color: u32) {
+    if color == g.shown { return }
+    g.shown = color
+    let (nx, ny) = LIGHT_PX
+    let px = images.remove(t.image_of(g.light))
+    px.clear()
+    let l = g.look
+    let peak = if l.dark { LIGHT_PEAK.1 } else { LIGHT_PEAK.0 }
+    let (rx, ry) = (0.5 * g.size.0 + LIGHT_OUT * l.pt, LIGHT_H * l.pt)
+    for j in 0..ny {
+        let v = (j.to_f32() + 0.5) / ny.to_f32() * g.size.1 / ry
+        for i in 0..nx {
+            let u = ((i.to_f32() + 0.5) / nx.to_f32() - 0.5) * g.size.0 / rx
+            let a = peak * light_at(std.f32.sqrt(u * u + v * v))
+            px.push(ovel.display.with_alpha(color, (a * 255.0 + 0.5).to_u32()))
+        }
+    }
+    t.set_image(g.light, images.add(nx.to_u32(), ny.to_u32(), px))
+}
+
+/// Light it in `color` from now on.
+pub fn Ground.shine(mut g: Ground, color: u32) {
+    if color == g.to { return }
+    g.from = g.shown
+    g.to = color
+    g.at.jump(0.0)
+    g.at.go(1.0)
+}
+
+pub fn Ground.tick(mut g: Ground, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    if g.at.rests() { return false }
+    let moves = g.at.step(dt_s)
+    g.paint(mut t, mut images, mix(g.from, g.to, g.at.at))
+    moves
+}
+
+/// The end of a screen: what goes under it fades into the ground over its
+/// last `h` units. Add it after the content and before what floats.
+pub fn foot(mut t: ovel.core.Tree, mut images: ovel.image.Images, parent: u32, layer: u16, l: Look, x: f32, y: f32, w: f32, h: f32, r: f32) -> u32 requires w > 0.0 && h > 0.0 && r >= 0.0 {
+    let id = t.add_node(parent, ovel.core.KIND_IMAGE, layer, x, y, w, h, 0u32, 0xFFFFFFFFu32)
+    let n = std.num.clamp((h * t.zoom).round().to_u64(), 1u64, 2048u64)
+    let px = Vec.with_capacity<u32>(n)
+    for j in 0..n { px.push(ovel.display.with_alpha(l.ground, (smooth((j.to_f32() + 0.5) / n.to_f32() * 1.25) * 255.0 + 0.5).to_u32())) }
+    t.set_image(id, images.add(1u32, n.to_u32(), px))
+    t.set_radius(id, r)
+    t.set_paint_only(id, true)
+    id
+}

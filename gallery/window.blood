@@ -17,6 +17,7 @@ struct App {
     clear: Clear
     trip: Trip
     room: Room
+    money: Money
     /// The scroll view that holds the page and fills the window.
     view: ovel.widgets.WidgetHandle
     ring: ovel.controls.FocusRing
@@ -47,9 +48,10 @@ pub fn run_window(move fonts: Fonts) -> bool needs { ovel_window.Native } {
     let clear = build_clear(mut window.host.tree, mut window.host.draw_list.images, theme, view.layer_id, 10.0 * PAGE_H)
     let trip = build_trip(mut window.host.tree, mut window.host.draw_list.images, theme, view.layer_id, 11.0 * PAGE_H)
     let room = build_room(mut window.host.tree, theme, view.layer_id, 12.0 * PAGE_H)
+    let money = build_money(mut window.host.tree, mut window.host.draw_list.images, money_look(14u32), view.layer_id, 13.0 * PAGE_H)
     let ring = ovel.controls.focus_ring(mut window.host.tree, theme)
     alive.build_over(mut window.host.tree, theme_of(8u32), 0u16, w, h)
-    let app = App { window, page, lively, deep, desk, source, reading, board, alive, scenery, helper, clear, trip, room, view, ring, last_ns: 0u64 }
+    let app = App { window, page, lively, deep, desk, source, reading, board, alive, scenery, helper, clear, trip, room, money, view, ring, last_ns: 0u64 }
     app.frame()
     loop {
         for e in app.window.poll(true) {
@@ -81,6 +83,7 @@ priv fn App.tick(mut a: App) {
     if a.clear.tick(mut a.window.host.tree, dt) { moves = true }
     if a.trip.tick(mut a.window.host.tree, dt) { moves = true }
     if a.room.tick(mut a.window.host.tree, dt) { moves = true }
+    if a.money.tick(mut a.window.host.tree, mut a.window.host.draw_list.images, dt) { moves = true }
     a.last_ns = if moves { now } else { 0u64 }
     a.window.host.ticking = moves
 }
@@ -121,6 +124,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.helper.on_move(a.window.host.tree, on, x, y)
             a.trip.on_move(a.window.host.tree, on, x, y)
             a.room.on_move(mut a.window.host.tree, on)
+            a.money.on_move(mut a.window.host.tree, on, x)
             a.window.host.cursor = a.cursor()
         }
         .PointerLeave => {
@@ -136,6 +140,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.helper.on_leave(a.window.host.tree)
             a.trip.on_leave()
             a.room.on_move(mut a.window.host.tree, NONE)
+            a.money.on_move(mut a.window.host.tree, NONE, 0.0)
         }
         // What a drag did so far stays: a slider's value, a selection.
         .PointerLost => {
@@ -143,6 +148,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.lively.slides.drop(mut a.window.host.tree)
             a.clear.button.on_release()
             a.room.on_release()
+            a.money.on_release(a.window.host.tree, a.window.host.input.last_x)
             a.desk.dock.cancel(mut a.window.host.tree)
             a.source.on_drop()
             a.alive.on_drop(mut a.window.host.tree, a.window.host.input.last_y)
@@ -164,6 +170,7 @@ priv fn App.on_event(mut a: App, e: ovel.host.Event) needs { ovel_window.Native 
             a.helper.touch.on_release()
             a.clear.button.on_release()
             a.room.on_release()
+            a.money.on_release(a.window.host.tree, x)
             a.alive.on_drop(mut a.window.host.tree, y)
             match a.window.host.input.pointer_up(a.window.host.tree, x, y, button) {
                 .Click(n) => { if button is .Left { a.click(n) } }
@@ -221,7 +228,7 @@ priv fn App.scroll(mut a: App, dx: f32, dy: f32) {
     let (w, h) = a.window.host.size()
     let (x, y) = a.scrolled()
     let to_x = std.num.max(0.0, std.num.min(x + dx, PAGE_W - w))
-    let to_y = std.num.max(0.0, std.num.min(y + dy, 13.0 * PAGE_H - h))
+    let to_y = std.num.max(0.0, std.num.min(y + dy, 14.0 * PAGE_H - h))
     if to_x != x || to_y != y { a.window.host.tree.scroll_layer(a.view.layer_id, to_x - x, to_y - y) }
 }
 
@@ -257,6 +264,7 @@ priv fn App.press(mut a: App, hit: u32, x: f32, y: f32, mods: u8) {
         if a.alive.on_press(mut a.window.host.tree, hit, x) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.desk.on_press(mut a.window.host.tree, hit, focused, x, y, clicks, extend) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.trip.on_press(mut a.window.host.tree, hit, x) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
+        if a.money.on_press(mut a.window.host.tree, hit) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.clear.on_press(a.window.host.tree, hit, x, y) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.reading.on_press(hit) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
         if a.board.on_press(mut a.window.host.tree, hit, x, y) is .Some(h) { a.window.host.input.capture(h.0, h.1) }
@@ -276,7 +284,7 @@ priv fn App.drag(mut a: App, d: ovel.input.Drag) {
     } else if d.node == a.helper.ask.field.box_id {
         a.helper.ask.field.on_drag(mut a.window.host.tree, d.x, d.y)
     } else {
-        if !a.room.on_drag(mut a.window.host.tree, d) && !a.trip.on_drag(mut a.window.host.tree, d) && !a.clear.on_drag(mut a.window.host.tree, d.node, d.x, d.y) && !a.board.on_drag(mut a.window.host.tree, d) && !a.reading.on_drag(mut a.window.host.tree, d) && !a.source.on_drag(mut a.window.host.tree, d) && !a.alive.on_drag(mut a.window.host.tree, d) && !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
+        if !a.room.on_drag(mut a.window.host.tree, d) && !a.money.on_drag(mut a.window.host.tree, d) && !a.trip.on_drag(mut a.window.host.tree, d) && !a.clear.on_drag(mut a.window.host.tree, d.node, d.x, d.y) && !a.board.on_drag(mut a.window.host.tree, d) && !a.reading.on_drag(mut a.window.host.tree, d) && !a.source.on_drag(mut a.window.host.tree, d) && !a.alive.on_drag(mut a.window.host.tree, d) && !a.deep.on_drag(mut a.window.host.tree, d) && !a.desk.on_drag(mut a.window.host.tree, d) { a.lively.on_drag(mut a.window.host.tree, d) }
     }
 }
 
@@ -301,6 +309,7 @@ priv fn App.click(mut a: App, n: u32) {
         || a.helper.on_click(mut a.window.host.tree, n)
         || a.clear.on_click(mut a.window.host.tree, n)
         || a.room.on_click(mut a.window.host.tree, n)
+        || a.money.on_click(mut a.window.host.tree, n)
         || a.trip.on_click(mut a.window.host.tree, n)
         || a.lively.on_click(mut a.window.host.tree, n)
         || a.deep.on_click(a.window.host.tree, n)
@@ -351,6 +360,7 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
     let _ = r.took()
         || a.clear.on_key(mut a.window.host.tree, focused, key)
         || a.room.on_key(mut a.window.host.tree, mut a.window.host.input, key)
+        || a.money.on_key(mut a.window.host.tree, mut a.window.host.input, key)
         || a.trip.on_key(mut a.window.host.tree, mut a.window.host.input, key)
         || a.alive.on_key(mut a.window.host.tree, mut a.window.host.input, key)
         || a.deep.on_key(focused, key)
@@ -368,5 +378,5 @@ priv fn App.key(mut a: App, key: u32, mods: u8) needs { ovel_window.Native } {
 
 priv fn App.type_text(mut a: App, s: str) {
     let focused = a.window.host.input.focused
-    let _ = a.page.name.on_text(mut a.window.host.tree, focused, s) || a.page.notes.on_text(mut a.window.host.tree, focused, s) || a.helper.ask.on_text(mut a.window.host.tree, focused, s) || a.room.on_text(mut a.window.host.tree, focused, s) || a.lively.on_text(mut a.window.host.tree, focused, s) || a.desk.field.on_text(mut a.window.host.tree, focused, s) || a.source.editor.on_text(mut a.window.host.tree, focused, s)
+    let _ = a.page.name.on_text(mut a.window.host.tree, focused, s) || a.page.notes.on_text(mut a.window.host.tree, focused, s) || a.helper.ask.on_text(mut a.window.host.tree, focused, s) || a.room.on_text(mut a.window.host.tree, focused, s) || a.money.on_text(mut a.window.host.tree, focused, s) || a.lively.on_text(mut a.window.host.tree, focused, s) || a.desk.field.on_text(mut a.window.host.tree, focused, s) || a.source.editor.on_text(mut a.window.host.tree, focused, s)
 }

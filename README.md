@@ -95,6 +95,10 @@ Organza is retained too. In its own scenes Ovel's median frame is 2.8Ã— to 16.6Ã
     <td><a href="https://og-response.github.io/ovel-site/components/assistant/"><img src="docs/images/assistant.webp" alt="An assistant: a ball that moves with a voice, steps of thinking and a box to ask in"></a></td>
     <td><a href="https://og-response.github.io/ovel-site/components/backdrop/"><img src="docs/images/backdrops.webp" alt="Twelve moving backgrounds, from satin to dunes"></a></td>
   </tr>
+  <tr>
+    <td><a href="docs/guide.md#money"><img src="docs/images/money.webp" alt="Three screens of an app about money: what one has, what is left of a month's limits, and a keypad for what was just paid"></a></td>
+    <td><a href="docs/guide.md#money"><img src="docs/images/money-dark.webp" alt="The same three screens in the dark, with the month in a large ring"></a></td>
+  </tr>
 </table>
 
 ## Quick start
@@ -164,6 +168,7 @@ Without a window the library alone is enough, and it can be a git dependency: `o
 | [`src/render/`](src/render) | instances, damage, the CPU rasterizer, the glyph atlas, paths, images, PNG, glass, depth |
 | [`src/widgets/`](src/widgets) | buttons, fields, pickers, menus, lists, tables, dialogs, sidebar, dock |
 | [`src/content/`](src/content) | charts, dashboard, chat, Markdown, code editor, diff, assistant |
+| [`src/ledger/`](src/ledger) | an app about money: figures, tiles, bars and rings against time, a keypad |
 | [`src/effects/`](src/effects) | moving backgrounds, cards in depth, living text, player, map |
 | [`src/demo/`](src/demo) | whole scenes the tests and the benchmarks run |
 | [`tests/`](tests) | the tests, one file for each part |

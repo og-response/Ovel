@@ -43,22 +43,48 @@ pub struct RollingNumber {
     digit_w: f32
     /// Seconds into the roll; past `ROLL_S` it rests.
     time: f32
+    set: Figures
+    /// How much smaller it is than set, to fit its width.
+    shrunk: f32
+}
+
+/// How a rolling number is set: its font, how many times that font's size it
+/// is, how much nearer its characters are, in units, and how it stands in
+/// the width `w`: 0 at its left, 0.5 in its middle and 1 at its right. With a
+/// width it gets smaller rather than be cut off.
+@derive(Copy, Eq, Show)
+pub struct Figures {
+    face: u64 = ovel.core.FONT_UI
+    size: f32 = 1.0
+    tight: f32 = 0.0
+    w: f32 = 0.0
+    align: f32 = 0.0
 }
 
 /// A number that shows `shown` at (`x`, `y`), with room for `room`
 /// characters. The app writes the number, so its currency, its separators
 /// and its unit are part of the text.
 pub fn rolling_number(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, shown: str, x: f32, y: f32, room: u64) -> RollingNumber {
-    let f = ovel.core.FONT_UI
-    let line = t.fonts[f].box_h(1u64)
+    rolling_figures(mut t, parent, layer, theme.text, Figures {}, shown, x, y, room)
+}
+
+/// A `rolling_number` in `ink` that is set as `set` says, as for the one
+/// large figure of a page.
+pub fn rolling_figures(mut t: ovel.core.Tree, parent: u32, layer: u16, ink: u32, set: Figures, shown: str, x: f32, y: f32, room: u64) -> RollingNumber requires set.size > 0.0 && set.size <= ovel.core.MAX_TEXT_SIZE && set.w >= 0.0 {
+    let f = t.face(set.face)
+    let line = t.fonts[f].box_h_at(1u64, set.size)
     let digit_w: f32 = 0.0
     for c in 48u32..58u32 { digit_w = std.f32.max(digit_w, t.fonts[f].advance(c)) }
-    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, digit_w * room.to_f32() + 4.0, line, 0u32, theme.text)
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, if set.w > 0.0 { set.w } else { digit_w * set.size * room.to_f32() + 4.0 }, line, 0u32, ink)
     let inner = t.add_scroll_layer(view)
-    let n = RollingNumber { view, cells: Vec.with_capacity<Cell>(room), x, y, line, digit_w, time: ROLL_S }
+    let n = RollingNumber { view, cells: Vec.with_capacity<Cell>(room), x, y, line, digit_w, time: ROLL_S, set, shrunk: 1.0 }
     for _ in 0..room {
-        let a = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, 0.0, line, 0u32, theme.text)
-        let b = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y + line, 0.0, line, 0u32, theme.text)
+        let a = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, 0.0, line, 0u32, ink)
+        let b = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y + line, 0.0, line, 0u32, ink)
+        for id in [a, b] {
+            t.set_face(id, f)
+            if set.size != 1.0 { t.set_text_size(id, set.size) }
+        }
         n.cells.push(Cell { a, b, code: 0u32, at: 0.0, from: 0.0, to: 0.0 })
     }
     n.set(mut t, shown, true)
@@ -111,26 +137,49 @@ fn end_of(text: [u8], i: u64) -> u64 {
     e
 }
 
+/// How wide the characters are at the size they are set in.
+fn RollingNumber.wide(n: RollingNumber, t: ovel.core.Tree) -> f32 {
+    let f = t.face(n.set.face)
+    // The last one has nothing after it that could come nearer.
+    let wide = n.set.tight
+    for c in n.cells {
+        if c.code == 0u32 { continue }
+        wide = wide + (if is_digit(c.code) { n.digit_w } else { t.fonts[f].advance(c.code) }) * n.set.size - n.set.tight
+    }
+    std.f32.max(wide, 0.0)
+}
+
 /// Give every place its left edge and width.
-fn RollingNumber.lay_out(n: RollingNumber, mut t: ovel.core.Tree) {
+fn RollingNumber.lay_out(mut n: RollingNumber, mut t: ovel.core.Tree) {
+    let f = t.face(n.set.face)
+    let pad = 2.0 * t.fonts[f].pad
     let pen = n.x
+    if n.set.w > 0.0 {
+        let wide = n.wide(t)
+        n.shrunk = if wide > n.set.w - pad { std.f32.max((n.set.w - pad) / wide, 0.05) } else { 1.0 }
+        pen = n.x + n.set.align * (n.set.w - pad - wide * n.shrunk)
+    }
+    let size = n.set.size * n.shrunk
+    n.line = t.fonts[f].box_h_at(1u64, size)
     let k = n.cells.len()
-    let pad = 2.0 * t.fonts[ovel.core.FONT_UI].pad
     while k > 0u64 {
         k = k - 1u64
         let c = n.cells[k]
         if c.code == 0u32 { continue }
-        let w = if is_digit(c.code) { n.digit_w } else { t.fonts[ovel.core.FONT_UI].advance(c.code) }
+        let w = (if is_digit(c.code) { n.digit_w } else { t.fonts[f].advance(c.code) }) * size
         for id in [c.a, c.b] {
             let y = t.y[id.to_u64()]
+            if n.set.size != 1.0 || n.shrunk != 1.0 || t.text_size(id.to_u64()) != 1.0 { t.set_text_size(id, size) }
             let _ = t.set_rect(id, pen, y, w + pad, n.line)
         }
-        pen = pen + w
+        pen = pen + w - n.set.tight * n.shrunk
     }
 }
 
 /// Put every digit where it is on its way.
 fn RollingNumber.place(n: RollingNumber, mut t: ovel.core.Tree) {
+    // One that got smaller keeps its middle.
+    let top = n.y + 0.5 * (t.h[n.view.to_u64()] - n.line)
     for c in n.cells {
         if is_digit(c.code) {
             let turn = c.at - (c.at / 10.0).floor() * 10.0
@@ -141,10 +190,10 @@ fn RollingNumber.place(n: RollingNumber, mut t: ovel.core.Tree) {
             let digits: [u8] = DIGITS
             t.set_text_bytes(c.a, digits[d..(d + 1u64)])
             t.set_text_bytes(c.b, digits[e..(e + 1u64)])
-            t.move_to(c.a, t.x[c.a.to_u64()], n.y - part * n.line)
-            t.move_to(c.b, t.x[c.b.to_u64()], n.y + (1.0 - part) * n.line)
+            t.move_to(c.a, t.x[c.a.to_u64()], top - part * n.line)
+            t.move_to(c.b, t.x[c.b.to_u64()], top + (1.0 - part) * n.line)
         } else {
-            t.move_to(c.a, t.x[c.a.to_u64()], n.y)
+            t.move_to(c.a, t.x[c.a.to_u64()], top)
         }
     }
 }

@@ -1,0 +1,271 @@
+/// The one large figure of a screen, and the line of what there was and what
+/// is to be expected.
+namespace ovel.ledger
+
+// ------------------------------------------------------------------ hero
+
+/// Three lines in the middle of a screen: what it is, the figure, and one
+/// line about it. A new figure rolls, up when it grows and down when it falls.
+pub struct Hero {
+    label: u32
+    number: ovel.motion.RollingNumber
+    lead: u32
+    rest: u32
+    look: Look
+    x: f32
+    y: f32
+}
+
+/// How high a hero is, in points.
+pub const HERO_H: f32 = 112.0
+
+/// How a figure in `style` is set over `w` units.
+fn figures(t: ovel.core.Tree, l: Look, style: Style, w: f32) -> ovel.motion.Figures {
+    ovel.motion.Figures { face: style.face, size: text_k(t, l, style.face, style.size), tight: 0.028 * style.size * l.pt, w, align: MIDDLE }
+}
+
+/// A figure in `style` over `w` units with its middle at (`x`, `y`), which
+/// gets smaller rather than be cut off.
+pub fn figure(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, style: Style, shown: str, x: f32, y: f32, w: f32, room: u64) -> ovel.motion.RollingNumber requires w > 0.0 {
+    let set = figures(t, l, style, w)
+    let h = t.fonts[t.face(set.face)].box_h_at(1u64, set.size)
+    ovel.motion.rolling_figures(mut t, parent, layer, l.text, set, shown, x - 0.5 * w, y - 0.5 * h, room)
+}
+
+/// A hero over `w` units with its middle at `x` and its top at `y`. `lead`
+/// stands out in the last line and `rest` follows it; either may be empty.
+pub fn hero(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, label: str, shown: str, lead: str, rest: str, x: f32, y: f32, w: f32) -> Hero requires w > 0.0 {
+    let name = words(mut t, parent, layer, l, LABEL, label, x, y + 10.0 * l.pt, MIDDLE, l.text2)
+    let number = figure(mut t, parent, layer, l, HERO, shown, x, y + 55.0 * l.pt, w, 16u64)
+    let a = words(mut t, parent, layer, l, LABEL, "", x, y, START, l.text)
+    let b = words(mut t, parent, layer, l, LABEL, "", x, y, START, l.text2)
+    let h = Hero { label: name, number, lead: a, rest: b, look: l, x, y }
+    h.say(mut t, lead, rest, l.text)
+    h
+}
+
+/// Write the last line; `ink` is for its first part, such as `spent` for
+/// what is over a limit. The figure itself keeps its color.
+pub fn Hero.say(h: Hero, mut t: ovel.core.Tree, lead: str, rest: str, ink: u32) {
+    let l = h.look
+    let tail = if lead.len() > 0u64 && rest.len() > 0u64 { " \u{B7} ${rest}" } else { rest.clone() }
+    let (a, b) = (words_width(t, l, LABEL, lead), words_width(t, l, LABEL, tail))
+    let y = h.y + 100.0 * l.pt
+    let from = h.x - 0.5 * (a + b)
+    put_words(mut t, h.lead, l, LABEL, lead, from, y, START)
+    put_words(mut t, h.rest, l, LABEL, tail, from + a, y, START)
+    t.set_fg(h.lead, ink)
+}
+
+/// Show another figure.
+pub fn Hero.set(mut h: Hero, mut t: ovel.core.Tree, shown: str, up: bool) { h.number.set(mut t, shown, up) }
+
+pub fn Hero.tick(mut h: Hero, mut t: ovel.core.Tree, dt_s: f32) -> bool { h.number.tick(mut t, dt_s) }
+
+pub fn Hero.finish(mut h: Hero, mut t: ovel.core.Tree) { h.number.finish(mut t) }
+
+// ------------------------------------------------------------------ trend
+
+/// The line, a dot of what is to come and the way to the next one, the marks
+/// of today and of the end, and the strength of the area, in points.
+const TREND_LINE: f32 = 3.0
+const TREND_DOT: f32 = 3.0
+const TREND_STEP: f32 = 7.0
+const TREND_TODAY: f32 = 14.0
+const TREND_END: f32 = 10.0
+const TREND_RIM: f32 = 2.5
+const TREND_AREA: f32 = 0.28
+/// The share of the values' range that stays free over and under them.
+const TREND_ROOM: f32 = 0.2
+
+/// A line of what there was, and dots for what is to be expected.
+pub struct Trend {
+    /// Takes the pointer.
+    view: u32
+    area: u32
+    line: u32
+    dots: u32
+    /// Today's mark and the one of the end, each a rim and its middle.
+    marks: [u32; 4]
+    /// What the pointer shows: a line, a dot and a card with two lines.
+    hair: u32
+    spot: u32
+    tip: u32
+    tip_words: [u32; 2]
+    look: Look
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// Each value's place, and how steep the line is there.
+    xs: Vec<f32>
+    ys: Vec<f32>
+    slopes: Vec<f32>
+    /// The value of today.
+    today: u64
+    /// What the pointer is at, or how many values there are.
+    at: u64
+}
+
+/// A trend over `w` x `h` units whose first `known` of `values` were and the
+/// others are expected.
+pub fn trend(mut t: ovel.core.Tree, mut images: ovel.image.Images, parent: u32, layer: u16, l: Look, values: [f32], past: u64, x: f32, y: f32, w: f32, h: f32) -> Trend requires values.len() >= 2u64 && past > 0u64 && past <= values.len() && w > 0.0 && h > 0.0 {
+    let view = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, l.text)
+    let area = t.add_node(view, ovel.core.KIND_IMAGE, layer, x, y, 0.0, h, 0u32, 0xFFFFFFFFu32)
+    let dots = t.add_node(view, ovel.core.KIND_PATH, layer, x, y, w, h, 0u32, l.fill)
+    let line = t.add_node(view, ovel.core.KIND_PATH, layer, x - TREND_LINE * l.pt, y, w + 2.0 * TREND_LINE * l.pt, h, 0u32, l.fill)
+    let hair = plate(mut t, view, layer, l, l.text3, x, y, std.f32.max(1.0 * l.pt, 1.0 / t.zoom), h, 0.0)
+    let marks = [NO_NODE; 4]
+    marks[0] = plate(mut t, view, layer, l, l.fill, x, y, TREND_END * l.pt, TREND_END * l.pt, 0.5 * TREND_END * l.pt)
+    marks[1] = plate(mut t, view, layer, l, l.ground, x, y, (TREND_END - 2.0 * TREND_RIM) * l.pt, (TREND_END - 2.0 * TREND_RIM) * l.pt, 0.5 * (TREND_END - 2.0 * TREND_RIM) * l.pt)
+    marks[2] = plate(mut t, view, layer, l, l.card, x, y, TREND_TODAY * l.pt, TREND_TODAY * l.pt, 0.5 * TREND_TODAY * l.pt)
+    marks[3] = plate(mut t, view, layer, l, l.fill, x, y, (TREND_TODAY - 2.0 * TREND_RIM) * l.pt, (TREND_TODAY - 2.0 * TREND_RIM) * l.pt, 0.5 * (TREND_TODAY - 2.0 * TREND_RIM) * l.pt)
+    let spot = plate(mut t, view, layer, l, l.text, x, y, 10.0 * l.pt, 10.0 * l.pt, 5.0 * l.pt)
+    let tip = plate(mut t, view, layer, l, l.raised, x, y, 0.0, 44.0 * l.pt, 12.0 * l.pt)
+    t.set_edge(tip, l.line)
+    let day = words(mut t, tip, layer, l, TAG, "", x, y, START, l.text2)
+    let sum = words(mut t, tip, layer, l, LABEL, "", x, y, START, l.text)
+    for id in [area, dots, line, hair, marks[0], marks[1], marks[2], marks[3], spot, tip, day, sum] { t.set_paint_only(id, true) }
+    let c = Trend { view, area, line, dots, marks, hair, spot, tip, tip_words: [day, sum], look: l, x, y, w, h, xs: Vec.new<f32>(), ys: Vec.new<f32>(), slopes: Vec.new<f32>(), today: 0u64, at: 0u64 }
+    c.set(mut t, mut images, values, past)
+    c
+}
+
+/// How steep the line is at each place, so that it goes through all of them
+/// and never higher or lower than they are: where they turn it is level.
+fn steepness(xs: Vec<f32>, ys: Vec<f32>) -> Vec<f32> {
+    let n = xs.len()
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let back = if i > 0u64 { (ys[i] - ys[i - 1u64]) / (xs[i] - xs[i - 1u64]) } else { 0.0 }
+        let on = if i + 1u64 < n { (ys[i + 1u64] - ys[i]) / (xs[i + 1u64] - xs[i]) } else { 0.0 }
+        out.push(if i == 0u64 { on } else if i + 1u64 == n { back } else if back * on <= 0.0 { 0.0 } else { 2.0 * back * on / (back + on) })
+    }
+    out
+}
+
+/// Show other values.
+pub fn Trend.set(mut c: Trend, mut t: ovel.core.Tree, mut images: ovel.image.Images, values: [f32], past: u64) requires values.len() >= 2u64 && past > 0u64 && past <= values.len() {
+    let (low, high) = (known(values[0]), known(values[0]))
+    for v in values {
+        low = std.f32.min(low, known(v))
+        high = std.f32.max(high, known(v))
+    }
+    let room = std.f32.max((high - low) * TREND_ROOM, 0.0001)
+    c.xs.clear()
+    c.ys.clear()
+    let step = c.w / (values.len() - 1u64).to_f32()
+    for i in 0..values.len() {
+        c.xs.push(step * i.to_f32())
+        c.ys.push(c.h * (high + room - known(values[i])) / (high - low + 2.0 * room))
+    }
+    c.slopes = steepness(c.xs, c.ys)
+    c.today = past - 1u64
+    c.draw(mut t)
+    c.shade(mut t, mut images)
+    c.leave(mut t)
+}
+
+/// The height of the line at `x` units from its left, between its places.
+pub fn Trend.height_at(c: Trend, x: f32) -> f32 {
+    let n = c.xs.len()
+    let step = c.w / (n - 1u64).to_f32()
+    let i = std.num.min(std.f32.clamp(x / step, 0.0, 1000000.0).to_u64(), n - 2u64)
+    let k = std.f32.clamp((x - c.xs[i]) / step, 0.0, 1.0)
+    let (a, b) = (c.ys[i], c.ys[i + 1u64])
+    let (p, q) = (c.slopes[i] * step, c.slopes[i + 1u64] * step)
+    let back = 1.0 - k
+    a * (1.0 + 2.0 * k) * back * back + p * k * back * back + b * k * k * (3.0 - 2.0 * k) - q * k * k * back
+}
+
+fn Trend.draw(c: Trend, mut t: ovel.core.Tree) {
+    let pt = c.look.pt
+    let off = TREND_LINE * pt
+    let s = ovel.path.Shape.new()
+    s.move_to(off, c.ys[0])
+    for i in 0..c.today {
+        let third = (c.xs[i + 1u64] - c.xs[i]) / 3.0
+        s.cubic_to(off + c.xs[i] + third, c.ys[i] + c.slopes[i] * third, off + c.xs[i + 1u64] - third, c.ys[i + 1u64] - c.slopes[i + 1u64] * third, off + c.xs[i + 1u64], c.ys[i + 1u64])
+    }
+    let p = ovel.path.Path.new()
+    if c.today > 0u64 { p.shape(s, c.w + 2.0 * off, c.h, c.w + 2.0 * off, c.h, TREND_LINE * pt) }
+    t.set_path(c.line, p)
+    // Dots at even steps along the way, not along the axis.
+    p.clear()
+    let end = c.xs.len() - 1u64
+    let (px, py) = (c.xs[c.today], c.ys[c.today])
+    let gone: f32 = 0.0
+    let next = (0.5 * TREND_TODAY + 0.5 * TREND_STEP) * pt
+    let x = px
+    while x < c.w {
+        x = x + 0.25 * pt
+        let y = c.height_at(x)
+        gone = gone + ((x - px) * (x - px) + (y - py) * (y - py)).sqrt()
+        px = x
+        py = y
+        if gone >= next && x < c.w - 0.5 * TREND_END * pt {
+            p.sector(x, y, 0.0, 0.5 * TREND_DOT * pt, 0.0, 1.0)
+            next = next + TREND_STEP * pt
+        }
+    }
+    t.set_path(c.dots, p)
+    let now = c.today < end
+    for (k, i) in [(0u64, end), (1u64, end), (2u64, c.today), (3u64, c.today)] { c.put(mut t, c.marks[k], i) }
+    t.set_visible(c.marks[0], now)
+    t.set_visible(c.marks[1], now)
+}
+
+/// Put the middle of `id` on value `i`.
+fn Trend.put(c: Trend, mut t: ovel.core.Tree, id: u32, i: u64) {
+    let k = id.to_u64()
+    t.move_to(id, c.x + c.xs[i] - 0.5 * t.w[k], c.y + c.ys[i] - 0.5 * t.h[k])
+}
+
+/// The area under what was, its color gone at the foot.
+fn Trend.shade(c: Trend, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let px = images.remove(t.image_of(c.area))
+    px.clear()
+    let wide = c.xs[c.today]
+    t.set_visible(c.area, wide > 0.0)
+    if wide <= 0.0 { return }
+    let _ = t.set_rect(c.area, c.x, c.y, wide, c.h)
+    let (w, h) = (std.num.clamp((wide * t.zoom).round().to_u64(), 1u64, 4096u64), std.num.clamp((c.h * t.zoom).round().to_u64(), 1u64, 4096u64))
+    let tops = Vec.with_capacity<f32>(w)
+    for i in 0..w { tops.push(c.height_at((i.to_f32() + 0.5) * wide / w.to_f32()) * h.to_f32() / c.h) }
+    for j in 0..h {
+        let a = TREND_AREA * 255.0 * (1.0 - (j.to_f32() + 0.5) / h.to_f32())
+        for i in 0..w { px.push(ovel.display.with_alpha(c.look.fill, (a * clamp01(j.to_f32() + 1.0 - tops[i]) + 0.5).to_u32())) }
+    }
+    t.set_image(c.area, images.add(w.to_u32(), h.to_u32(), px))
+}
+
+/// The value nearest to `px` on the screen.
+pub fn Trend.index_at(c: Trend, t: ovel.core.Tree, px: f32) -> u64 {
+    let v = t.layer_view(t.layer_ids[c.view.to_u64()])
+    let n = c.xs.len() - 1u64
+    std.f32.clamp(((px + v.dx - c.x) / c.w * n.to_f32()).round(), 0.0, n.to_f32()).to_u64()
+}
+
+/// Point at value `i` with a card that says `day` and `sum`, as the pointer
+/// goes over the trend or a finger rests on it.
+pub fn Trend.look_at(mut c: Trend, mut t: ovel.core.Tree, i: u64, day: str, sum: str) requires i < c.xs.len() {
+    let l = c.look
+    c.at = i
+    let pad = 12.0 * l.pt
+    let w = std.f32.max(words_width(t, l, TAG, day), words_width(t, l, LABEL, sum)) + 2.0 * pad
+    let x = c.x + c.xs[i]
+    // Beside the line, on the side that has the room.
+    let left = if x + pad + w <= c.x + c.w { x + pad } else { x - pad - w }
+    let _ = t.set_rect(c.tip, left, c.y, w, t.h[c.tip.to_u64()])
+    put_words(mut t, c.tip_words[0], l, TAG, day, left + pad, c.y + 13.0 * l.pt, START)
+    put_words(mut t, c.tip_words[1], l, LABEL, sum, left + pad, c.y + 29.0 * l.pt, START)
+    t.move_to(c.hair, x - 0.5 * t.w[c.hair.to_u64()], c.y)
+    c.put(mut t, c.spot, i)
+    for id in [c.hair, c.spot, c.tip] { t.set_visible(id, true) }
+}
+
+/// The pointer is away.
+pub fn Trend.leave(mut c: Trend, mut t: ovel.core.Tree) {
+    c.at = c.xs.len()
+    for id in [c.hair, c.spot, c.tip] { t.set_visible(id, false) }
+}

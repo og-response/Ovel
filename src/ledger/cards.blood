@@ -1,0 +1,110 @@
+/// Cards: rows of what was paid, accounts side by side, a goal.
+namespace ovel.ledger
+
+/// The heading over a card, and a word at its other end; "" for none.
+pub fn section(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, title: str, more: str, x: f32, y: f32, w: f32) {
+    let inset = 12.0 * l.pt
+    let _ = words(mut t, parent, layer, l, LABEL, title, x + inset, y + 10.0 * l.pt, START, l.text)
+    if more.len() > 0u64 { let _ = words(mut t, parent, layer, l, LABEL, more, x + w - inset, y + 10.0 * l.pt, END, l.accent) }
+}
+
+/// The height of a row, in points.
+pub const ROW_H: f32 = 64.0
+
+/// A line of a list: a tile, a name over a note, and an amount.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    /// Over the whole row; it takes the focus and the clicks.
+    node: u32
+    tile: Tile
+    name: u32
+    note: u32
+    amount: u32
+}
+
+/// What a row says.
+pub struct RowText {
+    name: str
+    note: str
+    amount: str
+    /// The amount came in: it has the color of that.
+    came: bool = false
+}
+
+/// A row over `w` units of a card from (`x`, `y`) on. A line parts it from
+/// the next one unless it is the `last`.
+pub fn row(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, base: u32, code: u8, says: RowText, x: f32, y: f32, w: f32, last: bool) -> Row requires w > 0.0 {
+    let pt = l.pt
+    let h = ROW_H * pt
+    let node = plate(mut t, parent, layer, l, 0u32, x, y, w, h, 0.0)
+    t.set_focusable(node, true)
+    let mark = tile(mut t, mut images, mut made, node, layer, l, base, code, x + 12.0 * pt, y + 10.0 * pt, 44.0 * pt)
+    let left = x + 68.0 * pt
+    let right = x + w - 16.0 * pt
+    let sum = words(mut t, node, layer, l, HEADLINE, says.amount, right, y + 0.5 * h, END, if says.came { l.income } else { l.text })
+    let room = right - words_width(t, l, HEADLINE, says.amount) - 10.0 * pt - left
+    let name = words(mut t, node, layer, l, BODY, fitted(t, l, BODY, says.name, room), left, y + 22.0 * pt, START, l.text)
+    let note = words(mut t, node, layer, l, CAPTION, fitted(t, l, CAPTION, says.note, room), left, y + 43.0 * pt, START, l.text2)
+    for id in [mark.plate, sum, name, note] { t.set_paint_only(id, true) }
+    if !last {
+        let _ = t.add_node(node, ovel.core.KIND_BOX, layer, left, y + h - 1.0 / t.zoom, x + w - left, 1.0 / t.zoom, l.line, l.text)
+    }
+    Row { node, tile: mark, name, note, amount: sum }
+}
+
+/// An account as a card of its own, 128 x 100 points, in a row of them.
+pub fn account_card(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, base: u32, code: u8, name: str, sum: str, x: f32, y: f32) -> u32 {
+    let pt = l.pt
+    let node = card(mut t, parent, layer, l, x, y, 128.0 * pt, 100.0 * pt)
+    t.set_focusable(node, true)
+    let mark = tile(mut t, mut images, mut made, node, layer, l, base, code, x + 14.0 * pt, y + 14.0 * pt, 30.0 * pt)
+    let a = words(mut t, node, layer, l, CAPTION, fitted(t, l, CAPTION, name, 100.0 * pt), x + 14.0 * pt, y + 60.0 * pt, START, l.text2)
+    let b = words(mut t, node, layer, l, HEADLINE, fitted(t, l, HEADLINE, sum, 104.0 * pt), x + 14.0 * pt, y + 80.0 * pt, START, l.text)
+    for id in [mark.plate, a, b] { t.set_paint_only(id, true) }
+    node
+}
+
+/// What is put by for something: how much of it, and when it will be there.
+pub struct Goal {
+    node: u32
+    bar: PaceBar
+    percent: u32
+    look: Look
+    /// Where the percent ends.
+    right: f32
+    y: f32
+}
+
+/// The height of a goal, in points.
+pub const GOAL_H: f32 = 108.0
+
+/// A goal card over `w` units: `saved` of 1 is there, `of` says it in words
+/// and `when` what is to be expected.
+pub fn goal(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, base: u32, code: u8, name: str, of: str, when: str, saved: f32, x: f32, y: f32, w: f32) -> Goal requires w > 60.0 * l.pt {
+    let pt = l.pt
+    let node = card(mut t, parent, layer, l, x, y, w, GOAL_H * pt)
+    let _ = tile(mut t, mut images, mut made, node, layer, l, base, code, x + 16.0 * pt, y + 14.0 * pt, 36.0 * pt)
+    let room = w - 120.0 * pt
+    let _ = words(mut t, node, layer, l, LABEL, fitted(t, l, LABEL, name, room), x + 62.0 * pt, y + 23.0 * pt, START, l.text)
+    let _ = words(mut t, node, layer, l, CAPTION, fitted(t, l, CAPTION, of, room), x + 62.0 * pt, y + 42.0 * pt, START, l.text2)
+    let percent = words(mut t, node, layer, l, LABEL, "", x + w - 16.0 * pt, y + 32.0 * pt, END, l.text)
+    let bar = pace_bar(mut t, node, layer, l, pace(saved, 0.0, 1.0, NO_TICK), x + 16.0 * pt, y + 64.0 * pt, w - 32.0 * pt, 6.0 * pt)
+    let _ = words(mut t, node, layer, l, CAPTION, fitted(t, l, CAPTION, when, w - 32.0 * pt), x + 16.0 * pt, y + 88.0 * pt, START, l.text2)
+    let g = Goal { node, bar, percent, look: l, right: x + w - 16.0 * pt, y: y + 32.0 * pt }
+    g.say(mut t, saved)
+    g
+}
+
+fn Goal.say(g: Goal, mut t: ovel.core.Tree, saved: f32) {
+    // Not "100 %" before it is all there.
+    let n = (clamp01(saved) * 100.0 + 0.001).floor().to_u64()
+    put_words(mut t, g.percent, g.look, LABEL, "${n}%", g.right, g.y, END)
+    t.set_fg(g.percent, if n >= 100u64 { g.look.income } else { g.look.text })
+}
+
+pub fn Goal.set(mut g: Goal, mut t: ovel.core.Tree, saved: f32) {
+    g.bar.set(mut t, pace(saved, 0.0, 1.0, NO_TICK))
+    g.say(mut t, saved)
+}
+
+pub fn Goal.tick(mut g: Goal, mut t: ovel.core.Tree, dt_s: f32) -> bool { g.bar.tick(mut t, dt_s) }

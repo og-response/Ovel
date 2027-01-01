@@ -6,7 +6,7 @@ What each part does, what it costs, and where it is. For a first look see the [R
 - **Text**: [font](#font), [TrueType](#truetype), [wrapping and editing](#wrapping-and-editing), [icons](#icons), [zoom](#zoom)
 - **Drawing**: [render](#render), [images](#images), [PNG](#png), [paths and gradients](#paths-and-gradients), [lines](#lines), [marks](#marks), [frosted glass](#frosted-glass), [depth](#depth), [the look](#the-look)
 - **Widgets**: [basic pieces](#basic-pieces), [controls](#controls), [inputs](#inputs), [fields that know what goes in](#fields-that-know-what-goes-in), [pickers](#pickers), [surfaces](#surfaces), [long lists](#long-lists), [display](#display), [color](#color), [sidebar](#sidebar), [dock](#dock), [what a window is made of](#what-a-window-is-made-of), [settings](#settings), [eased changes](#eased-changes), [motion](#motion)
-- **Content**: [charts](#charts), [dashboard](#dashboard), [chat](#chat), [markdown](#markdown), [around an assistant](#around-an-assistant), [streams, long lists and search](#streams-long-lists-and-search), [code editor](#code-editor), [diff](#diff), [code text](#code-text)
+- **Content**: [charts](#charts), [dashboard](#dashboard), [money](#money), [chat](#chat), [markdown](#markdown), [around an assistant](#around-an-assistant), [streams, long lists and search](#streams-long-lists-and-search), [code editor](#code-editor), [diff](#diff), [code text](#code-text)
 - **Effects**: [moving backgrounds](#moving-backgrounds), [letters and effects](#letters-and-effects), [living text](#living-text), [cards](#cards), [things that grow](#things-that-grow), [work that takes a while](#work-that-takes-a-while), [things that go by](#things-that-go-by), [a key and a blind](#a-key-and-a-blind), [around the pointer](#around-the-pointer), [around a sound](#around-a-sound), [on the way](#on-the-way), [small things of a day](#small-things-of-a-day)
 - **Windows**: [on any system](#on-any-system), [with Direct3D 11](#with-direct3d-11), [in a web page](#in-a-web-page)
 - **A whole app**: [a pen](#a-pen), [the calm look](#the-calm-look), [a log](#a-log), [the showcase](#the-showcase)
@@ -319,6 +319,22 @@ Panels in places side by side or under each other. A tab that is dragged goes am
 
 `card` with a soft shadow, `ring` (progress with the percent), `dial` (ticks and a value, turned by hand or keys), `counter` (a large number), `sparkline` (line over a filled area), `period_switch` and `levels` (upright sliders). A new value glides in; `tick` says whether it still moves, and a resting card costs nothing.
 
+### Money
+
+[`src/ledger/`](../src/ledger)
+
+The parts of an app about money, or about anything one has a limit of, all in `ovel.ledger`. A `look` holds the colors of one of six themes, in light or in dark, and how many units a point has; every part takes it, and `Look.theme` gives the rest of the kit the same colors.
+
+- [`look.blood`](../src/ledger/look.blood): `ground`, a screen lit in one color from its top, which goes over to another with `shine`; `card`, `words` in ten styles, and `foot`, where a screen fades out under what floats.
+- [`tiles.blood`](../src/ledger/tiles.blood): `tile`, a glossy square with a glyph. `tile_colors` makes its gradient, its glyph and its quiet form from one color, and a `Gloss` keeps one picture for each color and size, however many tiles show it. `tile_wheel` chooses one by a drag, a click or the arrows.
+- [`pace.blood`](../src/ledger/pace.blood): `pace_bar` and `pace_ring` show what is used, what is due and, as a tick, how much of the time is gone; past the limit a second lap begins in another color. `gauge` is the large ring with its figure.
+- [`figure.blood`](../src/ledger/figure.blood): `hero`, the one large figure of a screen, which rolls and gets smaller rather than be cut off; `trend`, a line of what there was and dots for what is expected, with a card under the pointer.
+- [`cards.blood`](../src/ledger/cards.blood): `row`, `account_card`, `goal` and the heading of a `section`.
+- [`entry.blood`](../src/ledger/entry.blood): `segments`, `tag`, buttons, a `keypad`, `floating_bar` and `undo`. An `Amount` is what the keypad types, in hundredths, and works out `+`, `−`, `×` and `÷` from left to right.
+- [`glyphs.blood`](../src/ledger/glyphs.blood): 27 filled glyphs as shapes, sharp at any size.
+
+What moves has a `tick` that says whether it still does, and a resting part writes nothing.
+
 ### Chat
 
 [`src/content/chat.blood`](../src/content/chat.blood)
@@ -538,7 +554,7 @@ To open the showcase in a window, drawn by the Direct3D 11 host:
 blood run ovel_vs_organza.main --release -- --window
 ```
 
-To see the kit as images, `gallery/` draws thirteen pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
+To see the kit as images, `gallery/` draws fourteen pages of its components, each in the bitmap font and in Inter at zoom 2, and writes them as PPM images to the folder you name:
 
 ```powershell
 blood run ovel_gallery.main --release -- C:\path\to\folder

@@ -1,0 +1,569 @@
+/// What one presses: the main button, chips, a switch of segments, a keypad
+/// with the amount it types, a bar that floats and a way back.
+namespace ovel.ledger
+
+// ------------------------------------------------------------------ press
+
+const PRESS_S: f32 = 0.16
+
+/// A node that gets a little smaller while it is pressed. It answers the
+/// press at once and eases back after it.
+@derive(Copy, Eq, Show)
+pub struct Push {
+    node: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// Its size while pressed, of 1, and its corners, of its height.
+    least: f32
+    round: f32
+    /// Its fill at rest and while pressed.
+    fill: u32
+    lit: u32
+    at: ovel.motion.Glide
+}
+
+fn push_of(t: ovel.core.Tree, node: u32, least: f32, lit: u32) -> Push {
+    let i = node.to_u64()
+    Push { node, x: t.x[i], y: t.y[i], w: t.w[i], h: t.h[i], least, round: t.radius[i] / std.f32.max(t.h[i], 0.001), fill: t.bg[i], lit, at: ovel.motion.glide(0.0, PRESS_S) }
+}
+
+fn Push.paint(p: Push, mut t: ovel.core.Tree) {
+    let k = 1.0 - (1.0 - p.least) * p.at.at
+    let (w, h) = (p.w * k, p.h * k)
+    let _ = t.set_rect(p.node, p.x + 0.5 * (p.w - w), p.y + 0.5 * (p.h - h), w, h)
+    t.set_radius(p.node, p.round * h)
+    t.set_bg(p.node, ovel.render.lerp_rgba(p.fill, p.lit, (p.at.at * 255.0 + 0.5).to_u32()))
+}
+
+pub fn Push.press(mut p: Push, mut t: ovel.core.Tree) {
+    p.at.jump(1.0)
+    p.paint(mut t)
+}
+
+pub fn Push.release(mut p: Push) { p.at.go(0.0) }
+
+pub fn Push.tick(mut p: Push, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if p.at.rests() { return false }
+    let moves = p.at.step(dt_s)
+    p.paint(mut t)
+    moves
+}
+
+/// The main button of a screen over `w` units, 56 points high. Its words say
+/// what will happen: "Save €24.90", not "Done".
+pub fn main_button(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, says: str, x: f32, y: f32, w: f32) -> Push {
+    capsule(mut t, parent, layer, l, HEADLINE, says, l.action, l.on_action, x, y, w, 56.0 * l.pt, 0.97)
+}
+
+/// A button that stands back, as on a card.
+pub fn second_button(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, says: str, x: f32, y: f32, w: f32) -> Push {
+    capsule(mut t, parent, layer, l, LABEL, says, l.tray, l.text, x, y, w, 48.0 * l.pt, 0.97)
+}
+
+fn capsule(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, style: Style, says: str, fill: u32, ink: u32, x: f32, y: f32, w: f32, h: f32, least: f32) -> Push {
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, fill, ink)
+    t.set_radius(id, 0.5 * h)
+    t.set_face(id, style.face)
+    t.set_text_size(id, text_k(t, l, style.face, style.size))
+    t.set_text(id, says)
+    push_of(t, id, least, mix(fill, l.text2, 0.14))
+}
+
+/// A round button of 44 points with a glyph; `lit` when it stands in the
+/// light of the ground, where it is glass.
+pub fn round_button(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, code: u8, x: f32, y: f32, lit: bool) -> u32 {
+    let side = 44.0 * l.pt
+    let id = if lit { pane(mut t, parent, layer, l, x, y, side, side) } else { plate(mut t, parent, layer, l, l.pill, x, y, side, side, 0.5 * side) }
+    t.set_focusable(id, true)
+    let _ = glyph(mut t, id, layer, code, x + 0.5 * side, y + 0.5 * side, 17.0 * l.pt, l.text)
+    id
+}
+
+// ------------------------------------------------------------------ chip
+
+/// A chip: a capsule with a glyph and a word, 36 points high.
+@derive(Copy, Eq, Show)
+pub struct Tag {
+    node: u32
+    glyph: u32
+    word: u32
+    w: f32
+    on: bool
+    look: Look
+}
+
+/// A chip from (`x`, `y`) on, as wide as its word. One that is `on` is filled.
+pub fn tag(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, code: u8, word: str, x: f32, y: f32, on: bool) -> Tag {
+    let h = 36.0 * l.pt
+    let w = words_width(t, l, LABEL, word) + 50.0 * l.pt
+    let node = plate(mut t, parent, layer, l, l.pill, x, y, w, h, 0.5 * h)
+    t.set_focusable(node, true)
+    let mark = glyph(mut t, node, layer, code, x + 21.0 * l.pt, y + 0.5 * h, 14.0 * l.pt, l.text)
+    let id = words(mut t, node, layer, l, LABEL, word, x + 34.0 * l.pt, y + 0.5 * h, START, l.text)
+    t.set_paint_only(id, true)
+    let c = Tag { node, glyph: mark, word: id, w, on: !on, look: l }
+    c.set(mut t, on)
+    c
+}
+
+pub fn Tag.set(mut c: Tag, mut t: ovel.core.Tree, on: bool) {
+    c.on = on
+    let l = c.look
+    t.set_bg(c.node, if on { l.action } else { l.pill })
+    for id in [c.glyph, c.word] { t.set_fg(id, if on { l.on_action } else { l.text }) }
+}
+
+pub fn Tag.on_click(mut c: Tag, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != c.node { return false }
+    c.set(mut t, !c.on)
+    true
+}
+
+// ------------------------------------------------------------------ segments
+
+/// Two to four choices in one track, with a raised thumb under the chosen one.
+pub struct Segments {
+    track: u32
+    shade: u32
+    thumb: u32
+    cells: Vec<u32>
+    names: Vec<u32>
+    chosen: u64
+    at: ovel.motion.Glide
+    look: Look
+}
+
+pub fn segments(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, names: [str], x: f32, y: f32, w: f32, h: f32, chosen: u64) -> Segments requires names.len() > 0u64 && chosen < names.len() && w > 0.0 && h > 6.0 * l.pt {
+    let track = plate(mut t, parent, layer, l, l.tray, x, y, w, h, 0.5 * h)
+    let inset = 3.0 * l.pt
+    let each = (w - 2.0 * inset) / names.len().to_f32()
+    let shade = shade_under(mut t, track, layer, l, (6.0, 2.0), if l.dark { 0u32 } else { 0x1414282Au32 }, x + inset, y + inset, each, h - 2.0 * inset)
+    let thumb = plate(mut t, track, layer, l, l.thumb, x + inset, y + inset, each, h - 2.0 * inset, 0.5 * h - inset)
+    let s = Segments { track, shade, thumb, cells: Vec.with_capacity<u32>(names.len()), names: Vec.with_capacity<u32>(names.len()), chosen, at: ovel.motion.glide(chosen.to_f32(), 0.22), look: l }
+    for i in 0..names.len() {
+        let left = x + inset + each * i.to_f32()
+        let cell = plate(mut t, track, layer, l, 0u32, left, y + inset, each, h - 2.0 * inset, 0.5 * h - inset)
+        t.set_focusable(cell, i == chosen)
+        let id = words(mut t, cell, layer, l, LABEL, names[i], left + 0.5 * each, y + 0.5 * h, MIDDLE, l.text2)
+        t.set_paint_only(id, true)
+        s.cells.push(cell)
+        s.names.push(id)
+    }
+    s.paint(mut t)
+    s
+}
+
+fn Segments.paint(s: Segments, mut t: ovel.core.Tree) {
+    let (l, first) = (s.look, s.cells[0].to_u64())
+    let x = t.x[first] + s.at.at * t.w[first]
+    t.move_to(s.thumb, x, t.y[first])
+    place_shade(mut t, s.shade, l, (6.0, 2.0), x, t.y[first], t.w[first], t.h[first])
+    for i in 0..s.names.len() { t.set_fg(s.names[i], mix(l.text2, l.text, 1.0 - std.f32.abs(s.at.at - i.to_f32()))) }
+}
+
+pub fn Segments.set(mut s: Segments, mut t: ovel.core.Tree, i: u64) requires i < s.cells.len() {
+    t.set_focusable(s.cells[s.chosen], false)
+    t.set_focusable(s.cells[i], true)
+    s.chosen = i
+    s.at.go(i.to_f32())
+}
+
+pub fn Segments.tick(mut s: Segments, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if s.at.rests() { return false }
+    let moves = s.at.step(dt_s)
+    s.paint(mut t)
+    moves
+}
+
+pub fn Segments.on_click(mut s: Segments, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = index_of(s.cells, node)
+    if i == s.cells.len() { return false }
+    s.set(mut t, i)
+    true
+}
+
+pub fn Segments.on_key(mut s: Segments, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let .Some(i) = step_to(index_of(s.cells, st.focused), s.cells.len(), key) else { return false }
+    s.set(mut t, i)
+    st.focus(s.cells[i])
+    true
+}
+
+// ------------------------------------------------------------------ amount
+
+/// From here on an amount takes no more digits before its decimal sign.
+const ENOUGH: i64 = 1000000i64
+
+/// An amount that is typed, in hundredths. A sign between two numbers works
+/// them out from left to right, as a pocket calculator does.
+@derive(Copy, Eq, Show)
+pub struct Amount {
+    /// What was there before the sign, and the sign; 0 for none.
+    before: i64
+    sign: u8
+    /// The number being typed: its digits, of them after the decimal sign,
+    /// whether that was typed, and whether anything was.
+    typed: i64
+    parts: u8
+    point: bool
+    begun: bool
+}
+
+pub const PLUS_SIGN: u8 = 43u8
+pub const MINUS_SIGN: u8 = 45u8
+pub const TIMES_SIGN: u8 = 42u8
+pub const OVER_SIGN: u8 = 47u8
+pub const POINT: u8 = 46u8
+pub const RUB_OUT: u8 = 8u8
+
+pub fn Amount.none() -> Amount { Amount { before: 0i64, sign: 0u8, typed: 0i64, parts: 0u8, point: false, begun: false } }
+
+/// The number being typed, in hundredths.
+fn Amount.now(a: Amount) -> i64 {
+    if a.parts == 0u8 { a.typed * 100i64 } else if a.parts == 1u8 { a.typed * 10i64 } else { a.typed }
+}
+
+/// What all that was typed comes to, in hundredths.
+pub fn Amount.value(a: Amount) -> i64 {
+    if a.sign == 0u8 { return a.now() }
+    if !a.begun { return a.before }
+    let (p, q) = (a.before.to_f64(), a.now().to_f64())
+    let v = if a.sign == PLUS_SIGN { p + q } else if a.sign == MINUS_SIGN { p - q } else if a.sign == TIMES_SIGN { p * q / 100.0 } else if q != 0.0 { p / q * 100.0 } else { p }
+    std.f64.clamp(v, -99999999999.0, 99999999999.0).round().to_i64()
+}
+
+/// Take a key: a digit from 48 on, `POINT`, one of the signs or `RUB_OUT`.
+/// False when it changes nothing.
+pub fn Amount.on_key(mut a: Amount, key: u8) -> bool {
+    if key >= 48u8 && key <= 57u8 {
+        if a.parts >= 2u8 { return false }
+        if !a.point && a.typed >= ENOUGH { return false }
+        a.typed = a.typed * 10i64 + (key - 48u8).to_i64()
+        a.begun = true
+        if a.point { a.parts = a.parts + 1u8 }
+    } else if key == POINT {
+        if a.point { return false }
+        a.point = true
+        a.begun = true
+    } else if key == PLUS_SIGN || key == MINUS_SIGN || key == TIMES_SIGN || key == OVER_SIGN {
+        if !a.begun && a.sign == 0u8 { return false }
+        let v = a.value()
+        a = Amount { before: v, sign: key, ..Amount.none() }
+    } else if key == RUB_OUT {
+        if !a.begun {
+            if a.sign == 0u8 { return false }
+            a = Amount.of(a.before)
+        } else if a.parts > 0u8 {
+            a.parts = a.parts - 1u8
+            a.typed = a.typed / 10i64
+        } else if a.point {
+            a.point = false
+            a.begun = a.typed > 0i64
+        } else {
+            a.typed = a.typed / 10i64
+            a.begun = a.typed > 0i64
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+/// An amount that is there already, in hundredths.
+pub fn Amount.of(hundredths: i64) -> Amount {
+    let v = std.num.max(hundredths, 0i64)
+    if v % 100i64 == 0i64 { return Amount { typed: v / 100i64, begun: v > 0i64, ..Amount.none() } }
+    Amount { typed: v, parts: 2u8, point: true, begun: true, ..Amount.none() }
+}
+
+/// What was typed, as it was typed, with `unit` before it.
+pub fn Amount.shown(a: Amount, unit: str) -> str {
+    let whole = if a.parts == 0u8 { a.typed } else if a.parts == 1u8 { a.typed / 10i64 } else { a.typed / 100i64 }
+    let s = if a.sign == 0u8 { unit.clone() } else { "${money(a.before, unit)} ${sign_of(a.sign)} " }
+    if a.begun || a.sign == 0u8 { s = "${s}${grouped(whole)}" }
+    if a.point { s = "${s}." }
+    if a.parts == 1u8 { s = "${s}${a.typed % 10i64}" }
+    if a.parts == 2u8 { s = "${s}${a.typed / 10i64 % 10i64}${a.typed % 10i64}" }
+    s
+}
+
+fn sign_of(sign: u8) -> str {
+    if sign == PLUS_SIGN { "+" } else if sign == MINUS_SIGN { "\u{2212}" } else if sign == TIMES_SIGN { "\u{D7}" } else { "\u{F7}" }
+}
+
+/// `n` with a comma after each three digits.
+fn grouped(n: i64) -> str {
+    let digits = "${n}"
+    let b: [u8] = digits
+    let out = Vec.with_capacity<u8>(b.len() + 4u64)
+    for i in 0..b.len() {
+        if i > 0u64 && (b.len() - i) % 3u64 == 0u64 { out.push(44u8) }
+        out.push(b[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Hundredths as an amount with `unit` before it; whole ones have no decimals.
+pub fn money(hundredths: i64, unit: str) -> str {
+    let low = hundredths < 0i64
+    let v = if low { -hundredths } else { hundredths }
+    let cents = v % 100i64
+    let sign = if low { "\u{2212}" } else { "" }
+    if cents == 0i64 { return "${sign}${unit}${grouped(v / 100i64)}" }
+    "${sign}${unit}${grouped(v / 100i64)}.${cents / 10i64}${cents % 10i64}"
+}
+
+// ------------------------------------------------------------------ keypad
+
+/// The keys from the top left on: what they type and what is on them.
+const KEYS: [(u8, str); 16] = [
+    (49u8, "1"), (50u8, "2"), (51u8, "3"), (47u8, "\u{F7}"),
+    (52u8, "4"), (53u8, "5"), (54u8, "6"), (42u8, "\u{D7}"),
+    (55u8, "7"), (56u8, "8"), (57u8, "9"), (45u8, "\u{2212}"),
+    (46u8, "."), (48u8, "0"), (8u8, ""), (43u8, "+"),
+]
+/// A key's height, the gap between two and its corners, in points.
+const KEY_H: f32 = 48.0
+const KEY_GAP: f32 = 8.0
+const KEY_ROUND: f32 = 16.0
+pub const KEYPAD_H: f32 = 216.0
+/// Seconds until a held key repeats, and between two times.
+const HOLD_S: f32 = 0.42
+const AGAIN_S: f32 = 0.085
+
+/// Digits, signs and a key that rubs out. A key answers when it goes down.
+pub struct Keypad {
+    /// Takes the focus: what is typed then is for the keypad.
+    node: u32
+    keys: Vec<Push>
+    /// The key that is down, or their number, and how long until it repeats.
+    down: u64
+    wait: f32
+}
+
+pub fn keypad(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, x: f32, y: f32, w: f32) -> Keypad requires w > 3.0 * KEY_GAP * l.pt {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, KEYPAD_H * l.pt, 0u32, l.text)
+    t.set_focusable(node, true)
+    let (gap, h) = (KEY_GAP * l.pt, KEY_H * l.pt)
+    let each = (w - 3.0 * gap) / 4.0
+    let p = Keypad { node, keys: Vec.with_capacity<Push>(16u64), down: 16u64, wait: 0.0 }
+    for i in 0..16u64 {
+        let (kx, ky) = (x + (each + gap) * (i % 4u64).to_f32(), y + (h + gap) * (i / 4u64).to_f32())
+        let signs = i % 4u64 == 3u64
+        let fill = if signs { l.tray } else { l.pill }
+        if !signs { let _ = shade_under(mut t, node, layer, l, (8.0, 2.0), if l.dark { 0u32 } else { 0x14142812u32 }, kx, ky, each, h) }
+        let id = t.add_node(node, ovel.core.KIND_BUTTON, layer, kx, ky, each, h, fill, l.text)
+        t.set_radius(id, KEY_ROUND * l.pt)
+        t.set_focusable(id, false)
+        t.set_face(id, KEY.face)
+        t.set_text_size(id, text_k(t, l, KEY.face, KEY.size))
+        t.set_text(id, KEYS[i].1)
+        if KEYS[i].0 == RUB_OUT { let _ = glyph(mut t, id, layer, ERASE, kx + 0.5 * each, ky + 0.5 * h, 24.0 * l.pt, l.text) }
+        p.keys.push(push_of(t, id, 0.88, mix(fill, l.text, 0.1)))
+    }
+    p
+}
+
+/// The key that is now down on `node`, for `Amount.on_key`.
+pub fn Keypad.on_press(mut p: Keypad, mut t: ovel.core.Tree, node: u32) -> Option<u8> {
+    for i in 0..p.keys.len() {
+        if p.keys[i].node == node {
+            p.hit(mut t, i)
+            p.down = i
+            p.wait = HOLD_S
+            return .Some(KEYS[i].0)
+        }
+    }
+    .None
+}
+
+fn Keypad.hit(mut p: Keypad, mut t: ovel.core.Tree, i: u64) {
+    let k = p.keys[i]
+    k.press(mut t)
+    p.keys[i] = k
+}
+
+/// The pointer came up, or was lost.
+pub fn Keypad.on_release(mut p: Keypad) {
+    if p.down < p.keys.len() {
+        let k = p.keys[p.down]
+        k.release()
+        p.keys[p.down] = k
+    }
+    p.down = p.keys.len()
+}
+
+/// Character `code` was typed while the keypad has the focus: its key moves,
+/// and what it types comes back.
+pub fn Keypad.on_type(mut p: Keypad, mut t: ovel.core.Tree, code: u32) -> Option<u8> {
+    let c = if code == 44u32 { 46u32 } else { code }
+    for i in 0..p.keys.len() {
+        if KEYS[i].0.to_u32() == c {
+            p.hit(mut t, i)
+            let k = p.keys[i]
+            k.release()
+            p.keys[i] = k
+            return .Some(KEYS[i].0)
+        }
+    }
+    .None
+}
+
+/// Moves the keys on. What comes back is a key that is held and typed again:
+/// only the one that rubs out is.
+pub fn Keypad.tick(mut p: Keypad, mut t: ovel.core.Tree, dt_s: f32) -> (bool, Option<u8>) {
+    let moves = false
+    for i in 0..p.keys.len() {
+        if p.keys[i].at.rests() { continue }
+        let k = p.keys[i]
+        if k.tick(mut t, dt_s) { moves = true }
+        p.keys[i] = k
+    }
+    if p.down >= p.keys.len() || KEYS[p.down].0 != RUB_OUT { return (moves, .None) }
+    p.wait = p.wait - dt_s
+    if p.wait > 0.0 { return (true, .None) }
+    p.wait = AGAIN_S
+    (true, .Some(RUB_OUT))
+}
+
+// ------------------------------------------------------------------ floating bar
+
+/// The three things a screen is for, in glass over its foot. The one in the
+/// middle is the main one.
+pub struct FloatingBar {
+    pane: u32
+    /// The buttons from the left on.
+    nodes: [u32; 3]
+    main: Push
+}
+
+/// The bar's height, in points; a screen under it keeps 130 free at its end.
+pub const BAR_H: f32 = 66.0
+
+/// A floating bar with its middle at `x` and its top at `y`.
+pub fn floating_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, codes: [u8; 3], x: f32, y: f32) -> FloatingBar {
+    let pt = l.pt
+    let (w, h) = (204.0 * pt, BAR_H * pt)
+    let left = x - 0.5 * w
+    let _ = shade_under(mut t, parent, layer, l, DEEP_SHADE, l.deep_shade, left, y, w, h)
+    let glass = pane(mut t, parent, layer, l, left, y, w, h)
+    let nodes = [NO_NODE; 3]
+    for i in 0..3u64 {
+        let mid = i == 1u64
+        let side = if mid { 52.0 * pt } else { 44.0 * pt }
+        let cx = x + (i.to_f32() - 1.0) * 72.0 * pt
+        nodes[i] = plate(mut t, glass, layer, l, if mid { l.action } else { 0u32 }, cx - 0.5 * side, y + 0.5 * (h - side), side, side, 0.5 * side)
+        t.set_focusable(nodes[i], true)
+        let _ = glyph(mut t, nodes[i], layer, codes[i], cx, y + 0.5 * h, 22.0 * pt, if mid { l.on_action } else { l.text })
+    }
+    FloatingBar { pane: glass, nodes, main: push_of(t, nodes[1], 0.94, l.action) }
+}
+
+pub fn FloatingBar.on_press(mut b: FloatingBar, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == b.main.node { b.main.press(mut t) }
+    b.button_of(node) < 3u64
+}
+
+pub fn FloatingBar.on_release(mut b: FloatingBar) { b.main.release() }
+
+/// The button that `node` is, or 3.
+pub fn FloatingBar.button_of(b: FloatingBar, node: u32) -> u64 {
+    for i in 0..3u64 { if b.nodes[i] == node { return i } }
+    3u64
+}
+
+pub fn FloatingBar.tick(mut b: FloatingBar, mut t: ovel.core.Tree, dt_s: f32) -> bool { b.main.tick(mut t, dt_s) }
+
+// ------------------------------------------------------------------ undo
+
+const UNDO_S: f32 = 3.0
+/// How far under its place it starts, in points.
+const UNDO_RISE: f32 = 90.0
+
+/// A way back in the place of "Are you sure?": what was done and a button
+/// that takes it back, for a few seconds.
+pub struct Undo {
+    root: u32
+    word: u32
+    button: u32
+    layer: u16
+    look: Look
+    x: f32
+    y: f32
+    at: ovel.visual.Spring
+    moved: f32
+    /// Seconds it stays; 0 when it is away.
+    left: f32
+    /// What was done is now for good.
+    final_: bool
+}
+
+/// An undo toast over `w` units from (`x`, `y`) on, 56 points high. It is
+/// away until `show`. Create it after all that it may cover.
+pub fn undo(mut t: ovel.core.Tree, parent: u32, outer: u16, l: Look, x: f32, y: f32, w: f32) -> Undo requires w > 0.0 {
+    let h = 56.0 * l.pt
+    // It moves as what is in a scroll view does: nothing in it is written.
+    let out = (DEEP_SHADE.0 + DEEP_SHADE.1) * l.pt
+    let root = t.add_node(parent, ovel.core.KIND_SCROLL, outer, x - out, y - out, w + 2.0 * out, h + out + UNDO_RISE * l.pt, 0u32, l.text)
+    let layer = t.add_scroll_layer(root)
+    let _ = shade_under(mut t, root, layer, l, DEEP_SHADE, l.deep_shade, x, y, w, h)
+    let body = plate(mut t, root, layer, l, l.raised, x, y, w, h, 0.5 * h)
+    let _ = glyph(mut t, body, layer, CHECK, x + 28.0 * l.pt, y + 0.5 * h, 17.0 * l.pt, l.spent)
+    let word = words(mut t, body, layer, l, LABEL, "", x + 48.0 * l.pt, y + 0.5 * h, START, l.text)
+    let bw = words_width(t, l, LABEL, "Undo") + 28.0 * l.pt
+    let b = capsule(mut t, body, layer, l, LABEL, "Undo", l.soft, l.accent, x + w - bw - 11.0 * l.pt, y + 11.0 * l.pt, bw, 34.0 * l.pt, 0.97)
+    t.set_visible(root, false)
+    Undo { root, word, button: b.node, layer, look: l, x, y, at: ovel.cards.spring(0.0, 0.32, 0.14), moved: 0.0, left: 0.0, final_: false }
+}
+
+/// Say what was done. Something that could still be taken back is for good now.
+pub fn Undo.show(mut u: Undo, mut t: ovel.core.Tree, done: str) {
+    u.final_ = u.final_ || u.left > 0.0
+    let h = 56.0 * u.look.pt
+    put_words(mut t, u.word, u.look, LABEL, fitted(t, u.look, LABEL, done, t.x[u.button.to_u64()] - u.x - 60.0 * u.look.pt), u.x + 48.0 * u.look.pt, u.y + 0.5 * h, START)
+    u.left = UNDO_S
+    u.at.set_target(1.0)
+    t.set_visible(u.root, true)
+    u.paint(mut t)
+}
+
+fn Undo.paint(mut u: Undo, mut t: ovel.core.Tree) {
+    let down = UNDO_RISE * u.look.pt * (1.0 - u.at.value)
+    t.scroll_layer(u.layer, 0.0, u.moved - down)
+    u.moved = down
+    t.set_opacity(u.root, clamp01(u.at.value))
+}
+
+/// True when the click takes it back: the host does that.
+pub fn Undo.on_click(mut u: Undo, node: u32) -> bool {
+    if node != u.button || u.left <= 0.0 { return false }
+    u.left = 0.0
+    u.at.set_target(0.0)
+    true
+}
+
+/// `held` while the pointer is on it: it waits then.
+pub fn Undo.tick(mut u: Undo, mut t: ovel.core.Tree, dt_s: f32, held: bool) -> bool {
+    if u.left > 0.0 && !held {
+        u.left = u.left - dt_s
+        if u.left <= 0.0 {
+            u.left = 0.0
+            u.final_ = true
+            u.at.set_target(0.0)
+        }
+    }
+    let was = u.at.value
+    let moves = ovel.cards.step(mut u.at, dt_s, 0.002)
+    if u.at.value != was { u.paint(mut t) }
+    if !moves && u.left <= 0.0 { t.set_visible(u.root, false) }
+    moves || u.left > 0.0
+}
+
+/// True once after what was done has become final.
+pub fn Undo.take_final(mut u: Undo) -> bool {
+    let was = u.final_
+    u.final_ = false
+    was
+}

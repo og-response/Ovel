@@ -1,0 +1,315 @@
+/// Pace: how much is used next to how much of the time is gone, on a bar and
+/// on a ring. Both say the same with the same marks: a fill, an outline for
+/// what is still to come, a tick for today, and a second lap past the limit.
+namespace ovel.ledger
+
+/// The tick, the free space on both sides of it, how far it stands out, and
+/// the outline of what is planned, in points.
+const TICK_W: f32 = 3.0
+const TICK_GAP: f32 = 2.0
+const TICK_OUT: f32 = 4.0
+const OUTLINE: f32 = 2.0
+/// The alpha of the track under a second lap.
+const SECOND_LAP: u32 = 56u32
+/// No tick.
+pub const NO_TICK: f32 = -1.0
+
+/// What a bar or a ring shows, each a share of the limit, or of the time.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    used: f32
+    /// What is not used yet but will be.
+    planned: f32 = 0.0
+    /// How much of the time is gone, or `NO_TICK`.
+    gone: f32 = -1.0
+}
+
+/// `used` and `planned` of `limit`, when `gone` of the time is gone.
+pub fn pace(used: f32, planned: f32, limit: f32, gone: f32) -> Pace {
+    if !(limit > 0.0) { return Pace { used: if used > 0.0 { 1.0 } else { 0.0 }, gone } }
+    Pace { used: std.f32.clamp(known(used / limit), 0.0, 99.0), planned: std.f32.clamp(known(planned / limit), 0.0, 99.0), gone: if gone >= 0.0 { clamp01(gone) } else { NO_TICK } }
+}
+
+fn known(v: f32) -> f32 { if v == v { v } else { 0.0 } }
+
+/// The pace on its way: both shares glide, and the tick is where it is.
+struct Going {
+    used: ovel.visual.Spring
+    whole: ovel.visual.Spring
+    gone: f32
+}
+
+fn going(p: Pace) -> Going {
+    Going { used: ovel.cards.spring(p.used, 0.32, 0.14), whole: ovel.cards.spring(p.used + p.planned, 0.32, 0.14), gone: p.gone }
+}
+
+fn Going.go(mut g: Going, p: Pace) {
+    g.used.set_target(p.used)
+    g.whole.set_target(p.used + p.planned)
+    g.gone = p.gone
+}
+
+fn Going.step(mut g: Going, dt_s: f32) -> bool {
+    let a = ovel.cards.step(mut g.used, dt_s, 0.0005)
+    let b = ovel.cards.step(mut g.whole, dt_s, 0.0005)
+    a || b
+}
+
+// ------------------------------------------------------------------ bar
+
+/// The part from `a` to `b` of a bar with round ends that goes from `lo` to
+/// `hi` and is `h` high from `top` on.
+fn slab(mut p: ovel.path.Path, lo: f32, hi: f32, a: f32, b: f32, top: f32, h: f32) {
+    let (from, to) = (std.f32.max(a, lo), std.f32.min(b, hi))
+    if h <= 0.0 || to - from < 0.01 { return }
+    let r = 0.5 * std.f32.min(h, hi - lo)
+    let bend: u64 = 10u64
+    let xs = Vec.with_capacity<f32>(2u64 * bend + 4u64)
+    xs.push(from)
+    for i in 0..=bend {
+        let x = lo + r * (1.0 - (1.5707964 * i.to_f32() / bend.to_f32()).cos())
+        if x > from && x < to { xs.push(x) }
+    }
+    for i in 0..=bend {
+        let x = hi - r * (1.0 - (1.5707964 * (bend - i).to_f32() / bend.to_f32()).cos())
+        if x > from && x < to && x > xs[xs.len() - 1u64] { xs.push(x) }
+    }
+    xs.push(to)
+    let mid = top + 0.5 * h
+    for x in xs { p.point(x, mid + half_at(x, lo, hi, r, h)) }
+    for i in 0..xs.len() {
+        let x = xs[xs.len() - 1u64 - i]
+        p.point(x, mid - half_at(x, lo, hi, r, h))
+    }
+    p.close()
+}
+
+/// Half of the bar's height at `x`.
+fn half_at(x: f32, lo: f32, hi: f32, r: f32, h: f32) -> f32 {
+    let d = std.f32.max(r - std.f32.min(x - lo, hi - x), 0.0)
+    std.f32.max(r * r - d * d, 0.0).sqrt() * (0.5 * h / r)
+}
+
+pub struct PaceBar {
+    /// Track, outline of what is planned, its inside, and the fill.
+    track: u32
+    plan: u32
+    hollow: u32
+    fill: u32
+    tick: u32
+    look: Look
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    at: Going
+    /// Kept between shapes, so that a warm frame allocates nothing.
+    path: ovel.path.Path
+}
+
+/// A bar `w` wide and `h` high, 8 points or, under a large figure, 12.
+pub fn pace_bar(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, p: Pace, x: f32, y: f32, w: f32, h: f32) -> PaceBar requires w > h && h > 0.0 {
+    let track = t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, w, h, 0u32, l.tray)
+    let plan = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, w, h, 0u32, l.fill)
+    let hollow = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, w, h, 0u32, l.card)
+    let fill = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, w, h, 0u32, l.fill)
+    let tick = t.add_node(track, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, l.text, l.text)
+    t.set_radius(tick, 0.5 * TICK_W * l.pt)
+    let b = PaceBar { track, plan, hollow, fill, tick, look: l, x, y, w, h, at: going(p), path: ovel.path.Path.new() }
+    b.paint(mut t)
+    b
+}
+
+/// Go to another pace.
+pub fn PaceBar.set(mut b: PaceBar, mut t: ovel.core.Tree, p: Pace) {
+    b.at.go(p)
+    b.paint(mut t)
+}
+
+pub fn PaceBar.tick(mut b: PaceBar, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if b.at.used.value == b.at.used.target && b.at.whole.value == b.at.whole.target { return false }
+    let moves = b.at.step(dt_s)
+    b.paint(mut t)
+    moves
+}
+
+/// Be where it ends at once.
+pub fn PaceBar.finish(mut b: PaceBar, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut b.at.used)
+    ovel.launch.settle(mut b.at.whole)
+    b.paint(mut t)
+}
+
+/// Where the middle of the tick is, for the word "Today" over it.
+pub fn PaceBar.tick_x(b: PaceBar) -> f32 {
+    let half = 0.5 * TICK_W * b.look.pt
+    b.x + std.f32.clamp(b.at.gone * b.w, half, b.w - half)
+}
+
+fn PaceBar.paint(mut b: PaceBar, mut t: ovel.core.Tree) {
+    let l = b.look
+    let used = std.f32.max(b.at.used.value, 0.0)
+    let over = used > 1.0
+    let ticks = b.at.gone >= 0.0 && !over
+    let at = b.tick_x() - b.x
+    let gap = (0.5 * TICK_W + TICK_GAP) * l.pt
+    // The tick cuts all of them in two.
+    let cuts = if ticks { [(0.0f32, at - gap), (at + gap, b.w)] } else { [(0.0f32, b.w), (0.0f32, 0.0f32)] }
+    let share = if over { std.f32.min(used - 1.0, 1.0) } else { used }
+    let end = if share > 0.0 { std.f32.clamp(share * b.w, b.h, b.w) } else { 0.0 }
+    let whole = if over { 0.0 } else { std.f32.min(std.f32.max(b.at.whole.value, 0.0), 1.0) * b.w }
+    let line = OUTLINE * l.pt
+    t.set_fg(b.track, if over { ovel.display.with_alpha(l.spent, SECOND_LAP) } else { l.tray })
+    t.set_fg(b.fill, if over { l.spent } else { l.fill })
+    for (id, lo, hi, inset) in [(b.track, 0.0f32, b.w, 0.0f32), (b.plan, 0.0f32, if whole > end + line { std.f32.max(whole, b.h) } else { 0.0 }, 0.0f32), (b.hollow, 0.0f32, if whole > end + line { std.f32.max(whole, b.h) } else { 0.0 }, line), (b.fill, 0.0f32, end, 0.0f32)] {
+        b.path.clear()
+        for (from, to) in cuts { slab(mut b.path, lo + inset, hi - inset, from, to, inset, b.h - 2.0 * inset) }
+        t.set_path(id, b.path)
+    }
+    t.set_visible(b.tick, ticks)
+    let _ = t.set_rect(b.tick, b.x + at - 0.5 * TICK_W * l.pt, b.y - TICK_OUT * l.pt, TICK_W * l.pt, b.h + 2.0 * TICK_OUT * l.pt)
+}
+
+// ------------------------------------------------------------------ ring
+
+pub struct PaceRing {
+    track: u32
+    plan: u32
+    hollow: u32
+    fill: u32
+    tick: u32
+    look: Look
+    x: f32
+    y: f32
+    size: f32
+    line: f32
+    at: Going
+    path: ovel.path.Path
+}
+
+/// A ring `size` across whose line is `line` wide: 60 and 5 points with a
+/// glyph in it, or 224 and 16 with a figure. It starts at its top.
+pub fn pace_ring(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, p: Pace, x: f32, y: f32, size: f32, line: f32) -> PaceRing requires size > 2.0 * line && line > 0.0 {
+    let track = t.add_node(parent, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, l.tray)
+    let plan = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, l.fill)
+    let hollow = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, l.card)
+    let fill = t.add_node(track, ovel.core.KIND_PATH, layer, x, y, size, size, 0u32, l.fill)
+    let tick = t.add_node(track, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, l.text, l.text)
+    let g = PaceRing { track, plan, hollow, fill, tick, look: l, x, y, size, line, at: going(p), path: ovel.path.Path.new() }
+    g.paint(mut t)
+    g
+}
+
+pub fn PaceRing.set(mut g: PaceRing, mut t: ovel.core.Tree, p: Pace) {
+    g.at.go(p)
+    g.paint(mut t)
+}
+
+pub fn PaceRing.tick(mut g: PaceRing, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if g.at.used.value == g.at.used.target && g.at.whole.value == g.at.whole.target { return false }
+    let moves = g.at.step(dt_s)
+    g.paint(mut t)
+    moves
+}
+
+pub fn PaceRing.finish(mut g: PaceRing, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut g.at.used)
+    ovel.launch.settle(mut g.at.whole)
+    g.paint(mut t)
+}
+
+/// An arc of `share` of the circle from its top, `thick` wide on radius `r`,
+/// with round ends that belong to the share, and free from `cut.0` to `cut.1`.
+fn arc(mut p: ovel.path.Path, c: f32, r: f32, thick: f32, share: f32, inset: f32, cut: (f32, f32)) {
+    if share <= 0.0 { return }
+    let (inner, outer) = (r - 0.5 * thick, r + 0.5 * thick)
+    let cap = 0.5 * thick / (r * ovel.path.TURN)
+    let lo = if share >= 1.0 { 0.0 } else { cap + inset }
+    let hi = if share >= 1.0 { 1.0 } else { std.f32.max(share - cap - inset, lo) }
+    let (a, b) = cut
+    let cuts = b > a
+    if cuts {
+        p.sector(c, c, inner, outer, lo, std.f32.min(hi, a))
+        p.sector(c, c, inner, outer, std.f32.max(lo, b), hi)
+    } else {
+        p.sector(c, c, inner, outer, lo, hi)
+    }
+    if share >= 1.0 { return }
+    for at in [lo, hi] {
+        // An end that would reach into the free space stays straight.
+        if cuts && at + cap > a && at - cap < b { continue }
+        let (x, y) = ovel.path.on_circle(c, c, r, at)
+        p.sector(x, y, 0.0, 0.5 * thick, 0.0, 1.0)
+    }
+}
+
+fn PaceRing.paint(mut g: PaceRing, mut t: ovel.core.Tree) {
+    let l = g.look
+    let used = std.f32.max(g.at.used.value, 0.0)
+    let over = used > 1.0
+    let ticks = g.at.gone >= 0.0 && !over
+    let (c, r) = (0.5 * g.size, 0.5 * (g.size - g.line))
+    let round = r * ovel.path.TURN
+    let gap = (0.5 * TICK_W + TICK_GAP) * l.pt / round
+    let at = std.f32.clamp(g.at.gone, gap, 1.0 - gap)
+    let cut = if ticks { (at - gap, at + gap) } else { (0.0f32, 0.0f32) }
+    let share = if over { std.f32.min(used - 1.0, 1.0) } else { used }
+    let end = if share > 0.0 { std.f32.max(share, g.line / round) } else { 0.0 }
+    let whole = if over { 0.0 } else { std.f32.min(std.f32.max(g.at.whole.value, 0.0), 1.0) }
+    let line = OUTLINE * l.pt
+    let shown = if whole > end + line / round { std.f32.max(whole, g.line / round) } else { 0.0 }
+    t.set_fg(g.track, if over { ovel.display.with_alpha(l.spent, SECOND_LAP) } else { l.tray })
+    t.set_fg(g.fill, if over { l.spent } else { l.fill })
+    for (id, part, inset) in [(g.track, 1.0f32, 0.0f32), (g.plan, shown, 0.0f32), (g.hollow, shown, line), (g.fill, end, 0.0f32)] {
+        g.path.clear()
+        arc(mut g.path, c, r, g.line - 2.0 * inset, part, inset / round, cut)
+        t.set_path(id, g.path)
+    }
+    t.set_visible(g.tick, ticks)
+    let (ax, ay) = ovel.path.on_circle(g.x + c, g.y + c, 0.5 * g.size - g.line - TICK_OUT * l.pt, at)
+    let (bx, by) = ovel.path.on_circle(g.x + c, g.y + c, 0.5 * g.size + TICK_OUT * l.pt, at)
+    t.set_line(g.tick, ax, ay, bx, by, TICK_W * l.pt)
+}
+
+// ------------------------------------------------------------------ gauge
+
+/// A gauge's size, in points, its line, and the room for the figure in it.
+pub const GAUGE_SIZE: f32 = 224.0
+const GAUGE_LINE: f32 = 16.0
+const GAUGE_ROOM: f32 = 160.0
+
+/// The large ring of a screen that is about one limit: what it is, the
+/// figure, and what it is of.
+pub struct Gauge {
+    ring: PaceRing
+    number: ovel.motion.RollingNumber
+    label: u32
+    of: u32
+}
+
+/// A gauge with its middle at `x` and its top at `y`.
+pub fn gauge(mut t: ovel.core.Tree, parent: u32, layer: u16, l: Look, p: Pace, label: str, shown: str, of: str, x: f32, y: f32) -> Gauge {
+    let (r, pt) = (0.5 * GAUGE_SIZE * l.pt, l.pt)
+    let ring = pace_ring(mut t, parent, layer, l, p, x - r, y, GAUGE_SIZE * pt, GAUGE_LINE * pt)
+    let name = words(mut t, ring.track, layer, l, LABEL, label, x, y + r - 36.0 * pt, MIDDLE, l.text2)
+    let number = figure(mut t, ring.track, layer, l, GAUGE, shown, x, y + r, GAUGE_ROOM * pt, 16u64)
+    let whole = words(mut t, ring.track, layer, l, CAPTION, of, x, y + r + 34.0 * pt, MIDDLE, l.text2)
+    Gauge { ring, number, label: name, of: whole }
+}
+
+/// Show another pace and its figure, which rolls up or down.
+pub fn Gauge.set(mut g: Gauge, mut t: ovel.core.Tree, p: Pace, shown: str, up: bool) {
+    g.ring.set(mut t, p)
+    g.number.set(mut t, shown, up)
+}
+
+pub fn Gauge.tick(mut g: Gauge, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let a = g.ring.tick(mut t, dt_s)
+    let b = g.number.tick(mut t, dt_s)
+    a || b
+}
+
+pub fn Gauge.finish(mut g: Gauge, mut t: ovel.core.Tree) {
+    g.ring.finish(mut t)
+    g.number.finish(mut t)
+}
