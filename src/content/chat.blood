@@ -371,7 +371,9 @@ fn Chat.bind(c: Chat, mut t: ovel.core.Tree, s: Slot, i: u64) {
         t.set_text(s.name, l.message.author)
         let _ = t.set_rect(s.name, x, y - one - 1.0, ovel.widgets.text_width(t, l.message.author), one)
         t.set_text_bytes(s.face, first_letters(l.message.author))
-        t.set_bg(s.face, face_color(l.message.author))
+        let fill = face_color(l.message.author)
+        t.set_bg(s.face, fill)
+        t.set_fg(s.face, theme.ink_on(fill))
         t.move_to(s.face, t.x[v] + EDGE, y)
     }
     t.set_visible(s.bubble, true)

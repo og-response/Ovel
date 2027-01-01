@@ -30,6 +30,26 @@ test "worn: what the kit writes can be read in every look" {
     }
 }
 
+test "worn: the letter on each face of a chat can be read in every look" {
+    let all = worn_themes()
+    for th in plain_themes() { all.push(th) }
+    for th in all {
+        let t = ovel.core.Tree.new()
+        let c = ovel.chat.chat(mut t, ovel.core.NO_NODE, 0u16, th, 0.0, 0.0, 200.0, 1200.0)
+        for i in 0..24u64 { c.push(mut t, .{ author: "Weaver $i", text: "Good morning", time: "10:02" }) }
+        c.settle(mut t)
+        let fills: Vec<u32> = []
+        for s in c.slots {
+            let i = s.face.to_u64()
+            if !t.shown(s.face) || !t.has_text(s.face) { continue }
+            assert reads(t.fg[i], t.bg[i])
+            if !fills.contains(t.bg[i]) { fills.push(t.bg[i]) }
+        }
+        // All the colors that a face can have.
+        assert fills.len() == 6u64
+    }
+}
+
 test "worn: a theme without the roles is what it was" {
     for th in plain_themes() {
         assert th.main_fill() == th.accent && th.main_ink() == th.accent_ink() && th.level() == th.accent
