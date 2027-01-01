@@ -1,0 +1,52 @@
+// `Tree.set_kit_unit`: a unit of one pixel with the kit at two units a
+// measure draws what a unit of two pixels draws.
+namespace ovel
+
+/// A field with text and focus, a button, an open menu and a grid, laid out on
+/// a unit of `2 / d` pixels: `d` is 1 or 2, and every measure of the app's own
+/// is `d` times the same number.
+fn kit_picture(d: f32, scale: f32) -> ovel.render.FrameBuffer needs { std.sys.Fs } {
+    let h = ovel.host.HeadlessHost.new(ovel.host.WindowSpec { width: 400u32, height: 300u32, clear_rgba: 0x101018FFu32, transparent_glass: false })
+    h.tree.set_kit_unit(d)
+    h.tree.set_zoom(2.0 / d)
+    h.tree.set_fonts(inter(13.0), inter(13.0))
+    h.tree.set_scale(scale)
+    let theme = ovel.visual.Theme.porcelain()
+    theme.radius = 4.0 * d
+    let ring = ovel.controls.focus_ring(mut h.tree, theme)
+    let tip = ovel.controls.tooltip(mut h.tree, theme)
+    let field = ovel.controls.text_input(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Name", 5.0 * d, 5.0 * d, 60.0 * d)
+    let button = ovel.widgets.button(mut h.tree, ovel.core.NO_NODE, 0u16, theme, "Apply", 40.0 * d, 17.0 * d).node_id
+    h.tree.move_to(button, 5.0 * d, 30.0 * d)
+    let grid = ovel.surfaces.virtual_grid(mut h.tree, ovel.core.NO_NODE, 0u16, theme, 5.0 * d, 55.0 * d, 60.0 * d, 70.0 * d, 2u64, 40.0 * d, 9u64)
+    let menu = ovel.pickers.menu(mut h.tree, 0u16, theme, ["Open", "-", "Save"], ["Ctrl+O", "", "Ctrl+S"], 70.0 * d)
+    menu.open_within(mut h.tree, 190.0 * d, 140.0 * d, 200.0 * d, 150.0 * d)
+    field.set_content(mut h.tree, "A long line that scrolls sideways")
+    field.show_focus(mut h.tree, field.box_id)
+    tip.show(mut h.tree, button, "Apply it")
+    ring.follow(mut h.tree, field.box_id)
+    let _ = grid
+    let _ = h.step_frame(0.0)
+    let fb = ovel.render.FrameBuffer.new(h.fb.width, h.fb.height, 0u32)
+    for p in 0..h.fb.pixels.len() { fb.pixels[p] = h.fb.pixels[p] }
+    fb
+}
+
+test "kit unit: one pixel a unit with the kit at two draws as two pixels a unit" { provide { std.sys.Host } { kit_same() } }
+
+fn kit_same() needs { std.sys.Fs } {
+    for scale in [1.0f32, 1.25, 1.5] {
+        assert ovel.render.diff_pixels(kit_picture(1.0, scale), kit_picture(2.0, scale)) == 0u64
+    }
+}
+
+test "kit unit: a drag, a double click and the floor follow it" {
+    let t = ovel.core.Tree.new()
+    assert t.kit_floor(5.5) == 5.0
+    t.set_kit_unit(2.0)
+    assert t.kit_floor(5.5) == 4.0
+    let st = ovel.input.InputState.new()
+    let _ = st.pointer_down(t, 10.0, 10.0, .Left, 0u8, 0u32)
+    let _ = st.pointer_down(t, 17.0, 10.0, .Left, 0u8, 10u32)
+    assert st.clicks == 2u32
+}
