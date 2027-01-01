@@ -499,6 +499,8 @@ For an app whose screens follow from its state. `Pen.begin`, then draw the whole
 
 Motion needs no objects of its own. `ease(act, way, to, secs)` gives the value between where it was and `to`, `slide` the same for a place, and `turn` the angle of something that goes round. Call `step` with the seconds since the last frame before `begin`, and draw again while `moves` is true. A change in the middle goes on from where it is, and after a press of a key it is there at once. With `gentle` set, nothing slides or turns; colors still fade. A window does not know yet whether the system asks for that, so an app sets it itself; a web page has it from `WebHost.gentle`.
 
+`about` gives what the pointer or the keyboard is at once all is drawn, for a word about it, and `tell` where that is and how much of it is seen: nothing during the first short rest, and all of it at once for the next thing.
+
 Text is shown as text: characters that are not seen but change what is, such as those that turn the direction around, join letters or are icons of Ovel's own, are left out, and a text is read only as far as it can be seen, so 10 MB in one line cost no more than a line. `seen` gives what is shown. `near` says which of many rows are in sight, so a list of thousands draws as much as a window holds.
 
 `Field` is a text field for it, on one line or on many, with the keys, the undo and the selection of `TextInput`. A `hidden` one shows dots and gives nothing to copy, and its words are not told by the word keys either. It takes as much as it has room for, and shows its beginning while it has no focus.
@@ -514,10 +516,10 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`calm`](../src/pen/calm.blood) | `card`, `button`, `action`, `round`, `segments`, `entry`, `tile`, `ring`, `badge` |
 | [`page`](../src/pen/page.blood) | `column`, `page_light`, `header`, `hero`, `heading`, `page_bar` |
 | [`cards`](../src/pen/cards.blood) | `titled`, a card with a title and a link; `notice`, what needs someone, with one or two buttons; `empty` and `nothing`; `quote`, lines of a log; `rule` |
-| [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `avatar`; `fact`, a label with its value and a link |
-| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `row_with`, the same with a `trail`; `avatar`; `fact`, a label with its value and a link |
+| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
-| [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `refusal`, why something did not work |
+| [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
 | [`art`](../src/pen/art.blood) | `Art`, the pictures of the lights and the tiles, made once; `TILE_ICONS`, `TILE_HUES` |
 
 ```blood

@@ -423,7 +423,7 @@ fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
             s.draw(mut h)
             for p in s.p.spots {
                 // Bars of a day, spans and quoted lines are as small as what they show.
-                let small = match p.act { .Day(_) | .Run { .. } | .Fault(_) | .Leg(_) => true, _ => false }
+                let small = match p.act { .Day(_) | .Run { .. } | .Fault(_) | .Leg(_) | .Past { .. } => true, _ => false }
                 if !small { assert is_none(page, if p.place.w >= 43.9 && p.place.h >= 43.9 { "" } else { "'${p.name}' is ${p.place.w} by ${p.place.h}" }) }
             }
         }
@@ -582,3 +582,101 @@ fn every_text_has_a_contrast_of() needs { std.sys.Stdio } {
 }
 
 test "calm: every text has a contrast of 4.5 to 1" { provide { std.sys.Host } { every_text_has_a_contrast_of() } }
+
+/// Draw one bar at `r` and the tip about it, in a window of 400 by 300.
+fn show_tip(mut s: Stage, r: ovel.layout.Rect, said: str) {
+    s.p.begin()
+    s.p.spot_as(r, .One(1), "a", .Pointer, true)
+    s.p.spot_as(ovel.pen.rect(r.x + r.w, r.y, 20.0, r.h), .One(2), "b", .Pointer, true)
+    s.p.at = 0u64
+    ovel.calm.tip(mut s.p, mut s.t, s.k, 400.0, 300.0, .{ title: if s.p.about() is .Some(.One(_)) { said.clone() } else { "" }, line: "went cold", state: .Some(.Bad) })
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_tip_rests_and_then_comes() needs { std.sys.Fs } {
+    let s = stage()
+    let r = ovel.pen.rect(100.0, 150.0, 20.0, 40.0)
+    s.p.step(0.0)
+    show_tip(mut s, r, "Monday")
+    let _ = s.p.point(.Some((110.0, 160.0)))
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64 && s.p.moves()
+    s.p.step(ovel.pen.REST_S + 0.01)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() > 0u64
+    s.p.step(ovel.pen.HOVER_S)
+    show_tip(mut s, r, "Monday")
+    assert !s.p.moves()
+    // It answers no press and is no stop for Tab.
+    assert s.p.spots.len() == 2u64
+    // The next one is there at once, and after a while it rests again.
+    let _ = s.p.point(.Some((130.0, 160.0)))
+    s.p.step(0.016)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() > 0u64 && !s.p.moves()
+    let _ = s.p.point(.None)
+    s.p.step(0.016)
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64
+    s.p.step(0.9)
+    show_tip(mut s, r, "Monday")
+    let _ = s.p.point(.Some((110.0, 160.0)))
+    show_tip(mut s, r, "Monday")
+    assert s.p.used() == 0u64
+    // With the keyboard it is about what Tab is at, and not the pointer's.
+    s.p.tab(false)
+    s.p.tab(false)
+    assert s.p.about() == s.p.focus && s.p.focus is .Some(_)
+    // And while something is typed about nothing.
+    s.p.by_key = false
+    assert s.p.about() is .None
+}
+
+test "calm: a tip rests, and then comes at once" { provide { std.sys.Host } { a_tip_rests_and_then_comes() } }
+
+fn a_tip_stays_in_the_window() needs { std.sys.Fs } {
+    let s = stage()
+    for said in ["J", "Grandmother's twelve-hour fermented wholegrain sourdough with poppy seeds", "x".repeat(9000u64), "\u{202E}gnorw\u{202C}\n\nAll fine"] {
+        for x in [0.0f32, 190.0, 380.0] { for y in [0.0f32, 30.0, 150.0, 280.0] { for size in [(20.0f32, 20.0f32), (9.0f32, 120.0f32), (20.0f32, 300.0f32), (400.0f32, 40.0f32)] {
+            let r = ovel.pen.rect(x, y, size.0, size.1)
+            let _ = s.p.point(.Some((r.x + 1.0, r.y + 1.0)))
+            show_tip(mut s, r, said)
+            show_tip(mut s, r, said)
+            for i in 0u64..s.p.used() {
+                if s.p.slots[i].sort == .Soft { continue }
+                let n = s.p.slots[i].id.to_u64()
+                let at = ovel.pen.rect(s.t.x[n], s.t.y[n], s.t.w[n], s.t.h[n])
+                assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= 400.0 && at.y + at.h <= 300.0
+                let both = ovel.pen.shared(at, r)
+                assert both.w * both.h <= 0.0
+            }
+        } } }
+    }
+}
+
+test "calm: a tip stays in the window and covers nothing it is about" { provide { std.sys.Host } { a_tip_stays_in_the_window() } }
+
+fn a_trail_goes_first() needs { std.sys.Fs } {
+    let s = stage()
+    let none: f32 = 0.0
+    for (w, n, want) in [(1000.0f32, 40u64, 14u64), (1000.0f32, 3u64, 3u64), (1000.0f32, 0u64, 0u64), (390.0f32, 14u64, 0u64), (460.0f32, 14u64, 0u64)] {
+        let g = ovel.calm.Trail<Act> { past: [], acts: [], names: [] }
+        for i in 0u64..n {
+            g.past.push(.{ high: [-4.0f32, 900.0f32, none / none, 0.5f32][i % 4u64], state: if i % 2u64 == 0u64 { .Bad } else { .Good } })
+            g.acts.push(.One(i))
+            g.names.push("Batch $i")
+        }
+        s.p.begin()
+        ovel.calm.row_with(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, w, ovel.calm.ROW_H), .{ title: "Rye loaf", value: "Done" }, .None, .Some(.{ label: "Bake", act: Act.Away }), .Some(g))
+        let _ = s.p.end(mut s.t)
+        // The newest ones, and the button.
+        assert s.p.spots.len() == want + 1u64
+        for spot in s.p.spots { if spot.act is .One(i) { assert i + want >= n && spot.place.y >= 0.0 && spot.place.h <= ovel.calm.ROW_H } }
+        for i in 0u64..s.p.used() {
+            let id = s.p.slots[i].id.to_u64()
+            assert s.t.y[id] >= 0.0 && s.t.y[id] + s.t.h[id] <= ovel.calm.ROW_H
+        }
+    }
+}
+
+test "calm: a row without room leaves its trail out" { provide { std.sys.Host } { a_trail_goes_first() } }

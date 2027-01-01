@@ -165,8 +165,20 @@ pub fn mix(a: u32, b: u32, k: f32) -> u32 {
 
 /// A card, with its shadow.
 pub fn card<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect) {
-    if k.shadow != 0u32 { p.soft(mut t, ovel.pen.rect(r.x - 14.0, r.y - 6.0, r.w + 28.0, r.h + 32.0), k.shadow, 30.0) }
+    shade(mut p, mut t, r, CARD_RADIUS, k.shadow, 24.0)
     p.fill(mut t, r, .{ color: k.card, radius: CARD_RADIUS })
+}
+
+/// The shadow of a box with round corners: a close one that holds it to what
+/// lies below, and a faint one that goes `far` out and over into nothing.
+fn shade<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, radius: f32, color: u32, far: f32) {
+    if (color & 255u32) == 0u32 { return }
+    p.soft(mut t, ovel.pen.rect(r.x - far, r.y - 0.6 * far, r.w + 2.0 * far, r.h + 2.0 * far), thin(color, 0.65), 2.0 * far)
+    // As round as the box: a soft one has square corners, which would show beside it.
+    for i in 0u64..3u64 {
+        let by = 2.5 - i.to_f32()
+        p.fill(mut t, ovel.pen.rect(r.x - by, r.y - by + 1.0, r.w + 2.0 * by, r.h + 2.0 * by), .{ color: thin(color, 0.17), radius: radius + by })
+    }
 }
 
 /// `a` with its alpha times `k`.

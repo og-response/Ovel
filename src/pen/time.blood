@@ -35,6 +35,51 @@ pub fn day<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree,
     }
 }
 
+/// One of the last results of a thing: how long it took beside the longest
+/// one, from 0 to 1, and how it went.
+@derive(Copy, Eq, Show)
+pub struct Past {
+    high: f32
+    state: State
+}
+
+/// The last results of a thing, the newest last, each with what a press on it
+/// means and what it is called.
+@derive(Eq)
+pub struct Trail<A> {
+    past: Vec<Past>
+    acts: Vec<A>
+    names: Vec<str>
+}
+
+/// The most that `trail` shows: of more the newest ones.
+pub const TRAIL_MOST: u64 = 14
+const PAST_W: f32 = 6.0
+const PAST_STEP: f32 = 10.0
+const PAST_H: f32 = 22.0
+
+pub fn trail_width(n: u64) -> f32 { if n == 0u64 { 0.0 } else { std.num.min(n, TRAIL_MOST).to_f32() * PAST_STEP - (PAST_STEP - PAST_W) } }
+
+/// Small bars for the last results, the newest at `right`, around `mid`, 28
+/// units high. A bad one has a dot below it, so that its color is not all
+/// that tells. A press on a bar means its act; Tab passes by them as in `day`.
+pub fn trail<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, right: f32, mid: f32, g: Trail<A>) requires g.past.len() == g.acts.len() && g.past.len() == g.names.len() {
+    let all = g.past.len()
+    let n = std.num.min(all, TRAIL_MOST)
+    let low = mid - 14.0 + PAST_H
+    for j in 0u64..n {
+        let i = all - n + j
+        let b = g.past[i]
+        let x = right - trail_width(n) + PAST_STEP * j.to_f32()
+        let h = std.f32.max(part_of(b.high) * PAST_H, PAST_W)
+        let d = touch(mut p, g.acts[i])
+        let color = match b.state { .Good => k.bar, .Bad => k.bad, .Busy => k.accent, .Idle => k.track }
+        p.fill(mut t, ovel.pen.rect(x, low - h, PAST_W, h), .{ color: mix(color, k.ink, 0.25 * d.hover + 0.15 * d.press), radius: 0.5 * PAST_W })
+        if b.state == .Bad { p.fill(mut t, ovel.pen.rect(x + 1.0, low + 2.0, 4.0, 4.0), .{ color: k.bad, radius: 2.0 }) }
+        p.spot_as(ovel.pen.rect(x - 2.0, mid - 0.5 * TOUCH, PAST_STEP, TOUCH), g.acts[i].clone(), g.names[i], .Pointer, false)
+    }
+}
+
 /// Where the bars stand in a width of `w`, from left to right, and which one
 /// of `bars` each place shows.
 fn bar_places(bars: [Bar], w: f32) -> Vec<(f32, u64)> {

@@ -31,6 +31,7 @@ pub enum Act {
     Fault(u64)
     Day(u64)
     Run { lane: u64, i: u64 }
+    Past { row: u64, i: u64 }
     Try(u64)
     Motion(u64)
     Note(u64)
@@ -223,7 +224,7 @@ pub fn Screen.act(mut s: Screen, a: Act) {
     match a {
         .Page(i) => s.visit(i)
         .Recipe => s.visit(RECIPE)
-        .Batch | .Dial(_) | .Run { .. } | .Day(_) | .Row(_) | .Oven(_) => s.visit(BATCH)
+        .Batch | .Dial(_) | .Run { .. } | .Past { .. } | .Day(_) | .Row(_) | .Oven(_) => s.visit(BATCH)
         .Account => {
             s.menu = true
             // With the keyboard the focus goes in, to the theme that is set.
@@ -422,7 +423,42 @@ fn Screen.pass(mut s: Screen, mut t: ovel.core.Tree, w: f32, tall: f32) -> bool 
     let (name, note) = baker(s.data, 0u64)
     let m = ovel.calm.Menu { name, note, choices: ["Auto", "Light", "Night"], chosen: s.theme, button: "Sign out" }
     ovel.calm.menu(mut s.p, mut t, k, w, tall, x + cw, 74.0, s.menu, m, .{ away: Act.Away, choices: [Act.Theme(0), Act.Theme(1), Act.Theme(2)], button: Act.Leave })
+    let said = s.words()
+    ovel.calm.tip(mut s.p, mut t, k, w, tall, said)
     s.p.end(mut t)
+}
+
+/// What the tip says about what is under the pointer or has the keyboard.
+fn Screen.words(s: Screen) -> ovel.calm.Tip {
+    let .Some(a) = s.p.about() else { return .{} }
+    let d = s.data
+    match a {
+        .Day(i) => {
+            let bad = i % 8u64 == 5u64
+            .{ title: if d == .Worst { bread(d, i) } else { "${DAYS[i % 7u64]}, ${11u64 + i % 21u64} December" }, line: if d == .Worst { bread(d, i + 3u64) } else if bad { "38 batches, 2 went cold" } else { "41 batches, all came out well" }, state: .Some(if bad { .Bad } else { .Good }) }
+        }
+        .Run { lane, i } => .{ title: bread(d, lane + i), line: if d == .Worst { bread(d, lane) } else if lane % 3u64 == 1u64 && i == 3u64 { "Batch ${30u64 + i}, went cold after 12 min" } else { "Batch ${30u64 + i}, ${36u64 + 3u64 * i} min" }, state: if lane % 3u64 == 1u64 && i == 3u64 { .Some(.Bad) } else { .None } }
+        .Past { row, i } => .{ title: if d == .Worst { bread(d, i) } else { "Batch ${12u64 + i}" }, line: if d == .Worst { bread(d, row + 4u64) } else if is_cold(row, i) { "Went cold after 12 min" } else { "${31u64 + (i * 7u64 + row) % 17u64} min, ${1u64 + i} Dec" }, state: .Some(if is_cold(row, i) { .Bad } else { .Good }) }
+        .Account => .{ title: if s.menu { "" } else { baker(d, 0u64).0 }, line: "Your account" }
+        .Try(20) => .{ title: "Copy" }
+        .Try(21) => .{ title: "Add" }
+        _ => .{}
+    }
+}
+
+fn is_cold(row: u64, i: u64) -> bool { (row * 5u64 + i * 3u64) % 11u64 == 4u64 }
+
+/// The last batches of recipe `row`, up to `n` of them.
+fn past_of(d: Data, row: u64, n: u64) -> ovel.calm.Trail<Act> {
+    let g = ovel.calm.Trail<Act> { past: [], acts: [], names: [] }
+    for i in 0u64..n {
+        let high = if d == .Worst { [-4.0f32, 900.0f32, 0.0f32 / 0.0f32, 0.5f32][i % 4u64] } else { 0.35 + 0.6 * ((i * 7u64 + row) % 17u64).to_f32() / 17.0 }
+        let bad = is_cold(row, i)
+        g.past.push(.{ high, state: if bad { .Bad } else { .Good } })
+        g.acts.push(.Past { row, i })
+        g.names.push("Batch ${12u64 + i}, ${if bad { "went cold" } else { "came out well" }}")
+    }
+    g
 }
 
 fn Screen.mood(s: Screen) -> ovel.calm.State {
@@ -605,7 +641,8 @@ fn Screen.recipes(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32)
         let busy = s.starting == .Some(i)
         let b = ovel.calm.RowButton<Act> { label: "Bake", doing: "Starting…", act: Act.Start(i), busy, off: (s.starting is .Some(_) && !busy) || (d == .Demo && i == 5u64) }
         let state: ovel.calm.State = if i % 8u64 == 5u64 { .Idle } else if i % 8u64 == 0u64 { .Bad } else { .Good }
-        ovel.calm.row(mut s.p, mut t, k, r, .{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: if d == .Demo && i == 5u64 { "No flour for it until tomorrow" } else { "${3u64 + i % 5u64} steps" }, value: match state { .Good => "Came out well", .Bad => "Went cold", _ => "Never baked" }, when: if state == .Idle { "" } else { "${1u64 + i % 28u64} Dec" }, state: .Some(state) }, .Some(Act.Row(i)), .Some(b))
+        let past = past_of(d, i, if state == .Idle { 0u64 } else if d == .Worst { 200u64 } else { 14u64 - 4u64 * (i % 3u64) })
+        ovel.calm.row_with(mut s.p, mut t, k, r, .{ lead: .Tile { face: s.art.face(i), icon: ovel.calm.tile_icon(i + 1u64) }, title: bread(d, i), note: if d == .Demo && i == 5u64 { "No flour for it until tomorrow" } else { "${3u64 + i % 5u64} steps" }, value: match state { .Good => "Came out well", .Bad => "Went cold", _ => "Never baked" }, when: if state == .Idle { "" } else { "${1u64 + i % 28u64} Dec" }, state: .Some(state) }, .Some(Act.Row(i)), .Some(b), .Some(past))
     }
     c.y + c.h
 }

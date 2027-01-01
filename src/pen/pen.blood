@@ -186,6 +186,12 @@ pub struct Pen<A> {
     /// Seconds since the first `step`, and whether something turns.
     clock: f64
     turning: bool
+    /// What the pointer or the keyboard rests on since when, for `tell`, and
+    /// until when something was told.
+    rest: Option<A>
+    rest_since: f64
+    told_until: f64
+    telling: bool
 }
 
 pub fn Pen.new<A>() -> Pen<A> {
@@ -214,6 +220,10 @@ pub fn Pen.new<A>() -> Pen<A> {
         eases: []
         clock: 0.0
         turning: false
+        rest: .None
+        rest_since: 0.0
+        told_until: -1.0e9
+        telling: false
     }
 }
 
@@ -230,6 +240,7 @@ pub fn Pen.begin<A>(mut p: Pen<A>) {
     p.mute = false
     p.floor = 0u64
     p.turning = false
+    p.telling = false
     for e in mut p.eases { e.used = false }
 }
 
@@ -247,6 +258,8 @@ pub fn Pen.end<A: std.Eq + std.Clone>(mut p: Pen<A>, mut t: ovel.core.Tree) -> b
     if p.nth >= same { p.nth = 0u64 }
     let was = p.hot.clone()
     p.hot = p.under()
+    // What is no longer asked about rests anew when it comes again.
+    if p.asked() is .None { p.rest = .None }
     was != p.hot || lost
 }
 
@@ -764,6 +777,52 @@ pub fn Pen.near<A>(p: Pen<A>, y: f32, step: f32, n: u64) -> (u64, u64) {
 
 const BESIDE: u64 = 4u64
 
+// ------------------------------------------------------------------ telling
+
+/// The spot that wants a word about it: the one that Tab is at while the keys
+/// are used, or the one under the pointer, also when it does not answer now.
+fn Pen.asked<A: std.Eq + std.Clone>(p: Pen<A>) -> Option<u64> {
+    if p.keyed {
+        if !p.by_key { return .None }
+        return p.focused_spot()
+    }
+    let .Some((x, y)) = p.pointer else { return .None }
+    p.find(x, y)
+}
+
+/// What a tip would be about now, of what was drawn so far. Ask once all else
+/// is drawn, and say what is known about it with `tell`.
+pub fn Pen.about<A: std.Eq + std.Clone>(p: Pen<A>) -> Option<A> {
+    let .Some(k) = p.asked() else { return .None }
+    .Some(p.spots[k].act.clone())
+}
+
+/// Where the thing is that `about` gives, and how much of a tip for it is
+/// seen, from 0 to 1. The first one comes after a short rest, and the next
+/// ones at once, until there was none for a moment. Call it only when there
+/// is something to say.
+pub fn Pen.tell<A: std.Eq + std.Clone>(mut p: Pen<A>) -> Option<(ovel.layout.Rect, f32)> {
+    let .Some(k) = p.asked() else { return .None }
+    let place = p.spots[k].place
+    if !p.timed { return .Some((place, 1.0f32)) }
+    let act = p.spots[k].act.clone()
+    if p.rest != .Some(act.clone()) {
+        p.rest = .Some(act)
+        // Far enough back that it is there at once.
+        p.rest_since = if p.clock - p.told_until < AGAIN_S.to_f64() { p.clock - 60.0 } else { p.clock }
+    }
+    let over = (p.clock - p.rest_since).to_f32() - REST_S
+    if over < HOVER_S { p.turning = true }
+    if over < 0.0 { return .None }
+    p.telling = true
+    .Some((place, if p.keyed { 1.0 } else { std.f32.min(over / HOVER_S, 1.0) }))
+}
+
+/// The rest before something is told, and how long after it the next one
+/// needs none.
+pub const REST_S: f32 = 0.4
+pub const AGAIN_S: f32 = 0.5
+
 // ------------------------------------------------------------------ motion
 
 /// `dt_s` seconds went by since the last call. Call it once before the screen
@@ -772,6 +831,7 @@ pub fn Pen.step<A>(mut p: Pen<A>, dt_s: f32) {
     let dt = if dt_s > 0.0 { std.f32.min(dt_s, 1.0) } else { 0.0 }
     p.timed = true
     p.clock = p.clock + dt.to_f64()
+    if p.telling { p.told_until = p.clock }
     for e in mut p.eases { let _ = e.g.step(dt) }
 }
 
