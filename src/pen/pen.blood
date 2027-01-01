@@ -6,7 +6,7 @@
 /// state to the next, and the tree never holds more nodes than the fullest
 /// screen had.
 ///
-///     p.begin(t)
+///     p.begin()
 ///     p.fill(mut t, card, .{ color: white, radius: 26.0 })
 ///     let _ = p.text(mut t, 20.0, 30.0, "Right now", .{ size: 15.0, color: ink })
 ///     p.spot(card, .OpenBuild(7), "Open build 7")
@@ -96,6 +96,8 @@ pub struct Spot<A> {
     tab: bool
 }
 
+const EVERYWHERE: ovel.layout.Rect = ovel.layout.Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 }
+
 /// The middle of a line of text lies this part of its em above the baseline.
 const MIDDLE: f32 = 0.3636
 
@@ -134,11 +136,12 @@ pub fn Pen.new<A>() -> Pen<A> {
     }
 }
 
-/// Start the screen anew. It is `w` by `h` units.
-pub fn Pen.begin<A>(mut p: Pen<A>, w: f32, h: f32) {
+/// Start the screen anew. What lies outside the window counts as well: Tab
+/// goes there too, and the app then scrolls to it.
+pub fn Pen.begin<A>(mut p: Pen<A>) {
     p.at = 0u64
     p.layer = 0u16
-    p.clip = rect(0.0, 0.0, w, h)
+    p.clip = EVERYWHERE
     p.outer.clear()
     p.spots.clear()
     p.caret = .None
@@ -283,9 +286,13 @@ pub fn Pen.text<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, mid: f32, s: st
     let b = std.bytes.of_str(shown)
     let i: u64 = 0u64
     let n: u64 = 0u64
+    let before: u32 = 0u32
     while i < b.len() {
         let next = ovel.text.next_char(b, i)
-        let at = left + t.fonts[f].x_at(b, 0u64, i) * k + n.to_f32() * how.track * how.size
+        let c = ovel.text.decode_at(b, i)
+        let x = t.fonts[f].x_at(b, 0u64, i) + t.fonts[f].kern_px(before, c) / t.fonts[f].zoom
+        before = c
+        let at = left + x * k + n.to_f32() * how.track * how.size
         if b[i] != 32u8 { p.run(mut t, at, top, b[i..next], f, k, how.color) }
         i = next
         n = n + 1u64

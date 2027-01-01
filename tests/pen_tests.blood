@@ -33,7 +33,7 @@ fn Stage.show(mut s: Stage) {
 /// A screen that looks different for each `seed`: every kind of node at any place.
 fn Stage.any(mut s: Stage, seed: u64) {
     let n = 5u64 + seed * 7u64 % 23u64
-    s.p.begin(320.0, 240.0)
+    s.p.begin()
     let open = false
     for i in 0u64..n {
         let v = (seed * 31u64 + i * 17u64 + seed * i) % 97u64
@@ -75,7 +75,7 @@ test "pen: a screen over another looks as on an empty one, and nodes do not pile
 
 test "pen: presses, and Tab" {
     let s = stage()
-    s.p.begin(320.0, 240.0)
+    s.p.begin()
     s.p.spot(ovel.pen.rect(0.0, 0.0, 100.0, 20.0), .One(1), "one")
     s.p.spot(ovel.pen.rect(50.0, 0.0, 100.0, 20.0), .One(2), "two")
     s.p.spot_as(ovel.pen.rect(0.0, 40.0, 100.0, 20.0), .Body, "not for Tab", .Text, false)
@@ -116,7 +116,7 @@ fn key(mut s: Stage, mut f: ovel.pen.Field, k: u32, mods: u8) -> ovel.controls.K
 test "pen: a field types, selects, and keeps a password to itself" {
     let s = stage()
     let f = ovel.pen.Field.new("one\ntwo three\nf", true)
-    s.p.begin(320.0, 240.0)
+    s.p.begin()
     s.p.field(mut s.t, mut f, ovel.pen.rect(10.0, 10.0, 200.0, 100.0), "", .{ size: 7.0, line: 12.0, focused: true })
     let _ = s.p.end(mut s.t)
     s.show()
@@ -137,7 +137,7 @@ test "pen: a field types, selects, and keeps a password to itself" {
     assert f.ed.selected() == "t|wo three\n"
     let secret = ovel.pen.Field.hidden()
     secret.on_text(s.t, "pässword")
-    s.p.begin(320.0, 240.0)
+    s.p.begin()
     s.p.field(mut s.t, mut secret, ovel.pen.rect(10.0, 10.0, 200.0, 20.0), "", .{ size: 7.0, line: 12.0, focused: true })
     let _ = s.p.end(mut s.t)
     for id in 0u32..s.t.len().to_u32() { assert !s.t.text_str(id).contains("word") || !s.t.shown(id) }
@@ -155,7 +155,7 @@ fn Stage.log(mut s: Stage, l: ovel.logs.Log, mut v: ovel.logs.LogView) {
         parts.push(ovel.logs.Part { name: "part $i", note: "2 s", state: .Good })
         fold.push(.Fold(i))
     }
-    s.p.begin(320.0, 240.0)
+    s.p.begin()
     ovel.logs.draw(mut s.p, mut s.t, ovel.calm.Look.light(), ovel.pen.rect(0.0, 0.0, 320.0, 240.0), l, mut v, parts, ovel.logs.LogActs { fold, body: .Body, bar: .Bar })
     let _ = s.p.end(mut s.t)
     s.show()
@@ -201,7 +201,7 @@ test "pen: a log folds, searches, goes to its errors and copies what is seen" {
     let was = v.dy
     l.add(1u64, 7267u32, std.bytes.of_str("more"), false)
     s.log(l, mut v)
-    assert v.dy == was + 20.0f64
+    assert v.dy == was + ovel.logs.ROW.to_f64()
     assert v.on_wheel(l, 3u64, 0.0, -30.0)
     assert !v.follow
     assert v.on_wheel(l, 3u64, 0.0, 100.0)
@@ -212,11 +212,11 @@ test "pen: a log folds, searches, goes to its errors and copies what is seen" {
 test "pen: the kit's pieces draw in both looks" {
     let s = stage()
     for k in [ovel.calm.Look.light(), ovel.calm.Look.night()] {
-        s.p.begin(320.0, 240.0)
+        s.p.begin()
         ovel.calm.card(mut s.p, mut s.t, k, ovel.pen.rect(10.0, 10.0, 300.0, 220.0))
         let w = ovel.calm.button(mut s.p, mut s.t, k, 20.0, 40.0, "Run", "M8 5l11 7-11 7z", .One(1), .{ kind: .Main })
         assert w > 48.0
-        let _ = ovel.calm.segments(mut s.p, mut s.t, k, 100.0, 40.0, ["A", "B"], .Some(1), [.One(2), .One(3)])
+        let _ = ovel.calm.segments(mut s.p, mut s.t, k, 100.0, 40.0, ["A", "B"], .Some(1), [.One(2), .One(3)], 18.0)
         ovel.calm.ring(mut s.p, mut s.t, k, 50.0, 100.0, 20.0, 4.0, 0.6, k.accent)
         for st in [ovel.calm.State.Good, .Bad, .Busy, .Idle] { ovel.calm.badge(mut s.p, mut s.t, k, 100.0, 100.0, st) }
         ovel.calm.day(mut s.p, mut s.t, k, ovel.pen.rect(20.0, 130.0, 280.0, 38.0), [ovel.calm.Bar { at: 0.5, high: 0.5, state: .Good }, .{ at: 0.5, high: 0.2, state: .Bad }], [.One(4), .One(5)], ["a", "b"])

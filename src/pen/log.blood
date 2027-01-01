@@ -108,10 +108,10 @@ pub fn LogView.new() -> LogView {
 }
 
 /// From one row to the next.
-pub const ROW: f32 = 20.0
+pub const ROW: f32 = 24.0
 /// The row that names a part.
 const HEAD: f32 = 36.0
-const TIME_W: f32 = 66.0
+const TIME_W: f32 = 86.0
 const BAR: f32 = 14.0
 
 pub fn LogView.is_open(v: LogView, part: u64) -> bool { part < v.open.len() && v.open[part] }
