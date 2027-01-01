@@ -344,7 +344,7 @@ fn no_size_and_no_number_stops() needs { std.sys.Fs } {
         let _ = ovel.calm.quote(mut s.p, mut s.t, s.k, 0.0, 0.0, w, ["a", ""], [.One(21), .One(22)], "b")
         ovel.calm.pill(mut s.p, mut s.t, s.k, w, 100.0, true, "a b c")
         ovel.calm.page_bar(mut s.p, mut s.t, s.k, w, 100.0, v, v)
-        ovel.calm.menu(mut s.p, mut s.t, s.k, w, 100.0, w, 0.0, true, .{ name: "a", choices: ["b"], button: "c" }, .{ away: Act.Away, choices: [Act.One(23)], button: Act.One(24) })
+        ovel.calm.menu(mut s.p, mut s.t, s.k, w, 100.0, w, 0.0, true, .{ name: "a", choices: ["b"], links: ["d"], button: "c" }, .{ away: Act.Away, choices: [Act.One(23)], button: Act.One(24), links: [Act.One(25)] })
         let _ = s.p.end(mut s.t)
     } }
 }
@@ -489,11 +489,15 @@ fn a_menu_keeps_tab_and_a() needs { std.sys.Fs } {
         s.draw(mut h)
     }
     let key = ovel.host.Event.KeyDown { key: ovel.input.KEY_TAB, mods: 0u8, repeat: false }
-    for _ in 0u64..9u64 {
+    let links = 0u64
+    for _ in 0u64..10u64 {
         let _ = s.on_event(mut h, key)
         s.draw(mut h)
-        assert s.p.focus is .Some(.Theme(_)) || s.p.focus == .Some(.Leave)
+        assert s.p.focus is .Some(.Theme(_)) || s.p.focus == .Some(.Leave) || s.p.focus == .Some(.Mine)
+        if s.p.focus == .Some(.Mine) { links = links + 1u64 }
     }
+    // Its pages come once in each round.
+    assert links == 2u64
     // Over the page's own "Today": only the menu hears it.
     let page = s.page
     let _ = s.on_event(mut h, .PointerDown { x: 300.0, y: 330.0, button: .Left, mods: 0u8, time: 1u32 })
