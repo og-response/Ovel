@@ -114,7 +114,7 @@ pub fn Plan.said(a: Plan) -> str {
             let days: Vec<str> = []
             for i in 0u64..7u64 { if a.has_day(i) { days.push(DAY_NAMES[i].clone()) } }
             match a.days & 127u32 {
-                0 => "No day is chosen, so it never starts by itself."
+                0 => "No day is chosen yet."
                 127 => "Every day at $at."
                 31 => "Monday to Friday at $at."
                 _ => "Every ${joined(days)} at $at."

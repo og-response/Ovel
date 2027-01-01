@@ -782,8 +782,8 @@ test "calm: a plan says what it means, and when it is next" {
     assert next_of(ovel.calm.Plan { days: 16u32, minute: 785u32, ..days }, now) == "Friday 8 Jan, 13:05|Friday 15 Jan, 13:05|Friday 22 Jan, 13:05"
     assert next_of(ovel.calm.Plan { days: 127u32, minute: 786u32, ..days }, now) == "Today, 13:06|Tomorrow, 13:06|Sunday, 13:06"
     assert ovel.calm.Plan { days: 31u32, ..days }.said() == "Monday to Friday at 06:30."
-    assert ovel.calm.Plan { days: 0u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0u32, ..days }, now).is_empty()
-    assert ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }, now).is_empty()
+    assert ovel.calm.Plan { days: 0u32, ..days }.said() == "No day is chosen yet." && next_of(ovel.calm.Plan { days: 0u32, ..days }, now).is_empty()
+    assert ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }.said() == "No day is chosen yet." && next_of(ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }, now).is_empty()
     let hours = ovel.calm.Plan { rhythm: .Hours, hours: 6u32, minute: 1110u32 }
     assert hours.said() == "Every 6 hours, at 00:30, 06:30, 12:30 and 18:30."
     assert next_of(hours, now) == "Today, 18:30|Tomorrow, 00:30|Tomorrow, 06:30"
