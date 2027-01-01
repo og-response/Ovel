@@ -1,0 +1,393 @@
+/// Ovel in a page: `WebHost` puts a `HeadlessHost` into a browser's canvas.
+///
+/// The app is a WebAssembly module with two exports, and `page.js` beside
+/// this file is the other side: it loads the module, sends it the events of
+/// the page and copies the parts a frame repainted to the canvas. An app
+/// does not sleep here. The page calls `ovel_web_turn` when something came
+/// or when the last turn asked for another frame, so an idle page costs no
+/// CPU.
+///
+///     @export("ovel_web_start")
+///     pub fn start() -> u64 needs { ovel_web.Page } {
+///         let app = open_app()
+///         std.hot.box_new(app)
+///     }
+///
+///     @export("ovel_web_turn")
+///     pub fn turn(app: u64) -> u32 needs { ovel_web.Page } {
+///         std.hot.with_box_mut(app) { a => a.turn() }
+///     }
+///
+/// where `turn` reads `a.web.poll()`, and ends with `a.web.frame()`.
+///
+/// Besides what a window says, a page has an address (`path`, `go`) and a
+/// server (`ask`, `listen`). Both stay on the page's own site: `page.js`
+/// refuses an address that leads elsewhere.
+namespace ovel_web
+
+/// The page's side: `page.js`.
+pub extern service Page {
+    fn info(mut w: i32, mut h: i32, mut scale: i32, mut dark: i32) = "ovel_web_info"
+    fn take(mut out: [i32]) -> i32 = "ovel_web_take"
+    fn text_into(mut out: [u8]) = "ovel_web_text_into"
+    fn present(px: [u32], x: i32, y: i32, w: i32, h: i32) = "ovel_web_present"
+    fn now() -> f64 = "ovel_web_now"
+    fn title(s: [u8]) = "ovel_web_title"
+    fn cursor(shape: i32) = "ovel_web_cursor"
+    fn caret(x: i32, y: i32, h: i32) = "ovel_web_caret"
+    fn copy(s: [u8]) = "ovel_web_copy"
+    fn paste() -> i32 = "ovel_web_paste"
+    fn browse(url: [u8]) -> i32 = "ovel_web_browse"
+    fn asset(name: [u8]) -> i32 = "ovel_web_asset"
+    fn path() -> i32 = "ovel_web_path"
+    fn go(path: [u8], replace: i32) -> i32 = "ovel_web_go"
+    fn keep(key: [u8], value: [u8]) = "ovel_web_keep"
+    fn kept(key: [u8]) -> i32 = "ovel_web_kept"
+    fn ask(id: i32, method: [u8], path: [u8], body: [u8]) -> i32 = "ovel_web_ask"
+    fn listen(id: i32, path: [u8]) -> i32 = "ovel_web_listen"
+    fn hush(id: i32) = "ovel_web_hush"
+}
+
+// Event kinds and what `a` to `e` hold, as in page.js. Pixels, not units.
+const EV_RESIZE: i32 = 2i32
+const EV_MOVE: i32 = 3i32
+const EV_DOWN: i32 = 4i32
+const EV_UP: i32 = 5i32
+const EV_KEY: i32 = 7i32
+const EV_TEXT: i32 = 8i32
+const EV_IME: i32 = 9i32
+const EV_SCALE: i32 = 10i32
+const EV_LEAVE: i32 = 11i32
+const EV_FOCUS: i32 = 13i32
+const EV_THEME: i32 = 14i32
+const EV_SCROLL: i32 = 16i32
+const EV_LOST: i32 = 17i32
+const EV_MARKED: i32 = 18i32
+const EV_PATH: i32 = 32i32
+const EV_REPLY: i32 = 33i32
+const EV_LINE: i32 = 34i32
+const EV_LINK: i32 = 35i32
+const EVENT_INTS: u64 = 6u64
+
+/// The longest step an animation takes in one frame, so one that starts
+/// after a long sleep does not jump to its end.
+const MAX_STEP_S: f32 = 0.034
+
+/// What a page tells the app.
+@derive(Eq, Show)
+pub enum Event {
+    /// What any window tells.
+    Ui(ovel.host.Event)
+    /// The address changed by the browser's Back or Forward: the path with
+    /// its query, such as `/builds/7?tab=log`.
+    Path(str)
+    /// The answer to `ask`. `status` is 0 when the server was not reached.
+    Reply { id: u32, status: u32, body: Vec<u8> }
+    /// One message of a stream `listen` opened.
+    Line { id: u32, data: str }
+    /// The stream is open, or broke. The browser opens a broken one again by
+    /// itself, so show that what is on the screen may be old.
+    Link { id: u32, open: bool }
+}
+
+pub struct WebHost {
+    host: ovel.host.HeadlessHost
+    /// The system's theme is dark.
+    dark: bool
+    /// The page has the keyboard focus.
+    focused: bool
+    /// The next `present` copies the whole frame, not only its damage.
+    full: bool
+    shown_cursor: ovel.host.CursorShape
+    caret: (i32, i32, i32)
+    last_ms: f64
+    raw: Vec<i32>
+    /// The pixels of one rect, in the order the canvas takes.
+    tile: Vec<u32>
+}
+
+/// Put the app in the page's canvas. The page gives its size, so there is
+/// none to ask for. Build the tree, then call `frame`.
+pub fn WebHost.open(clear_rgba: u32) -> WebHost needs { Page } {
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    let scale: i32 = 0i32
+    let dark: i32 = 0i32
+    Page.info(mut w, mut h, mut scale, mut dark)
+    let spec = ovel.host.WindowSpec { width: at_least_one(w), height: at_least_one(h), clear_rgba, transparent_glass: false }
+    let host = ovel.host.HeadlessHost.with_capacity(spec, 512u64)
+    host.set_scale(scale_of(scale))
+    host.resize(at_least_one(w), at_least_one(h))
+    WebHost {
+        host
+        dark: dark != 0i32
+        focused: true
+        full: true
+        shown_cursor: .Default
+        caret: (0i32, 0i32, 0i32)
+        last_ms: Page.now()
+        raw: Vec.filled<i32>(128u64 * EVENT_INTS, 0i32)
+        tile: []
+    }
+}
+
+fn at_least_one(v: i32) -> u32 { std.num.max(v, 1i32).to_u32() }
+
+/// Thousandths, kept to what a screen or a page zoom can be.
+fn scale_of(v: i32) -> f32 { std.num.clamp(v, 250i32, 8000i32).to_f32() / 1000.0 }
+
+/// The events since the last call. A resize and a new scale have reached
+/// `host` when their events come: lay the tree out for `host.size()`.
+pub fn WebHost.poll(mut w: WebHost) -> Vec<Event> needs { Page } {
+    let out: Vec<Event> = []
+    loop {
+        let n = Page.take(mut w.raw).to_u64()
+        let at: u64 = 0u64
+        while at + EVENT_INTS <= n {
+            w.take(at, mut out)
+            at = at + EVENT_INTS
+        }
+        if n < w.raw.len() { return out }
+    }
+}
+
+/// The next text the page has for us, `n` bytes long.
+fn bytes(n: i32) -> Vec<u8> needs { Page } {
+    let buf = Vec.filled<u8>(std.num.max(n, 0i32).to_u64(), 0u8)
+    Page.text_into(mut buf)
+    buf
+}
+
+fn text(n: i32) -> str needs { Page } { std.text.from_utf8_lossy(bytes(n)) }
+
+fn button_of(b: i32) -> ovel.input.PointerButton {
+    if b == 1i32 { .Right } else if b == 2i32 { .Middle } else { .Left }
+}
+
+/// Note the event at `raw[at]`, and add it to `out` in the app's terms.
+priv fn WebHost.take(mut w: WebHost, at: u64, mut out: Vec<Event>) needs { Page } {
+    let kind = w.raw[at]
+    let a = w.raw[at + 1u64]
+    let b = w.raw[at + 2u64]
+    let c = w.raw[at + 3u64]
+    let d = w.raw[at + 4u64]
+    let e = w.raw[at + 5u64]
+    let z = w.host.tree.zoom
+    let x = a.to_f32() / z
+    let y = b.to_f32() / z
+    if kind == EV_RESIZE {
+        w.host.resize(at_least_one(a), at_least_one(b))
+        w.full = true
+        let (width, height) = w.host.size()
+        out.push(.Ui(.Resize { width, height }))
+    } else if kind == EV_MOVE {
+        out.push(.Ui(.PointerMove { x, y }))
+    } else if kind == EV_DOWN {
+        out.push(.Ui(.PointerDown { x, y, button: button_of(c), mods: d.to_u8(), time: e.to_u32() }))
+    } else if kind == EV_UP {
+        out.push(.Ui(.PointerUp { x, y, button: button_of(c), mods: d.to_u8() }))
+    } else if kind == EV_SCROLL {
+        out.push(.Ui(.Wheel { x, y, dx: c.to_f32() / 1000.0 / z, dy: d.to_f32() / 1000.0 / z, mods: e.to_u8() }))
+    } else if kind == EV_KEY {
+        let key = a.to_u32()
+        let mods = b.to_u8()
+        out.push(.Ui(if c != 0i32 { .KeyDown { key, mods, repeat: d != 0i32 } } else { .KeyUp { key, mods } }))
+    } else if kind == EV_TEXT {
+        out.push(.Ui(.Text(text(a))))
+    } else if kind == EV_IME {
+        out.push(.Ui(.ImeCommit(text(a))))
+    } else if kind == EV_MARKED {
+        let s = text(a)
+        let n = s.len()
+        out.push(.Ui(.ImeMarked { text: s, lo: n, hi: n }))
+    } else if kind == EV_SCALE {
+        let scale = scale_of(a)
+        w.host.set_scale(scale)
+        w.full = true
+        out.push(.Ui(.Scale(scale)))
+    } else if kind == EV_LOST {
+        out.push(.Ui(.PointerLost))
+    } else if kind == EV_LEAVE {
+        out.push(.Ui(.PointerLeave))
+    } else if kind == EV_FOCUS {
+        w.focused = a != 0i32
+        out.push(.Ui(.Focus(w.focused)))
+    } else if kind == EV_THEME {
+        w.dark = a != 0i32
+        out.push(.Ui(.Theme { dark: w.dark }))
+    } else if kind == EV_PATH {
+        out.push(.Path(text(a)))
+    } else if kind == EV_REPLY {
+        out.push(.Reply { id: a.to_u32(), status: b.to_u32(), body: bytes(c) })
+    } else if kind == EV_LINE {
+        out.push(.Line { id: a.to_u32(), data: text(c) })
+    } else if kind == EV_LINK {
+        out.push(.Link { id: a.to_u32(), open: b != 0i32 })
+    }
+}
+
+/// Step the host by the time since the last frame and show what changed.
+/// True when the page should call again for the next one: give it back from
+/// `ovel_web_turn`.
+pub fn WebHost.frame(mut w: WebHost) -> bool needs { Page } {
+    let now = Page.now()
+    let dt = std.f32.clamp(((now - w.last_ms) / 1000.0).to_f32(), 0.0, MAX_STEP_S)
+    w.last_ms = now
+    if w.host.needs_frame() { let _ = w.host.step_frame(dt) }
+    w.present()
+    w.host.needs_frame()
+}
+
+/// Copy the parts the last `host.step_frame` repainted to the canvas, and
+/// show the host's cursor. `frame` calls it. A second call copies nothing.
+pub fn WebHost.present(mut w: WebHost) needs { Page } {
+    if w.shown_cursor != w.host.cursor {
+        w.shown_cursor = w.host.cursor
+        Page.cursor(match w.shown_cursor { .Default => 0i32, .Pointer => 1i32, .Text => 2i32, .ResizeEW => 3i32, .ResizeNS => 4i32 })
+    }
+    // The frame buffer is new and no frame has been drawn into it yet.
+    if w.host.full { return }
+    if w.full {
+        w.full = false
+        w.show(w.host.fb.bounds())
+    } else {
+        for r in w.host.damage.clone() { w.show(r) }
+    }
+    w.host.damage.clear()
+}
+
+/// Copy one rect. A pixel is 0xRRGGBBAA, and the canvas reads its bytes from
+/// the lowest, so they turn around on the way.
+priv fn WebHost.show(mut w: WebHost, r: ovel.render.Clip) needs { Page } {
+    let (x0, y0) = (r.x0.to_u64(), r.y0.to_u64())
+    let (cols, rows) = ((r.x1 - r.x0).to_u64(), (r.y1 - r.y0).to_u64())
+    let stride = w.host.fb.width.to_u64()
+    let n = cols * rows
+    if n == 0u64 { return }
+    if w.tile.len() < n { w.tile = Vec.filled(n, 0u32) }
+    for row in 0u64..rows {
+        let from = (y0 + row) * stride + x0
+        turn_bytes(w.host.fb.pixels[from..from + cols], mut w.tile[row * cols..(row + 1u64) * cols])
+    }
+    Page.present(w.tile[0u64..n], r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0)
+}
+
+fn turn_bytes(src: [u32], mut dst: [u32]) requires src.len() == dst.len() {
+    for i in 0u64..src.len() { dst[i] = src[i].swap_bytes() }
+}
+
+/// What the tab says.
+pub fn WebHost.set_title(w: WebHost, title: str) needs { Page } {
+    let _ = w
+    Page.title(std.bytes.of_str(title))
+}
+
+/// Where the caret of the text field with the focus is, as `TextInput.caret_at`
+/// gives it, or `.None` while no field has the focus. The page types into a
+/// field of its own there, so an input method opens its list of words in the
+/// right place, and a phone shows its keyboard only for a field. Set it
+/// before each frame; the same place again costs nothing.
+pub fn WebHost.set_text_caret(mut w: WebHost, at: Option<(f32, f32, f32)>) needs { Page } {
+    let z = w.host.tree.zoom
+    let px = match at {
+        .Some((x, y, h)) => (px_of(x * z), px_of(y * z), std.num.max(px_of(h * z), 1i32))
+        .None => (0i32, 0i32, 0i32)
+    }
+    if px == w.caret { return }
+    w.caret = px
+    Page.caret(px.0, px.1, px.2)
+}
+
+fn px_of(v: f32) -> i32 { std.num.max(-30000.0, std.num.min(v.round(), 30000.0)).to_i32() }
+
+/// Put `text` on the clipboard. A browser allows it only as the answer to
+/// what the user did: a press, or the key that copies.
+pub fn WebHost.set_clipboard(w: WebHost, text: str) needs { Page } {
+    let _ = w
+    Page.copy(std.bytes.of_str(text))
+}
+
+/// What the user pastes, while the `KeyDown` of Ctrl+V or Cmd+V is answered;
+/// `.None` at any other time, as a page may not read the clipboard by itself.
+pub fn WebHost.clipboard(w: WebHost) -> Option<str> needs { Page } {
+    let _ = w
+    let n = Page.paste()
+    if n < 0i32 { .None } else { .Some(text(n)) }
+}
+
+/// Open an `http` or `https` address in a new tab, which gets no hold on this
+/// one. Anything else is refused, so an address from a document cannot run a
+/// script in the page.
+pub fn open_url(url: str) -> bool needs { Page } {
+    if !is_link(url) { return false }
+    Page.browse(std.bytes.of_str(url)) != 0i32
+}
+
+/// Longer addresses than this are not links a person follows.
+const URL_BYTES: u64 = 8000u64
+
+fn is_link(url: str) -> bool {
+    if url.len() > URL_BYTES { return false }
+    for c in std.bytes.of_str(url) { if c <= 32u8 || c == 127u8 { return false } }
+    let low = std.text.ascii_lower_str(url)
+    for scheme in ["http://", "https://"] {
+        if low.starts_with(scheme) { return url.len() > scheme.len() }
+    }
+    false
+}
+
+/// A path on the page's own site: it starts with one slash. `//name` and
+/// `/\name` are other sites to a browser.
+pub fn is_own_path(path: str) -> bool {
+    if path.is_empty() || path.len() > URL_BYTES || !path.starts_with("/") { return false }
+    if path.len() > 1u64 && (path.byte(1u64) == 47u8 || path.byte(1u64) == 92u8) { return false }
+    for c in std.bytes.of_str(path) { if c <= 32u8 || c == 127u8 { return false } }
+    true
+}
+
+/// A file the page loaded before the app started, such as a font: the names
+/// are in the page's `data-assets`. `.None` for one it has not.
+pub fn asset(name: str) -> Option<Vec<u8>> needs { Page } {
+    let n = Page.asset(std.bytes.of_str(name))
+    if n < 0i32 { .None } else { .Some(bytes(n)) }
+}
+
+/// The page's address on its site, with the query.
+pub fn path() -> str needs { Page } { text(Page.path()) }
+
+/// Change the address without loading the page again. With `replace` it takes
+/// the place of the last one, so Back does not stop there. False for a path
+/// that is not on this site.
+pub fn go(path: str, replace: bool) -> bool needs { Page } {
+    if !is_own_path(path) { return false }
+    Page.go(std.bytes.of_str(path), if replace { 1i32 } else { 0i32 }) != 0i32
+}
+
+/// Remember a short text in this browser, such as the chosen theme. It is no
+/// place for a secret: every script on the site can read it.
+pub fn keep(key: str, value: str) needs { Page } { Page.keep(std.bytes.of_str(key), std.bytes.of_str(value)) }
+
+/// What `keep` remembered; `.None` when nothing, or when the browser keeps nothing.
+pub fn kept(key: str) -> Option<str> needs { Page } {
+    let n = Page.kept(std.bytes.of_str(key))
+    if n < 0i32 { .None } else { .Some(text(n)) }
+}
+
+/// Ask the page's own server. The answer comes later as `Reply` with this
+/// `id`; asking again with an id that is still open drops the older one's
+/// answer. A body is sent as JSON, an empty one not at all. False for a path
+/// that is not on this site.
+pub fn ask(id: u32, method: str, path: str, body: str) -> bool needs { Page } {
+    if !is_own_path(path) { return false }
+    Page.ask(id.to_i32(), std.bytes.of_str(method), std.bytes.of_str(path), std.bytes.of_str(body)) != 0i32
+}
+
+/// Open a stream of server-sent events: each message comes as `Line`. An
+/// open stream with the same id ends first. False as for `ask`.
+pub fn listen(id: u32, path: str) -> bool needs { Page } {
+    if !is_own_path(path) { return false }
+    Page.listen(id.to_i32(), std.bytes.of_str(path)) != 0i32
+}
+
+/// End the stream `id`; nothing more comes from it.
+pub fn hush(id: u32) needs { Page } { Page.hush(id.to_i32()) }

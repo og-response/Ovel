@@ -1,0 +1,23 @@
+namespace ovel_web
+
+test "web: a path is on the page's own site or refused" {
+    for p in ["/", "/builds/7?tab=log", "/a//b"] { assert is_own_path(p) }
+    for p in ["", "builds", "//evil.example", "/\\evil.example", "https://evil.example", "/a b", "/a\nb", "javascript:alert(1)"] { assert !is_own_path(p) }
+}
+
+test "web: only http and https open in a tab" {
+    for u in ["http://a", "https://a.example/x", "HTTPS://A"] { assert is_link(u) }
+    for u in ["", "http://", "javascript:alert(1)", "data:text/html,x", "file:///c:/x", "mailto:a@b", "https://a b"] { assert !is_link(u) }
+}
+
+test "web: pixels turn to the canvas's order" {
+    let out = [0u32, 0u32]
+    turn_bytes([0x11223344u32, 0xFF0080FFu32], mut out)
+    assert out == [0x44332211u32, 0xFF8000FFu32]
+}
+
+test "web: a scale stays what a screen can have" {
+    assert scale_of(0i32) == 0.25
+    assert scale_of(1500i32) == 1.5
+    assert scale_of(99999i32) == 8.0
+}
