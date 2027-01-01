@@ -8,8 +8,8 @@ What each part does, what it costs, and where it is. For a first look see the [R
 - **Widgets**: [basic pieces](#basic-pieces), [controls](#controls), [inputs](#inputs), [fields that know what goes in](#fields-that-know-what-goes-in), [pickers](#pickers), [surfaces](#surfaces), [long lists](#long-lists), [display](#display), [color](#color), [sidebar](#sidebar), [dock](#dock), [what a window is made of](#what-a-window-is-made-of), [settings](#settings), [eased changes](#eased-changes), [motion](#motion)
 - **Content**: [charts](#charts), [dashboard](#dashboard), [chat](#chat), [markdown](#markdown), [around an assistant](#around-an-assistant), [streams, long lists and search](#streams-long-lists-and-search), [code editor](#code-editor), [diff](#diff), [code text](#code-text)
 - **Effects**: [moving backgrounds](#moving-backgrounds), [letters and effects](#letters-and-effects), [living text](#living-text), [cards](#cards), [things that grow](#things-that-grow), [work that takes a while](#work-that-takes-a-while), [things that go by](#things-that-go-by), [a key and a blind](#a-key-and-a-blind), [around the pointer](#around-the-pointer), [around a sound](#around-a-sound), [on the way](#on-the-way), [small things of a day](#small-things-of-a-day)
-- **Windows**: [on any system](#on-any-system), [with Direct3D 11](#with-direct3d-11)
-- **A whole app**: [the showcase](#the-showcase)
+- **Windows**: [on any system](#on-any-system), [with Direct3D 11](#with-direct3d-11), [in a web page](#in-a-web-page)
+- **A whole app**: [a pen](#a-pen), [the calm look](#the-calm-look), [a log](#a-log), [the showcase](#the-showcase)
 - **[Working on Ovel](#working-on-ovel)**: checks, tests, the gallery, the folders
 - **[Known limits](#known-limits)**
 
@@ -473,7 +473,41 @@ A lost device (a driver update, a reset) is made again and the frame drawn whole
 
 Its tests draw scenes on Windows' software rasterizer (WARP) and compare every pixel with the CPU rasterizer: fills, blends, glass, images, bitmap and TrueType text, a faded group, a scrolled layer, a second frame drawn from its damage rects, twenty groups open at once, a scroll by a fraction of a pixel, and a layer numbered past 300. `shaders.sh` compiles the shader into `shaders.h`, which is committed, so a build needs only clang and the Windows SDK.
 
+### In a web page
+
+[`web/`](../web/)
+
+`WebHost` puts a `HeadlessHost` in a canvas of a page. The app is a WebAssembly module with two exports, `ovel_web_start` and `ovel_web_turn`, and `page.js` is the page's side of it: it loads the module and the fonts, queues what the page hears, and copies to the canvas only the rects a frame repainted. The CPU rasterizer draws, so a page looks like a window to the pixel. With nothing to do there are no turns; `wake_in` asks for one later.
+
+Typing goes through a field of the page's own that lies under the caret (`set_text_caret`), so input methods, the keyboard of a phone and the clipboard work. A copy and a paste are answered inside the browser's own events, the only time it gives the clipboard. A finger that moves scrolls, and one that stays presses.
+
+`ask` sends a request and its answer comes as a `Reply` event, `listen` opens a stream of events, `go` and `path` are the address and its history, and `keep` and `kept` a small store. An address has to be on the page's own site, and text of the app is never read as HTML. The page needs only `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'` of its Content-Security-Policy. A module that stops shows a message and a button that loads the page again.
+
+`web/demo/` is a log of 100,000 lines in a page; `web/demo/build.sh` builds it.
+
 ## A whole app
+
+### A pen
+
+[`src/pen/pen.blood`](../src/pen/pen.blood), [`src/pen/field.blood`](../src/pen/field.blood)
+
+For an app whose screens follow from its state. `Pen.begin`, then draw the whole screen with `fill`, `text`, `lines`, `icon`, `picture`, `clip_to` and the rest, then `Pen.end`. The pen gives each call the node that the same call had in the last frame and writes only what differs, so the frame after a change repaints what changed, as with a tree that is kept by hand.
+
+`spot` says that a rect does something: what it does is a value of the app's own type, with a name. The pen answers which spot is under the pointer, held, or has the focus, and `tab` goes through them in the order they were drawn, also those that are scrolled out of sight.
+
+`Field` is a text field for it, on one line or on many, with the keys, the undo and the selection of `TextInput`. A `hidden` one shows dots and gives nothing to copy.
+
+### The calm look
+
+[`src/pen/calm.blood`](../src/pen/calm.blood)
+
+Parts for a pen in one look, light and dark: white cards on a quiet ground, one large phrase, and a light from above in the color of the state. `Look` has the colors; `card`, `button`, `round`, `segments`, `entry`, `tile`, `ring` and `badge` are the small parts, `day` shows what ran when as bars, and `legs` the steps of one thing with the time they took. A state is never told by its color alone.
+
+### A log
+
+[`src/pen/log.blood`](../src/pen/log.blood)
+
+`Log` holds the lines of a program in parts that fold, and `LogView` is where one looks: it follows the end, searches, goes to the next error, and selects and copies over many lines. Only the lines in sight are drawn. The scroll bar has a mark for each error.
 
 ### The showcase
 
@@ -530,10 +564,11 @@ Every pull request is checked and tested on Linux, macOS and Windows (`.github/w
 
 The library is in `src/`, its tests in `tests/`, one file for each part. A file's place does not change its name for others: `src/content/chat.blood` is `ovel.chat`. The pictures of the README are drawn by the gallery too: `sh gallery/readme.sh` reads the numbers from the tables of [benchmarks](benchmarks.md), and needs ffmpeg.
 
-The workspace also holds `win/`, the Windows host, `window/`, the window for any system, `benchmark/`, the program above, `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), `compare-organza/`, which depends on Ovel and the Windows host, and `gallery/`, which depends on Ovel and `window/`, so `blood check` checks them all. The library itself has no program, so another workspace can take it as a git dependency without granting it any access.
+The workspace also holds `win/`, the Windows host, `window/`, the window for any system, `web/`, the page, `benchmark/`, the program above, `compare/`, which depends on Blood's `pkg/ui` (pinned in `package.lock`), `compare-organza/`, which depends on Ovel and the Windows host, and `gallery/`, which depends on Ovel and `window/`, so `blood check` checks them all. The library itself has no program, so another workspace can take it as a git dependency without granting it any access.
 
 ## Known limits
 
+- In a web page there is no accessibility tree yet: a screen reader finds a canvas and its label, not what is drawn on it.
 - The GPU host runs on Windows only, one per process. Elsewhere Ovel has its CPU rasterizer and the headless host.
 - Glass in a group or a posed card shows its tint without a blur.
 - The GPU keeps up to 16 group layers open at once, each the size of the frame. A group past them draws child by child at its alpha, so its overlapping children show through each other, and it draws where its children are in the buffer, not where it ends: if it overlaps an earlier group that is still open, it shows under that group, where the CPU puts it above.

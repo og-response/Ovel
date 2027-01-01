@@ -1,0 +1,55 @@
+/// A page with a log of 100,000 lines, to see and to measure how Ovel runs
+/// in a browser.
+namespace ovel_web_demo
+
+const LINES: u64 = 100000u64
+
+pub struct Demo {
+    web: ovel_web.WebHost
+    list: ovel.list.VirtualList
+    lines: Vec<str>
+}
+
+fn open_demo() -> Demo needs { ovel_web.Page } {
+    let theme = ovel.visual.Theme.daylight()
+    let web = ovel_web.WebHost.open(theme.bg)
+    if font("/Inter-Regular.ttf", 15.0) is .Some(ui) {
+        if font("/JetBrainsMonoNL-Regular.ttf", 13.0) is .Some(mono) {
+            web.host.tree.set_zoom(1.0)
+            web.host.tree.set_fonts(move ui, move mono)
+        }
+    }
+    let lines: Vec<str> = []
+    for i in 0u64..LINES { lines.push("${i + 1u64}  test store::accounts::saves_and_reads_back_${i % 977u64} ... ok") }
+    let (w, h) = web.host.size()
+    let list = ovel.list.virtual_list(mut web.host.tree, ovel.core.NO_NODE, 0u16, theme, ovel.layout.Rect { x: 0.0, y: 0.0, w, h }, ovel.list.ListSpec { row_h: 24.0, gap: 0.0 }, lines)
+    web.set_title("Ovel in a page")
+    Demo { web, list, lines }
+}
+
+fn font(name: str, size: f32) -> Option<ovel.font.Font> needs { ovel_web.Page } {
+    let .Some(data) = ovel_web.asset(name) else { return .None }
+    ovel.font.Font.from_ttf(move data, size)
+}
+
+fn Demo.turn(mut d: Demo) -> bool needs { ovel_web.Page } {
+    for e in d.web.poll() {
+        match e {
+            .Ui(.Wheel { x, y, dx, dy, .. }) => {
+                if ovel.input.wheel(d.web.host.tree, x, y, dx, dy) is .Some(w) { let _ = d.list.on_wheel(mut d.web.host.tree, w, d.lines) }
+            }
+            .Ui(.Resize { width, height }) => d.list.resize(mut d.web.host.tree, width, height, d.lines)
+            _ => {}
+        }
+    }
+    d.web.frame()
+}
+
+@export("ovel_web_start")
+pub fn start() -> u64 needs { ovel_web.Page } { std.hot.box_new(open_demo()) }
+
+@export("ovel_web_turn")
+pub fn turn(app: u64) -> u32 needs { ovel_web.Page } {
+    let more = std.hot.with_box_mut(app) { mut d: Demo => d.turn() }
+    if more { 1u32 } else { 0u32 }
+}

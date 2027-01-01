@@ -1,0 +1,513 @@
+/// A log of any length: its parts fold, it can be searched, its errors stand
+/// out in the text and beside the scrollbar, and text can be selected and
+/// copied. `Log` holds the lines, `LogView` how they are looked at; only the
+/// rows that are seen are drawn.
+namespace ovel.logs
+
+@derive(Copy, Eq, Show)
+struct Line {
+    at: u64
+    len: u32
+    /// Seconds into the day, for the time before the text.
+    clock: u32
+    part: u32
+    bad: bool
+}
+
+/// A part of the log, such as one step of a build.
+@derive(Eq, Show)
+pub struct Part {
+    name: str = ""
+    note: str = ""
+    state: ovel.calm.State = .Idle
+}
+
+pub struct Log {
+    bytes: Vec<u8>
+    lines: Vec<Line>
+    /// The first line of each part.
+    starts: Vec<u64>
+    bads: Vec<u64>
+}
+
+pub fn Log.new() -> Log { Log { bytes: [], lines: [], starts: [], bads: [] } }
+
+pub fn Log.len(l: Log) -> u64 { l.lines.len() }
+pub fn Log.bad_lines(l: Log) -> [u64] { l.bads }
+
+/// The text of line `i`.
+pub fn Log.text(l: Log, i: u64) -> [u8] {
+    let n = l.lines[i]
+    l.bytes[n.at..n.at + n.len.to_u64()]
+}
+
+/// The part that line `i` is in.
+pub fn Log.part_of(l: Log, i: u64) -> u64 { l.lines[i].part.to_u64() }
+
+/// The longest line that is kept whole. A longer one is cut: no screen shows
+/// it, and no one reads it.
+pub const LINE_BYTES: u64 = 16384u64
+
+/// Add a line to `part`, which is the last one so far or a later one; a line
+/// that says an earlier one goes with the last. `clock` is its time in
+/// seconds since midnight, and `bad` marks an error.
+pub fn Log.add(mut l: Log, part: u64, clock: u32, text: [u8], bad: bool) {
+    let p = std.num.max(std.num.min(part, 100000u64), if l.starts.is_empty() { 0u64 } else { l.starts.len() - 1u64 })
+    while l.starts.len() <= p { l.starts.push(l.lines.len()) }
+    let at = l.bytes.len()
+    let n = std.num.min(text.len(), LINE_BYTES)
+    while n > 0u64 && n < text.len() && !ovel.text.starts_char(text[n]) { n = n - 1u64 }
+    for c in text[0u64..n] {
+        // A tab goes to the next place that is a multiple of four.
+        if c == 9u8 {
+            l.bytes.push(32u8)
+            while (l.bytes.len() - at) % 4u64 != 0u64 { l.bytes.push(32u8) }
+        } else if c >= 32u8 { l.bytes.push(c) }
+    }
+    if bad { l.bads.push(l.lines.len()) }
+    l.lines.push(Line { at, len: (l.bytes.len() - at).to_u32(), clock, part: p.to_u32(), bad })
+}
+
+fn Log.start(l: Log, part: u64) -> u64 { if part < l.starts.len() { l.starts[part] } else { l.lines.len() } }
+
+/// A place in the text: a line, and a byte of it.
+@derive(Copy, Eq, Show)
+struct Place { line: u64, byte: u64 }
+
+fn before(a: Place, b: Place) -> bool { a.line < b.line || (a.line == b.line && a.byte < b.byte) }
+
+/// More matches than this are not counted.
+const MOST_MATCHES: u64 = 100000u64
+
+pub struct LogView {
+    /// The parts that are open.
+    open: Vec<bool>
+    /// How far down it is, in units. An `f32` would run out of places.
+    dy: f64
+    dx: f32
+    /// The end stays in view while lines come.
+    follow: bool
+    query: Vec<u8>
+    found: Vec<Place>
+    /// Lines that were searched already.
+    searched: u64
+    /// The match that is shown, and the line that was jumped to.
+    at: u64
+    mark: Option<u64>
+    from: Option<Place>
+    to: Place
+    place: ovel.layout.Rect
+    grip: Option<f64>
+}
+
+pub fn LogView.new() -> LogView {
+    LogView {
+        open: [], dy: 0.0, dx: 0.0, follow: false, query: [], found: [], searched: 0u64, at: 0u64, mark: .None,
+        from: .None, to: Place { line: 0u64, byte: 0u64 }, place: ovel.pen.rect(0.0, 0.0, 0.0, 0.0), grip: .None
+    }
+}
+
+/// From one row to the next.
+pub const ROW: f32 = 24.0
+/// The row that names a part.
+const HEAD: f32 = 36.0
+const TIME_W: f32 = 86.0
+const BAR: f32 = 14.0
+
+pub fn LogView.is_open(v: LogView, part: u64) -> bool { part < v.open.len() && v.open[part] }
+
+pub fn LogView.set_open(mut v: LogView, part: u64, on: bool) {
+    while v.open.len() <= part { v.open.push(false) }
+    v.open[part] = on
+}
+
+/// The height of a part, with its name.
+fn LogView.part_h(v: LogView, l: Log, part: u64) -> f64 {
+    HEAD.to_f64() + (if v.is_open(part) { (l.start(part + 1u64) - l.start(part)).to_f64() * ROW.to_f64() } else { 0.0 })
+}
+
+fn LogView.height(v: LogView, l: Log, parts: u64) -> f64 {
+    let h: f64 = 0.0
+    for i in 0u64..parts { h = h + v.part_h(l, i) }
+    h
+}
+
+/// How far down line `i` is.
+fn LogView.y_of(v: LogView, l: Log, i: u64) -> f64 {
+    let part = l.part_of(i)
+    let y: f64 = HEAD.to_f64()
+    for k in 0u64..part { y = y + v.part_h(l, k) }
+    if v.is_open(part) { y + (i - l.start(part)).to_f64() * ROW.to_f64() } else { y - HEAD.to_f64() }
+}
+
+fn LogView.most(v: LogView, l: Log, parts: u64) -> f64 { std.f64.max(v.height(l, parts) - v.place.h.to_f64(), 0.0) }
+
+/// Bring line `i` to the middle, and open its part.
+pub fn LogView.show_line(mut v: LogView, l: Log, i: u64) requires i < l.lines.len() {
+    v.set_open(l.part_of(i), true)
+    v.follow = false
+    v.mark = .Some(i)
+    v.dy = std.f64.max(v.y_of(l, i) - 0.5 * v.place.h.to_f64() + 0.5 * ROW.to_f64(), 0.0)
+    v.dx = 0.0
+}
+
+/// Bring the name of a part to the top, and open it.
+pub fn LogView.show_part(mut v: LogView, l: Log, part: u64) {
+    v.set_open(part, true)
+    v.follow = false
+    let y: f64 = 0.0
+    for k in 0u64..part { y = y + v.part_h(l, k) }
+    v.dy = y
+}
+
+/// The next line with an error below the one shown, or the first again.
+pub fn LogView.next_bad(mut v: LogView, l: Log) -> bool {
+    if l.bads.is_empty() { return false }
+    let now = v.mark
+    let to = l.bads[0u64]
+    if now is .Some(m) { for b in l.bads { if b > m {
+        to = b
+        break
+    } } }
+    v.show_line(l, to)
+    true
+}
+
+fn low(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+/// Look for `query` in all lines; letters a to z count the same in both cases.
+pub fn LogView.find(mut v: LogView, l: Log, query: str) {
+    v.query.clear()
+    for c in std.bytes.of_str(query) { v.query.push(low(c)) }
+    v.found.clear()
+    v.searched = 0u64
+    v.at = 0u64
+    v.search_on(l)
+    // The first match at or below what is seen now.
+    let top = v.line_at_top(l)
+    for i in 0u64..v.found.len() { if v.found[i].line >= top {
+        v.at = i
+        break
+    } }
+}
+
+/// Search the lines that came since.
+fn LogView.search_on(mut v: LogView, l: Log) {
+    let n = v.query.len()
+    if n == 0u64 {
+        v.searched = l.lines.len()
+        return
+    }
+    let first = v.query[0u64]
+    while v.searched < l.lines.len() && v.found.len() < MOST_MATCHES {
+        let b = l.text(v.searched)
+        let i: u64 = 0u64
+        while i + n <= b.len() {
+            if low(b[i]) == first {
+                let k: u64 = 1u64
+                while k < n && low(b[i + k]) == v.query[k] { k = k + 1u64 }
+                if k == n {
+                    v.found.push(Place { line: v.searched, byte: i })
+                    i = i + n
+                    continue
+                }
+            }
+            i = i + 1u64
+        }
+        v.searched = v.searched + 1u64
+    }
+}
+
+/// How many matches there are, and which of them is shown, from 1.
+pub fn LogView.matches(v: LogView) -> (u64, u64) { if v.found.is_empty() { (0u64, 0u64) } else { (v.at + 1u64, v.found.len()) } }
+
+/// Show the match that `v.at` names, or go on to the next one or the last.
+pub fn LogView.go_match(mut v: LogView, l: Log, by: i64) {
+    let n = v.found.len()
+    if n == 0u64 { return }
+    v.at = if by > 0i64 { (v.at + 1u64) % n } else if by < 0i64 { (v.at + n - 1u64) % n } else { v.at }
+    v.show_line(l, v.found[v.at].line)
+}
+
+/// The first line that is at least partly seen.
+fn LogView.line_at_top(v: LogView, l: Log) -> u64 {
+    let y: f64 = 0.0
+    for part in 0u64..l.starts.len() {
+        let h = v.part_h(l, part)
+        if y + h > v.dy {
+            if !v.is_open(part) { return l.start(part) }
+            return l.start(part) + (std.f64.max(v.dy - y - HEAD.to_f64(), 0.0) / ROW.to_f64()).to_u64()
+        }
+        y = y + h
+    }
+    l.lines.len()
+}
+
+/// What the parts of a log do when they are pressed: fold, and take the
+/// pointer for a selection.
+pub struct LogActs<A> {
+    /// One for each part.
+    fold: Vec<A>
+    body: A
+    bar: A
+}
+
+/// Draw the log in `r`. Call it again when `Pen.end` asks for it, and after
+/// each of the events below.
+pub fn draw<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: ovel.calm.Look, r: ovel.layout.Rect, l: Log, mut v: LogView, parts: [Part], acts: LogActs<A>) requires parts.len() == acts.fold.len() {
+    v.place = r
+    v.search_on(l)
+    let most = v.most(l, parts.len())
+    v.dy = if v.follow { most } else { std.f64.clamp(v.dy, 0.0, most) }
+    let mono = ovel.pen.Type { face: ovel.core.FONT_MONO, size: ovel.calm.SMALL, color: k.ink }
+    let pad = ovel.calm.CARD_PAD
+    let text_x = r.x + pad + TIME_W
+    let text = ovel.pen.rect(text_x, r.y, std.f32.max(r.w - pad - TIME_W - BAR, 1.0), r.h)
+    p.clip_to(mut t, r)
+    p.spot_as(ovel.pen.rect(r.x, r.y, r.w - BAR, r.h), acts.body.clone(), "Log", .Text, true)
+    let y: f64 = -v.dy
+    let (low_, high) = match v.from {
+        .Some(f) => if before(f, v.to) { (f, v.to) } else { (v.to, f) }
+        .None => (v.to, v.to)
+    }
+    let taken = v.from is .Some(_) && before(low_, high)
+    // The name of the part whose lines are at the top stays there.
+    let pinned: Option<(u64, f32)> = .None
+    let widest: f32 = 0.0
+    // The lines that are seen: their texts share one clip, so they come after the rest.
+    let rows: Vec<(u64, f32)> = []
+    for i in 0u64..parts.len() {
+        let h = v.part_h(l, i)
+        if y + h <= 0.0 || y >= r.h.to_f64() {
+            y = y + h
+            continue
+        }
+        let top = r.y + y.to_f32()
+        if y < 0.0 { pinned = .Some((i, std.f32.min(r.y, top + h.to_f32() - HEAD))) } else { head(mut p, mut t, k, r, top, parts[i], v.is_open(i), acts.fold[i]) }
+        if v.is_open(i) {
+            let (a, b) = (l.start(i), l.start(i + 1u64))
+            let skip = std.f64.max((-y - HEAD.to_f64()) / ROW.to_f64(), 0.0).to_u64()
+            let n = a + skip
+            loop {
+                if n >= b { break }
+                let at = (y + HEAD.to_f64() + (n - a).to_f64() * ROW.to_f64()).to_f32()
+                if at >= r.h { break }
+                let ry = r.y + at
+                let line = l.lines[n]
+                if line.bad { p.fill(mut t, ovel.pen.rect(r.x, ry, r.w, ROW), .{ color: k.bad_soft }) }
+                if v.mark == .Some(n) { p.fill(mut t, ovel.pen.rect(r.x, ry, 3.0, ROW), .{ color: if line.bad { k.bad } else { k.accent } }) }
+                let _ = p.text(mut t, r.x + pad, ry + 0.5 * ROW, clock_text(line.clock), ovel.pen.Type { color: k.faint, ..mono })
+                rows.push((n, ry))
+                n = n + 1u64
+            }
+        }
+        y = y + h
+    }
+    p.clip_to(mut t, text)
+    for (n, ry) in rows {
+        let bytes = l.text(n)
+        let x = text_x - v.dx
+        if taken && n >= low_.line && n <= high.line {
+            let from = if n == low_.line { std.num.min(low_.byte, bytes.len()) } else { 0u64 }
+            let to = if n == high.line { std.num.min(high.byte, bytes.len()) } else { bytes.len() }
+            let (x0, x1) = (x_in(t, bytes, from, mono), x_in(t, bytes, to, mono) + (if n < high.line { 6.0 } else { 0.0 }))
+            p.fill(mut t, ovel.pen.rect(x + x0, ry, x1 - x0, ROW), .{ color: (k.accent & 0xFFFFFF00u32) | 0x47u32 })
+        }
+        v.draw_matches(mut p, mut t, k, l, n, x, ry, mono)
+        let n_seen = seen_bytes(t, bytes, v.dx, text.w, mono)
+        p.bytes(mut t, x, ry + 0.5 * ROW, l.text(n)[0u64..n_seen], ovel.pen.Type { color: if l.lines[n].bad { k.bad } else { k.ink }, ..mono })
+        widest = std.f32.max(widest, x_in(t, bytes, bytes.len(), mono))
+    }
+    p.unclip()
+    v.dx = std.f32.clamp(v.dx, 0.0, std.f32.max(widest - text.w + 24.0, 0.0))
+    if pinned is .Some((i, top)) { head(mut p, mut t, k, r, top, parts[i], v.is_open(i), acts.fold[i]) }
+    v.scrollbar(mut p, mut t, k, l, parts.len(), acts.bar)
+    p.unclip()
+}
+
+/// How many bytes of a line can be seen: those up to the right edge. The part
+/// left of the view counts, for the letters' places to hold.
+fn seen_bytes(t: ovel.core.Tree, b: [u8], dx: f32, w: f32, how: ovel.pen.Type) -> u64 {
+    let one = std.f32.max(ovel.pen.width(t, "0", how), 1.0)
+    let n = ((dx + w) / one).to_u64() + 2u64
+    if b.len() <= n { return b.len() }
+    let at: u64 = 0u64
+    for _ in 0u64..n { if at < b.len() { at = ovel.text.next_char(b, at) } }
+    at
+}
+
+fn x_in(t: ovel.core.Tree, b: [u8], to: u64, how: ovel.pen.Type) -> f32 {
+    // Every letter of a log is as wide as the next.
+    ovel.text.count_chars(b, 0u64, to).to_f32() * ovel.pen.width(t, "0", how)
+}
+
+fn clock_text(s: u32) -> str {
+    "${two(s / 3600u32 % 24u32)}:${two(s / 60u32 % 60u32)}:${two(s % 60u32)}"
+}
+
+fn two(n: u32) -> str { if n < 10u32 { "0$n" } else { "$n" } }
+
+/// The row with a part's name.
+fn head<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: ovel.calm.Look, r: ovel.layout.Rect, y: f32, part: Part, open: bool, act: A) {
+    let pad = ovel.calm.CARD_PAD
+    let row = ovel.pen.rect(r.x, y, r.w, HEAD)
+    p.fill(mut t, row, .{ color: if p.is_hot(act) { ovel.calm.mix(k.card, k.ink, 0.03) } else { k.card } })
+    p.icon(mut t, ovel.pen.rect(r.x + pad - 3.0, y + 0.5 * HEAD - 7.0, 14.0, 14.0), if open { "M6 9l6 6 6-6" } else { "M9 6l6 6-6 6" }, 24.0, 2.4, k.quiet)
+    ovel.calm.badge(mut p, mut t, k, r.x + pad + 24.0, y + 0.5 * HEAD, part.state)
+    let w = p.text(mut t, r.x + pad + 40.0, y + 0.5 * HEAD, part.name, ovel.pen.Type { room: std.f32.max(r.w - 180.0, 60.0), ..ovel.calm.strong(k.ink) })
+    let _ = p.text(mut t, r.x + pad + 50.0 + w, y + 0.5 * HEAD, part.note, ovel.calm.small(k.quiet))
+    if p.is_ringed(act) { p.fill(mut t, ovel.pen.rect(r.x + 4.0, y + 4.0, 3.0, HEAD - 8.0), .{ color: k.accent, radius: 1.5 }) }
+    p.spot(row, act.clone(), part.name)
+}
+
+/// The matches in line `n`, the one that is shown in a stronger color.
+fn LogView.draw_matches<A>(v: LogView, mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: ovel.calm.Look, l: Log, n: u64, x: f32, y: f32, how: ovel.pen.Type) {
+    if v.found.is_empty() { return }
+    // The first match in this line, by halves.
+    let (a, b) = (0u64, v.found.len())
+    while a < b {
+        let m = (a + b) / 2u64
+        if v.found[m].line < n { a = m + 1u64 } else { b = m }
+    }
+    let bytes = l.text(n)
+    while a < v.found.len() && v.found[a].line == n {
+        let from = x_in(t, bytes, v.found[a].byte, how)
+        let to = x_in(t, bytes, std.num.min(v.found[a].byte + v.query.len(), bytes.len()), how)
+        p.fill(mut t, ovel.pen.rect(x + from - 1.0, y + 1.0, to - from + 2.0, ROW - 2.0), .{ color: if a == v.at { 0xFFB02099u32 } else { 0xFFB02040u32 }, radius: 4.0 })
+        a = a + 1u64
+    }
+}
+
+/// Where the thumb of the scrollbar is, and how high.
+fn LogView.thumb(v: LogView, l: Log, parts: u64) -> Option<(f32, f32)> {
+    let most = v.most(l, parts)
+    if most <= 0.0 { return .None }
+    let all = v.height(l, parts)
+    let h = std.f32.max((v.place.h.to_f64() / all).to_f32() * v.place.h, 32.0)
+    .Some((v.place.y + (v.dy / most).to_f32() * (v.place.h - h), h))
+}
+
+fn LogView.scrollbar<A: std.Eq + std.Clone>(v: LogView, mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: ovel.calm.Look, l: Log, parts: u64, act: A) {
+    let .Some((y, h)) = v.thumb(l, parts) else { return }
+    let x = v.place.x + v.place.w - BAR
+    let all = std.f64.max(v.height(l, parts), 1.0)
+    // Marks that would lie over each other are drawn once.
+    let last: f32 = -10.0
+    for b in l.bads {
+        let my = v.place.y + ((v.y_of(l, b) + 0.5 * ROW.to_f64()) / all).to_f32() * v.place.h
+        if my - last < 2.0 { continue }
+        last = my
+        p.fill(mut t, ovel.pen.rect(x + 3.0, my - 1.0, BAR - 6.0, 2.0), .{ color: k.bad })
+    }
+    p.fill(mut t, ovel.pen.rect(x + 4.0, y + 3.0, BAR - 8.0, h - 6.0), .{ color: if p.is_hot(act) || v.grip is .Some(_) { ovel.calm.mix(k.card, k.ink, 0.42) } else { ovel.calm.mix(k.card, k.ink, 0.22) }, radius: 3.0 })
+    p.spot_as(ovel.pen.rect(x, v.place.y, BAR, v.place.h), act.clone(), "Scroll the log", .Default, false)
+}
+
+// ------------------------------------------------------------------ events
+
+/// The wheel moved over the log. False when there is nothing more that way,
+/// so that the page can scroll.
+pub fn LogView.on_wheel(mut v: LogView, l: Log, parts: u64, dx: f32, dy: f32) -> bool {
+    let most = v.most(l, parts)
+    let to = std.f64.clamp(v.dy + dy.to_f64(), 0.0, most)
+    let side = std.f32.max(v.dx + dx, 0.0)
+    if to == v.dy && side == v.dx { return false }
+    // Going up lets go of the end, and coming back to it takes hold again.
+    v.follow = to >= most - 1.0 && most > 0.0
+    v.dy = to
+    v.dx = side
+    true
+}
+
+/// Arrows, the page keys, Home and End.
+pub fn LogView.on_key(mut v: LogView, l: Log, parts: u64, key: u32) -> bool {
+    let page = v.place.h - 2.0 * ROW
+    let by: f32 = if key == ovel.input.KEY_DOWN { ROW } else if key == ovel.input.KEY_UP { -ROW } else if key == ovel.input.KEY_PAGE_DOWN { page } else if key == ovel.input.KEY_PAGE_UP { -page } else if key == ovel.input.KEY_HOME { -1.0e9 } else if key == ovel.input.KEY_END { 1.0e9 } else { return false }
+    let _ = v.on_wheel(l, parts, 0.0, by)
+    true
+}
+
+/// The place in the text under a point.
+fn LogView.under(v: LogView, t: ovel.core.Tree, l: Log, px: f32, py: f32) -> Place {
+    let y = v.dy + (std.f32.clamp(py, v.place.y, v.place.y + v.place.h) - v.place.y).to_f64()
+    let top: f64 = 0.0
+    for part in 0u64..l.starts.len() {
+        let h = v.part_h(l, part)
+        if y < top + h {
+            let (a, b) = (l.start(part), l.start(part + 1u64))
+            if y < top + HEAD.to_f64() || !v.is_open(part) || a == b { return Place { line: a, byte: 0u64 } }
+            let line = std.num.min(a + ((y - top - HEAD.to_f64()) / ROW.to_f64()).to_u64(), b - 1u64)
+            let one = ovel.pen.width(t, "0", .{ face: ovel.core.FONT_MONO, size: ovel.calm.SMALL })
+            let col = std.f32.max((px - v.place.x - ovel.calm.CARD_PAD - TIME_W + v.dx) / one + 0.5, 0.0).to_u64()
+            let bytes = l.text(line)
+            let at: u64 = 0u64
+            for _ in 0u64..std.num.min(col, bytes.len()) { if at < bytes.len() { at = ovel.text.next_char(bytes, at) } }
+            return Place { line, byte: at }
+        }
+        top = top + h
+    }
+    Place { line: l.lines.len(), byte: 0u64 }
+}
+
+/// A press on the text: a selection starts there, or with `extend` ends
+/// there. 2 `clicks` take the word and 3 the line.
+pub fn LogView.on_press(mut v: LogView, t: ovel.core.Tree, l: Log, px: f32, py: f32, clicks: u32, extend: bool) {
+    let at = v.under(t, l, px, py)
+    if !(extend && v.from is .Some(_)) { v.from = .Some(at) }
+    v.to = at
+    if clicks < 2u32 || at.line >= l.lines.len() { return }
+    let b = l.text(at.line)
+    let (lo, hi) = if clicks > 2u32 { (0u64, b.len()) } else { (at.byte, at.byte) }
+    if clicks == 2u32 {
+        while lo > 0u64 && b[lo - 1u64] > 32u8 { lo = lo - 1u64 }
+        while hi < b.len() && b[hi] > 32u8 { hi = hi + 1u64 }
+    }
+    v.from = .Some(Place { line: at.line, byte: lo })
+    v.to = Place { line: at.line, byte: hi }
+}
+
+/// The pointer that pressed the text is here now. Past the upper or lower
+/// edge the log moves on below it: call it again with the next frame.
+pub fn LogView.on_drag(mut v: LogView, t: ovel.core.Tree, l: Log, parts: u64, px: f32, py: f32) {
+    let over = if py < v.place.y { py - v.place.y } else { std.f32.max(py - v.place.y - v.place.h, 0.0) }
+    if over != 0.0 { let _ = v.on_wheel(l, parts, 0.0, std.f32.clamp(over, -ROW, ROW)) }
+    v.to = v.under(t, l, px, py)
+}
+
+/// A press on the scrollbar, and where the pointer is then.
+pub fn LogView.on_bar(mut v: LogView, l: Log, parts: u64, py: f32, down: bool) {
+    let .Some((y, h)) = v.thumb(l, parts) else { return }
+    if down { v.grip = .Some(if py >= y && py < y + h { (py - y).to_f64() } else { 0.5 * h.to_f64() }) }
+    let .Some(grip) = v.grip else { return }
+    let most = v.most(l, parts)
+    let to = (py.to_f64() - grip - v.place.y.to_f64()) / std.f64.max((v.place.h - h).to_f64(), 1.0) * most
+    v.dy = std.f64.clamp(to, 0.0, most)
+    v.follow = v.dy >= most
+}
+
+pub fn LogView.let_go(mut v: LogView) { v.grip = .None }
+
+pub fn LogView.select_all(mut v: LogView, l: Log) {
+    if l.lines.is_empty() { return }
+    let n = l.lines.len() - 1u64
+    v.from = .Some(Place { line: 0u64, byte: 0u64 })
+    v.to = Place { line: n, byte: l.text(n).len() }
+}
+
+/// What is selected, one line after the other. `.None` when nothing is.
+pub fn LogView.selected(v: LogView, l: Log) -> Option<str> {
+    let .Some(f) = v.from else { return .None }
+    let (a, b) = if before(f, v.to) { (f, v.to) } else { (v.to, f) }
+    if !before(a, b) { return .None }
+    let out: Vec<u8> = []
+    for n in a.line..std.num.min(b.line + 1u64, l.lines.len()) {
+        // Lines of a part that is closed are not seen, so they are not taken.
+        if !v.is_open(l.part_of(n)) { continue }
+        let bytes = l.text(n)
+        let from = if n == a.line { std.num.min(a.byte, bytes.len()) } else { 0u64 }
+        let to = if n == b.line { std.num.min(b.byte, bytes.len()) } else { bytes.len() }
+        if !out.is_empty() { out.push(10u8) }
+        for c in bytes[from..std.num.max(from, to)] { out.push(c) }
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}

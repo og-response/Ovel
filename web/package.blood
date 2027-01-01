@@ -1,0 +1,12 @@
+Package {
+    name: "ovel_web"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "ovel" }
+    ]
+    caps: []
+    test_caps: []
+    // The package with the exports links with --allow-undefined: see
+    // web/demo/package.blood. Here it would stop the tests, which are native.
+    ffi: .Some { value: Ffi { symbols: ["ovel_web_*"] } }
+}

@@ -1,0 +1,486 @@
+/// Ovel Calm — a look for the pen: white cards on a quiet ground, one large
+/// line that says how things are, light from the top in the color of the
+/// state, and a single dark button for what to do next. Each piece is drawn
+/// in one call and keeps nothing, so a screen is a function of its state.
+namespace ovel.calm
+
+/// The colors, light or dark. Sizes never differ between the two.
+@derive(Copy, Eq, Show)
+pub struct Look {
+    dark: bool
+    ground: u32
+    card: u32
+    ink: u32
+    /// Text that explains, and text that is out of the way.
+    quiet: u32
+    faint: u32
+    /// Behind a control on a card, and what moves on it.
+    tray: u32
+    thumb: u32
+    /// What can be followed, and what is at work.
+    accent: u32
+    button: u32
+    on_button: u32
+    good: u32
+    bad: u32
+    bad_soft: u32
+    on_state: u32
+    /// What is still to come of a ring, and the bars of a day.
+    track: u32
+    bar: u32
+    line: u32
+    shadow: u32
+    /// A control on the light, and its edge.
+    glass: u32
+    glass_edge: u32
+    /// Over what lies under the pointer.
+    hover: u32
+}
+
+pub fn Look.light() -> Look {
+    Look {
+        dark: false
+        ground: 0xF2F2F6FFu32
+        card: 0xFFFFFFFFu32
+        ink: 0x0B0B0FFFu32
+        quiet: 0x5C5C64FFu32
+        faint: 0x66666EFFu32
+        tray: 0xE7E7ECFFu32
+        thumb: 0xFFFFFFFFu32
+        accent: 0x1F62EEFFu32
+        button: 0x0B0B0FFFu32
+        on_button: 0xFFFFFFFFu32
+        good: 0x1E8A46FFu32
+        bad: 0xD0342CFFu32
+        bad_soft: 0xFBE9E7FFu32
+        on_state: 0xFFFFFFFFu32
+        track: 0xE1E3EAFFu32
+        bar: 0xB7C6EAFFu32
+        line: 0xECECF1FFu32
+        shadow: 0x14142812u32
+        glass: 0xFFFFFF9Eu32
+        glass_edge: 0xFFFFFFE6u32
+        hover: 0x0B0B0F0Bu32
+    }
+}
+
+pub fn Look.night() -> Look {
+    Look {
+        dark: true
+        ground: 0x000000FFu32
+        card: 0x161618FFu32
+        ink: 0xFFFFFFFFu32
+        quiet: 0xB4B4BCFFu32
+        faint: 0x98989FFFu32
+        tray: 0x29292DFFu32
+        thumb: 0x46464DFFu32
+        accent: 0x5C9DFFFFu32
+        button: 0xFFFFFFFFu32
+        on_button: 0x0B0B0FFFu32
+        good: 0x4CC77AFFu32
+        bad: 0xFF6A5EFFu32
+        bad_soft: 0x351614FFu32
+        on_state: 0x0B0B0FFFu32
+        track: 0x2D2D33FFu32
+        bar: 0x3A4A70FFu32
+        line: 0x242428FFu32
+        shadow: 0u32
+        glass: 0x28282E99u32
+        glass_edge: 0xFFFFFF1Au32
+        hover: 0xFFFFFF12u32
+    }
+}
+
+/// How a thing is doing.
+@derive(Copy, Eq, Show)
+pub enum State { Good, Bad, Busy, Idle }
+
+pub fn Look.of(k: Look, s: State) -> u32 {
+    match s { .Good => k.good, .Bad => k.bad, .Busy => k.accent, .Idle => k.faint }
+}
+
+const STRONG: u64 = ovel.core.FONT_STRONG
+
+/// The sizes of text.
+pub const BODY: f32 = 15.0
+pub const SMALL: f32 = 13.0
+pub const HEADING: f32 = 20.0
+pub const HERO: f32 = 60.0
+/// The corners of a card, and the space inside its edge.
+pub const CARD_RADIUS: f32 = 26.0
+pub const CARD_PAD: f32 = 20.0
+
+pub fn plain(color: u32) -> ovel.pen.Type { ovel.pen.Type { color } }
+pub fn strong(color: u32) -> ovel.pen.Type { ovel.pen.Type { face: STRONG, color } }
+pub fn small(color: u32) -> ovel.pen.Type { ovel.pen.Type { size: SMALL, color } }
+
+// ------------------------------------------------------------------ pictures
+
+const LIGHT_W: u32 = 128u32
+const LIGHT_H: u32 = 64u32
+
+/// A picture of light that falls from the middle of the top edge on
+/// `ground`, for an image that is stretched over the top of a page. `amount`
+/// is how strong it is there, from 0 to 1.
+pub fn light_picture(ground: u32, glow: u32, amount: f32) -> (u32, u32, Vec<u32>) {
+    let px = Vec.with_capacity<u32>((LIGHT_W * LIGHT_H).to_u64())
+    for y in 0u32..LIGHT_H {
+        for x in 0u32..LIGHT_W {
+            // An ellipse whose middle lies a little above the edge.
+            let dx = ((x.to_f32() + 0.5) / LIGHT_W.to_f32() - 0.5) / 0.76
+            let dy = ((y.to_f32() + 0.5) / LIGHT_H.to_f32() + 0.14) / 1.12
+            let far = std.f32.min((dx * dx + dy * dy).sqrt(), 1.0)
+            // It ends softly: no edge is seen where the ground begins.
+            let fall = 1.0 - far * far * (3.0 - 2.0 * far)
+            px.push(mix(ground, glow, amount * fall))
+        }
+    }
+    (LIGHT_W, LIGHT_H, px)
+}
+
+/// A picture that goes from `top` to `low`: the face of a tile.
+pub fn slope_picture(top: u32, low: u32) -> (u32, u32, Vec<u32>) {
+    let px: Vec<u32> = []
+    for y in 0u32..32u32 { for _ in 0u32..2u32 { px.push(mix(top, low, y.to_f32() / 31.0)) } }
+    (2u32, 32u32, px)
+}
+
+/// `a` with the part `k` of `b` in it, both opaque.
+pub fn mix(a: u32, b: u32, k: f32) -> u32 {
+    let out = 255u32
+    for shift in [24u32, 16u32, 8u32] {
+        let (x, y) = (((a >> shift) & 255u32).to_f32(), ((b >> shift) & 255u32).to_f32())
+        out = out | (std.f32.clamp(x + (y - x) * k, 0.0, 255.0).round().to_u32() << shift)
+    }
+    out
+}
+
+// ------------------------------------------------------------------ surfaces
+
+/// A card, with its shadow.
+pub fn card<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect) {
+    if k.shadow != 0u32 { p.soft(mut t, ovel.pen.rect(r.x - 14.0, r.y - 6.0, r.w + 28.0, r.h + 32.0), k.shadow, 30.0) }
+    p.fill(mut t, r, .{ color: k.card, radius: CARD_RADIUS })
+}
+
+/// The ring around what has the keyboard.
+fn focus_ring<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, radius: f32) {
+    let o = ovel.pen.inset(r, -3.5)
+    let path = ovel.path.Path.new()
+    path.svg(frame_data(o.w, o.h, radius + 2.5), o.w, o.h, o.w, o.h, 2.0)
+    p.shape(mut t, o, path, k.accent)
+}
+
+/// A rounded frame one unit inside a box of `w` by `h`.
+fn frame_data(w: f32, h: f32, r0: f32) -> str {
+    let r = std.f32.min(r0, 0.5 * std.f32.min(w, h) - 1.0)
+    let (x1, y1) = (w - 1.0, h - 1.0)
+    "M${1.0 + r} 1L${x1 - r} 1A$r $r 0 0 1 $x1 ${1.0 + r}L$x1 ${y1 - r}A$r $r 0 0 1 ${x1 - r} ${y1}L${1.0 + r} ${y1}A$r $r 0 0 1 1 ${y1 - r}L1 ${1.0 + r}A$r $r 0 0 1 ${1.0 + r} 1Z"
+}
+
+// ------------------------------------------------------------------ buttons
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// What to do next. One on a screen.
+    Main
+    /// Anything else that can be done.
+    Quiet
+    /// The same, over the light at the top.
+    Glass
+    /// A word that leads somewhere.
+    Link
+}
+
+/// What a button looks like beside its label.
+@derive(Copy, Eq, Show)
+pub struct ButtonLook {
+    kind: Kind = .Quiet
+    h: f32 = 48.0
+    pad: f32 = 24.0
+    /// Drawn pale, and not pressed: say why beside it.
+    off: bool = false
+    /// At least this wide.
+    room: f32 = 0.0
+}
+
+pub fn button_width(t: ovel.core.Tree, label: str, icon: str, how: ButtonLook) -> f32 {
+    let w = ovel.pen.width(t, label, strong(0u32))
+    let mark = if icon.is_empty() { 0.0 } else { ICON + 8.0 }
+    std.f32.max(how.room, w + mark + 2.0 * (if how.kind == .Link { 0.0 } else { how.pad }))
+}
+
+const ICON: f32 = 18.0
+
+/// A button with its left at `x` and its middle at `mid`. `icon` is SVG path
+/// data on 24 units, or "". Gives back its width.
+pub fn button<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, label: str, icon: str, move act: A, how: ButtonLook) -> f32 {
+    let w = button_width(t, label, icon, how)
+    let r = ovel.pen.rect(x, mid - 0.5 * how.h, w, how.h)
+    let hot = !how.off && p.is_hot(act)
+    let held = !how.off && p.is_held(act)
+    let ink = match how.kind { .Main => k.on_button, .Link => k.accent, _ => k.ink }
+    match how.kind {
+        .Main => p.fill(mut t, r, .{ color: if how.off { k.track } else { mix(k.button, k.on_button, if held { 0.26 } else if hot { 0.16 } else { 0.0 }) }, radius: 0.5 * how.h })
+        .Quiet => p.fill(mut t, r, .{ color: if held { mix(k.tray, k.ink, 0.14) } else if hot { mix(k.tray, k.ink, 0.07) } else { k.tray }, radius: 0.5 * how.h })
+        .Glass => p.fill(mut t, r, .{ color: if hot { k.thumb } else { k.glass }, radius: 0.5 * how.h, edge: k.glass_edge })
+        .Link => if hot { p.fill(mut t, ovel.pen.rect(x - 8.0, mid - 15.0, w + 16.0, 30.0), .{ color: k.hover, radius: 15.0 }) }
+    }
+    if p.is_ringed(act) {
+        if how.kind == .Link { focus_ring(mut p, mut t, k, ovel.pen.rect(x - 8.0, mid - 15.0, w + 16.0, 30.0), 15.0) } else { focus_ring(mut p, mut t, k, r, 0.5 * how.h) }
+    }
+    let inner = ovel.pen.width(t, label, strong(0u32)) + (if icon.is_empty() { 0.0 } else { ICON + 8.0 })
+    let at = x + 0.5 * (w - inner)
+    let color = if how.off { k.faint } else { ink }
+    if !icon.is_empty() {
+        p.icon(mut t, ovel.pen.rect(at, mid - 0.5 * ICON, ICON, ICON), icon, 24.0, 2.0, color)
+        at = at + ICON + 8.0
+    }
+    let _ = p.text(mut t, at, mid, label, strong(color))
+    // A press area of 44 units, also for a control that is lower.
+    let tall = std.f32.max(how.h, 44.0)
+    if !how.off { p.spot(if how.kind == .Link { ovel.pen.rect(x - 8.0, mid - 0.5 * tall, w + 16.0, tall) } else { ovel.pen.rect(x, mid - 0.5 * tall, w, tall) }, move act, label) }
+    w
+}
+
+/// A round button with an icon, or with up to three letters, `size` wide.
+/// `name` says what it does.
+pub fn round<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, size: f32, icon: str, letters: str, move act: A, name: str, kind: Kind) {
+    let r = ovel.pen.rect(x, mid - 0.5 * size, size, size)
+    let hot = p.is_hot(act)
+    let color = match kind {
+        .Main => k.button
+        .Glass => if hot { k.thumb } else { k.glass }
+        .Quiet => if hot { mix(k.tray, k.ink, 0.07) } else { k.tray }
+        .Link => if hot { k.hover } else { 0u32 }
+    }
+    p.fill(mut t, r, .{ color, radius: 0.5 * size, edge: if kind == .Glass { k.glass_edge } else { 0u32 } })
+    if p.is_ringed(act) { focus_ring(mut p, mut t, k, r, 0.5 * size) }
+    if icon.is_empty() {
+        let _ = p.text(mut t, x + 0.5 * size, mid, letters, .{ face: STRONG, size: SMALL, color: k.ink, side: .Center })
+    } else {
+        p.icon(mut t, ovel.pen.rect(x + 0.5 * (size - ICON), mid - 0.5 * ICON, ICON, ICON), icon, 24.0, 2.0, if kind == .Main { k.on_button } else { k.ink })
+    }
+    let grown = 0.5 * std.f32.max(44.0 - size, 0.0)
+    p.spot(ovel.pen.inset(r, -grown), move act, name)
+}
+
+/// A small shadow, as round as what lies on it.
+fn lift<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, radius: f32) {
+    for i in 0u64..3u64 {
+        let by = 2.5 - i.to_f32()
+        p.fill(mut t, ovel.pen.rect(r.x - by, r.y - by + 1.5, r.w + 2.0 * by, r.h + 2.0 * by), .{ color: 0x0000000Bu32, radius: radius + by })
+    }
+}
+
+/// Names side by side, one of them chosen. `acts` has one for each, and `pad`
+/// is the room on both sides of a name: 18 looks best, less fits a phone.
+/// Gives back how wide it is.
+pub fn segments<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, names: [str], on: Option<u64>, acts: [A], pad: f32) -> f32 requires names.len() == acts.len() {
+    let w = segments_width(t, names, pad)
+    p.fill(mut t, ovel.pen.rect(x, mid - 22.0, w, 44.0), .{ color: k.glass, radius: 22.0, edge: k.glass_edge })
+    let at = x + 4.0
+    for i in 0u64..names.len() {
+        let one = ovel.pen.width(t, names[i], strong(0u32)) + 2.0 * pad
+        let r = ovel.pen.rect(at, mid - 18.0, one, 36.0)
+        let chosen = on == .Some(i)
+        if chosen {
+            if k.shadow != 0u32 { lift(mut p, mut t, r, 18.0) }
+            p.fill(mut t, r, .{ color: k.thumb, radius: 18.0 })
+        } else if p.is_hot(acts[i]) {
+            p.fill(mut t, r, .{ color: k.hover, radius: 18.0 })
+        }
+        if p.is_ringed(acts[i]) { focus_ring(mut p, mut t, k, r, 18.0) }
+        let how = if chosen { strong(k.ink) } else { plain(if p.is_hot(acts[i]) { k.ink } else { k.quiet }) }
+        let _ = p.text(mut t, at + 0.5 * one, mid, names[i], ovel.pen.Type { side: .Center, ..how })
+        p.spot(ovel.pen.rect(at, mid - 22.0, one, 44.0), acts[i].clone(), names[i])
+        at = at + one + 2.0
+    }
+    w
+}
+
+pub fn segments_width(t: ovel.core.Tree, names: [str], pad: f32) -> f32 {
+    let w: f32 = 6.0
+    for n in names { w = w + ovel.pen.width(t, n, strong(0u32)) + 2.0 * pad + 2.0 }
+    w
+}
+
+// ------------------------------------------------------------------ marks
+
+/// A tile: `face` is an image from `slope_picture`, `icon` SVG path data on
+/// 24 units.
+pub fn tile<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, x: f32, y: f32, size: f32, face: u32, icon: str) {
+    p.picture(mut t, ovel.pen.rect(x, y, size, size), face, size * 0.318)
+    let s = (size * 0.52).round()
+    let o = 0.5 * (size - s)
+    p.icon(mut t, ovel.pen.rect(x + o, y + o, s, s), icon, 24.0, 2.4, 0xFFFFFFFFu32)
+}
+
+/// A ring around the point, `part` of it done.
+pub fn ring<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, cx: f32, cy: f32, r: f32, thick: f32, part: f32, color: u32) {
+    let box_ = ovel.pen.rect(cx - r, cy - r, 2.0 * r, 2.0 * r)
+    let whole = ovel.path.Path.new()
+    whole.comes_back()
+    whole.sector(r, r, r - thick, r, 0.0, 1.0)
+    p.shape(mut t, box_, whole, k.track)
+    if part <= 0.0 { return }
+    let to = std.f32.clamp(part, 0.012, 1.0)
+    let arc = ovel.path.Path.new()
+    arc.sector(r, r, r - thick, r, 0.0, to)
+    let mid = r - 0.5 * thick
+    for turn in [0.0f32, to] {
+        let (x, y) = ovel.path.on_circle(r, r, mid, turn)
+        arc.sector(x, y, 0.0, 0.5 * thick, 0.0, 1.0)
+    }
+    p.shape(mut t, box_, arc, color)
+}
+
+const CHECK: str = "M7.5 12.4l3 3 6-6.6"
+const CROSS: str = "M8.6 8.6l6.8 6.8M15.4 8.6l-6.8 6.8"
+const PAUSE: str = "M8 12h8"
+
+/// A small sign for a state, 16 units wide around the point: a tick, a
+/// cross, a ring at work, a line.
+pub fn badge<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, cx: f32, cy: f32, s: State) {
+    if s == .Busy {
+        ring(mut p, mut t, k, cx, cy, 8.0, 2.5, 0.3, k.accent)
+        return
+    }
+    let r = ovel.pen.rect(cx - 8.0, cy - 8.0, 16.0, 16.0)
+    p.fill(mut t, r, .{ color: if s == .Idle { k.tray } else { k.of(s) }, radius: 8.0 })
+    p.icon(mut t, r, match s { .Good => CHECK, .Bad => CROSS, _ => PAUSE }, 24.0, 2.6, if s == .Idle { k.quiet } else { k.on_state })
+}
+
+// ------------------------------------------------------------------ fields
+
+/// A field in a capsule, or in a taller box when `r` is high. `bad` draws
+/// its edge as wrong: say what is wrong below it.
+pub fn entry<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, mut f: ovel.pen.Field, move act: A, name: str, hint: str, icon: str, bad: bool) {
+    let on = p.is_focused(act)
+    let many = !f.ed.single_line
+    let radius = if many { 16.0 } else { std.f32.min(0.5 * r.h, 24.0) }
+    p.fill(mut t, r, .{ color: if p.is_hot(act) && !on { mix(k.tray, k.ink, 0.04) } else { k.tray }, radius })
+    if on || bad {
+        let path = ovel.path.Path.new()
+        path.svg(frame_data(r.w, r.h, radius - 1.0), r.w, r.h, r.w, r.h, 2.0)
+        p.shape(mut t, r, path, if on { k.accent } else { k.bad })
+    }
+    // Under the field's own spot, so that a press beside the text counts too.
+    p.spot_as(r, move act, name, .Text, true)
+    let left = if many { 16.0 } else { 18.0 }
+    let x = r.x + left
+    if !icon.is_empty() {
+        p.icon(mut t, ovel.pen.rect(x - 4.0, r.y + 0.5 * r.h - 8.0, 16.0, 16.0), icon, 24.0, 2.2, k.quiet)
+        x = x + 20.0
+    }
+    let inner = if many { ovel.pen.rect(x, r.y + 12.0, r.w - 2.0 * left, r.h - 24.0) } else { ovel.pen.rect(x, r.y, r.x + r.w - 16.0 - x, r.h) }
+    let look = ovel.pen.FieldLook {
+        face: if many { ovel.core.FONT_MONO } else { ovel.core.FONT_UI }
+        size: if many { SMALL } else { BODY }
+        line: if many { 20.0 } else { 24.0 }
+        ink: k.ink
+        muted: k.faint
+        select: (k.accent & 0xFFFFFF00u32) | 0x47u32
+        caret: k.accent
+        focused: on
+    }
+    p.field(mut t, mut f, inner, hint, look)
+}
+
+// ------------------------------------------------------------------ time
+
+/// One bar of a day: where it is, from 0 to 1, and how high.
+@derive(Copy, Eq, Show)
+pub struct Bar {
+    at: f32
+    high: f32
+    state: State
+}
+
+const BAR_W: f32 = 9.0
+const BAR_STEP: f32 = 14.0
+
+/// The bars of a day in `r`, standing on its lower edge, each at its time.
+/// Those that would lie over each other move apart, and where there is no
+/// room left they become one, as high as the highest and bad if one of them
+/// is. A press on a bar means its act; Tab passes by them, so what they lead
+/// to has to be in reach elsewhere too.
+pub fn day<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, bars: [Bar], acts: [A], names: [str]) requires bars.len() == acts.len() && bars.len() == names.len() {
+    let cells = std.num.max((r.w / BAR_STEP).floor().to_u64(), 1u64)
+    // The bar that each cell shows, one more than its index.
+    let shown = Vec.filled<u64>(cells, 0u64)
+    for i in 0u64..bars.len() {
+        let at = std.num.min((std.f32.clamp(bars[i].at, 0.0, 1.0) * cells.to_f32()).to_u64(), cells - 1u64)
+        let free = at
+        while free + 1u64 < cells && free < at + 4u64 && shown[free] != 0u64 { free = free + 1u64 }
+        if shown[free] == 0u64 { shown[free] = i + 1u64 } else {
+            let old = bars[shown[free] - 1u64]
+            if weight_of(bars[i]) > weight_of(old) { shown[free] = i + 1u64 }
+        }
+    }
+    for c in 0u64..cells {
+        if shown[c] == 0u64 { continue }
+        let i = shown[c] - 1u64
+        let b = bars[i]
+        let x = std.f32.min(r.x + c.to_f32() * BAR_STEP, r.x + r.w - BAR_W)
+        let h = std.f32.max(b.high * r.h, BAR_W)
+        let hot = p.is_hot(acts[i])
+        let color = match b.state { .Good | .Idle => k.bar, .Bad => k.bad, .Busy => k.accent }
+        p.fill(mut t, ovel.pen.rect(x, r.y + r.h - h, BAR_W, h), .{ color: if hot { mix(color, k.ink, 0.3) } else { color }, radius: 0.5 * BAR_W })
+        p.spot_as(ovel.pen.rect(x - 2.0, r.y, BAR_STEP, r.h + 6.0), acts[i].clone(), names[i], .Pointer, false)
+    }
+}
+
+fn weight_of(b: Bar) -> f32 { b.high + (match b.state { .Bad => 20.0, .Busy => 10.0, _ => 0.0 }) }
+
+/// One step of something that goes on: what it is called, how long it took,
+/// and `weight`, its share of the width.
+@derive(Eq, Show)
+pub struct Leg {
+    name: str
+    note: str
+    state: State
+    weight: f32
+    /// It has not begun, or never will.
+    empty: bool
+}
+
+pub const LEGS_H: f32 = 54.0
+
+/// Steps one after the other in `r`, as wide as the time they took, but
+/// never so narrow that their names are lost while there is room.
+pub fn legs<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, list: [Leg], acts: [A], chosen: Option<u64>) requires list.len() == acts.len() {
+    if list.is_empty() { return }
+    let gap: f32 = 3.0
+    let n = list.len().to_f32()
+    let room = r.w - gap * (n - 1.0)
+    let least: Vec<f32> = []
+    let sum: f32 = 0.0
+    let share: f32 = 0.0
+    for l in list {
+        let w = std.f32.min(std.f32.max(ovel.pen.width(t, l.name, strong(0u32)), ovel.pen.width(t, l.note, small(0u32))) + 14.0, 180.0)
+        least.push(w)
+        sum = sum + w
+        share = share + std.f32.max(l.weight, 0.0)
+    }
+    let squeeze = std.f32.min(room / sum, 1.0)
+    let rest = std.f32.max(room - sum, 0.0)
+    let x = r.x
+    for i in 0u64..list.len() {
+        let l = list[i]
+        let w = least[i] * squeeze + (if share > 0.0 { rest * std.f32.max(l.weight, 0.0) / share } else { rest / n })
+        let hot = p.is_hot(acts[i])
+        let color = match l.state { .Good => k.accent, .Bad => k.bad, .Busy => k.accent, .Idle => k.track }
+        if l.empty {
+            p.fill(mut t, ovel.pen.rect(x, r.y, w, 9.0), .{ color: if hot { k.hover } else { 0u32 }, radius: 4.5, edge: k.bar })
+        } else {
+            p.fill(mut t, ovel.pen.rect(x, r.y, w, 9.0), .{ color: if hot { mix(color, k.ink, 0.2) } else { color }, radius: 4.5 })
+        }
+        if p.is_ringed(acts[i]) { focus_ring(mut p, mut t, k, ovel.pen.rect(x, r.y, w, r.h), 6.0) }
+        let text = std.f32.max(w - 6.0, 1.0)
+        let _ = p.text(mut t, x, r.y + 29.0, l.name, ovel.pen.Type { room: text, ..strong(if l.empty { k.quiet } else if chosen == .Some(i) && l.state == .Bad { k.bad } else { k.ink }) })
+        let _ = p.text(mut t, x, r.y + 46.0, l.note, ovel.pen.Type { room: text, ..small(k.quiet) })
+        p.spot(ovel.pen.rect(x, r.y - 6.0, w, r.h + 10.0), acts[i].clone(), l.name)
+        x = x + w + gap
+    }
+}

@@ -1,0 +1,228 @@
+/// The pen: that a screen drawn over another one looks as if it had been
+/// drawn on an empty one, and what its fields and its log do.
+namespace ovel.pen_tests
+
+const GROUND: u32 = 0x202024FFu32
+
+@derive(Copy, Eq, Show)
+enum Act { One(u64), Fold(u64), Body, Bar, Name }
+
+struct Stage {
+    t: ovel.core.Tree
+    dl: ovel.render.DrawList
+    fb: ovel.render.FrameBuffer
+    p: ovel.pen.Pen<Act>
+}
+
+fn stage() -> Stage {
+    Stage { t: ovel.core.Tree.new(), dl: ovel.render.DrawList.new(), fb: ovel.render.FrameBuffer.new(320u32, 240u32, GROUND), p: ovel.pen.Pen.new<Act>() }
+}
+
+/// Show what changed, and check it against a frame made from nothing.
+fn Stage.show(mut s: Stage) {
+    let (_, _) = s.t.commit_frame()
+    let _ = s.dl.sync(s.t)
+    let _ = ovel.render.repaint(mut s.dl, mut s.fb, GROUND)
+    let dl = ovel.render.DrawList.new()
+    let _ = dl.sync(s.t)
+    let fb = ovel.render.FrameBuffer.new(320u32, 240u32, GROUND)
+    ovel.render.rasterize(dl, mut fb)
+    assert ovel.render.diff_pixels(s.fb, fb) == 0u64
+}
+
+/// A screen that looks different for each `seed`: every kind of node at any place.
+fn Stage.any(mut s: Stage, seed: u64) {
+    let n = 5u64 + seed * 7u64 % 23u64
+    s.p.begin()
+    let open = false
+    for i in 0u64..n {
+        let v = (seed * 31u64 + i * 17u64 + seed * i) % 97u64
+        let r = ovel.pen.rect((v * 3u64).to_f32(), (v * 5u64 % 200u64).to_f32(), 20.0 + (v % 50u64).to_f32(), 10.0 + (v % 30u64).to_f32())
+        let color = 0xFF8040C0u32 + (v.to_u32() << 9u32)
+        match v % 7u64 {
+            0 => s.p.fill(mut s.t, r, .{ color, radius: 6.0, edge: 0xFFFFFFFFu32 })
+            1 => s.p.fill(mut s.t, r, .{ color })
+            2 => s.p.soft(mut s.t, r, color, 6.0)
+            3 => s.p.icon(mut s.t, r, "M4 4L20 20M20 4L4 20", 24.0, 2.0, color)
+            4 => {
+                if open { s.p.unclip() } else { s.p.clip_to(mut s.t, r) }
+                open = !open
+            }
+            _ => { let _ = s.p.text(mut s.t, r.x, r.y, "text $v", .{ size: if v % 2u64 == 0u64 { 14.0 } else { 7.0 }, color, track: if v % 3u64 == 0u64 { -0.03 } else { 0.0 } }) }
+        }
+        s.p.spot(r, .One(v), "one")
+    }
+    if open { s.p.unclip() }
+    let _ = s.p.end(mut s.t)
+}
+
+test "pen: a screen over another looks as on an empty one, and nodes do not pile up" {
+    let s = stage()
+    for seed in 0u64..60u64 {
+        s.any(seed)
+        s.show()
+    }
+    let most = s.t.len()
+    for seed in 0u64..60u64 { s.any(seed * 3u64 % 60u64) }
+    assert s.t.len() == most
+    // The same screen again changes nothing.
+    s.any(7)
+    s.show()
+    s.any(7)
+    let (_, stats) = s.t.commit_frame()
+    assert stats.nodes_encoded == 0u64
+}
+
+test "pen: presses, and Tab" {
+    let s = stage()
+    s.p.begin()
+    s.p.spot(ovel.pen.rect(0.0, 0.0, 100.0, 20.0), .One(1), "one")
+    s.p.spot(ovel.pen.rect(50.0, 0.0, 100.0, 20.0), .One(2), "two")
+    s.p.spot_as(ovel.pen.rect(0.0, 40.0, 100.0, 20.0), .Body, "not for Tab", .Text, false)
+    // Cut off by its clip: nothing is there to press.
+    s.p.clip_to(mut s.t, ovel.pen.rect(0.0, 100.0, 50.0, 50.0))
+    s.p.spot(ovel.pen.rect(0.0, 160.0, 50.0, 20.0), .One(3), "hidden")
+    s.p.unclip()
+    assert !s.p.end(mut s.t)
+    assert s.p.point(.Some((60.0, 5.0)))
+    assert s.p.hot == .Some(.One(2))
+    assert s.p.press() == .Some(.One(2))
+    assert s.p.release() == .Some(.One(2))
+    let _ = s.p.press()
+    let _ = s.p.point(.Some((10.0, 5.0)))
+    assert s.p.release() == .None
+    let _ = s.p.point(.Some((20.0, 170.0)))
+    assert s.p.press() == .None
+    for want in [1u64, 2u64, 1u64] {
+        s.p.tab(false)
+        assert s.p.is_ringed(.One(want))
+    }
+    s.p.tab(true)
+    assert s.p.is_focused(.One(2))
+}
+
+test "pen: a long text ends in dots, within its room" {
+    let t = ovel.core.Tree.new()
+    let how = ovel.pen.Type { size: 7.0, room: 60.0 }
+    let s = ovel.pen.fitted(t, "a rather long name of something", how)
+    assert s.ends_with("…")
+    assert ovel.pen.width(t, s, how) <= 60.0
+    assert ovel.pen.fitted(t, "short", how) == "short"
+    assert ovel.pen.fitted(t, "no room", ovel.pen.Type { size: 7.0, room: 1.0 }) == "…"
+}
+
+fn key(mut s: Stage, mut f: ovel.pen.Field, k: u32, mods: u8) -> ovel.controls.KeyReply { f.on_key(s.t, k, mods) }
+
+test "pen: a field types, selects, and keeps a password to itself" {
+    let s = stage()
+    let f = ovel.pen.Field.new("one\ntwo three\nf", true)
+    s.p.begin()
+    s.p.field(mut s.t, mut f, ovel.pen.rect(10.0, 10.0, 200.0, 100.0), "", .{ size: 7.0, line: 12.0, focused: true })
+    let _ = s.p.end(mut s.t)
+    s.show()
+    assert s.p.caret is .Some(_)
+    // Up from the short last line, and up again past the first one.
+    let _ = key(mut s, mut f, ovel.input.KEY_UP, 0u8)
+    f.on_text(s.t, "|")
+    assert f.content() == "one\nt|wo three\nf"
+    let _ = key(mut s, mut f, ovel.input.KEY_HOME, ovel.input.MOD_SHIFT)
+    assert f.ed.selected() == "t|"
+    let _ = key(mut s, mut f, ovel.input.KEY_UP, 0u8)
+    let _ = key(mut s, mut f, ovel.input.KEY_UP, 0u8)
+    assert f.ed.cursor == 0u64
+    // The word under a double click, and the line under a third.
+    f.on_press(s.t, 12.0 + 6.0 * 5.0, 10.0 + 18.0, 2u32, false)
+    assert f.ed.selected() == "three"
+    f.on_press(s.t, 12.0, 10.0 + 18.0, 3u32, false)
+    assert f.ed.selected() == "t|wo three\n"
+    let secret = ovel.pen.Field.hidden()
+    secret.on_text(s.t, "pässword")
+    s.p.begin()
+    s.p.field(mut s.t, mut secret, ovel.pen.rect(10.0, 10.0, 200.0, 20.0), "", .{ size: 7.0, line: 12.0, focused: true })
+    let _ = s.p.end(mut s.t)
+    for id in 0u32..s.t.len().to_u32() { assert !s.t.text_str(id).contains("word") || !s.t.shown(id) }
+    let _ = key(mut s, mut secret, 97u32, ovel.input.MOD_CTRL)
+    assert key(mut s, mut secret, 99u32, ovel.input.MOD_CTRL) == .Done
+    assert key(mut s, mut secret, 120u32, ovel.input.MOD_CTRL) == .Done
+    assert secret.content() == "pässword"
+}
+
+
+fn Stage.log(mut s: Stage, l: ovel.logs.Log, mut v: ovel.logs.LogView) {
+    let parts: Vec<ovel.logs.Part> = []
+    let fold: Vec<Act> = []
+    for i in 0u64..3u64 {
+        parts.push(ovel.logs.Part { name: "part $i", note: "2 s", state: .Good })
+        fold.push(.Fold(i))
+    }
+    s.p.begin()
+    ovel.logs.draw(mut s.p, mut s.t, ovel.calm.Look.light(), ovel.pen.rect(0.0, 0.0, 320.0, 240.0), l, mut v, parts, ovel.logs.LogActs { fold, body: .Body, bar: .Bar })
+    let _ = s.p.end(mut s.t)
+    s.show()
+}
+
+test "pen: a log folds, searches, goes to its errors and copies what is seen" {
+    let s = stage()
+    let l = ovel.logs.Log.new()
+    for i in 0u64..5u64 { l.add(0u64, 3600u32, std.bytes.of_str("out $i"), false) }
+    for i in 0u64..50000u64 { l.add(1u64, 7265u32, std.bytes.of_str(if i == 40000u64 { "it FAILED\there" } else { "line $i" }), i == 40000u64) }
+    // A line that says an earlier part stays with the last one.
+    l.add(0u64, 7266u32, std.bytes.of_str("late"), false)
+    assert l.part_of(l.len() - 1u64) == 1u64
+    let v = ovel.logs.LogView.new()
+    s.log(l, mut v)
+    let closed = s.p.used()
+    v.set_open(0u64, true)
+    v.set_open(1u64, true)
+    s.log(l, mut v)
+    assert s.p.used() > closed && s.p.used() < 120u64
+    assert v.next_bad(l)
+    s.log(l, mut v)
+    let seen = false
+    for id in 0u32..s.t.len().to_u32() { seen = seen || (s.t.shown(id) && s.t.text_str(id) == "it FAILED   here") }
+    assert seen
+    v.find(l, "failed")
+    assert v.matches() == (1u64, 1u64)
+    v.find(l, "LINE 4999")
+    assert v.matches().1 == 11u64
+    v.go_match(l, -1i64)
+    s.log(l, mut v)
+    assert v.matches().0 > 0u64
+    v.find(l, "")
+    assert v.matches() == (0u64, 0u64)
+    // All of it but for the part that is closed.
+    v.set_open(1u64, false)
+    v.select_all(l)
+    assert v.selected(l) == .Some("out 0\nout 1\nout 2\nout 3\nout 4")
+    // The end holds while lines come, until the wheel goes up.
+    v.set_open(1u64, true)
+    v.follow = true
+    s.log(l, mut v)
+    let was = v.dy
+    l.add(1u64, 7267u32, std.bytes.of_str("more"), false)
+    s.log(l, mut v)
+    assert v.dy == was + ovel.logs.ROW.to_f64()
+    assert v.on_wheel(l, 3u64, 0.0, -30.0)
+    assert !v.follow
+    assert v.on_wheel(l, 3u64, 0.0, 100.0)
+    assert v.follow
+    assert !v.on_wheel(l, 3u64, 0.0, 100.0)
+}
+
+test "pen: the kit's pieces draw in both looks" {
+    let s = stage()
+    for k in [ovel.calm.Look.light(), ovel.calm.Look.night()] {
+        s.p.begin()
+        ovel.calm.card(mut s.p, mut s.t, k, ovel.pen.rect(10.0, 10.0, 300.0, 220.0))
+        let w = ovel.calm.button(mut s.p, mut s.t, k, 20.0, 40.0, "Run", "M8 5l11 7-11 7z", .One(1), .{ kind: .Main })
+        assert w > 48.0
+        let _ = ovel.calm.segments(mut s.p, mut s.t, k, 100.0, 40.0, ["A", "B"], .Some(1), [.One(2), .One(3)], 18.0)
+        ovel.calm.ring(mut s.p, mut s.t, k, 50.0, 100.0, 20.0, 4.0, 0.6, k.accent)
+        for st in [ovel.calm.State.Good, .Bad, .Busy, .Idle] { ovel.calm.badge(mut s.p, mut s.t, k, 100.0, 100.0, st) }
+        ovel.calm.day(mut s.p, mut s.t, k, ovel.pen.rect(20.0, 130.0, 280.0, 38.0), [ovel.calm.Bar { at: 0.5, high: 0.5, state: .Good }, .{ at: 0.5, high: 0.2, state: .Bad }], [.One(4), .One(5)], ["a", "b"])
+        ovel.calm.legs(mut s.p, mut s.t, k, ovel.pen.rect(20.0, 180.0, 280.0, 42.0), [ovel.calm.Leg { name: "Build", note: "2 s", state: .Bad, weight: 2.0, empty: false }], [.One(6)], .Some(0))
+        let _ = s.p.end(mut s.t)
+        s.show()
+        s.p.tab(false)
+    }
+}

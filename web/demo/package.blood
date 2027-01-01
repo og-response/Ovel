@@ -1,0 +1,15 @@
+/// A log of 100,000 lines in a page: `web/demo/build.sh`.
+Package {
+    name: "ovel_web_demo"
+    entry: "ovel_web_demo.turn"
+    deps: [
+        Dep { name: "ovel" }
+        Dep { name: "ovel_web", allow_ffi: true }
+    ]
+    caps: []
+    test_caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["ovel_web_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    } }
+}
