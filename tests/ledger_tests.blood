@@ -1,0 +1,439 @@
+// The parts for an app about money: their colors, shapes and sums, what
+// they do on input, and that nothing is written at rest.
+namespace ovel
+
+/// A page with its frame, and the look of what is on it.
+struct Desk {
+    t: ovel.core.Tree
+    dl: ovel.render.DrawList
+    fb: ovel.render.FrameBuffer
+    l: ovel.ledger.Look
+}
+
+fn desk(dark: bool) -> Desk {
+    Desk { t: black_page(320.0, 200.0, 1.0), dl: ovel.render.DrawList.new(), fb: ovel.render.FrameBuffer.new(320u32, 200u32, 0x000000FFu32), l: ovel.ledger.look(ovel.ledger.SAPPHIRE, dark) }
+}
+
+/// Draw what changed; the instances written. The frame is what a fresh one is.
+fn Desk.frame(mut d: Desk) -> u64 {
+    let n = sync_frame(mut d.t, mut d.dl, mut d.fb)
+    let dl = ovel.render.DrawList.new()
+    dl.images = d.dl.images.clone()
+    ovel.render.encode_tree(d.t, mut dl)
+    let full = ovel.render.FrameBuffer.new(320u32, 200u32, 0x000000FFu32)
+    ovel.render.rasterize(dl, mut full)
+    assert ovel.render.diff_pixels(d.fb, full) == 0u64
+    n
+}
+
+fn Desk.px(d: Desk, x: f32, y: f32) -> u32 { d.fb.pixel_at(x.to_u32(), y.to_u32()) }
+
+const TINTS: [u32; 12] = [0xE0483FFF, 0x5A5AD6FF, 0x0E9A8CFF, 0xC06F0EFF, 0x3A9737FF, 0xF2A71BFF, 0xD9418CFF, 0x2E7BF6FF, 0x8A4FD6FF, 0x3C3C42FF, 0xFFFFFFFF, 0x000000FF]
+
+test "ledger: what is written can be read in every theme" {
+    for theme in 0u8..6u8 {
+        for dark in [false, true] {
+            let l = ovel.ledger.look(theme, dark)
+            for under in [l.ground, l.card, l.raised, l.pill] {
+                assert ovel.ledger.contrast(l.text, under) >= 7.0 && ovel.ledger.contrast(l.text2, under) >= 4.5
+                assert ovel.ledger.contrast(l.accent, under) >= 4.5 && ovel.ledger.contrast(l.fill, under) >= 3.0
+                assert ovel.ledger.contrast(l.income, under) >= 4.5 && ovel.ledger.contrast(l.spent, under) >= 4.5
+            }
+            assert ovel.ledger.contrast(l.on_action, l.action) >= 7.0 && ovel.ledger.contrast(l.accent, l.soft) >= 4.5
+        }
+    }
+}
+
+test "ledger: the label over a figure can be read on the light" {
+    for theme in 0u8..6u8 {
+        for dark in [false, true] {
+            let d = desk(dark)
+            let l = ovel.ledger.look(theme, dark)
+            let _ = ovel.ledger.ground(mut d.t, mut d.dl.images, 0u32, 0u16, l, l.fill, 0.0, 0.0, 195.0, 200.0, 0.0)
+            let _ = d.frame()
+            assert ovel.ledger.contrast(l.text2, d.px(97.0, 38.0)) >= 4.5
+        }
+    }
+}
+
+test "ledger: a tile is lit from above, and its glyph shows on both grounds" {
+    for dark in [false, true] {
+        let l = ovel.ledger.look(ovel.ledger.SAPPHIRE, dark)
+        for base in TINTS {
+            let c = ovel.ledger.tile_colors(l, base)
+            assert ovel.ledger.luminance(c.top) >= ovel.ledger.luminance(c.bottom)
+            assert ovel.ledger.contrast(c.quiet, l.pill) >= 2.99
+            assert c.glyph == (if base == 0xFFFFFFFFu32 { 0x0B0B0FFFu32 } else { 0xFFFFFFFFu32 })
+        }
+    }
+    // A grey one stays grey.
+    let c = ovel.ledger.tile_colors(ovel.ledger.look(ovel.ledger.SAPPHIRE, false), 0x808080FFu32)
+    assert (c.top >> 24u32) == ((c.top >> 16u32) & 255u32) && (c.bottom >> 24u32) == ((c.bottom >> 8u32) & 255u32)
+}
+
+test "ledger: one picture for each color and size of a tile" {
+    let d = desk(false)
+    let g = ovel.ledger.Gloss.new()
+    let a = ovel.ledger.tile(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[4], ovel.ledger.CART, 10.0, 10.0, 44.0)
+    for i in 1..5u64 { let _ = ovel.ledger.tile(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[4], ovel.ledger.CART, 10.0 + 50.0 * i.to_f32(), 10.0, 44.0) }
+    assert d.dl.images.list.len() == 1u64
+    let _ = ovel.ledger.tile(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[3], ovel.ledger.CUP, 10.0, 60.0, 44.0)
+    let _ = ovel.ledger.tile(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[3], ovel.ledger.CUP, 60.0, 60.0, 20.0)
+    assert d.dl.images.list.len() == 3u64
+    let _ = d.frame()
+    // Its corners are round, and its middle is brighter on top than below.
+    assert d.px(10.0, 10.0) == 0x000000FFu32
+    assert ovel.ledger.luminance(d.px(20.0, 14.0)) > ovel.ledger.luminance(d.px(20.0, 50.0))
+    // Quiet, it is a plate; on the way there nothing is made anew.
+    a.place(mut d.t, 32.0, 32.0, 44.0, 0.4)
+    let _ = d.frame()
+    a.place(mut d.t, 32.0, 32.0, 44.0, 0.0)
+    let _ = d.frame()
+    assert d.px(20.0, 14.0) == d.l.pill && d.dl.images.list.len() == 3u64
+}
+
+/// Type `keys` into nothing.
+fn typed(keys: str) -> ovel.ledger.Amount {
+    let a = ovel.ledger.Amount.none()
+    let b: [u8] = keys
+    for c in b { let _ = a.on_key(if c == 60u8 { ovel.ledger.RUB_OUT } else { c }) }
+    a
+}
+
+test "ledger: an amount is what was typed, and signs work it out from left to right" {
+    for (keys, value, shown) in [
+        ("", 0i64, "\u{20AC}0"), ("24.90", 2490, "\u{20AC}24.90"), ("24.9", 2490, "\u{20AC}24.9"), ("24.", 2400, "\u{20AC}24."), (".5", 50, "\u{20AC}0.5")
+        ("24.905", 2490, "\u{20AC}24.90"), ("1.2.3", 123, "\u{20AC}1.23"), ("007", 700, "\u{20AC}7"), ("123456789", 123456700, "\u{20AC}1,234,567")
+        ("7+3.5", 1050, "\u{20AC}7 + 3.5"), ("10-2*3", 2400, "\u{20AC}8 \u{D7} 3"), ("10/4", 250, "\u{20AC}10 \u{F7} 4"), ("10/0", 1000, "\u{20AC}10 \u{F7} 0"), ("5+", 500, "\u{20AC}5 + "), ("5+*3", 1500, "\u{20AC}5 \u{D7} 3")
+        ("3-5", -200, "\u{20AC}3 \u{2212} 5"), ("+5", 500, "\u{20AC}5"), ("1<", 0, "\u{20AC}0"), ("1.5<<<", 0, "\u{20AC}0"), ("1.50<", 150, "\u{20AC}1.5"), ("12+3<", 1200, "\u{20AC}12 + "), ("12+3<<", 1200, "\u{20AC}12"), (".<", 0, "\u{20AC}0"), ("<", 0, "\u{20AC}0")
+    ] {
+        let a = typed(keys)
+        assert a.value() == value && a.shown("\u{20AC}") == shown
+    }
+    // What is there can be taken back digit by digit.
+    for v in [0i64, 2490, 2400, 2405, 5, 50, 99999999] {
+        let a = ovel.ledger.Amount.of(v)
+        assert a.value() == v
+        for _ in 0..12u64 { let _ = a.on_key(ovel.ledger.RUB_OUT) }
+        assert a == ovel.ledger.Amount.none() && !a.on_key(ovel.ledger.RUB_OUT)
+    }
+    // Long sums stay numbers.
+    let a = typed("9999999*9999999*9999999*9999999*9999999")
+    assert a.value() == 99999999999i64
+    let none = typed("")
+    assert !none.on_key(0u8) && !none.on_key(ovel.ledger.PLUS_SIGN)
+}
+
+test "ledger: money has its cents only when there are some" {
+    for (v, s) in [(0i64, "$0"), (5i64, "$0.05"), (100i64, "$1"), (99999i64, "$999.99"), (100000i64, "$1,000"), (123456789i64, "$1,234,567.89"), (-2490i64, "\u{2212}$24.90")] { assert ovel.ledger.money(v, "$") == s }
+}
+
+test "ledger: a bar shows what is used, what is due and today" {
+    let d = desk(false)
+    let l = ovel.ledger.look(ovel.ledger.SAPPHIRE, false, 1.0)
+    let _ = d.t.add_node(0u32, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 320.0, 200.0, l.card, l.text)
+    let b = ovel.ledger.pace_bar(mut d.t, 0u32, 0u16, l, ovel.ledger.pace(50.0, 25.0, 100.0, 0.25), 20.0, 20.0, 200.0, 8.0)
+    let _ = d.frame()
+    assert d.px(40.0, 24.0) == l.fill && d.px(118.0, 24.0) == l.fill && d.px(200.0, 24.0) == l.tray
+    // What is due has an outline, and today cuts all of it.
+    assert d.px(150.0, 24.0) == l.card && d.px(150.0, 20.0) == l.fill
+    assert d.px(70.0, 24.0) == l.text && d.px(70.0, 18.0) == l.text && d.px(67.0, 24.0) == l.card && d.px(72.0, 24.0) == l.card
+    assert !b.tick(mut d.t, 0.016) && d.frame() == 0u64
+    // It gets to another value and rests there.
+    b.set(mut d.t, ovel.ledger.pace(90.0, 0.0, 100.0, 0.25))
+    let frames: u64 = 0u64
+    while b.tick(mut d.t, 0.016) {
+        frames = frames + 1u64
+        assert d.frame() <= 5u64 && frames < 200u64
+    }
+    let _ = d.frame()
+    assert frames > 5u64 && d.px(198.0, 24.0) == l.fill && d.px(205.0, 24.0) == l.tray && !b.tick(mut d.t, 0.016)
+    // Over the limit it begins again in another color, and today is gone.
+    b.set(mut d.t, ovel.ledger.pace(150.0, 0.0, 100.0, 0.25))
+    b.finish(mut d.t)
+    let _ = d.frame()
+    assert d.px(70.0, 24.0) == l.spent && d.px(118.0, 24.0) == l.spent && d.px(70.0, 18.0) == l.card && d.px(200.0, 24.0) != l.spent && d.px(200.0, 24.0) != l.tray
+    // A little is at least a dot, nothing is nothing, and so is no number.
+    b.set(mut d.t, ovel.ledger.pace(0.1, 0.0, 100.0, ovel.ledger.NO_TICK))
+    b.finish(mut d.t)
+    let _ = d.frame()
+    assert d.px(24.0, 24.0) == l.fill && d.px(30.0, 24.0) == l.tray
+    for p in [ovel.ledger.pace(0.0, 0.0, 100.0, -1.0), ovel.ledger.pace(0.0, 0.0, 0.0, -1.0), ovel.ledger.pace(0.0 / b.x * 0.0, 0.0, 1.0 / 0.0f32, 0.0 - 1.0)] {
+        b.set(mut d.t, p)
+        b.finish(mut d.t)
+        let _ = d.frame()
+        assert d.px(24.0, 24.0) == l.tray
+    }
+}
+
+test "ledger: a ring says the same, and is closed only when all is used" {
+    let d = desk(true)
+    let l = ovel.ledger.look(ovel.ledger.SAPPHIRE, true, 1.0)
+    let g = ovel.ledger.pace_ring(mut d.t, 0u32, 0u16, l, ovel.ledger.pace(99.0, 0.0, 100.0, ovel.ledger.NO_TICK), 20.0, 20.0, 120.0, 12.0)
+    let _ = d.frame()
+    // The top is free at 99 %: the round ends are part of the share.
+    assert d.px(80.0, 134.0) == l.fill && d.px(134.0, 80.0) == l.fill && d.px(78.0, 21.0) == l.tray
+    g.set(mut d.t, ovel.ledger.pace(100.0, 0.0, 100.0, ovel.ledger.NO_TICK))
+    while g.tick(mut d.t, 0.016) { let _ = d.frame() }
+    let _ = d.frame()
+    assert d.px(78.0, 21.0) == l.fill && d.px(80.0, 26.0) == l.fill && d.frame() == 0u64
+    // Today at a half is below; what is due goes on from a quarter to there.
+    g.set(mut d.t, ovel.ledger.pace(25.0, 50.0, 100.0, 0.5))
+    g.finish(mut d.t)
+    let _ = d.frame()
+    assert d.px(80.0, 134.0) == l.text && d.px(80.0, 141.0) == l.text && d.px(118.0, 42.0) == l.fill && d.px(118.0, 118.0) == l.card && d.px(42.0, 42.0) == l.tray
+    g.set(mut d.t, ovel.ledger.pace(125.0, 0.0, 100.0, 0.5))
+    g.finish(mut d.t)
+    let _ = d.frame()
+    assert d.px(118.0, 42.0) == l.spent && d.px(80.0, 141.0) == 0x000000FFu32
+    g.set(mut d.t, ovel.ledger.pace(0.0, 0.0, 100.0, ovel.ledger.NO_TICK))
+    g.finish(mut d.t)
+    let _ = d.frame()
+    assert d.px(118.0, 42.0) == l.tray && d.px(80.0, 26.0) == l.tray
+}
+
+test "ledger: a trend goes through its values and never past them" {
+    let d = desk(false)
+    let values = [5.0f32, 5.0, 9.0, 2.0, 2.0, 4.0, 7.0, 6.0, 8.0]
+    let c = ovel.ledger.trend(mut d.t, mut d.dl.images, 0u32, 0u16, d.l, values, 5u64, 20.0, 20.0, 160.0, 80.0)
+    let _ = d.frame()
+    for i in 0..9u64 { assert std.f32.abs(c.height_at(c.xs[i]) - c.ys[i]) < 0.01 }
+    for k in 0..800u64 {
+        let x = 0.2 * k.to_f32()
+        let i = (x / 20.0).to_u64()
+        let (a, b) = (c.ys[i], c.ys[i + 1u64])
+        assert c.height_at(x) >= std.f32.min(a, b) - 0.01 && c.height_at(x) <= std.f32.max(a, b) + 0.01
+    }
+    // The line is under its day, and after today there are only dots.
+    assert d.px(60.0, 20.0 + c.ys[2]) == d.l.fill
+    // The pointer finds the nearest day, and the card is on the side with room.
+    assert c.index_at(d.t, 0.0) == 0u64 && c.index_at(d.t, 69.0) == 2u64 && c.index_at(d.t, 71.0) == 3u64 && c.index_at(d.t, 999.0) == 8u64
+    c.look_at(mut d.t, 1u64, "2 Oct", "$5")
+    let _ = d.frame()
+    assert d.t.x[c.tip.to_u64()] > 40.0
+    c.look_at(mut d.t, 8u64, "9 Oct", "$8")
+    let _ = d.frame()
+    assert d.t.x[c.tip.to_u64()] + d.t.w[c.tip.to_u64()] < 180.0
+    c.leave(mut d.t)
+    let _ = d.frame()
+    assert d.frame() == 0u64
+    // New values take the old picture's place.
+    for past in [1u64, 2u64, 9u64] {
+        c.set(mut d.t, mut d.dl.images, values, past)
+        let _ = d.frame()
+        assert d.dl.images.list.len() <= 1u64
+    }
+    c.set(mut d.t, mut d.dl.images, [3.0f32, 3.0], 2u64)
+    let _ = d.frame()
+}
+
+test "ledger: segments move their thumb on a click and on keys" {
+    let d = desk(false)
+    let s = ovel.ledger.segments(mut d.t, 0u32, 0u16, d.l, ["One", "Two", "Three"], 20.0, 20.0, 200.0, 24.0, 0u64)
+    let st = ovel.input.InputState.new()
+    let _ = d.frame()
+    assert !s.tick(mut d.t, 0.016) && !s.on_click(mut d.t, s.track) && s.on_click(mut d.t, s.cells[2]) && s.chosen == 2u64
+    while s.tick(mut d.t, 0.016) { let _ = d.frame() }
+    let _ = d.frame()
+    assert d.t.x[s.thumb.to_u64()] == d.t.x[s.cells[2].to_u64()] && d.frame() == 0u64
+    assert !s.on_key(mut d.t, mut st, ovel.input.KEY_RIGHT)
+    st.focus(s.cells[2])
+    assert s.on_key(mut d.t, mut st, ovel.input.KEY_RIGHT) && s.chosen == 0u64 && st.focused == s.cells[0]
+    assert d.t.can_focus(s.cells[0]) && !d.t.can_focus(s.cells[2])
+}
+
+test "ledger: the wheel stops on a tile, whatever moves it" {
+    let d = desk(false)
+    let g = ovel.ledger.Gloss.new()
+    let choices = Vec.new<ovel.ledger.Choice>()
+    for i in 0..6u64 { choices.push(ovel.ledger.Choice { color: TINTS[i], code: i.to_u8() }) }
+    let k = ovel.ledger.tile_wheel(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, choices, ["a", "b", "c", "d", "e", "f"], 20.0, 20.0, 200.0, 2u64)
+    // A small shape that moves is drawn to a quarter of a pixel, a fresh one
+    // where it is: without the glyphs all frames can be compared.
+    for x in k.tiles { d.t.set_visible(x.glyph, false) }
+    let _ = d.frame()
+    assert k.color() == TINTS[2] && !k.tick(mut d.t, 0.016) && d.frame() == 0u64
+    // A click on the next tile, 31 units on.
+    assert !k.on_press(d.t, 0u32) && k.on_press(d.t, k.tiles[3].plate) && k.on_drop(d.t, 120.0 + 31.0) && k.chosen == 3u64
+    while k.tick(mut d.t, 0.016) { let _ = d.frame() }
+    assert k.at.value == 3.0
+    // A drag past the end goes less and less, and comes back.
+    assert k.on_press(d.t, k.view)
+    let changed: u64 = 0u64
+    for _ in 0..40u64 {
+        if k.on_drag(mut d.t, -10.0) { changed = changed + 1u64 }
+        let _ = k.tick(mut d.t, 0.016)
+        let _ = d.frame()
+    }
+    assert changed == 2u64 && k.at.value > 5.0 && k.at.value <= 6.0
+    let _ = k.on_drop(d.t, 0.0)
+    while k.tick(mut d.t, 0.016) { let _ = d.frame() }
+    assert k.chosen == 5u64 && k.at.value == 5.0
+    // A slow one goes back to where it was nearest to.
+    assert k.on_press(d.t, k.view) && !k.on_drag(mut d.t, 8.0) && !k.on_drop(d.t, 0.0) && k.chosen == 5u64
+    k.finish(mut d.t)
+    let _ = d.frame()
+    assert !k.on_key(0u32, ovel.input.KEY_LEFT) && k.on_key(k.view, ovel.input.KEY_LEFT) && k.chosen == 4u64
+    assert k.on_key(k.view, ovel.input.KEY_HOME) && k.chosen == 0u64 && k.on_key(k.view, ovel.input.KEY_LEFT) && k.chosen == 0u64
+    assert k.on_key(k.view, ovel.input.KEY_END) && k.chosen == 5u64 && k.on_key(k.view, ovel.input.KEY_RIGHT) && k.chosen == 5u64
+    while k.tick(mut d.t, 0.016) { let _ = d.frame() }
+    let _ = d.frame()
+    assert d.frame() == 0u64
+    // The pointer is lost while nothing is held.
+    assert !k.on_drop(d.t, 50.0) && !k.on_drag(mut d.t, 50.0)
+}
+
+test "ledger: a key answers when it goes down, and the one that rubs out goes on" {
+    let d = desk(true)
+    let p = ovel.ledger.keypad(mut d.t, 0u32, 0u16, d.l, 20.0, 20.0, 180.0)
+    let _ = d.frame()
+    assert p.on_press(mut d.t, 0u32) is .None
+    assert p.on_press(mut d.t, p.keys[0].node) is .Some(49u8)
+    for _ in 0..100u64 { assert p.tick(mut d.t, 0.016).1 is .None }
+    p.on_release()
+    while p.tick(mut d.t, 0.016).0 { let _ = d.frame() }
+    let _ = d.frame()
+    assert d.frame() == 0u64
+    assert p.on_press(mut d.t, p.keys[14].node) is .Some(8u8)
+    let again: u64 = 0u64
+    for _ in 0..50u64 { if p.tick(mut d.t, 0.02).1 is .Some(_) { again = again + 1u64 } }
+    assert again >= 5u64 && again <= 8u64
+    p.on_release()
+    while p.tick(mut d.t, 0.016).0 {}
+    assert p.on_type(mut d.t, 44u32) is .Some(46u8) && p.on_type(mut d.t, 65u32) is .None
+    while p.tick(mut d.t, 0.016).0 { let _ = d.frame() }
+    let _ = d.frame()
+}
+
+test "ledger: what was done can be taken back for a while" {
+    let d = desk(false)
+    let u = ovel.ledger.undo(mut d.t, 0u32, 0u16, d.l, 20.0, 140.0, 200.0)
+    let _ = d.frame()
+    assert !u.tick(mut d.t, 0.016, false) && d.frame() == 0u64 && !u.on_click(u.button)
+    u.show(mut d.t, "Deleted a payment with a name that is much too long for it")
+    let waited: f32 = 0.0
+    while u.left > 0.0 {
+        assert u.tick(mut d.t, 0.016, false)
+        waited = waited + 0.016
+        let _ = d.frame()
+        if waited > 1.0 && waited < 1.01 { assert d.px(60.0, 142.0) == d.l.raised }
+    }
+    assert waited > 2.9 && waited < 3.1 && u.take_final() && !u.take_final()
+    while u.tick(mut d.t, 0.016, false) { let _ = d.frame() }
+    let _ = d.frame()
+    assert d.px(60.0, 142.0) == 0x000000FFu32 && d.frame() == 0u64
+    // While the pointer is on it, it waits; taken back, nothing is final.
+    u.show(mut d.t, "Saved")
+    for _ in 0..400u64 { assert u.tick(mut d.t, 0.016, true) }
+    assert u.on_click(u.button) && !u.on_click(u.button)
+    while u.tick(mut d.t, 0.016, false) { let _ = d.frame() }
+    assert !u.take_final()
+    // A second one makes the first one final.
+    u.show(mut d.t, "One")
+    assert !u.take_final()
+    u.show(mut d.t, "Two")
+    assert u.take_final()
+}
+
+test "ledger: the light goes over to another color and stands still" {
+    for dark in [false, true] {
+        let d = desk(dark)
+        // So small that the light ends before the ground does.
+        d.l = ovel.ledger.look(ovel.ledger.SAPPHIRE, dark, 0.3)
+        let g = ovel.ledger.ground(mut d.t, mut d.dl.images, 0u32, 0u16, d.l, TINTS[4], 20.0, 10.0, 160.0, 180.0, 12.0)
+        let _ = d.frame()
+        let was = d.px(100.0, 14.0)
+        assert !g.tick(mut d.t, mut d.dl.images, 0.016) && d.frame() == 0u64
+        assert d.px(100.0, 186.0) == d.l.ground && was != d.l.ground && d.px(21.0, 11.0) == 0x000000FFu32
+        g.shine(TINTS[4])
+        assert !g.tick(mut d.t, mut d.dl.images, 0.016)
+        g.shine(TINTS[0])
+        while g.tick(mut d.t, mut d.dl.images, 0.016) { let _ = d.frame() }
+        let _ = d.frame()
+        assert d.px(100.0, 14.0) != was && d.dl.images.list.len() == 1u64 && d.frame() == 0u64
+    }
+}
+
+test "ledger: a large figure gets smaller rather than be cut off" {
+    let d = desk(false)
+    let h = ovel.ledger.hero(mut d.t, 0u32, 0u16, d.l, "All accounts", "$98", "+$12", "$1,300 by the 31st", 160.0, 20.0, 180.0)
+    let _ = d.frame()
+    assert h.number.shrunk == 1.0
+    h.set(mut d.t, "$123,456,789.50", true)
+    while h.tick(mut d.t, 0.016) { let _ = d.frame() }
+    let _ = d.frame()
+    assert h.number.shrunk < 1.0 && d.frame() == 0u64
+    for c in h.number.cells {
+        if c.code == 0u32 { continue }
+        assert d.t.x[c.a.to_u64()] >= 69.9 && d.t.x[c.a.to_u64()] + d.t.w[c.a.to_u64()] <= 250.1
+    }
+    // It is as one that showed it from the start, and gets large again.
+    let o = desk(false)
+    let _ = ovel.ledger.hero(mut o.t, 0u32, 0u16, o.l, "All accounts", "$123,456,789.50", "+$12", "$1,300 by the 31st", 160.0, 20.0, 180.0)
+    let _ = o.frame()
+    assert ovel.render.diff_pixels(d.fb, o.fb) == 0u64
+    h.set(mut d.t, "$7", false)
+    h.finish(mut d.t)
+    let _ = d.frame()
+    assert h.number.shrunk == 1.0
+}
+
+test "ledger: rows, cards, a goal, a gauge, chips and buttons draw and rest" {
+    for dark in [false, true] {
+        let d = desk(dark)
+        let g = ovel.ledger.Gloss.new()
+        let c = ovel.ledger.card(mut d.t, 0u32, 0u16, d.l, 4.0, 4.0, 150.0, 64.0)
+        let long = "A shop whose name is far too long for a row of a list"
+        for (i, came) in [(0u64, true), (1u64, false)] {
+            let r = ovel.ledger.row(mut d.t, mut d.dl.images, mut g, c, 0u16, d.l, TINTS[i], i.to_u8(), ovel.ledger.RowText { name: long.clone(), note: long.clone(), amount: "+$1,250", came }, 4.0, 4.0 + 32.0 * i.to_f32(), 150.0, i == 1u64)
+            let (n, a) = (r.name.to_u64(), r.amount.to_u64())
+            assert d.t.x[n] + d.t.w[n] < d.t.x[a] && d.t.fg[a] == (if came { d.l.income } else { d.l.text })
+        }
+        let _ = ovel.ledger.account_card(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[7], ovel.ledger.BANK_CARD, long, "$1,000,000,000", 160.0, 4.0)
+        let goal = ovel.ledger.goal(mut d.t, mut d.dl.images, mut g, 0u32, 0u16, d.l, TINTS[2], ovel.ledger.PLANE, long, long, long, 0.999, 4.0, 76.0, 150.0)
+        assert d.t.text_str(goal.percent) == "99%"
+        let chip = ovel.ledger.tag(mut d.t, 0u32, 0u16, d.l, ovel.ledger.CHECK, "Repeat", 4.0, 136.0, false)
+        let save = ovel.ledger.main_button(mut d.t, 0u32, 0u16, d.l, "Save $5", 4.0, 160.0, 150.0)
+        let bar = ovel.ledger.floating_bar(mut d.t, 0u32, 0u16, d.l, [ovel.ledger.SLICE, ovel.ledger.PLUS, ovel.ledger.CALENDAR], 240.0, 160.0)
+        let _ = ovel.ledger.round_button(mut d.t, 0u32, 0u16, d.l, ovel.ledger.BACK, 290.0, 4.0, true)
+        let whole = ovel.ledger.gauge(mut d.t, 0u32, 0u16, d.l, ovel.ledger.pace(40.0, 10.0, 100.0, 0.5), "Left", "$60", "of $100", 232.0, 40.0)
+        let _ = d.frame()
+        assert d.frame() == 0u64
+        goal.set(mut d.t, 1.0)
+        whole.set(mut d.t, ovel.ledger.pace(90.0, 0.0, 100.0, 0.5), "$10", false)
+        while goal.tick(mut d.t, 0.016) { let _ = d.frame() }
+        while whole.tick(mut d.t, 0.016) { let _ = d.frame() }
+        assert d.t.text_str(goal.percent) == "100%"
+        assert chip.on_click(mut d.t, chip.node) && chip.on && !chip.on_click(mut d.t, 0u32)
+        save.press(mut d.t)
+        let _ = d.frame()
+        save.release()
+        assert bar.on_press(mut d.t, bar.nodes[1]) && !bar.on_press(mut d.t, bar.pane) && bar.button_of(bar.nodes[2]) == 2u64
+        bar.on_release()
+        while save.tick(mut d.t, 0.016) { let _ = d.frame() }
+        while bar.tick(mut d.t, 0.016) { let _ = d.frame() }
+        let _ = d.frame()
+        assert d.t.w[save.node.to_u64()] == 150.0 && d.frame() == 0u64
+    }
+}
+
+test "ledger: every glyph fills its square and leaves no pixel outside" {
+    let d = desk(true)
+    for code in 0u8..ovel.ledger.GLYPHS.to_u8() {
+        let i = code.to_f32()
+        let _ = ovel.ledger.glyph(mut d.t, 0u32, 0u16, code, 20.0 + 30.0 * (code % 10u8).to_f32(), 20.0 + 30.0 * (i / 10.0).floor(), 24.0, 0xFFFFFFFFu32)
+    }
+    let _ = d.frame()
+    for code in 0u32..ovel.ledger.GLYPHS.to_u32() {
+        let (x0, y0) = (5u32 + 30u32 * (code % 10u32), 5u32 + 30u32 * (code / 10u32))
+        let ink: u32 = 0u32
+        for y in 0..30u32 {
+            for x in 0..30u32 {
+                let on = red(d.fb, x0 + x, y0 + y) > 127u32
+                if on { ink = ink + 1u32 }
+                if on { assert x >= 2u32 && x < 28u32 && y >= 2u32 && y < 28u32 }
+            }
+        }
+        assert ink > 40u32 && ink < 500u32
+    }
+}

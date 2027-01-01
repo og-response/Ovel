@@ -1,0 +1,353 @@
+/// Tiles: a square with round corners, lit from above, with a white glyph.
+/// They are where the color of a screen is. A wheel of them chooses one.
+namespace ovel.ledger
+
+// ------------------------------------------------------------------ colors
+
+fn channel(v: u32) -> f32 {
+    let c = (v & 255u32).to_f32() / 255.0
+    if c <= 0.03928 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// How bright a color is to the eye, 0 to 1.
+pub fn luminance(rgba: u32) -> f32 {
+    0.2126 * channel(rgba >> 24u32) + 0.7152 * channel(rgba >> 16u32) + 0.0722 * channel(rgba >> 8u32)
+}
+
+/// The contrast of two colors, 1 to 21.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (p, q) = (luminance(a), luminance(b))
+    (std.f32.max(p, q) + 0.05) / (std.f32.min(p, q) + 0.05)
+}
+
+/// How far a hue turns to a brighter or to a deeper one, in turns.
+const LEAN: f32 = 0.022222
+
+/// Hue `h` turned towards the nearest of `first` and the two a third of the
+/// circle on, by at most `LEAN`.
+fn leaned(h: f32, first: f32) -> f32 {
+    let off = (first - h) * 3.0
+    let way = (off - off.round()) / 3.0
+    let to = h + std.f32.clamp(way, -LEAN, LEAN)
+    to - to.floor()
+}
+
+/// The colors of a tile, made from one.
+@derive(Copy, Eq, Show)
+pub struct TileColors {
+    /// The gradient's two ends.
+    top: u32
+    bottom: u32
+    /// The glyph on the gradient, and on a quiet tile.
+    glyph: u32
+    quiet: u32
+}
+
+/// The tile colors of `base` for a look: light parts lean to bright hues and
+/// dark ones to deep hues, which is what makes a tile look lit and not faded.
+pub fn tile_colors(l: Look, base: u32) -> TileColors {
+    let c = ovel.color.Hsv { h: 0.0, s: 0.0, v: 0.0 }.of(base)
+    let grey = c.s <= 0.15
+    let high = ovel.color.Hsv { h: if grey { c.h } else { leaned(c.h, 1.0 / 6.0) }, s: c.s * 0.76, v: std.f32.min(c.v * 1.05 + 0.08, 1.0) }
+    let low = ovel.color.Hsv { h: if grey { c.h } else { leaned(c.h, 0.0) }, s: std.f32.min(c.s * 1.15, 1.0), v: c.v * 0.92 }
+    // On a quiet tile the glyph keeps three to one against its plate.
+    let q = if l.dark { high } else { low }
+    for _ in 0..60u64 {
+        if contrast(q.rgba(), l.pill) >= 3.0 { break }
+        if !l.dark {
+            q.v = q.v * 0.96
+        } else if q.v < 1.0 {
+            q.v = std.f32.min(q.v + 0.04, 1.0)
+        } else {
+            q.s = q.s * 0.92
+        }
+    }
+    TileColors { top: high.rgba(), bottom: low.rgba(), glyph: if luminance(base) > 0.7 { 0x0B0B0FFFu32 } else { 0xFFFFFFFFu32 }, quiet: q.rgba() }
+}
+
+// ------------------------------------------------------------------ gloss
+
+/// The corners of a tile and the size of its glyph, of its side.
+const TILE_ROUND: f32 = 0.32
+const TILE_GLYPH: f32 = 0.44
+/// The light inside its top edge and the shade inside the lower one.
+const RIM_LIGHT: f32 = 0.5
+const RIM_SHADE: f32 = 0.12
+
+/// The pictures of glossy tiles that were made: one for each color and size,
+/// whatever the number of tiles that show it. Keep one for all screens.
+pub struct Gloss {
+    made: Vec<(u32, u32, u32)>
+}
+
+pub fn Gloss.new() -> Gloss { Gloss { made: Vec.new<(u32, u32, u32)>() } }
+
+/// How far point (`x`, `y`) is outside a square of side `n` with corners `r`
+/// round; below 0 inside.
+fn outside(x: f32, y: f32, n: f32, r: f32) -> f32 {
+    let half = 0.5 * n
+    let (dx, dy) = (std.f32.abs(x - half) - half + r, std.f32.abs(y - half) - half + r)
+    let (ax, ay) = (std.f32.max(dx, 0.0), std.f32.max(dy, 0.0))
+    (ax * ax + ay * ay).sqrt() + std.f32.min(std.f32.max(dx, dy), 0.0) - r
+}
+
+/// The picture of a tile in `base`, `side` pixels wide, `rim` pixels to a point.
+pub fn Gloss.picture(mut g: Gloss, mut images: ovel.image.Images, l: Look, base: u32, side: u32, rim: f32) -> u32 requires side > 0u32 && side <= 1024u32 {
+    for (color, n, id) in g.made { if color == base && n == side { return id } }
+    let c = tile_colors(l, base)
+    let n = side.to_f32()
+    let r = TILE_ROUND * n
+    let px = Vec.with_capacity<u32>(side.to_u64() * side.to_u64())
+    for j in 0..side {
+        let y = j.to_f32() + 0.5
+        let fill = mix(c.top, c.bottom, j.to_f32() / std.f32.max(n - 1.0, 1.0))
+        for i in 0..side {
+            let x = i.to_f32() + 0.5
+            // What a tile moved down leaves free is lit, and what one moved
+            // up leaves free is in the shade.
+            let lit = clamp01(0.5 + outside(x, y - rim, n, r) / std.f32.max(rim, 1.0))
+            let dim = clamp01(0.5 + outside(x, y + 2.0 * rim, n, r) / std.f32.max(2.0 * rim, 1.0))
+            px.push(mix(mix(fill, 0x000000FFu32, RIM_SHADE * dim), 0xFFFFFFFFu32, RIM_LIGHT * lit))
+        }
+    }
+    let id = images.add(side, side, px)
+    g.made.push((base, side, id))
+    id
+}
+
+// ------------------------------------------------------------------ tile
+
+/// A tile. It is glossy, quiet, or on its way from the one to the other.
+@derive(Copy, Eq, Show)
+pub struct Tile {
+    /// The quiet plate, the glossy picture over it, and the glyph.
+    plate: u32
+    gloss: u32
+    glyph: u32
+    code: u8
+    look: Look
+    colors: TileColors
+    /// The side the glyph was drawn for.
+    drawn: f32
+}
+
+/// A glossy tile in `base` with glyph `code`, `side` units wide from (`x`, `y`) on.
+pub fn tile(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, base: u32, code: u8, x: f32, y: f32, side: f32) -> Tile requires side > 0.0 {
+    tile_between(mut t, mut images, mut made, parent, layer, l, base, code, x + 0.5 * side, y + 0.5 * side, side, side, 1.0)
+}
+
+/// A tile with its middle at (`x`, `y`) whose picture is made for a side of
+/// `most`, the largest it will have, and that is `side` wide and `gloss` of 1
+/// glossy now: for one that changes.
+pub fn tile_between(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, base: u32, code: u8, x: f32, y: f32, most: f32, side: f32, gloss: f32) -> Tile requires side > 0.0 && most >= side {
+    let plate = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, l.pill, l.text)
+    let shine = t.add_node(plate, ovel.core.KIND_IMAGE, layer, x, y, 0.0, 0.0, 0u32, 0xFFFFFFFFu32)
+    t.set_image(shine, made.picture(mut images, l, base, std.num.clamp((most * t.zoom).round().to_u32(), 1u32, 1024u32), l.pt * t.zoom))
+    t.set_paint_only(shine, true)
+    let mark = t.add_node(plate, ovel.core.KIND_PATH, layer, x, y, 0.0, 0.0, 0u32, 0xFFFFFFFFu32)
+    t.set_paint_only(mark, true)
+    let s = Tile { plate, gloss: shine, glyph: mark, code, look: l, colors: tile_colors(l, base), drawn: 0.0 }
+    s.place(mut t, x, y, side, gloss)
+    s
+}
+
+/// Put its middle at (`x`, `y`), `side` wide and `gloss` of 1 glossy.
+pub fn Tile.place(mut s: Tile, mut t: ovel.core.Tree, x: f32, y: f32, side: f32, gloss: f32) requires side > 0.0 {
+    let k = clamp01(gloss)
+    let r = TILE_ROUND * side
+    for id in [s.plate, s.gloss] {
+        let _ = t.set_rect(id, x - 0.5 * side, y - 0.5 * side, side, side)
+        t.set_radius(id, r)
+    }
+    // A plate under a full gloss would show at its round edges.
+    t.set_bg(s.plate, if k >= 1.0 { 0u32 } else { s.look.pill })
+    t.set_opacity(s.gloss, k)
+    t.set_fg(s.glyph, mix(s.colors.quiet, s.colors.glyph, k))
+    let g = TILE_GLYPH * side
+    let _ = t.set_rect(s.glyph, x - 0.5 * g, y - 0.5 * g, g, g)
+    if s.drawn != side {
+        s.drawn = side
+        t.set_path(s.glyph, glyph_shape(s.code, g))
+    }
+}
+
+// ------------------------------------------------------------------ tile wheel
+
+/// Sides and distances, in points.
+const WHEEL_MID: f32 = 56.0
+const WHEEL_TILE: f32 = 44.0
+const WHEEL_GAP: f32 = 12.0
+pub const WHEEL_H: f32 = 78.0
+/// The share of the width over which the ends fade.
+const WHEEL_FADE: f32 = 0.08
+/// How far one may move before a press is a drag, in units.
+const SLOP: f32 = 2.0
+/// Seconds of its speed that the wheel runs on.
+const COAST: f32 = 0.16
+
+/// Options as tiles in a row; the one in the middle is the chosen one. It is
+/// large and glossy and has its name under it, and the others are quiet.
+/// What is between the two goes with the distance to the middle.
+pub struct TileWheel {
+    /// Takes the focus and the pointer.
+    view: u32
+    tiles: Vec<Tile>
+    names: Vec<u32>
+    colors: Vec<u32>
+    chosen: u64
+    /// The option in the middle, with the way to the next one.
+    at: ovel.visual.Spring
+    look: Look
+    x: f32
+    y: f32
+    w: f32
+    held: bool
+    gone: f32
+    before: f32
+    speed: f32
+}
+
+/// An option of a wheel.
+@derive(Copy, Eq, Show)
+pub struct Choice {
+    color: u32
+    code: u8
+}
+
+/// A wheel `w` wide from (`x`, `y`) on, with a tile for each of `options`
+/// and its name from `names`.
+pub fn tile_wheel(mut t: ovel.core.Tree, mut images: ovel.image.Images, mut made: Gloss, parent: u32, layer: u16, l: Look, options: [Choice], names: [str], x: f32, y: f32, w: f32, chosen: u64) -> TileWheel requires chosen < options.len() && names.len() == options.len() {
+    let view = t.add_node(parent, ovel.core.KIND_SCROLL, layer, x, y, w, WHEEL_H * l.pt, 0u32, l.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let k = TileWheel {
+        view, tiles: Vec.with_capacity<Tile>(options.len()), names: Vec.with_capacity<u32>(options.len()), colors: Vec.with_capacity<u32>(options.len()), chosen
+        at: ovel.cards.spring(chosen.to_f32(), 0.32, 0.06), look: l, x, y, w, held: false, gone: 0.0, before: 0.0, speed: 0.0
+    }
+    let most = WHEEL_MID * l.pt
+    for i in 0..options.len() {
+        let o = options[i]
+        k.tiles.push(tile_between(mut t, mut images, mut made, view, inner, l, o.color, o.code, x, y, most, most, 1.0))
+        k.names.push(words(mut t, view, inner, l, TAG, names[i], x, y, MIDDLE, l.text))
+        k.colors.push(o.color)
+    }
+    k.place(mut t)
+    k
+}
+
+/// The color of the chosen option, for the light of the screen.
+pub fn TileWheel.color(k: TileWheel) -> u32 { k.colors[k.chosen] }
+
+fn TileWheel.last(k: TileWheel) -> f32 { (k.tiles.len() - 1u64).to_f32() }
+
+/// How far from the middle an option is that is `off` options from it.
+fn TileWheel.way(k: TileWheel, off: f32) -> f32 {
+    ((WHEEL_TILE + WHEEL_GAP) * off + 0.5 * (WHEEL_MID - WHEEL_TILE) * std.f32.clamp(off, -1.0, 1.0)) * k.look.pt
+}
+
+fn TileWheel.place(mut k: TileWheel, mut t: ovel.core.Tree) {
+    let pt = k.look.pt
+    let mid = k.x + 0.5 * k.w
+    let y = k.y + 0.5 * WHEEL_MID * pt
+    for i in 0..k.tiles.len() {
+        let off = i.to_f32() - k.at.value
+        let near = clamp01(1.0 - std.f32.abs(off))
+        let side = (WHEEL_TILE + (WHEEL_MID - WHEEL_TILE) * near) * pt
+        let x = mid + k.way(off)
+        let shows = x + 0.5 * side > k.x && x - 0.5 * side < k.x + k.w
+        t.set_visible(k.tiles[i].plate, shows)
+        t.set_visible(k.names[i], shows && near > 0.3)
+        if !shows { continue }
+        k.tiles[i].place(mut t, x, y, side, near)
+        let edge = std.f32.min(x - k.x, k.x + k.w - x) / (WHEEL_FADE * k.w + 0.5 * side)
+        t.set_opacity(k.tiles[i].plate, smooth(edge))
+        let n = k.names[i].to_u64()
+        t.move_to(k.names[i], x - 0.5 * t.w[n], k.y + (WHEEL_MID + 13.0) * pt - 0.5 * t.h[n])
+        t.set_opacity(k.names[i], smooth((near - 0.3) / 0.7))
+    }
+}
+
+/// Bring option `i` to the middle.
+pub fn TileWheel.set(mut k: TileWheel, i: u64) requires i < k.tiles.len() {
+    k.chosen = i
+    k.at.set_target(i.to_f32())
+}
+
+fn TileWheel.choose(mut k: TileWheel, at: f32) -> bool {
+    let was = k.chosen
+    k.set(std.f32.clamp(at.round(), 0.0, k.last()).to_u64())
+    k.chosen != was
+}
+
+pub fn TileWheel.tick(mut k: TileWheel, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if k.held {
+        if dt_s > 0.0 {
+            k.speed = k.speed + ((k.at.value - k.before) / dt_s - k.speed) * std.f32.min(dt_s * 25.0, 1.0)
+            k.before = k.at.value
+        }
+        return std.f32.abs(k.speed) > 0.05
+    }
+    let was = k.at.value
+    let moves = ovel.cards.step(mut k.at, dt_s, 0.002)
+    if k.at.value != was { k.place(mut t) }
+    moves
+}
+
+/// Be where it ends at once.
+pub fn TileWheel.finish(mut k: TileWheel, mut t: ovel.core.Tree) {
+    if k.held { return }
+    ovel.launch.settle(mut k.at)
+    k.place(mut t)
+}
+
+/// True when the press is for the wheel: give `view` the pointer, from 0 units on.
+pub fn TileWheel.on_press(mut k: TileWheel, t: ovel.core.Tree, hit: u32) -> bool {
+    if !ovel.cards.is_in(t, hit, k.view) { return false }
+    k.held = true
+    k.gone = 0.0
+    k.speed = 0.0
+    k.before = k.at.value
+    true
+}
+
+/// The pointer went on by `dx` units. True when another option is in the
+/// middle now, for a tick in the hand and for the light of the screen.
+pub fn TileWheel.on_drag(mut k: TileWheel, mut t: ovel.core.Tree, dx: f32) -> bool {
+    if !k.held { return false }
+    k.gone = k.gone + std.f32.abs(dx)
+    if k.gone <= SLOP { return false }
+    // Past an end it goes less and less.
+    let past = k.at.value < 0.0 || k.at.value > k.last()
+    let to = k.at.value - dx / ((WHEEL_TILE + WHEEL_GAP) * k.look.pt) * (if past { 0.35 } else { 1.0 })
+    k.at.value = std.f32.clamp(to, -1.0, k.last() + 1.0)
+    k.at.velocity = 0.0
+    k.at.target = k.at.value
+    k.place(mut t)
+    let was = k.chosen
+    k.chosen = std.f32.clamp(k.at.value.round(), 0.0, k.last()).to_u64()
+    k.chosen != was
+}
+
+/// The pointer came up at `x` on the screen, or was lost. A drag runs on to
+/// a tile, and a click on a tile brings that to the middle. True when
+/// another option is chosen.
+pub fn TileWheel.on_drop(mut k: TileWheel, t: ovel.core.Tree, x: f32) -> bool {
+    if !k.held { return false }
+    k.held = false
+    if k.gone > SLOP {
+        k.at.velocity = k.speed
+        return k.choose(k.at.value + k.speed * COAST)
+    }
+    let v = t.layer_view(t.layer_ids[k.view.to_u64()])
+    let off = (x + v.dx - k.x - 0.5 * k.w) / ((WHEEL_TILE + WHEEL_GAP) * k.look.pt)
+    k.choose(k.at.value + off)
+}
+
+/// The arrows, Home and End.
+pub fn TileWheel.on_key(mut k: TileWheel, focused: u32, key: u32) -> bool {
+    if focused != k.view { return false }
+    let n = k.tiles.len()
+    let to = if key == ovel.input.KEY_RIGHT { std.num.min(k.chosen + 1u64, n - 1u64) } else if key == ovel.input.KEY_LEFT { std.num.max(k.chosen, 1u64) - 1u64 } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { n - 1u64 } else { return false }
+    k.set(to)
+    true
+}

@@ -460,7 +460,7 @@ fn draw_readme(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
         let fb = still[i].1.fb
         std.sys.Fs.write("${dir}/${still[i].0}.${fb.width}x${fb.height}.rgba", rgba(fb, 24.0))?
     }
-    for (page, name) in [(7u32, "glance"), (4u32, "work"), (5u32, "code"), (2u32, "charts"), (12u32, "way"), (11u32, "glass"), (10u32, "assistant"), (9u32, "backdrops")] {
+    for (page, name) in [(7u32, "glance"), (4u32, "work"), (5u32, "code"), (2u32, "charts"), (12u32, "way"), (11u32, "glass"), (10u32, "assistant"), (9u32, "backdrops"), (14u32, "money"), (16u32, "money-dark")] {
         let .Some(fonts) = page_fonts(1.0)? else { return }
         let fb = render(page, 2.0, move fonts).fb
         std.sys.Fs.write("${dir}/${name}.${fb.width}x${fb.height}.rgba", rgba(fb, 32.0))?

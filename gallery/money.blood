@@ -1,0 +1,315 @@
+/// The gallery's fourteenth page: three screens of an app about money, each
+/// with one figure that matters.
+namespace ovel_gallery
+
+/// A screen's size in units, two to a point of a phone, and its corners.
+const PHONE_W: f32 = 195.0
+const PHONE_H: f32 = 352.0
+const PHONE_R: f32 = 24.0
+/// The edge of a screen, and the width of what is between both edges.
+const SIDE: f32 = 8.0
+const WIDE: f32 = 179.0
+
+const EURO: str = "\u{20AC}"
+/// What money goes to: a color, a glyph and a name.
+const KINDS: [(u32, u8, str); 11] = [
+    (0xE0483FFF, ovel.ledger.HEART, "Health"), (0x5A5AD6FF, ovel.ledger.SCREEN, "Leisure"), (0x0E9A8CFF, ovel.ledger.TRAM, "Travel")
+    (0xC06F0EFF, ovel.ledger.CUP, "Coffee"), (0x3A9737FF, ovel.ledger.CART, "Groceries"), (0xF2A71BFF, ovel.ledger.FOOD, "Eating out")
+    (0xD9418CFF, ovel.ledger.BAG, "Shopping"), (0x2E7BF6FF, ovel.ledger.HOUSE, "Home"), (0x8A4FD6FF, ovel.ledger.GIFT, "Gifts")
+    (0x3C3C42FF, ovel.ledger.CAR, "Car"), (0xC98A4BFF, ovel.ledger.PAW, "Pets"),
+]
+/// What was spent of three limits, and what else is due, in hundredths.
+const LIMITS: [(u64, i64, i64, i64); 3] = [(4u64, 21800, 32000, 4200), (5u64, 9650, 16000, 0), (2u64, 7900, 7500, 0)]
+
+pub struct Money {
+    look: ovel.ledger.Look
+    home: ovel.ledger.Ground
+    plan: ovel.ledger.Ground
+    entry: ovel.ledger.Ground
+    worth: ovel.ledger.Hero
+    left: Option<ovel.ledger.Hero>
+    line: ovel.ledger.Trend
+    rings: Vec<ovel.ledger.PaceRing>
+    bars: Vec<ovel.ledger.PaceBar>
+    /// The plan's own figure and bar, or both in a ring.
+    bar: Option<ovel.ledger.PaceBar>
+    gauge: Option<ovel.ledger.Gauge>
+    goal: Option<ovel.ledger.Goal>
+    chips: Vec<ovel.ledger.Tag>
+    ways: ovel.ledger.Segments
+    sum: ovel.motion.RollingNumber
+    amount: ovel.ledger.Amount
+    wheel: ovel.ledger.TileWheel
+    pad: ovel.ledger.Keypad
+    save: ovel.ledger.Push
+    floats: ovel.ledger.FloatingBar
+    back: ovel.ledger.Undo
+    /// The pointer is on it: it stays.
+    on_back: bool
+    /// What was saved last, and what all accounts hold, in hundredths.
+    saved: ovel.ledger.Amount
+    total: i64
+}
+
+/// What the accounts held on day `i`, and hold on those to come.
+fn worth_on(i: u64) -> f32 {
+    let x = i.to_f32()
+    let pay: f32 = if i >= 9u64 { 21.0 } else { 0.0 }
+    let more: f32 = if i >= 24u64 { 9.0 } else { 0.0 }
+    52.0 - 0.9 * x + pay + more + 1.8 * std.f32.sin(x * 1.3) + 1.1 * std.f32.sin(x * 2.9)
+}
+
+/// Screen number `i`: its ground, and the layer that keeps what is on it inside.
+fn screen(mut t: ovel.core.Tree, mut images: ovel.image.Images, l: ovel.ledger.Look, layer: u16, color: u32, i: u64, top: f32) -> (ovel.ledger.Ground, u32, u16, f32) {
+    let x = 16.0 + (PHONE_W + 11.5) * i.to_f32()
+    let g = ovel.ledger.ground(mut t, mut images, NONE, layer, l, color, x, top + 34.0, PHONE_W, PHONE_H, PHONE_R)
+    let view = t.add_node(g.node, ovel.core.KIND_SCROLL, layer, x, top + 34.0, PHONE_W, PHONE_H, 0u32, l.text)
+    let inner = t.add_scroll_layer(view)
+    (g, view, inner, x)
+}
+
+pub fn build_money(mut t: ovel.core.Tree, mut images: ovel.image.Images, l: ovel.ledger.Look, layer: u16, top: f32) -> Money {
+    let theme = l.theme()
+    let _ = t.add_node(NONE, ovel.core.KIND_BOX, layer, 0.0, top, PAGE_W, PAGE_H, l.tray, l.text)
+    page_title(mut t, theme, layer, "Ovel kit for money", top)
+    let made = ovel.ledger.Gloss.new()
+    let y = top + 34.0
+    let (start, middle, end) = (ovel.ledger.START, ovel.ledger.MIDDLE, ovel.ledger.END)
+
+    // What one has.
+    let (home, a, la, ax) = screen(mut t, mut images, l, layer, l.fill, 0u64, top)
+    let _ = ovel.ledger.round_button(mut t, a, la, l, ovel.ledger.BACK, ax + SIDE, y + 8.0, true)
+    let _ = ovel.ledger.round_button(mut t, a, la, l, ovel.ledger.CALENDAR, ax + PHONE_W - SIDE - 22.0, y + 8.0, true)
+    let total: i64 = 628450
+    let worth = ovel.ledger.hero(mut t, a, la, l, "All accounts", ovel.ledger.money(total, EURO), "+\u{20AC}412", "\u{20AC}7,100 by the 31st", ax + 0.5 * PHONE_W, y + 34.0, WIDE)
+    let days = Vec.with_capacity<f32>(31u64)
+    for i in 0..31u64 { days.push(worth_on(i)) }
+    let line = ovel.ledger.trend(mut t, mut images, a, la, l, days, 16u64, ax, y + 94.0, PHONE_W - SIDE, 56.0)
+    let _ = ovel.ledger.words(mut t, a, la, l, ovel.ledger.CAPTION, "1 Oct", ax + SIDE, y + 159.0, start, l.text2)
+    let _ = ovel.ledger.words(mut t, a, la, l, ovel.ledger.Style { size: 13.0, face: ovel.core.FONT_STRONG }, "Today", ax + 0.5 * (PHONE_W - SIDE), y + 159.0, middle, l.text)
+    let _ = ovel.ledger.words(mut t, a, la, l, ovel.ledger.CAPTION, "31 Oct", ax + PHONE_W - SIDE, y + 159.0, end, l.text2)
+    let _ = ovel.ledger.account_card(mut t, mut images, mut made, a, la, l, 0x2E7BF6FFu32, ovel.ledger.BANK_CARD, "Everyday", ovel.ledger.money(184210i64, EURO), ax + SIDE, y + 175.0)
+    let _ = ovel.ledger.account_card(mut t, mut images, mut made, a, la, l, 0x3A9737FFu32, ovel.ledger.TREND_UP, "Savings", ovel.ledger.money(420000i64, EURO), ax + SIDE + 70.0, y + 175.0)
+    let _ = ovel.ledger.account_card(mut t, mut images, mut made, a, la, l, 0xF2A71BFFu32, ovel.ledger.WORK, "Cash", ovel.ledger.money(24240i64, EURO), ax + SIDE + 140.0, y + 175.0)
+    ovel.ledger.section(mut t, a, la, l, "Left in budgets", "See all", ax + SIDE, y + 238.0, WIDE)
+    let c = ovel.ledger.card(mut t, a, la, l, ax + SIDE, y + 252.0, WIDE, 56.0)
+    let rings = Vec.with_capacity<ovel.ledger.PaceRing>(5u64)
+    let shares = [(4u64, 0.68f32, "\u{20AC}102"), (5u64, 0.6, "\u{20AC}64"), (2u64, 1.05, "\u{2212}\u{20AC}4"), (6u64, 0.31, "\u{20AC}83"), (0u64, 0.12, "\u{20AC}44")]
+    for i in 0..5u64 {
+        let (kind, share, rest) = shares[i]
+        let (color, code, name) = KINDS[kind]
+        let cx = ax + SIDE + 4.0 + (WIDE - 8.0) * (i.to_f32() + 0.5) / 5.0
+        rings.push(ovel.ledger.pace_ring(mut t, c, la, l, ovel.ledger.pace(share, 0.0, 1.0, ovel.ledger.NO_TICK), cx - 13.0, y + 258.0, 26.0, 2.5))
+        let _ = ovel.ledger.glyph(mut t, c, la, code, cx, y + 271.0, 10.0, ovel.ledger.tile_colors(l, color).quiet)
+        let _ = ovel.ledger.words(mut t, c, la, l, ovel.ledger.LABEL, rest, cx, y + 291.5, middle, if share > 1.0 { l.spent } else { l.text })
+        let _ = ovel.ledger.words(mut t, c, la, l, ovel.ledger.TAG, name, cx, y + 300.0, middle, l.text2)
+    }
+    // A screen's corners are round and what scrolls under them is not cut so:
+    // the last card ends before them.
+    ovel.ledger.section(mut t, a, la, l, "Today", "", ax + SIDE, y + 320.0, WIDE)
+    let _ = ovel.ledger.foot(mut t, mut images, a, la, l, ax, y + PHONE_H - 52.0, PHONE_W, 52.0, PHONE_R)
+    let floats = ovel.ledger.floating_bar(mut t, a, la, l, [ovel.ledger.SLICE, ovel.ledger.PLUS, ovel.ledger.CALENDAR], ax + 0.5 * PHONE_W, y + PHONE_H - 41.0)
+
+    let back = ovel.ledger.undo(mut t, a, la, l, ax + SIDE, y + PHONE_H - 76.0, WIDE)
+
+    // What one may still spend.
+    let (plan, b, lb, bx) = screen(mut t, mut images, l, layer, l.fill, 1u64, top)
+    let _ = ovel.ledger.round_button(mut t, b, lb, l, ovel.ledger.BACK, bx + SIDE, y + 8.0, true)
+    let _ = ovel.ledger.round_button(mut t, b, lb, l, ovel.ledger.PLUS, bx + PHONE_W - SIDE - 22.0, y + 8.0, true)
+    let _ = ovel.ledger.words(mut t, b, lb, l, ovel.ledger.HEADLINE, "October", bx + 0.5 * PHONE_W, y + 19.0, middle, l.text)
+    let all = ovel.ledger.pace(63550.0, 12000.0, 92000.0, 0.52)
+    // In dark the plan has a ring in the place of the figure and its bar.
+    let (left, bar, ring): (Option<ovel.ledger.Hero>, Option<ovel.ledger.PaceBar>, Option<ovel.ledger.Gauge>) = (.None, .None, .None)
+    let under = y + 132.0
+    if l.dark {
+        ring = .Some(ovel.ledger.gauge(mut t, b, lb, l, all, "Left to spend", "\u{20AC}284.50", "of \u{20AC}920", bx + 0.5 * PHONE_W, y + 36.0))
+        under = y + 162.0
+    } else {
+        left = .Some(ovel.ledger.hero(mut t, b, lb, l, "Left to spend", "\u{20AC}284.50", "\u{20AC}19 a day", "15 days left", bx + 0.5 * PHONE_W, y + 38.0, WIDE))
+        let whole = ovel.ledger.pace_bar(mut t, b, lb, l, all, bx + 12.0, y + 109.0, PHONE_W - 24.0, 6.0)
+        let _ = ovel.ledger.words(mut t, b, lb, l, ovel.ledger.Style { size: 11.0, face: ovel.core.FONT_STRONG }, "Today", whole.tick_x(), y + 101.5, middle, l.text)
+        bar = .Some(whole)
+    }
+    ovel.ledger.section(mut t, b, lb, l, "Budgets", "Edit", bx + SIDE, under, WIDE)
+    let e = ovel.ledger.card(mut t, b, lb, l, bx + SIDE, under + 14.0, WIDE, 130.0)
+    let bars = Vec.with_capacity<ovel.ledger.PaceBar>(3u64)
+    for i in 0..3u64 {
+        let (kind, spent, limit, due) = LIMITS[i]
+        let (tint, mark, name) = KINDS[kind]
+        let ry = under + 15.0 + 43.0 * i.to_f32()
+        let _ = ovel.ledger.tile(mut t, mut images, mut made, e, lb, l, tint, mark, bx + SIDE + 7.0, ry + 7.0, 18.0)
+        let right = bx + SIDE + WIDE - 8.0
+        let _ = ovel.ledger.words(mut t, e, lb, l, ovel.ledger.LABEL, name, bx + SIDE + 31.0, ry + 11.5, start, l.text)
+        let over = spent > limit
+        let rest = if over { "${ovel.ledger.money(spent - limit, EURO)} over" } else { "${ovel.ledger.money(limit - spent, EURO)} left" }
+        let _ = ovel.ledger.words(mut t, e, lb, l, ovel.ledger.LABEL, rest, right, ry + 11.5, end, if over { l.spent } else { l.text })
+        bars.push(ovel.ledger.pace_bar(mut t, e, lb, l, ovel.ledger.pace(spent.to_f32(), due.to_f32(), limit.to_f32(), 0.52), bx + SIDE + 31.0, ry + 20.0, right - bx - SIDE - 31.0, 4.0))
+        let _ = ovel.ledger.words(mut t, e, lb, l, ovel.ledger.CAPTION, "${ovel.ledger.money(spent, EURO)} of ${ovel.ledger.money(limit, EURO)}", bx + SIDE + 31.0, ry + 32.5, start, l.text2)
+        if i < 2u64 { let _ = t.add_node(e, ovel.core.KIND_BOX, lb, bx + SIDE + 31.0, ry + 43.0, WIDE - 31.0, 1.0 / t.zoom, l.line, l.text) }
+    }
+    let goal: Option<ovel.ledger.Goal> = .None
+    if l.dark {
+        let d = ovel.ledger.card(mut t, b, lb, l, bx + SIDE, under + 152.0, WIDE, 32.0)
+        let (color, code, _) = KINDS[7]
+        let _ = ovel.ledger.row(mut t, mut images, mut made, d, lb, l, color, code, ovel.ledger.RowText { name: "Rent", note: "In 4 days", amount: "\u{2212}\u{20AC}640" }, bx + SIDE, under + 152.0, WIDE, true)
+    } else {
+        goal = .Some(ovel.ledger.goal(mut t, mut images, mut made, b, lb, l, 0x0E9A8CFFu32, ovel.ledger.PLANE, "Autumn in Lisbon", "\u{20AC}1,500 of \u{20AC}3,200", "There in April at this pace", 0.47, bx + SIDE, under + 156.0, WIDE))
+    }
+
+    // What one just paid.
+    let (tint, _, _) = KINDS[4]
+    let (entry, f, lf, fx) = screen(mut t, mut images, l, layer, tint, 2u64, top)
+    let _ = ovel.ledger.round_button(mut t, f, lf, l, ovel.ledger.CLOSE, fx + SIDE, y + 8.0, true)
+    let ways = ovel.ledger.segments(mut t, f, lf, l, ["Spent", "Received", "Moved"], fx + SIDE + 28.0, y + 9.0, WIDE - 28.0, 20.0, 0u64)
+    let amount = ovel.ledger.Amount.of(2490i64)
+    let sum = ovel.ledger.figure(mut t, f, lf, l, ovel.ledger.ENTRY, amount.shown(EURO), fx + 0.5 * PHONE_W, y + 62.0, WIDE, 32u64)
+    let chips = Vec.with_capacity<ovel.ledger.Tag>(3u64)
+    let words = [(ovel.ledger.CALENDAR, "Today"), (ovel.ledger.BANK_CARD, "Everyday"), (ovel.ledger.REPEAT, "Repeat")]
+    let row_w: f32 = 8.0
+    for (_, word) in words { row_w = row_w + ovel.ledger.words_width(t, l, ovel.ledger.LABEL, word) + 25.0 }
+    let at = fx + 0.5 * (PHONE_W - row_w)
+    for (mark, word) in words {
+        let chip = ovel.ledger.tag(mut t, f, lf, l, mark, word, at, y + 92.0, false)
+        at = at + chip.w + 4.0
+        chips.push(chip)
+    }
+    let choices = Vec.with_capacity<ovel.ledger.Choice>(11u64)
+    let names = Vec.with_capacity<str>(11u64)
+    for (base, mark, name) in KINDS {
+        choices.push(ovel.ledger.Choice { color: base, code: mark })
+        names.push(name.clone())
+    }
+    let wheel = ovel.ledger.tile_wheel(mut t, mut images, mut made, f, lf, l, choices, names, fx, y + 124.0, PHONE_W, 4u64)
+    let _ = ovel.ledger.card(mut t, f, lf, l, fx + SIDE, y + 171.0, WIDE, 24.0)
+    let _ = ovel.ledger.words(mut t, f, lf, l, ovel.ledger.BODY, "Add a note", fx + SIDE + 9.0, y + 183.0, start, l.text3)
+    let pad = ovel.ledger.keypad(mut t, f, lf, l, fx + SIDE, y + 202.0, WIDE)
+    let save = ovel.ledger.main_button(mut t, f, lf, l, "Save ${ovel.ledger.money(amount.value(), EURO)}", fx + SIDE, y + PHONE_H - 36.0, WIDE)
+    Money { look: l, home, plan, entry, worth, left, line, rings, bars, bar, gauge: ring, goal, chips, ways, sum, amount, wheel, pad, save, floats, back, on_back: false, saved: amount, total }
+}
+
+/// Nothing is on its way, for an image of the page.
+pub fn Money.pose(mut p: Money, mut t: ovel.core.Tree) { p.sum.finish(mut t) }
+
+fn day_name(i: u64) -> str {
+    if i == 15u64 { return "Today" }
+    "${i + 1u64} Oct"
+}
+
+/// The amount changed: what one types is there at once, without a roll, and
+/// the button says what it saves.
+fn Money.show_amount(mut p: Money, mut t: ovel.core.Tree) {
+    let v = p.amount.value()
+    p.sum.set(mut t, p.amount.shown(EURO), true)
+    p.sum.finish(mut t)
+    t.set_text(p.save.node, if v > 0i64 { "Save ${ovel.ledger.money(v, EURO)}" } else { "How much was it?" })
+}
+
+fn Money.type_key(mut p: Money, mut t: ovel.core.Tree, key: u8) {
+    if p.amount.on_key(key) { p.show_amount(mut t) }
+}
+
+/// Save what was typed, with a way back for a few seconds.
+fn Money.save_it(mut p: Money, mut t: ovel.core.Tree) {
+    let v = p.amount.value()
+    if v <= 0i64 { return }
+    p.saved = p.amount
+    p.total = p.total - v
+    p.worth.set(mut t, ovel.ledger.money(p.total, EURO), false)
+    p.amount = ovel.ledger.Amount.none()
+    p.show_amount(mut t)
+    p.back.show(mut t, "Saved ${ovel.ledger.money(v, EURO)}")
+}
+
+fn Money.take_back(mut p: Money, mut t: ovel.core.Tree) {
+    p.total = p.total + p.saved.value()
+    p.worth.set(mut t, ovel.ledger.money(p.total, EURO), true)
+    p.amount = p.saved
+    p.show_amount(mut t)
+}
+
+pub fn Money.tick(mut p: Money, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let (moves, again) = p.pad.tick(mut t, dt_s)
+    if again is .Some(key) { p.type_key(mut t, key) }
+    if p.worth.tick(mut t, dt_s) { moves = true }
+    if p.ways.tick(mut t, dt_s) { moves = true }
+    if p.wheel.tick(mut t, dt_s) { moves = true }
+    if p.entry.tick(mut t, mut images, dt_s) { moves = true }
+    if p.save.tick(mut t, dt_s) { moves = true }
+    if p.floats.tick(mut t, dt_s) { moves = true }
+    if p.back.tick(mut t, dt_s, p.on_back) { moves = true }
+    moves
+}
+
+/// The pointer is over `on` at `x`, or away when that is no node.
+pub fn Money.on_move(mut p: Money, mut t: ovel.core.Tree, on: u32, x: f32) {
+    p.on_back = ovel.cards.is_in(t, on, p.back.root)
+    if !ovel.cards.is_in(t, on, p.line.view) {
+        p.line.leave(mut t)
+        return
+    }
+    let i = p.line.index_at(t, x)
+    p.line.look_at(mut t, i, day_name(i), ovel.ledger.money((worth_on(i) * 100.0).round().to_i64() * 100i64, EURO))
+}
+
+/// The node that gets the pointer, and how far it moves before it is a drag.
+pub fn Money.on_press(mut p: Money, mut t: ovel.core.Tree, hit: u32) -> Option<(u32, f32)> {
+    if p.wheel.on_press(t, hit) { return .Some((p.wheel.view, 0.0)) }
+    if p.pad.on_press(mut t, hit) is .Some(key) { p.type_key(mut t, key) }
+    if hit == p.save.node { p.save.press(mut t) }
+    let _ = p.floats.on_press(mut t, hit)
+    .None
+}
+
+pub fn Money.on_drag(mut p: Money, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    if d.node != p.wheel.view { return false }
+    if p.wheel.on_drag(mut t, d.dx) { p.entry.shine(p.wheel.color()) }
+    true
+}
+
+/// The pointer came up at `x`, or was lost there.
+pub fn Money.on_release(mut p: Money, t: ovel.core.Tree, x: f32) {
+    p.pad.on_release()
+    p.save.release()
+    p.floats.on_release()
+    if p.wheel.on_drop(t, x) { p.entry.shine(p.wheel.color()) }
+}
+
+pub fn Money.on_click(mut p: Money, mut t: ovel.core.Tree, n: u32) -> bool {
+    for i in 0..p.chips.len() {
+        let c = p.chips[i]
+        if c.on_click(mut t, n) {
+            p.chips[i] = c
+            return true
+        }
+    }
+    if n == p.save.node {
+        p.save_it(mut t)
+        return true
+    }
+    if p.back.on_click(n) {
+        p.take_back(mut t)
+        return true
+    }
+    p.ways.on_click(mut t, n)
+}
+
+pub fn Money.on_key(mut p: Money, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused == p.pad.node && key == ovel.input.KEY_BACKSPACE {
+        if p.pad.on_type(mut t, key) is .Some(k) { p.type_key(mut t, k) }
+        return true
+    }
+    if p.wheel.on_key(st.focused, key) {
+        p.entry.shine(p.wheel.color())
+        return true
+    }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE { return p.on_click(mut t, st.focused) }
+    p.ways.on_key(mut t, mut st, key)
+}
+
+/// What is typed while the keypad has the focus is an amount.
+pub fn Money.on_text(mut p: Money, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if focused != p.pad.node { return false }
+    let b: [u8] = s
+    for c in b { if p.pad.on_type(mut t, c.to_u32()) is .Some(k) { p.type_key(mut t, k) } }
+    true
+}
