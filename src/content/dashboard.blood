@@ -59,8 +59,8 @@ pub struct Card {
 pub fn card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> Card {
     let shadow = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h)
     let body = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
-    t.set_radius(body, 2.0 * theme.radius)
-    t.set_edge(body, theme.border)
+    t.set_radius(body, theme.card_corner(2.0 * theme.radius))
+    t.set_edge(body, theme.edge())
     Card { shadow, body }
 }
 
@@ -104,7 +104,7 @@ pub fn ring(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     let lh = t.fonts[ovel.core.FONT_UI].box_h(1u64)
     let label = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, cy - 0.5 * lh, size, lh, 0u32, theme.text)
     t.set_focusable(label, false)
-    let g = Ring { pieces, tip, label, track, size, cx, cy, r: 0.0, thick: 0.0, zoom: 0.0, at: ovel.motion.glide(clamp01(value), GLIDE_S), lit: 0u64, ink: theme.accent, words: Vec.with_capacity<u8>(8u64) }
+    let g = Ring { pieces, tip, label, track, size, cx, cy, r: 0.0, thick: 0.0, zoom: 0.0, at: ovel.motion.glide(clamp01(value), GLIDE_S), lit: 0u64, ink: theme.level(), words: Vec.with_capacity<u8>(8u64) }
     g.fit(mut t)
     g.paint(mut t)
     g
@@ -328,7 +328,7 @@ pub fn dial(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.T
     let note = ovel.widgets.label(mut t, area, layer, theme, caption, cx - 0.5 * words, cy + 9.0).node_id
     t.set_fg(note, theme.text_muted)
     let v = if value != value { min } else { std.f32.clamp(value, min, max) }
-    let d = Dial { ticks, area, figures: move figs, caption: note, min, max, step: (max - min) / 40.0, at: ovel.motion.glide(v, GLIDE_S), off: unlit(theme), on: theme.accent, unit: unit.clone(), words: Vec.with_capacity<u8>(16u64) }
+    let d = Dial { ticks, area, figures: move figs, caption: note, min, max, step: (max - min) / 40.0, at: ovel.motion.glide(v, GLIDE_S), off: unlit(theme), on: theme.level(), unit: unit.clone(), words: Vec.with_capacity<u8>(16u64) }
     d.paint(mut t)
     d
 }
@@ -444,7 +444,7 @@ pub struct Sparkline {
 /// With more points than values the line bends smoothly through them.
 pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, points: u64, values: [f32]) -> Sparkline requires points >= 2u64 && values.len() > 0u64 && w > 0.0 && h > 0.0 {
     let spans = points - 1u64
-    let fill = mix(theme.surface, theme.accent, 0.2)
+    let fill = mix(theme.surface, theme.level(), 0.2)
     let c = Sparkline {
         slopes: Vec.with_capacity<u32>(spans)
         feet: Vec.with_capacity<u32>(spans)
@@ -457,7 +457,7 @@ pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         next: Vec.filled<f32>(points, 0.0)
         at: ovel.motion.glide(1.0, GLIDE_S)
         x, y, w, h
-        ink: theme.accent
+        ink: theme.level()
         fill
     }
     for _ in 0..spans {
@@ -477,10 +477,10 @@ pub fn sparkline(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         let cover = ((1.0 - through) * 255.0 + 0.5).to_u32()
         let _ = t.add_node(parent, ovel.core.KIND_BOX, layer, x, top, w, std.f32.max(foot - top, 0.0), ovel.display.with_alpha(theme.surface, cover), theme.text)
     }
-    for _ in 0..spans { c.lines.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, theme.accent, theme.text)) }
-    c.halo = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 8.0, 8.0, ovel.display.with_alpha(theme.accent, 70u32), theme.text)
+    for _ in 0..spans { c.lines.push(t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, theme.level(), theme.text)) }
+    c.halo = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 8.0, 8.0, ovel.display.with_alpha(theme.level(), 70u32), theme.text)
     t.set_radius(c.halo, 100.0)
-    c.dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 4.0, 4.0, theme.accent, theme.text)
+    c.dot = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 4.0, 4.0, theme.level(), theme.text)
     t.set_radius(c.dot, 100.0)
     c.resample(values)
     for i in 0..points {
@@ -601,7 +601,7 @@ pub fn levels(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual
         let track = t.add_node(parent, ovel.core.KIND_BOX, layer, bx, y, w, h, unlit(theme), theme.text)
         t.set_radius(track, 100.0)
         t.set_focusable(track, true)
-        let fill = t.add_node(track, ovel.core.KIND_BOX, layer, bx + INSET, y + INSET, w - 2.0 * INSET, h - 2.0 * INSET, theme.accent, theme.text)
+        let fill = t.add_node(track, ovel.core.KIND_BOX, layer, bx + INSET, y + INSET, w - 2.0 * INSET, h - 2.0 * INSET, theme.level(), theme.text)
         t.set_radius(fill, 100.0)
         // Smooth where the icon has a shape, pixels where it has none.
         let size = std.f32.min(14.0, w - 4.0 * INSET)

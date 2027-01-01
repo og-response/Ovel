@@ -58,12 +58,12 @@ pub fn work_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     w = w + 18.0
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, 0u32, theme.text)
     t.set_focusable(node, true)
-    let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.accent, theme.text)
+    let fill = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, HEIGHT, theme.main_fill(), theme.text)
     t.set_sheen(fill, theme.sheen)
-    let inks = [theme.accent_ink(), theme.ink_on(theme.ok), theme.ink_on(theme.danger)]
+    let inks = [theme.main_ink(), theme.ink_on(theme.ok), theme.ink_on(theme.danger)]
     let b = WorkButton {
         node, fill, labels: [NO_NODE, NO_NODE, NO_NODE], marks: [NO_NODE, NO_NODE, NO_NODE, NO_NODE], arcs: [NO_NODE, NO_NODE], work: IDLE, x, y, w
-        radius: theme.radius, colors: [theme.accent, theme.accent, theme.ok, theme.danger], inks
+        radius: theme.radius, colors: [theme.main_fill(), theme.main_fill(), theme.ok, theme.danger], inks
         wide: ovel.cards.spring(1.0, 0.37, 0.28), shows: [quick(1.0), quick(0.0), quick(0.0), quick(0.0)], since: DRAWN, busy: 0.0
     }
     for i in 0..3u64 {

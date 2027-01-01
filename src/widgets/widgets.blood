@@ -11,7 +11,7 @@ pub struct WidgetHandle {
 pub fn panel(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, w: f32, h: f32) -> WidgetHandle {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.surface, theme.text)
     t.set_radius(id, theme.radius)
-    t.set_edge(id, theme.border)
+    t.set_edge(id, theme.edge())
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
@@ -20,12 +20,12 @@ pub fn glass_card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vi
     let id = t.add_node(parent, ovel.core.KIND_GLASS, layer, 0.0, 0.0, w, h, theme.glass_tint, theme.border)
     t.set_blur(id, theme.glass_blur.to_f32())
     t.set_radius(id, theme.radius)
-    t.set_edge(id, theme.border)
+    t.set_edge(id, theme.glass_edge())
     t.set_sheen(id, theme.sheen)
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
-/// A button filled with the accent: the main action of its view.
+/// The main action of its view: a button filled with the accent, or as the theme has it.
 pub fn button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, w: f32, h: f32) -> WidgetHandle {
     button_tone(mut t, parent, layer, theme, label, w, h, BUTTON_PRIMARY)
 }
@@ -46,9 +46,9 @@ pub fn button_tone(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
     } else if tone == BUTTON_GHOST {
         (0u32, theme.accent)
     } else if tone == BUTTON_DANGER {
-        (theme.danger, theme.ink_on(theme.danger))
+        theme.danger_pair()
     } else {
-        (theme.accent, theme.accent_ink())
+        (theme.main_fill(), theme.main_ink())
     }
     let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, 0.0, 0.0, w, h, fill, ink)
     t.set_radius(id, theme.radius)
@@ -59,7 +59,7 @@ pub fn button_tone(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
 }
 
 pub fn text_block(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, w: f32, h: f32) -> WidgetHandle {
-    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, 0.0, 0.0, w, h, theme.bg, theme.text)
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, 0.0, 0.0, w, h, theme.floor(), theme.text)
     t.set_text(id, text)
     WidgetHandle { node_id: id, layer_id: layer }
 }
@@ -165,7 +165,7 @@ pub fn label_in(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
 pub fn sheet(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, r: f32, fill: u32) -> WidgetHandle requires r >= 0.0 {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, fill, theme.text)
     t.set_radius(id, r)
-    t.set_edge(id, theme.border)
+    t.set_edge(id, theme.edge())
     WidgetHandle { node_id: id, layer_id: layer }
 }
 
@@ -180,7 +180,8 @@ pub fn gradient_text(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel
 /// A one-line chip in the accent color, sized to its text.
 pub fn badge(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, text: str, x: f32, y: f32) -> WidgetHandle {
     let (w, h) = (text_width(t, text) + 8.0, text_height(t, 1u64))
-    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, theme.accent, theme.accent_ink())
+    let (fill, ink) = theme.badge_pair()
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, fill, ink)
     t.set_radius(id, 100.0)
     t.set_focusable(id, false)
     t.set_text(id, text)

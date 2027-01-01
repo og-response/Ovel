@@ -52,7 +52,86 @@ pub struct Theme {
     shadow: u32 = 0u32
     /// Light on the top of raised fills, as of a button, of 255; 0 keeps them flat.
     sheen: u8 = 0u8
+    /// What follows is for a look that gives these roles colors of their own.
+    /// Left at 0, each takes what the colors above are used for.
+    ///
+    /// The fill of the main button, and the ink on it.
+    action: u32 = 0u32
+    on_action: u32 = 0u32
+    /// The chosen part of a track, as of a segmented control, under `text`.
+    thumb: u32 = 0u32
+    /// What shows how much: rings, sliders, switches and the lines of charts.
+    fill: u32 = 0u32
+    /// A faint tint of the accent: badges, and the highlighted row of a list.
+    soft: u32 = 0u32
+    /// What lies over the page, as menus and dialogs, and the shadow it casts.
+    raised: u32 = 0u32
+    deep_shadow: u32 = 0u32
+    /// Corner radius of cards, dialogs and pages, in units.
+    card_radius: f32 = 0.0
+    /// Cards, fields and popups have no edge: what they are filled with and
+    /// their shadow set them apart.
+    bare: bool = false
 }
+
+/// The fill of the one main button of a view.
+pub fn Theme.main_fill(t: Theme) -> u32 { if t.action == 0u32 { t.accent } else { t.action } }
+
+/// The ink on `main_fill`.
+pub fn Theme.main_ink(t: Theme) -> u32 { if t.action == 0u32 { t.accent_ink() } else { t.on_action } }
+
+/// The fill of a button that deletes or cannot be undone, and the ink on it.
+/// A look with a main button of its own keeps this one quiet.
+pub fn Theme.danger_pair(t: Theme) -> (u32, u32) {
+    if t.action == 0u32 { (t.danger, t.ink_on(t.danger)) } else { (ovel.render.lerp_rgba(t.surface, t.danger, 30u32), t.danger) }
+}
+
+/// The fill of the chosen part of a track, and the ink on it.
+pub fn Theme.chosen_pair(t: Theme) -> (u32, u32) { if t.thumb == 0u32 { (t.accent, t.accent_ink()) } else { (t.thumb, t.text) } }
+
+/// The fill of a badge, and the ink on it.
+pub fn Theme.badge_pair(t: Theme) -> (u32, u32) { if t.soft == 0u32 { (t.accent, t.accent_ink()) } else { (t.soft, t.accent) } }
+
+/// The color of what shows how much.
+pub fn Theme.level(t: Theme) -> u32 { if t.fill == 0u32 { t.accent } else { t.fill } }
+
+/// The edge of a card, a field or a popup; 0 for none.
+pub fn Theme.edge(t: Theme) -> u32 { if t.bare { 0u32 } else { t.border } }
+
+/// The ground of what lies on the page itself, as a paragraph: `bg`, or
+/// nothing in a look whose page may be lit.
+pub fn Theme.floor(t: Theme) -> u32 { if t.bare { 0u32 } else { t.bg } }
+
+/// The edge of a box that waits for its mark: without one it could not be seen.
+pub fn Theme.mark_edge(t: Theme) -> u32 { if t.bare { (t.text_muted & 0xFFFFFF00u32) | 0x70u32 } else { t.border } }
+
+/// Light text on a dark ground.
+pub fn Theme.is_dark(t: Theme) -> bool { lightness(t.text) > lightness(t.bg) }
+
+/// The edge of a pane of glass: light catches on it in every theme.
+pub fn Theme.glass_edge(t: Theme) -> u32 {
+    if !t.bare { t.border } else if t.is_dark() { 0xFFFFFF1Fu32 } else { 0xFFFFFF80u32 }
+}
+
+/// The ground of what lies over the page, where the kit would use `usual`.
+pub fn Theme.over(t: Theme, usual: u32) -> u32 { if t.raised == 0u32 { usual } else { t.raised } }
+
+/// The shadow under it, where the kit would use `usual`.
+pub fn Theme.over_shadow(t: Theme, usual: u32) -> u32 { if t.deep_shadow == 0u32 { usual } else { t.deep_shadow } }
+
+/// The theme for what lies over the page, as a menu or a dialog: this one,
+/// with the ground and the shadow of such things.
+pub fn Theme.lifted(t: Theme) -> Theme {
+    if t.raised == 0u32 { return t }
+    let tray = if t.raised == t.surface { t.surface_alt } else { ovel.render.lerp_rgba(t.raised, t.text, 25u32) }
+    Theme { surface: t.raised, surface_alt: tray, shadow: t.over_shadow(t.shadow), ..t }
+}
+
+/// The fill of a hint at the pointer, and the ink on it.
+pub fn Theme.hint_pair(t: Theme) -> (u32, u32) { if t.action == 0u32 { (t.surface_alt, t.text) } else { (t.action, t.on_action) } }
+
+/// The corners of a card, where the kit would use `usual`.
+pub fn Theme.card_corner(t: Theme, usual: f32) -> f32 { if t.card_radius == 0.0 { usual } else { t.card_radius } }
 
 /// Graphite surfaces, thin light edges and ivory for the main action: the
 /// quiet look, in which the pictures and the content have the color.
@@ -109,6 +188,7 @@ fn lightness(c: u32) -> u32 { 3u32 * (c >> 24u32) + 6u32 * ((c >> 16u32) & 255u3
 /// The theme's text or its ground, whichever is farther from `fill` in lightness.
 pub fn Theme.ink_on(t: Theme, fill: u32) -> u32 {
     if fill == t.accent { return t.accent_ink() }
+    if fill == t.action && fill != 0u32 { return t.on_action }
     let (at, text, ground) = (lightness(fill), lightness(t.text), lightness(t.bg))
     let to_text = std.num.max(at, text) - std.num.min(at, text)
     if std.num.max(at, ground) - std.num.min(at, ground) > to_text { t.bg } else { t.text }
@@ -121,6 +201,7 @@ pub fn Theme.accent_ink(t: Theme) -> u32 {
 
 /// The fill of the highlighted row of a list, under text in `text`.
 pub fn Theme.hot(t: Theme) -> u32 {
+    if t.soft != 0u32 { return t.soft }
     ovel.render.lerp_rgba(t.surface, t.accent, 56u32)
 }
 

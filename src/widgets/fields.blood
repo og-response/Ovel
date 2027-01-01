@@ -16,7 +16,7 @@ fn lower(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
 fn frame(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> u32 {
     let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, FIELD_H, theme.surface_alt, theme.text)
     t.set_radius(id, theme.radius + 1.0)
-    t.set_edge(id, theme.border)
+    t.set_edge(id, theme.edge())
     t.set_focusable(id, true)
     id
 }
@@ -437,7 +437,7 @@ pub fn shortcut_field(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ove
     let cross = t.add_node(node, ovel.core.KIND_BOX, layer, x + w - 15.0, y + 3.0, 12.0, 12.0, 0u32, theme.text)
     t.set_radius(cross, 3.0)
     let cross_icon = ovel.display.smooth_icon(mut t, cross, layer, ovel.icons.CLOSE, x + w - 12.5, y + 5.5, 7.0, theme.text_muted)
-    let f = ShortcutField { node, caps, label, cross, cross_icon, key: 0u32, mods: 0u8, waits: false, changed: false, meta: meta.clone(), empty: "No shortcut", time: 0.0, edge: theme.border, lit: theme.accent_2 }
+    let f = ShortcutField { node, caps, label, cross, cross_icon, key: 0u32, mods: 0u8, waits: false, changed: false, meta: meta.clone(), empty: "No shortcut", time: 0.0, edge: theme.edge(), lit: theme.accent_2 }
     f.draw(mut t)
     f
 }

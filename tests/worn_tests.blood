@@ -1,0 +1,145 @@
+// The ordinary kit in a look that gives the main button, the chosen part, the
+// levels and what lies over the page colors of their own.
+namespace ovel
+
+const KINDS: [u8; 6] = [ovel.ledger.SAPPHIRE, ovel.ledger.LAGOON, ovel.ledger.MEADOW, ovel.ledger.HEATHER, ovel.ledger.SAFFRON, ovel.ledger.GRAPHITE]
+
+/// The theme of every look, in light and in dark.
+fn worn_themes() -> Vec<ovel.visual.Theme> {
+    let all: Vec<ovel.visual.Theme> = Vec.new()
+    for kind in KINDS { for dark in [false, true] { all.push(ovel.ledger.look(kind, dark).theme()) } }
+    all
+}
+
+/// Themes that leave the roles alone.
+fn plain_themes() -> [ovel.visual.Theme; 7] {
+    [ovel.visual.Theme.graphite(), ovel.visual.Theme.porcelain(), ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight(), ovel.visual.Theme.obsidian(), ovel.visual.Theme.pearl(), ovel.visual.Theme.crimson()]
+}
+
+fn reads(ink: u32, under: u32) -> bool { ovel.ledger.contrast(ink, under) >= 4.5 }
+
+test "worn: what the kit writes can be read in every look" {
+    for th in worn_themes() {
+        assert reads(th.main_ink(), th.main_fill())
+        for (under, ink) in [th.danger_pair(), th.chosen_pair(), th.badge_pair(), th.hint_pair()] { assert reads(ink, under) }
+        assert reads(th.accent_ink(), th.accent) && reads(th.text, th.hot())
+        assert reads(th.ink_on(th.main_fill()), th.main_fill())
+        let over = th.lifted()
+        for under in [th.bg, th.surface, over.surface, over.surface_alt] { assert reads(th.text, under) }
+        assert reads(th.text_muted, over.surface) && reads(over.danger, over.surface)
+    }
+}
+
+test "worn: a theme without the roles is what it was" {
+    for th in plain_themes() {
+        assert th.main_fill() == th.accent && th.main_ink() == th.accent_ink() && th.level() == th.accent
+        assert th.danger_pair() == (th.danger, th.ink_on(th.danger))
+        assert th.chosen_pair() == (th.accent, th.accent_ink()) && th.badge_pair() == th.chosen_pair()
+        assert th.hint_pair() == (th.surface_alt, th.text)
+        assert th.edge() == th.border && th.mark_edge() == th.border && th.glass_edge() == th.border && th.floor() == th.bg
+        assert th.over(7u32) == 7u32 && th.over_shadow(9u32) == 9u32 && th.card_corner(5.0) == 5.0
+        let over = th.lifted()
+        assert over.surface == th.surface && over.surface_alt == th.surface_alt && over.shadow == th.shadow
+    }
+}
+
+test "worn: what is lifted stays as high when it is lifted again" {
+    for th in worn_themes() {
+        let (once, twice) = (th.lifted(), th.lifted().lifted())
+        assert once.surface == twice.surface && once.surface_alt == twice.surface_alt && once.shadow == twice.shadow
+        assert once.surface_alt != once.surface && once.bg == th.bg
+    }
+}
+
+test "worn: a chart begins with the look's color, and no two are alike" {
+    for th in worn_themes() {
+        assert ovel.charts.series_color(th, 0u64) == th.fill
+        for i in 0..8u64 { for k in 0..i { assert ovel.charts.series_color(th, i) != ovel.charts.series_color(th, k) } }
+        assert ovel.charts.series_color(th, 8u64) == th.text_muted
+    }
+}
+
+test "worn: buttons, marks and tracks take their roles, and nothing has an edge" {
+    for th in worn_themes() {
+        let t = black_page(320.0, 200.0, 1.0)
+        let main = ovel.widgets.button_tone(mut t, ovel.core.NO_NODE, 0u16, th, "Save", 40.0, 15.0, ovel.widgets.BUTTON_PRIMARY).node_id
+        let quiet = ovel.widgets.button_tone(mut t, ovel.core.NO_NODE, 0u16, th, "New", 40.0, 15.0, ovel.widgets.BUTTON_SECONDARY).node_id
+        let bad = ovel.widgets.button_tone(mut t, ovel.core.NO_NODE, 0u16, th, "Delete", 40.0, 15.0, ovel.widgets.BUTTON_DANGER).node_id
+        assert t.bg[main.to_u64()] == th.action && t.fg[main.to_u64()] == th.on_action
+        assert t.bg[quiet.to_u64()] == th.surface_alt && t.fg[bad.to_u64()] == th.danger
+        let card = ovel.dashboard.card(mut t, ovel.core.NO_NODE, 0u16, th, 150.0, 40.0, 100.0, 60.0).body
+        for id in [main, quiet, bad, card] { assert !t.has_edge(id.to_u64()) }
+        let seg = ovel.pickers.segmented(mut t, ovel.core.NO_NODE, 0u16, th, ["Day", "Week"], 10.0, 40.0, 1u64)
+        assert t.bg[seg.pill.to_u64()] == th.thumb && t.fg[seg.segs[1].to_u64()] == th.text
+        let s = ovel.controls.slider(mut t, ovel.core.NO_NODE, 0u16, th, 10.0, 60.0, 100.0, 0.5)
+        assert t.bg[s.fill.to_u64()] == th.fill && s.shade != ovel.core.NO_NODE
+        // The shade keeps its middle on the thumb's, wherever that goes.
+        for v in [0.0f32, 0.3, 1.0] {
+            s.set(mut t, v)
+            let (a, b) = (s.thumb.to_u64(), s.shade.to_u64())
+            assert std.f32.abs(t.x[a] + 0.5 * t.w[a] - t.x[b] - 0.5 * t.w[b]) < 0.01
+        }
+    }
+}
+
+test "worn: a note's tile keeps its tint when the tone changes" {
+    let th = ovel.ledger.look(ovel.ledger.LAGOON, false).theme()
+    let t = black_page(320.0, 200.0, 1.0)
+    let c = ovel.display.callout(mut t, ovel.core.NO_NODE, 0u16, th, ovel.display.TONE_INFO, "Heads up", "It runs on every push.", 10.0, 10.0, 200.0)
+    let (b, i) = (c.bar.to_u64(), c.icon_id.to_u64())
+    let tint = t.bg[b] & 255u32
+    assert c.tile && tint > 0u32 && tint < 80u32 && t.w[b] == t.h[b]
+    assert std.f32.abs(t.x[b] + 0.5 * t.w[b] - t.x[i] - 0.5 * t.w[i]) < 0.01 && std.f32.abs(t.y[b] + 0.5 * t.h[b] - t.y[i] - 0.5 * t.h[i]) < 0.01
+    c.set_tone(mut t, th, ovel.display.TONE_DANGER)
+    assert t.bg[b] & 255u32 == tint && t.bg[b] & 0xFFFFFF00u32 == th.danger & 0xFFFFFF00u32 && t.fg[i] == th.danger
+}
+
+test "worn: a table's first words stay clear of the card's corner at any width" {
+    let th = ovel.ledger.look(ovel.ledger.SAPPHIRE, false).theme()
+    let t = black_page(320.0, 200.0, 1.0)
+    let tb = ovel.surfaces.table(mut t, ovel.core.NO_NODE, 0u16, th, ["File", "Lines"], [90.0f32, 50.0], ["a.blood", "10", "b.blood", "20"], 20.0, 20.0)
+    let (head, cell) = (tb.heads[0].to_u64(), tb.cells[0].to_u64())
+    for w in [90.0f32, 120.0, 70.0] {
+        tb.set_width(mut t, 0u64, w)
+        assert t.x[head] == 24.0 && t.x[cell] == 24.0 && t.x[head] + t.w[head] == 20.0 + w && t.w[cell] == t.w[head]
+        assert t.x[tb.heads[1].to_u64()] == 20.0 + w
+    }
+    // The edge under the pointer is where it is dragged to.
+    assert tb.on_drag(mut t, tb.grips[0], 140.0)
+    assert t.x[tb.heads[1].to_u64()] == 140.0
+}
+
+test "worn: what opens over the page has a shadow with it, and leaves nothing behind" {
+    let d = desk(false)
+    let th = d.l.theme()
+    let _ = d.frame()
+    let rest = d.fb.pixels.clone()
+    let s = ovel.pickers.select(mut d.t, ovel.core.NO_NODE, 0u16, th, ["Apple", "Banana", "Cherry"], 20.0, 20.0, 80.0, 1u64)
+    let ts = ovel.surfaces.toaster(mut d.t, 0u16, th, 180.0, 190.0, 100.0, 2u64)
+    let _ = d.frame()
+    s.set_open(mut d.t, true)
+    let (f, sh) = (s.popup.frame.to_u64(), s.popup.shadow.to_u64())
+    assert d.t.shown(s.popup.shadow) && d.t.x[sh] < d.t.x[f] && d.t.x[sh] + d.t.w[sh] > d.t.x[f] + d.t.w[f]
+    assert d.t.y[sh] + d.t.h[sh] > d.t.y[f] + d.t.h[f] && d.t.bg[f] == th.raised
+    let _ = d.frame()
+    s.set_open(mut d.t, false)
+    assert !d.t.shown(s.popup.shadow)
+    ts.push(mut d.t, "Saved", ovel.display.TONE_OK)
+    assert d.t.shown(ts.shadows[0]) && !d.t.shown(ts.shadows[1])
+    let _ = d.frame()
+    while ts.tick(mut d.t, 0.25) { let _ = d.frame() }
+    assert ts.showing() == 0u64 && !d.t.shown(ts.shadows[0])
+    let _ = d.frame()
+    // Only the closed field is there now.
+    for y in 0..200u32 { for x in 110u32..320u32 { assert d.fb.pixel_at(x, y) == rest[(y * 320u32 + x).to_u64()] } }
+}
+
+test "worn: a dock's tabs stand apart from the round panel under them" {
+    for (bare, th) in [(true, ovel.ledger.look(ovel.ledger.HEATHER, true).theme()), (false, ovel.visual.Theme.graphite())] {
+        let t = black_page(320.0, 200.0, 1.0)
+        let dk = ovel.dock.dock(mut t, ovel.core.NO_NODE, 0u16, th, ["Chat", "Log"], 0.0, 0.0, 300.0, 180.0, true)
+        let (tab, body) = (dk.panels[0].tab.to_u64(), dk.body(0u64).to_u64())
+        assert (t.y[tab] + t.h[tab] < t.y[body]) == bare
+        assert t.shown(dk.marks[0]) != bare
+    }
+}
