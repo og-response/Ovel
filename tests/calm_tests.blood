@@ -82,7 +82,7 @@ fn is_none(page: str, wrong: str) -> bool needs { std.sys.Stdio } {
 }
 
 const SIZES: [f32; 7] = [320.0, 390.0, 460.0, 700.0, 768.0, 1000.0, 1440.0]
-const PAGES: [str; 6] = ["today", "ovens", "recipes", "parts", "recipe", "batch"]
+const PAGES: [str; 8] = ["today", "ovens", "recipes", "parts", "recipe", "batch", "oven", "oven&plan=hours"]
 
 /// Every page with `data` on every size.
 fn all_pages(data: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -680,3 +680,137 @@ fn a_trail_goes_first() needs { std.sys.Fs } {
 }
 
 test "calm: a row without room leaves its trail out" { provide { std.sys.Host } { a_trail_goes_first() } }
+
+fn a_list_takes_keys_and_letters() needs { std.sys.Fs } {
+    let s = stage()
+    let c = ovel.calm.Choices.new()
+    let short = ["Any mill", "The mill by the lake", "Northern Mills", "Old windmill"]
+    c.show(.Some(1u64))
+    show_list(mut s, mut c, short)
+    assert c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(2u64)
+    assert c.on_key(s.t, ovel.input.KEY_END, 0u8) == .Nothing
+    // Past the end is the first one again.
+    assert c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing && c.lit == 0u64
+    c.on_text(s.t, "o", short, 1.0)
+    assert c.lit == 3u64
+    c.on_text(s.t, "T", short, 9.0)
+    c.on_text(s.t, "HE", short, 9.2)
+    assert c.lit == 1u64
+    c.on_text(s.t, "\u{202E}\u{0}", short, 20.0)
+    assert c.lit == 1u64
+    assert c.on_key(s.t, ovel.input.KEY_ESCAPE, 0u8) == .Close && c.on_key(s.t, ovel.input.KEY_TAB, 0u8) == .Close
+    // A long one shows what has the letters, in any case.
+    let long: Vec<str> = []
+    for i in 0u64..5000u64 { long.push("Sauerteig Übergröße ${i + 1u64}") }
+    c.show(.Some(4321u64))
+    show_list(mut s, mut c, long)
+    assert s.p.spots.len() < 20u64
+    assert s.p.spots[s.p.spots.len() - 1u64].name.contains("432")
+    c.on_text(s.t, "übergröße 4999", long, 30.0)
+    show_list(mut s, mut c, long)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Take(4998u64)
+    c.on_text(s.t, "x", long, 30.0)
+    show_list(mut s, mut c, long)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing && c.on_key(s.t, ovel.input.KEY_DOWN, 0u8) == .Nothing
+    let none: Vec<str> = []
+    c.show(.Some(7u64))
+    show_list(mut s, mut c, none)
+    assert c.on_key(s.t, ovel.input.KEY_ENTER, 0u8) == .Nothing
+    c.on_text(s.t, "a", none, 40.0)
+}
+
+fn show_list(mut s: Stage, mut c: ovel.calm.Choices, names: [str]) {
+    let picks: Vec<Act> = []
+    for i in 0u64..names.len() { picks.push(.Two(i)) }
+    s.p.begin()
+    ovel.calm.choice(mut s.p, mut s.t, s.k, ovel.pen.rect(20.0, 300.0, 200.0, 48.0), mut c, .None, .One(1), "Flour", .{})
+    ovel.calm.choice_list(mut s.p, mut s.t, s.k, 400.0, 500.0, mut c, names, .Some(1u64), .{ away: Act.Away, find: Act.None, picks })
+    let _ = s.p.end(mut s.t)
+}
+
+test "calm: a list takes keys and letters" { provide { std.sys.Host } { a_list_takes_keys_and_letters() } }
+
+fn a_list_stays_in_the_window() needs { std.sys.Fs } {
+    let s = stage()
+    let names: Vec<str> = []
+    for i in 0u64..40u64 { names.push("${"long ".repeat(i)}$i") }
+    let picks: Vec<Act> = []
+    for i in 0u64..40u64 { picks.push(.Two(i)) }
+    for h in [140.0f32, 300.0, 900.0] { for w in [320.0f32, 1440.0] { for at in [0.0f32, 0.5, 1.0] {
+        let c = ovel.calm.Choices.new()
+        let r = ovel.pen.rect(at * (w - 200.0), at * (h - 48.0), 200.0, 48.0)
+        s.p.begin()
+        ovel.calm.choice(mut s.p, mut s.t, s.k, r, mut c, .None, .One(1), "Flour", .{})
+        c.show(.Some(39u64))
+        let from = s.p.used()
+        ovel.calm.choice_list(mut s.p, mut s.t, s.k, w, h, mut c, names, .Some(39u64), .{ away: Act.Away, find: Act.None, picks: picks.clone() })
+        for i in from..s.p.used() {
+            let slot = s.p.slots[i]
+            if slot.sort == .Soft || slot.sort == .Text || slot.layer != 0u16 { continue }
+            let n = slot.id.to_u64()
+            assert s.t.x[n] >= 0.0 && s.t.y[n] >= 0.0 && s.t.x[n] + s.t.w[n] <= w + 0.1 && s.t.y[n] + s.t.h[n] <= h + 0.1
+        }
+        let _ = s.p.end(mut s.t)
+    } } }
+}
+
+test "calm: a list stays in the window" { provide { std.sys.Host } { a_list_stays_in_the_window() } }
+
+test "calm: a time is read as people write it" {
+    for (s, want) in [("6", 360u32), ("06", 360u32), ("6:30", 390u32), ("06.30", 390u32), ("0630", 390u32), ("630", 390u32), (" 23:59 ", 1439u32), ("00:00", 0u32)] { assert ovel.calm.clock_of(s) == .Some(want) }
+    for s in ["", "24:00", "6:60", "6:3", "6:", ":30", "6:30:1", "-6", "6 pm", "١٢", "99999", "9".repeat(9000u64), "1:2:3", "6.:30"] { assert ovel.calm.clock_of(s) is .None }
+    assert ovel.calm.clock_text(390u32) == "06:30" && ovel.calm.clock_text(4000000000u32).len() == 5u64
+}
+
+test "calm: days and months are those of a calendar" {
+    for (day, week, date, month) in [(0i64, 3u64, 1u64, 1u64), (20819i64, 4u64, 1u64, 1u64), (-1i64, 2u64, 31u64, 12u64), (11016i64, 1u64, 29u64, 2u64), (11017i64, 2u64, 1u64, 3u64), (47540i64, 6u64, 28u64, 2u64), (47541i64, 0u64, 1u64, 3u64)] {
+        let m = ovel.calm.Moment { day, minute: 0u32 }
+        assert m.weekday() == week && m.date() == (date, month)
+    }
+}
+
+test "calm: a plan says what it means, and when it is next" {
+    // Friday, 1 January 2027, 13:05.
+    let now = ovel.calm.Moment { day: 20819i64, minute: 785u32 }
+    let days = ovel.calm.Plan { rhythm: .Days, days: 0b0010101u32, minute: 390u32 }
+    assert days.said() == "Every Monday, Wednesday and Friday at 06:30."
+    assert next_of(days, now) == "Monday, 06:30|Wednesday, 06:30|Friday 8 Jan, 06:30"
+    assert next_of(ovel.calm.Plan { days: 16u32, minute: 785u32, ..days }, now) == "Friday 8 Jan, 13:05|Friday 15 Jan, 13:05|Friday 22 Jan, 13:05"
+    assert next_of(ovel.calm.Plan { days: 127u32, minute: 786u32, ..days }, now) == "Today, 13:06|Tomorrow, 13:06|Sunday, 13:06"
+    assert ovel.calm.Plan { days: 31u32, ..days }.said() == "Monday to Friday at 06:30."
+    assert ovel.calm.Plan { days: 0u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0u32, ..days }, now).is_empty()
+    assert ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }.said().contains("never") && next_of(ovel.calm.Plan { days: 0xFFFFFF80u32, ..days }, now).is_empty()
+    let hours = ovel.calm.Plan { rhythm: .Hours, hours: 6u32, minute: 1110u32 }
+    assert hours.said() == "Every 6 hours, at 00:30, 06:30, 12:30 and 18:30."
+    assert next_of(hours, now) == "Today, 18:30|Tomorrow, 00:30|Tomorrow, 06:30"
+    assert ovel.calm.Plan { hours: 1u32, ..hours }.said() == "Every hour, 30 min past."
+    // Hours that do not go into a day, and none.
+    assert ovel.calm.Plan { hours: 7u32, ..hours }.said() == hours.said()
+    assert ovel.calm.Plan { hours: 0u32, ..hours }.said().starts_with("Every hour")
+    assert next_of(ovel.calm.Plan {}, now).is_empty()
+    assert days.turned(0u64).has_day(0u64) == false && days.turned(900u64) == days
+}
+
+fn next_of(a: ovel.calm.Plan, now: ovel.calm.Moment) -> str {
+    let out = ""
+    for m in a.next(now, 3u64) { out = if out.is_empty() { m.said(now) } else { "$out|${m.said(now)}" } }
+    out
+}
+
+fn a_switch_says_what_it_is() needs { std.sys.Fs } {
+    let s = stage()
+    for w in [280.0f32, 720.0] {
+        for (on, off, busy) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let one = ovel.calm.Switch { name: "Keep it warm", note: "Between two batches ".repeat(40u64), on, off, busy }
+            s.p.begin()
+            let end = ovel.calm.switch(mut s.p, mut s.t, s.k, 0.0, 0.0, w, one, .One(1))
+            let _ = s.p.end(mut s.t)
+            assert end == ovel.calm.switch_height(s.t, w, one) && end <= 100.0
+            assert s.p.spots.len() == 1u64 && s.p.spots[0u64].live == !(off || busy)
+            assert s.p.spots[0u64].name == (if on { "Keep it warm, on" } else { "Keep it warm, off" })
+        }
+    }
+}
+
+test "calm: a switch says what it is, and is off while it is saved" { provide { std.sys.Host } { a_switch_says_what_it_is() } }

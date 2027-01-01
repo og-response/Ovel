@@ -6,6 +6,8 @@ namespace ovel.calm
 pub const ICON_SEARCH: str = "M16.4 16.4L20.5 20.5M4.5 11a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0"
 pub const ICON_PLUS: str = "M12 5v14M5 12h14"
 pub const ICON_BACK: str = "M14.5 6l-6 6 6 6"
+/// A tick.
+pub const ICON_CHECK: str = "M5 12.6l4.600 4.600L19 7.400"
 pub const ICON_DOWN: str = "M6 9.5l6 6 6-6"
 pub const ICON_UP: str = "M6 14.5l6-6 6 6"
 pub const ICON_AGAIN: str = "M19.5 12a7.5 7.5 0 1 1 -2.4 -5.5L19.5 8.8M19.5 4v4.8h-4.8"

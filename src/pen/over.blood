@@ -113,8 +113,8 @@ const TIP_GAP: f32 = 8.0
 ///     ovel.calm.tip(mut s.p, mut t, k, w, h, said)
 ///
 /// It lies above the thing, or where there is room: never over it. It takes
-/// no press, and a finger sees it only while it is held down, so what it says
-/// has to stand somewhere else too.
+/// no press, and a finger never sees it, so what it says has to stand
+/// somewhere else too.
 pub fn tip<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, about: Tip) {
     let title = one_line(about.title)
     if title.is_empty() { return }

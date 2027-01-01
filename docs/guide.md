@@ -519,6 +519,8 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `row_with`, the same with a `trail`; `avatar`; `fact`, a label with its value and a link |
 | [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
+| [`pick`](../src/pen/pick.blood) | `choice`, a button that opens a list of names, `choice_list`, the list, and `Choices`, what it keeps; `labelled_choice`, the same with its name; `switch`, something that is on or off, as a row |
+| [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times |
 | [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `tip`, a word about what is under the pointer; `refusal`, why something did not work |
 | [`art`](../src/pen/art.blood) | `Art`, the pictures of the lights and the tiles, made once; `TILE_ICONS`, `TILE_HUES` |
 
@@ -537,6 +539,20 @@ fn draw(mut h: ovel.host.HeadlessHost, mut p: ovel.pen.Pen<Act>, k: ovel.calm.Lo
     let _ = p.end(mut h.tree)
 }
 ```
+
+A `choice` needs a little more of the app, since its list lies over the page and takes the keys. Keep a `Choices` for each, open it with `show` when its button is pressed, and draw `choice_list` after the page, also while it is closed. While it is `open` send it the keys, the text and the wheel first:
+
+```blood
+match c.on_key(h.tree, key, mods) {
+    .Take(i) => { chosen = .Some(i), c.hide() }
+    .Close => c.hide()
+    .Copy(s) => return .Copy(s)
+    .Paste => return .Paste
+    .Nothing => {}
+}
+```
+
+A list of more than eight names has a field that finds the ones with what is typed; in a shorter one a letter goes to the next name that begins with it.
 
 What a press means comes back from `Pen.release` and `Pen.on_key` as the app's own value, here an `Act`.
 
