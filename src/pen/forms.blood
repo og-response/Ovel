@@ -1,0 +1,191 @@
+/// Forms in the calm look: a field with its name, choices of an icon and of a
+/// color, a part with a name, a kind and a text, and the end with its button.
+namespace ovel.calm
+
+/// Between the name of something in a form and the thing.
+const LABEL: f32 = 26.0
+/// The line below a field.
+const TELL: f32 = 26.0
+
+/// What stands around a field.
+@derive(Eq, Show)
+pub struct Labelled {
+    name: str
+    /// In the field while it is empty.
+    hint: str = ""
+    icon: str = ""
+    /// Below it: how to fill it, or in its place what is wrong.
+    help: str = ""
+    wrong: str = ""
+    /// Keep the line below also while it says nothing, so that what follows
+    /// does not move when something is wrong.
+    tells: bool = false
+    off: bool = false
+}
+
+/// How high `labelled` is with a field of `h`.
+pub fn labelled_height(h: f32, how: Labelled) -> f32 { LABEL + h + (if how.tells || !how.help.is_empty() { TELL } else { 0.0 }) }
+
+/// A field with its name above it, and below it help or what is wrong. Where
+/// there is no line below, something wrong shows at its edge alone: say what
+/// beside the button. Gives back where it ends.
+pub fn labelled<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: f32, mut f: ovel.pen.Field, move act: A, how: Labelled) -> f32 {
+    let _ = p.text(mut t, x, y + 9.0, named(how.name), ovel.pen.Type { room: w, ..strong(if how.off { k.quiet } else { k.ink }) })
+    let bad = !how.wrong.is_empty()
+    entry_as(mut p, mut t, k, ovel.pen.rect(x, y + LABEL, w, h), mut f, move act, named(how.name), .{ hint: how.hint.clone(), icon: how.icon.clone(), bad, off: how.off })
+    if how.tells || !how.help.is_empty() {
+        let mid = y + LABEL + h + 15.0
+        if bad { badge(mut p, mut t, k, x + 8.0, mid, .Bad) }
+        let in_ = if bad { 22.0 } else { 0.0 }
+        let _ = p.text(mut t, x + in_, mid, one_line(if bad { how.wrong } else { how.help }), ovel.pen.Type { room: std.f32.max(w - in_, 1.0), ..small(if bad { k.bad } else { k.quiet }) })
+    }
+    y + labelled_height(h, how)
+}
+
+const PICK: f32 = 44.0
+const PICK_STEP: f32 = 56.0
+
+fn picks_in(w: f32) -> u64 { if w > PICK_STEP { ((w + PICK_STEP - PICK) / PICK_STEP).to_u64() } else { 1u64 } }
+
+/// How high a choice of `n` is in `w`.
+pub fn picker_height(w: f32, n: u64) -> f32 {
+    let per = picks_in(w)
+    LABEL + PICK_STEP * ((n + per - 1u64) / per).to_f32() - (if n == 0u64 { 0.0 } else { PICK_STEP - PICK })
+}
+
+fn pick_place(x: f32, y: f32, w: f32, i: u64) -> ovel.layout.Rect {
+    let per = picks_in(w)
+    ovel.pen.rect(x + PICK_STEP * (i % per).to_f32(), y + LABEL + PICK_STEP * (i / per).to_f32(), PICK, PICK)
+}
+
+/// A choice of one icon of several, each with its name and SVG path data on
+/// 24 units. Gives back where it ends.
+pub fn icon_picker<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, name: str, icons: [(str, str)], on: u64, acts: [A]) -> f32 requires icons.len() == acts.len() {
+    let _ = p.text(mut t, x, y + 9.0, named(name), ovel.pen.Type { room: w, ..strong(k.ink) })
+    for i in 0u64..icons.len() {
+        let r = pick_place(x, y, w, i)
+        let d = touch(mut p, acts[i])
+        let c = p.ease(acts[i], .Chosen, if on == i { 1.0 } else { 0.0 }, ovel.pen.HOVER_S)
+        let rest = mix(k.tray, k.ink, 0.07 * d.hover + 0.07 * d.press)
+        p.fill(mut t, pushed(p, r, d.press), .{ color: mix(rest, k.button, c), radius: 14.0 })
+        if d.ring { focus_ring(mut p, mut t, k, r, 14.0) }
+        p.icon(mut t, ovel.pen.rect(r.x + 12.0, r.y + 12.0, 20.0, 20.0), icons[i].1, 24.0, 2.0, mix(k.ink, k.on_button, c))
+        p.spot(r, acts[i].clone(), if on == i { "${icons[i].0}, chosen" } else { icons[i].0.clone() })
+    }
+    y + picker_height(w, icons.len())
+}
+
+/// A choice of one color of several: `faces` are pictures, from `Art.face`,
+/// and `names` what they are called. The chosen one has a ring and a tick.
+/// Gives back where it ends.
+pub fn color_picker<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, name: str, faces: [u32], names: [str], on: u64, acts: [A]) -> f32 requires faces.len() == acts.len() && names.len() == acts.len() {
+    let _ = p.text(mut t, x, y + 9.0, named(name), ovel.pen.Type { room: w, ..strong(k.ink) })
+    for i in 0u64..faces.len() {
+        let r = pick_place(x, y, w, i)
+        let d = touch(mut p, acts[i])
+        let c = p.ease(acts[i], .Chosen, if on == i { 1.0 } else { 0.0 }, ovel.pen.HOVER_S)
+        // Under the pointer the ring is there already, and faint.
+        let see = std.f32.max(c, 0.25 * d.hover)
+        if d.ring { focus_ring(mut p, mut t, k, ovel.pen.inset(r, -1.0), 15.0) } else if see > 0.0 { frame(mut p, mut t, ovel.pen.inset(r, -4.0), 18.0, 2.0, thin(k.ink, see)) }
+        p.picture(mut t, pushed(p, r, d.press), faces[i], 14.0)
+        if c > 0.0 {
+            // A tick that is seen on every color: white, on a shade of its own.
+            p.fill(mut t, ovel.pen.rect(r.x + 11.0, r.y + 11.0, 22.0, 22.0), .{ color: thin(0x0B0B0FC8u32, c), radius: 11.0 })
+            p.icon(mut t, ovel.pen.rect(r.x + 11.0, r.y + 11.0, 22.0, 22.0), CHECK, 24.0, 2.6, thin(0xFFFFFFFFu32, c))
+        }
+        p.spot(r, acts[i].clone(), if on == i { "${names[i]}, chosen" } else { names[i].clone() })
+    }
+    y + picker_height(w, faces.len())
+}
+
+// ------------------------------------------------------------------ parts
+
+/// One of several parts of something that is edited, such as the steps of a
+/// recipe: it has a name, is of one of a few kinds, and holds a text.
+@derive(Eq, Show)
+pub struct PartEdit {
+    /// Above its name, such as "Step 2".
+    label: str
+    hint: str = ""
+    kinds: Vec<str> = []
+    kind: u64 = 0
+    /// Above its text, and in it while it is empty.
+    body: str = "Text"
+    body_hint: str = ""
+    /// What the button says that takes the part away, or "" when it stays.
+    drop: str = ""
+}
+
+pub struct PartActs<A> {
+    name: A
+    kinds: Vec<A>
+    body: A
+    drop: A
+}
+
+/// The text of a part shows from 4 to 18 lines and then scrolls.
+fn part_body(f: ovel.pen.Field) -> f32 { std.num.clamp(f.line_count(), 4u64, 18u64).to_f32() * 20.0 + 24.0 }
+
+fn part_folded(w: f32) -> bool { w < 560.0 }
+
+/// How high `part_card` is for the text in `body`.
+pub fn part_height(w: f32, how: PartEdit, body: ovel.pen.Field) -> f32 {
+    let kinds = if part_folded(w) && !how.kinds.is_empty() { 56.0 } else { 0.0 }
+    CARD_PAD + LABEL + 48.0 + kinds + 18.0 + LABEL + part_body(body) + CARD_PAD
+}
+
+/// A card for a part. Its name is the field `at` of `fields`, and its text
+/// the one after it. Gives back where it ends.
+pub fn part_card<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, how: PartEdit, mut fields: Vec<ovel.pen.Field>, at: u64, acts: PartActs<A>) -> f32 requires how.kinds.len() == acts.kinds.len() && at + 1u64 < fields.len() {
+    let folded = part_folded(w)
+    let r = ovel.pen.rect(x, y, w, part_height(w, how, fields[at + 1u64]))
+    card(mut p, mut t, k, r)
+    let inner = std.f32.max(w - 2.0 * CARD_PAD, 1.0)
+    let left = x + CARD_PAD
+    let set = SegmentsLook { room: if folded { inner } else { 0.5 * inner }, on_card: true }
+    let sw = if how.kinds.is_empty() { 0.0 } else { segments_width_as(t, how.kinds, set) }
+    let drop = if how.drop.is_empty() { 0.0 } else { 52.0 }
+    let name_w = std.f32.max(inner - drop - (if folded || sw == 0.0 { 0.0 } else { sw + 16.0 }), 1.0)
+    let mid = y + CARD_PAD + LABEL + 24.0
+    let _ = labelled(mut p, mut t, k, left, y + CARD_PAD, name_w, 48.0, mut fields[at], acts.name.clone(), .{ name: how.label.clone(), hint: how.hint.clone() })
+    let low = y + CARD_PAD + LABEL + 48.0
+    if sw > 0.0 {
+        let _ = segments_as(mut p, mut t, k, if folded { left } else { left + name_w + 16.0 }, if folded { low + 34.0 } else { mid }, how.kinds, .Some(how.kind), acts.kinds, set)
+        if folded { low = low + 56.0 }
+    }
+    if drop > 0.0 { round(mut p, mut t, k, x + w - CARD_PAD - 40.0, mid, 40.0, ICON_CLOSE, "", acts.drop.clone(), how.drop, .Link) }
+    let tall = part_body(fields[at + 1u64])
+    let _ = labelled(mut p, mut t, k, left, low + 18.0, inner, tall, mut fields[at + 1u64], acts.body.clone(), .{ name: how.body.clone(), hint: how.body_hint.clone() })
+    r.y + r.h
+}
+
+// ------------------------------------------------------------------ the end
+
+/// The end of a form.
+@derive(Eq, Show)
+pub struct FormEnd {
+    /// What the button says, such as "Save", and while it does it.
+    label: str
+    doing: str = ""
+    busy: bool = false
+    /// Why it was refused, or "".
+    wrong: str = ""
+}
+
+/// The button of a form at the right, with what was refused beside it, and
+/// on a phone above it. The room for that is always there, so that the button
+/// does not move away from the pointer. Gives back where it ends.
+pub fn form_end<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, e: FormEnd, act: A) -> f32 {
+    let narrow = w < 420.0
+    let doing = if e.doing.is_empty() { e.label.clone() } else { e.doing.clone() }
+    let how = ButtonLook { kind: .Main, room: if narrow { w } else { 150.0 }, most: w }
+    let bw = action_width(t, e.label, doing, "", how)
+    if narrow {
+        refusal(mut p, mut t, k, x, y + 33.0, w, .Left, e.wrong)
+        let _ = action(mut p, mut t, k, x, y + 96.0, e.label, doing, "", act.clone(), e.busy, how)
+        return y + 120.0
+    }
+    refusal(mut p, mut t, k, x, y + 33.0, w - bw - 24.0, .Left, e.wrong)
+    let _ = action(mut p, mut t, k, x + w - bw, y + 33.0, e.label, doing, "", act.clone(), e.busy, how)
+    y + 66.0
+}

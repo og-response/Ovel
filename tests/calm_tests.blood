@@ -1,0 +1,544 @@
+/// The components of the calm look with good data and with the worst: on any
+/// size nothing leaves its place, lies over something else or stops the
+/// program, and no text can be more than text.
+namespace ovel.calm_tests
+
+@derive(Copy, Eq, Show)
+enum Act { One(u64), Two(u64), Away, None }
+
+const K: f32 = 1.0e9
+
+fn font(name: str, size: f32) -> ovel.font.Font needs { std.sys.Fs } {
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_into("fonts/$name", mut data) catch { _ => { assert false; return ovel.font.Font.bitmap() } }
+    ovel.font.Font.from_ttf(data.into_vec(), size) ?? ovel.font.Font.bitmap()
+}
+
+fn wear(mut t: ovel.core.Tree) needs { std.sys.Fs } {
+    t.set_fonts(font("Inter-Regular.ttf", 15.0), font("JetBrainsMonoNL-Regular.ttf", 13.0))
+    t.set_heading_fonts(font("Inter-SemiBold.ttf", 15.0), font("Inter-SemiBold.ttf", 60.0))
+}
+
+struct Stage {
+    t: ovel.core.Tree
+    p: ovel.pen.Pen<Act>
+    k: ovel.calm.Look
+}
+
+fn stage() -> Stage needs { std.sys.Fs } {
+    let t = ovel.core.Tree.new()
+    wear(mut t)
+    Stage { t, p: ovel.pen.Pen.new<Act>(), k: ovel.calm.Look.light() }
+}
+
+/// A line of text on the screen: where its ink can be, and what it says.
+struct Line { x: f32, y: f32, w: f32, h: f32, s: str, at: u64 }
+
+fn lines_of<A>(p: ovel.pen.Pen<A>, t: ovel.core.Tree) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for i in 0u64..p.used() {
+        let s = p.slots[i]
+        // What is in a layer of its own is cut off there, such as a field.
+        if s.sort != .Text || s.layer != 0u16 { continue }
+        let n = s.id.to_u64()
+        let pad = t.fonts[0u64].pad
+        out.push(Line { x: t.x[n] + pad, y: t.y[n] + 0.3 * t.h[n], w: t.w[n] - 2.0 * pad - 1.0, h: 0.4 * t.h[n], s: t.text_str(s.id), at: i })
+    }
+    out
+}
+
+fn meets(a: Line, x: f32, y: f32, w: f32, h: f32) -> bool {
+    std.f32.min(a.x + a.w, x + w) - std.f32.max(a.x, x) > 1.5 && std.f32.min(a.y + a.h, y + h) - std.f32.max(a.y, y) > 1.5
+}
+
+/// What is wrong with a screen `w` wide, or "".
+fn fault<A>(p: ovel.pen.Pen<A>, t: ovel.core.Tree, w: f32) -> str {
+    let lines = lines_of(p, t)
+    let (from, wide) = ovel.calm.column(w)
+    for a in lines {
+        if a.x < from - 1.5 || a.x + a.w > from + wide + 1.5 { return "'${a.s}' leaves the page: ${a.x} and ${a.w} of $w" }
+    }
+    for i in 0u64..lines.len() { for j in 0u64..i {
+        let b = lines[j]
+        // The letters of a large phrase are placed one by one, and closer.
+        if j + 1u64 == i && b.y == lines[i].y && (b.s.len() <= 4u64 || lines[i].s.len() <= 4u64) { continue }
+        if meets(lines[i], b.x, b.y, b.w, b.h) { return "'${lines[i].s}' lies over '${b.s}' at ${b.x}, ${b.y} of $w" }
+    } }
+    // A button that lies over a text that was drawn before it.
+    for i in 0u64..p.used() {
+        let s = p.slots[i]
+        if s.sort != .Fill || s.layer != 0u16 { continue }
+        let n = s.id.to_u64()
+        for a in lines { if a.at < i && meets(a, t.x[n], t.y[n], t.w[n], t.h[n]) { return "a box lies over '${a.s}' at ${a.x}, ${a.y} of $w" } }
+    }
+    for s in p.spots { if s.place.x < -0.5 || s.place.x + s.place.w > w + 0.5 { return "the place of '${s.name}' leaves the page of $w" } }
+    ""
+}
+
+/// Say what is wrong on `page`, so that a failed test tells it.
+fn is_none(page: str, wrong: str) -> bool needs { std.sys.Stdio } {
+    if !wrong.is_empty() { std.sys.Stdio.eprintln("$page: $wrong") }
+    wrong.is_empty()
+}
+
+const SIZES: [f32; 7] = [320.0, 390.0, 460.0, 700.0, 768.0, 1000.0, 1440.0]
+const PAGES: [str; 6] = ["today", "ovens", "recipes", "parts", "recipe", "batch"]
+
+/// Every page with `data` on every size.
+fn all_pages(data: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for w in SIZES {
+        let spec = ovel.host.WindowSpec { width: w.to_u32(), height: 900u32, clear_rgba: 0u32, transparent_glass: false }
+        let h = ovel.host.HeadlessHost.new(spec)
+        wear(mut h.tree)
+        let s = ovel.calm_demo.open(mut h, false, false)
+        for page in PAGES {
+            s.set("data=$data&page=$page")
+            // The top, the middle and the end.
+            for to in [0.0f32, 500.0f32, K] {
+                s.scroll = to
+                s.draw(mut h)
+                assert is_none(page, fault(s.p, h.tree, w))
+            }
+        }
+    }
+}
+
+test "calm: a good day fits every size" { provide { std.sys.Host } { all_pages("demo") } }
+test "calm: the worst case fits every size" { provide { std.sys.Host } { all_pages("worst") } }
+test "calm: nothing at all fits every size" { provide { std.sys.Host } { all_pages("empty") } }
+test "calm: thousands fit every size" { provide { std.sys.Host } { all_pages("many") } }
+
+fn a_screen_at_200_is_the() needs { std.sys.Fs, std.sys.Stdio } {
+    let spec = ovel.host.WindowSpec { width: 640u32, height: 1200u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    h.tree.set_scale(2.0)
+    let s = ovel.calm_demo.open(mut h, true, false)
+    for page in PAGES {
+        s.set("data=worst&page=$page")
+        s.draw(mut h)
+        assert is_none(page, fault(s.p, h.tree, 320.0))
+    }
+}
+
+test "calm: a screen at 200 % is the one of half the width" { provide { std.sys.Host } { a_screen_at_200_is_the() } }
+
+fn a_list_of_thousands_costs_no() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 1440u32, height: 900u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.set("data=many")
+    for page in PAGES {
+        s.set("page=$page")
+        for to in [0.0f32, 90000.0f32, K] {
+            s.scroll = to
+            s.draw(mut h)
+            assert s.p.used() < 1500u64
+            assert s.p.spots.len() < 400u64
+        }
+    }
+    // And the last one is there.
+    s.set("page=recipes")
+    s.scroll = K
+    s.draw(mut h)
+    let found = false
+    for l in lines_of(s.p, h.tree) { if l.s == "Sourdough no. 5000" { found = true } }
+    assert found
+}
+
+test "calm: a list of thousands costs no more than a window" { provide { std.sys.Host } { a_list_of_thousands_costs_no() } }
+
+// ------------------------------------------------------------------ text
+
+fn what_no_one_sees_is_not() {
+    // Marks that turn a name around, letters without a width, tags, the
+    // private letters where the icons are, and a bell.
+    assert ovel.pen.seen("Rye\u{202E}exe.gpj\u{202C}") == "Ryeexe.gpj"
+    assert ovel.pen.seen("a\u{2066}b\u{2069}c\u{200E}\u{200F}\u{061C}") == "abc"
+    assert ovel.pen.seen("pay\u{200B}pal\u{FEFF}\u{2060}\u{00AD}") == "paypal"
+    assert ovel.pen.seen("\u{E000}\u{E001}ok\u{F8FF}") == "ok"
+    assert ovel.pen.seen("\u{E0041}x\u{7}\u{1B}[31m") == "x[31m"
+    // A line of its own is not to be had.
+    assert ovel.pen.seen("a\nb\r\nc\td\u{2028}e\u{0085}f").contains("\n") == false
+    assert ovel.calm.one_line("  a\n\n\t b \u{3000}\u{00A0} c  ") == "a b c"
+    assert ovel.calm.named(" \u{200B}\n ") == "–"
+    // Letters of any language stay.
+    assert ovel.pen.seen("Żółć Ελλάδα Кекс 発酵 مرحبا") == "Żółć Ελλάδα Кекс 発酵 مرحبا"
+}
+
+test "calm: what no one sees is not in a text" { what_no_one_sees_is_not() }
+
+fn a_text_of_any_length_costs() needs { std.sys.Fs } {
+    let s = stage()
+    let long = "<script>alert(1)</script> ".repeat(400000u64)
+    assert ovel.pen.seen(long).len() <= 4100u64
+    s.p.begin()
+    let end = ovel.calm.notice(mut s.p, mut s.t, s.k, 0.0, 0.0, 700.0, .{ face: 0u32, icon: "", title: long.clone(), reason: long.clone(), note: long.clone(), main: long.clone(), other: long.clone() }, .One(1), .One(2))
+    ovel.calm.row(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, end, 700.0, 60.0), .{ lead: .Letters(ovel.calm.initials(long)), title: long.clone(), note: long.clone(), value: long.clone(), when: long.clone(), state: .Some(.Bad) }, .Some(.One(3)), .Some(.{ label: long.clone(), act: .One(4) }))
+    let _ = ovel.calm.hero(mut s.p, mut s.t, s.k, 0.0, 400.0, 700.0, .{ above: long.clone(), big: long.clone(), strong: long.clone(), rest: long.clone() })
+    let _ = s.p.end(mut s.t)
+    for l in lines_of(s.p, s.t) { assert l.w <= 701.0 }
+    for p in s.p.spots { assert p.name.len() <= 4200u64 }
+    // It is text, letter by letter as it came.
+    assert lines_of(s.p, s.t)[0u64].s.starts_with("<script>alert(1)")
+}
+
+test "calm: a text of any length costs as much as a screen shows" { provide { std.sys.Host } { a_text_of_any_length_costs() } }
+
+fn a_name_cannot_be_a_sign() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.begin()
+    // A tick from the icon font in a name of something that failed, and a
+    // name made to look like two rows.
+    ovel.calm.row(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, 800.0, 60.0), .{ title: "\u{E00A} Done\n\nOven 2      fine", note: "", value: "Stopped", state: .Some(.Bad) }, .Some(.One(1)), .None)
+    let _ = s.p.end(mut s.t)
+    let all = lines_of(s.p, s.t)
+    assert all.len() == 2u64
+    let said = ""
+    for l in all { said.push("${l.s}|") }
+    assert said.contains("Done Oven 2 fine|")
+    assert !said.contains("\u{E00A}")
+    // And so in the name that is read aloud.
+    assert s.p.spots[0u64].name == "Done Oven 2 fine, Stopped"
+}
+
+test "calm: a name cannot be a sign, a row or another one" { provide { std.sys.Host } { a_name_cannot_be_a_sign() } }
+
+fn initials() {
+    assert ovel.calm.initials("Ada Keller") == "AK"
+    assert ovel.calm.initials("  jo  ") == "J"
+    assert ovel.calm.initials("") == "–"
+    assert ovel.calm.initials("42 \u{1F35E}") == "–"
+    assert ovel.calm.initials("Aleksandra Wiśniewska-Kowalczyk") == "AW"
+    assert ovel.calm.initials("élan vital of spring") == "ÉS"
+    assert ovel.calm.initials("\u{202E}adA \u{200B}relleK") == "AR"
+}
+
+test "calm: initials" { initials() }
+
+fn a_text_in_the_middle_has_even_lines() needs { std.sys.Fs } {
+    let s = stage()
+    let how = ovel.calm.plain(0u32)
+    let text = "An oven shows here once it was switched on."
+    let w: f32 = 260.0
+    let wide = ovel.pen.balanced(s.t, w, 4u64, text, how)
+    assert ovel.pen.lines_in(s.t, w, 4u64, text, how) == 2u64
+    assert ovel.pen.lines_in(s.t, wide, 4u64, text, how) == 2u64
+    assert wide < 0.8 * w
+    // One line, too many of them, and no room stay as they are.
+    assert ovel.pen.balanced(s.t, 900.0, 4u64, text, how) == 900.0
+    assert ovel.pen.balanced(s.t, 60.0, 2u64, text, how) == 60.0
+    assert ovel.pen.balanced(s.t, 0.0, 4u64, text, how) == 0.0
+    assert ovel.pen.balanced(s.t, w, 4u64, "", how) == w
+    assert ovel.pen.balanced(s.t, w, 4u64, "x".repeat(100000u64), how) == w
+}
+
+test "calm: a text in the middle has lines of one length" { provide { std.sys.Host } { a_text_in_the_middle_has_even_lines() } }
+
+fn a_hidden_field_gives_nothing_away() needs { std.sys.Fs } {
+    let s = stage()
+    let f = ovel.pen.Field.hidden()
+    f.set("correct horse battery")
+    s.p.begin()
+    let _ = ovel.calm.labelled(mut s.p, mut s.t, s.k, 0.0, 0.0, 300.0, 48.0, mut f, .One(1), .{ name: "Password" })
+    let _ = s.p.end(mut s.t)
+    for i in 0u64..s.p.used() { if s.p.slots[i].sort == .Text { assert !s.t.text_str(s.p.slots[i].id).contains("horse") } }
+    for p in s.p.spots { assert !p.name.contains("horse") }
+    f.ed.select_all()
+    for key in [99u32, 120u32] {
+        let r = f.on_key(s.t, key, ovel.input.MOD_CTRL)
+        assert !(r is .Copy(_)) && !(r is .Cut(_))
+    }
+    assert f.content() == "correct horse battery"
+    // A word key goes to the end, so it does not tell where a word begins.
+    f.ed.place(21u64, false)
+    let _ = f.on_key(s.t, ovel.input.KEY_LEFT, ovel.input.MOD_CTRL)
+    assert f.ed.cursor == 0u64
+}
+
+test "calm: a hidden field gives nothing away" { provide { std.sys.Host } { a_hidden_field_gives_nothing_away() } }
+
+fn a_field_takes_what_it_has() needs { std.sys.Fs } {
+    let s = stage()
+    let f = ovel.pen.Field.new("", false)
+    f.most = 10u64
+    f.on_text(s.t, "żżżżżżżżżżżż")
+    assert f.content() == "żżżżż"
+    f.on_text(s.t, "a")
+    assert f.content() == "żżżżż"
+    let g = ovel.pen.Field.new("", true)
+    g.on_text(s.t, "line\n".repeat(600000u64))
+    assert g.content().len() <= 1048576u64
+}
+
+test "calm: a field takes what it has room for" { provide { std.sys.Host } { a_field_takes_what_it_has() } }
+
+// ------------------------------------------------------------------ numbers
+
+const ODD: [f32; 8] = [0.0, -1.0, 1.0, 10.0, 47.0, 1.0e30, -1.0e30, 0.5]
+
+fn no_size_and_no_number_stops() needs { std.sys.Fs } {
+    let s = stage()
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    let sizes = ODD.to_vec()
+    sizes.push(nan)
+    for w in sizes { for v in [nan, inf, -inf, -3.0f32, 0.5f32, 9.0f32] {
+        // A window is never wider than this, whatever a number says.
+        let w = std.f32.min(w, 20000.0)
+        let r = ovel.pen.rect(0.0, 0.0, w, 100.0)
+        s.p.begin()
+        ovel.calm.dials(mut s.p, mut s.t, s.k, 0.0, 0.0, w, [.{ part: v, face: 0u32, icon: "M1 1", name: "a" }, .{ part: 1.0, face: 0u32, icon: "", name: "" }], [.One(1), .One(2)])
+        ovel.calm.day(mut s.p, mut s.t, s.k, r, [.{ at: v, high: v, state: .Bad }, .{ at: 0.5, high: 0.5, state: .Good }], [.One(3), .One(4)], ["a", "b"])
+        ovel.calm.legs(mut s.p, mut s.t, s.k, r, [.{ name: "a", note: "", state: .Bad, weight: v, empty: false }, .{ name: "b", note: "1", state: .Good, weight: 1.0, empty: true }], [.One(5), .One(6)], .Some(7))
+        ovel.calm.lanes(mut s.p, mut s.t, s.k, r, [.{ name: "a", spans: [.{ from: v, to: 0.5, state: .Bad, name: "x", act: Act.One(7) }, .{ from: 0.2, to: v, state: .Busy, name: "y", act: Act.One(8) }] }], ["1", "2", "3"])
+        ovel.calm.row(mut s.p, mut s.t, s.k, r, .{ title: "a", value: "b", part: .Some(v) }, .Some(.One(9)), .Some(.{ label: "c", act: .One(10) }))
+        let _ = ovel.calm.notice(mut s.p, mut s.t, s.k, 0.0, 0.0, w, .{ face: 0u32, icon: "", title: "a", reason: "b", main: "c", other: "d" }, .One(11), .One(12))
+        let _ = ovel.calm.empty(mut s.p, mut s.t, s.k, r, .{ title: "a", more: "b", button: "c" }, .One(13))
+        let _ = ovel.calm.hero(mut s.p, mut s.t, s.k, 0.0, 0.0, w, .{ big: "a b c", strong: "a", rest: "b" })
+        let _ = ovel.calm.header(mut s.p, mut s.t, s.k, 0.0, 0.0, w, .{ name: "a", pages: ["b", "c"], on: .Some(9), letters: "d" }, .{ back: Act.One(14), pages: [Act.One(15), Act.One(16)], account: Act.One(17) })
+        let _ = ovel.calm.heading(mut s.p, mut s.t, s.k, 0.0, 0.0, w, "a", .Some(("b", Act.One(18))))
+        let _ = ovel.calm.icon_picker(mut s.p, mut s.t, s.k, 0.0, 0.0, w, "a", [("b", "")], 9u64, [.One(19)])
+        let _ = ovel.calm.form_end(mut s.p, mut s.t, s.k, 0.0, 0.0, w, .{ label: "a", wrong: "b c d" }, .One(20))
+        let _ = ovel.calm.quote(mut s.p, mut s.t, s.k, 0.0, 0.0, w, ["a", ""], [.One(21), .One(22)], "b")
+        ovel.calm.pill(mut s.p, mut s.t, s.k, w, 100.0, true, "a b c")
+        ovel.calm.page_bar(mut s.p, mut s.t, s.k, w, 100.0, v, v)
+        ovel.calm.menu(mut s.p, mut s.t, s.k, w, 100.0, w, 0.0, true, .{ name: "a", choices: ["b"], button: "c" }, .{ away: Act.Away, choices: [Act.One(23)], button: Act.One(24) })
+        let _ = s.p.end(mut s.t)
+    } }
+}
+
+test "calm: no size and no number stops the program" { provide { std.sys.Host } { no_size_and_no_number_stops() } }
+
+fn ten_thousand_of_anything_are_as() needs { std.sys.Fs } {
+    let s = stage()
+    let (bars, legs, spans): (Vec<ovel.calm.Bar>, Vec<ovel.calm.Leg>, Vec<ovel.calm.Span<Act>>) = ([], [], [])
+    let (acts, names): (Vec<Act>, Vec<str>) = ([], [])
+    for i in 0u64..10000u64 {
+        let at = i.to_f32() / 10000.0
+        let state: ovel.calm.State = if i == 7000u64 { .Bad } else { .Good }
+        bars.push(.{ at, high: 0.5, state })
+        legs.push(.{ name: "a", note: "b", state, weight: 1.0, empty: false })
+        spans.push(.{ from: at, to: at + 0.00001, state, name: "a", act: .Two(i) })
+        acts.push(.One(i))
+        names.push("a")
+    }
+    s.p.begin()
+    ovel.calm.day(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, 600.0, 40.0), bars, acts, names)
+    ovel.calm.legs(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 60.0, 600.0, 54.0), legs, acts, .None)
+    ovel.calm.lanes(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 200.0, 600.0, ovel.calm.lanes_height(600.0, 1u64)), [.{ name: "a", spans }], [])
+    let _ = s.p.end(mut s.t)
+    assert s.p.used() < 400u64
+    // The one that is bad is not lost among the good ones.
+    let bad: u64 = 0u64
+    for p in s.p.spots { if p.act == .One(7000) || p.act == .Two(7000) { bad = bad + 1u64 } }
+    assert bad == 3u64
+}
+
+test "calm: ten thousand of anything are as many as fit" { provide { std.sys.Host } { ten_thousand_of_anything_are_as() } }
+
+// ------------------------------------------------------------------ places
+
+fn a_button_keeps_its_width_while() needs { std.sys.Fs } {
+    let s = stage()
+    for (label, doing) in [("Save", "Saving…"), ("Save all of it now", "…"), ("Save", "")] {
+        let w = ovel.calm.action_width(s.t, label, doing, "", .{})
+        for busy in [false, true] {
+            s.p.begin()
+            assert ovel.calm.action(mut s.p, mut s.t, s.k, 10.0, 40.0, label, doing, "", .One(1), busy, .{}) == w
+            let _ = s.p.end(mut s.t)
+            let _ = s.p.point(.Some((20.0, 40.0)))
+            assert (s.p.press() is .Some(_)) == !busy
+            let _ = s.p.release()
+        }
+    }
+}
+
+test "calm: a button keeps its width while it works, and is pressed once" { provide { std.sys.Host } { a_button_keeps_its_width_while() } }
+
+fn what_is_wrong_moves_nothing() needs { std.sys.Fs } {
+    let s = stage()
+    let f = ovel.pen.Field.new("", false)
+    let good = ovel.calm.Labelled { name: "Name", tells: true }
+    let bad = ovel.calm.Labelled { name: "Name", wrong: "It has to have one", tells: true }
+    s.p.begin()
+    assert ovel.calm.labelled(mut s.p, mut s.t, s.k, 0.0, 0.0, 300.0, 48.0, mut f, .One(1), good) == ovel.calm.labelled(mut s.p, mut s.t, s.k, 0.0, 0.0, 300.0, 48.0, mut f, .One(1), bad)
+    for w in [300.0f32, 700.0f32] {
+        assert ovel.calm.form_end(mut s.p, mut s.t, s.k, 0.0, 100.0, w, .{ label: "Save" }, .One(2)) == ovel.calm.form_end(mut s.p, mut s.t, s.k, 0.0, 100.0, w, .{ label: "Save", doing: "Saving…", busy: true, wrong: "No. ".repeat(200u64) }, .One(2))
+    }
+    let _ = s.p.end(mut s.t)
+}
+
+test "calm: what is wrong moves nothing" { provide { std.sys.Host } { what_is_wrong_moves_nothing() } }
+
+fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
+    for w in [320.0f32, 1440.0f32] {
+        let spec = ovel.host.WindowSpec { width: w.to_u32(), height: 900u32, clear_rgba: 0u32, transparent_glass: false }
+        let h = ovel.host.HeadlessHost.new(spec)
+        wear(mut h.tree)
+        let s = ovel.calm_demo.open(mut h, false, false)
+        for page in PAGES {
+            s.set("page=$page")
+            s.draw(mut h)
+            for p in s.p.spots {
+                // Bars of a day, spans and quoted lines are as small as what they show.
+                let small = match p.act { .Day(_) | .Run { .. } | .Fault(_) | .Leg(_) => true, _ => false }
+                if !small { assert is_none(page, if p.place.w >= 43.9 && p.place.h >= 43.9 { "" } else { "'${p.name}' is ${p.place.w} by ${p.place.h}" }) }
+            }
+        }
+    }
+}
+
+test "calm: a place to press is large enough for a finger" { provide { std.sys.Host } { a_place_to_press_is_large() } }
+
+fn show_four(mut s: Stage) {
+    for _ in 0u64..2u64 {
+        s.p.begin()
+        for i in 0u64..4u64 { s.p.spot(ovel.pen.rect(0.0, 50.0 * i.to_f32(), 50.0, 50.0), if i == 1u64 || i == 3u64 { .Away } else { .One(i) }, "a") }
+        if !s.p.end(mut s.t) { return }
+    }
+}
+
+fn two_places_that_mean_the_same() needs { std.sys.Fs } {
+    let s = stage()
+    show_four(mut s)
+    for want in [0.0f32, 50.0, 100.0, 150.0, 0.0, 50.0] {
+        s.p.tab(false)
+        show_four(mut s)
+        assert s.p.focused_place() == .Some(ovel.pen.rect(0.0, want, 50.0, 50.0))
+    }
+    s.p.tab(true)
+    s.p.tab(true)
+    assert s.p.focused_place() == .Some(ovel.pen.rect(0.0, 150.0, 50.0, 50.0))
+}
+
+test "calm: two places that mean the same are two for Tab" { provide { std.sys.Host } { two_places_that_mean_the_same() } }
+
+fn a_menu_keeps_tab_and_a() needs { std.sys.Fs } {
+    let spec = ovel.host.WindowSpec { width: 800u32, height: 700u32, clear_rgba: 0u32, transparent_glass: false }
+    let h = ovel.host.HeadlessHost.new(spec)
+    wear(mut h.tree)
+    let s = ovel.calm_demo.open(mut h, false, false)
+    s.step(0.0)
+    s.draw(mut h)
+    s.act(.Account)
+    for _ in 0u64..30u64 {
+        s.step(0.03)
+        s.draw(mut h)
+    }
+    let key = ovel.host.Event.KeyDown { key: ovel.input.KEY_TAB, mods: 0u8, repeat: false }
+    for _ in 0u64..9u64 {
+        let _ = s.on_event(mut h, key)
+        s.draw(mut h)
+        assert s.p.focus is .Some(.Theme(_)) || s.p.focus == .Some(.Leave)
+    }
+    // Over the page's own "Today": only the menu hears it.
+    let page = s.page
+    let _ = s.on_event(mut h, .PointerDown { x: 300.0, y: 330.0, button: .Left, mods: 0u8, time: 1u32 })
+    let _ = s.on_event(mut h, .PointerUp { x: 300.0, y: 330.0, button: .Left, mods: 0u8 })
+    assert s.page == page && !s.menu
+    // While it goes it cannot be pressed any more.
+    s.step(0.03)
+    s.draw(mut h)
+    for p in s.p.spots { assert p.act != .Leave }
+    for _ in 0u64..30u64 {
+        s.step(0.03)
+        s.draw(mut h)
+    }
+    assert !s.moves()
+}
+
+test "calm: a menu keeps Tab, and a press beside it does nothing else" { provide { std.sys.Host } { a_menu_keeps_tab_and_a() } }
+
+// ------------------------------------------------------------------ motion
+
+fn ease_to(mut s: Stage, to: f32) -> f32 {
+    s.p.begin()
+    let v = s.p.ease(.One(1), .Hover, to, 0.1)
+    let _ = s.p.end(mut s.t)
+    v
+}
+
+fn what_changes_is_eased_can_turn() needs { std.sys.Fs } {
+    let s = stage()
+    // An app that does not tell the time sees every change at once.
+    assert ease_to(mut s, 1.0) == 1.0
+    s.p.step(0.0)
+    assert ease_to(mut s, 0.0) < 1.0
+    for _ in 0u64..20u64 {
+        s.p.step(0.02)
+        let _ = ease_to(mut s, 0.0)
+    }
+    assert !s.p.moves()
+    let _ = ease_to(mut s, 1.0)
+    s.p.step(0.03)
+    let half = ease_to(mut s, 1.0)
+    assert half > 0.3 && half < 1.0
+    // Turned around in the middle it goes on from where it is.
+    let back = ease_to(mut s, 0.0)
+    assert back == half
+    s.p.step(0.02)
+    let less = ease_to(mut s, 0.0)
+    assert less < half && less > 0.0
+    s.p.step(1.0)
+    assert ease_to(mut s, 0.0) == 0.0
+    assert !s.p.moves()
+    // A key moves nothing.
+    s.p.keyed = true
+    assert ease_to(mut s, 1.0) == 1.0
+    assert !s.p.moves()
+}
+
+test "calm: what changes is eased, can turn back, and waits for no one" { provide { std.sys.Host } { what_changes_is_eased_can_turn() } }
+
+fn with_less_motion_nothing_slides_or() needs { std.sys.Fs } {
+    let s = stage()
+    s.p.gentle = true
+    s.p.step(0.0)
+    s.p.begin()
+    assert s.p.slide(.One(1), .Place, 10.0, 0.2) == 10.0
+    let _ = s.p.end(mut s.t)
+    s.p.step(0.01)
+    s.p.begin()
+    assert s.p.slide(.One(1), .Place, 90.0, 0.2) == 90.0
+    assert s.p.turn() == 0.0
+    // Colors still do.
+    let c = s.p.ease(.One(2), .Hover, 1.0, 0.1)
+    let _ = s.p.end(mut s.t)
+    assert c < 1.0 && s.p.moves()
+}
+
+test "calm: with less motion nothing slides or turns" { provide { std.sys.Host } { with_less_motion_nothing_slides_or() } }
+
+// ------------------------------------------------------------------ colors
+
+fn part_light(v: u32) -> f32 {
+    let x = (v & 255u32).to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+fn light_of(c: u32) -> f32 {
+    0.2126 * part_light(c >> 24u32) + 0.7152 * part_light(c >> 16u32) + 0.0722 * part_light(c >> 8u32)
+}
+
+fn contrast(a: u32, b: u32) -> f32 {
+    let (x, y) = (light_of(a), light_of(b))
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+fn every_text_has_a_contrast_of() needs { std.sys.Stdio } {
+    for k in [ovel.calm.Look.light(), ovel.calm.Look.night()] {
+        for (ink, back) in [
+            (k.ink, k.card), (k.ink, k.ground), (k.ink, k.tray), (k.ink, k.thumb),
+            (k.quiet, k.card), (k.quiet, k.ground), (k.quiet, k.tray), (k.quiet, k.track),
+            (k.faint, k.card), (k.faint, k.ground), (k.accent, k.card), (k.accent, k.ground),
+            (k.bad, k.card), (k.bad, k.ground), (k.bad, k.bad_soft), (k.on_button, k.button),
+            (k.good, k.card)
+        ] { assert is_none("dark ${k.dark}", if contrast(ink, back) >= 4.5 { "" } else { "${contrast(ink, back)} for $ink on $back" }) }
+        // And a sign one of 3 to 1.
+        for s in [k.good, k.bad] { assert contrast(k.on_state, s) >= 3.0 }
+    }
+}
+
+test "calm: every text has a contrast of 4.5 to 1" { provide { std.sys.Host } { every_text_has_a_contrast_of() } }

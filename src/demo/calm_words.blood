@@ -1,0 +1,78 @@
+/// What the calm demo shows: a bakery that does not exist, as it is on a good
+/// day, and with the worst that people and machines write.
+namespace ovel.calm_demo
+
+/// Which data a screen shows.
+@derive(Copy, Eq, Show)
+pub enum Data {
+    Demo
+    /// Names that are too long, too short or not there, text that wants to be
+    /// something else, numbers out of range.
+    Worst
+    Empty
+    /// Thousands of everything.
+    Many
+}
+
+/// How many recipes and ovens there are when there are many.
+pub const MANY: u64 = 5000u64
+
+const BREADS: [str; 8] = ["Rye loaf", "Oat rolls", "Butter croissants", "Plum cake", "Seed crackers", "Flatbread", "Ginger biscuits", "Sourdough"]
+
+const HARD: [str; 10] = [
+    "Grandmother's twelve-hour fermented wholegrain sourdough with toasted sunflower, pumpkin and poppy seeds",
+    "J",
+    "",
+    "Donaudampfschifffahrtselektrizitätenhauptbetriebswerkbauunterbeamtenbrötchen",
+    // A mark that turns the text around, to read as another name.
+    "Rye \u{202E}fael\u{202C} loaf",
+    // Line breaks and spaces, to look like a row of its own.
+    "Oat rolls\n\nAll ovens\t\t\t\tfine                                        Ready",
+    // Letters that no one sees, and a sign from the private ones.
+    "\u{200B}\u{FEFF}\u{E000}\u{2066}",
+    "<b>Plum</b> &amp; **cake** {{name}} $$(oven)",
+    "Crème brûlée à la façon de l'Île-d'Orléans, Übergröße",
+    "https://bakery.example/recipes/2027/01/01/sourdough?oven=2&shelf=14&flour=wholegrain-rye-type-1150#step-3",
+]
+
+/// The name of bread `i`.
+pub fn bread(d: Data, i: u64) -> str {
+    match d {
+        .Worst => HARD[i % HARD.len()].clone()
+        .Many => if i < BREADS.len() { BREADS[i].clone() } else { "${BREADS[i % BREADS.len()]} no. ${i + 1u64}" }
+        _ => BREADS[i % BREADS.len()].clone()
+    }
+}
+
+const BAKERS: [(str, str); 4] = [("Ada Keller", "Runs the bakery"), ("Mika Jonsson", "Bakes"), ("Sol Okafor", "Bakes"), ("Lena Torres", "Looks on")]
+const HARD_BAKERS: [(str, str); 5] = [
+    ("Aleksandra Wiśniewska-Kowalczyk, née Brzęczyszczykiewicz", "bartholomew.fitzgerald@northwind-bakeries-holdings.example.com"),
+    ("Jo", ""),
+    ("", "No name was given"),
+    ("\u{1F35E} 42", "Starts with a sign"),
+    ("Ada\u{202E}relleK", "Turned around"),
+]
+
+pub fn baker(d: Data, i: u64) -> (str, str) {
+    let (a, b) = if d == .Worst { HARD_BAKERS[i % HARD_BAKERS.len()] } else { BAKERS[i % BAKERS.len()] }
+    (a.clone(), b.clone())
+}
+
+fn bakers(d: Data) -> u64 { match d { .Worst => HARD_BAKERS.len(), .Empty => 1u64, _ => BAKERS.len() } }
+
+/// Seconds as a clock shows them.
+pub fn clock(s: u64) -> str {
+    let two = s % 60u64
+    "${s / 60u64}:${two / 10u64}${two % 10u64}"
+}
+
+const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+const HOURS: [str; 7] = ["06:00", "08:00", "10:00", "12:00", "14:00", "16:00", "Now"]
+
+fn faults(d: Data) -> Vec<str> {
+    if d == .Worst {
+        // Longer than any screen, without an end to break at, and empty.
+        return ["Oven 2: ${"heat ".repeat(4000u64)}", "x".repeat(9000u64), "", "\u{202E}rorre ton\u{202C}\r\nOven 1: fine", "    at shelf 3, tray 12, row 7 of the table that nobody ever reads to its end"]
+    }
+    ["Oven 2: the door was open for 4 min 12 s", "Oven 2: 148 °C, and 210 °C are needed", "Batch 41 was taken out"]
+}

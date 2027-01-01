@@ -35,13 +35,21 @@ pub struct Field {
     /// words, 3 lines; and where it was.
     unit: u32
     unit_at: u64
+    /// The most bytes it takes. What is typed or pasted past that is left
+    /// out, so a paste of any size does not stop the screen.
+    most: u64
 }
+
+/// The most that a field of one line takes, and one of many, until the app
+/// sets `most` itself.
+const ONE_LINE: u64 = 16384u64
+const MANY_LINES: u64 = 1048576u64
 
 /// A field with `text` in it, on one line or on many.
 pub fn Field.new(text: str, many: bool) -> Field {
     let ed = ovel.text.TextEditor.new(text)
     ed.single_line = !many
-    Field { ed, secret: false, dx: 0.0, dy: 0.0, goal: -1.0, follow: true, place: rect(0.0, 0.0, 0.0, 0.0), look: FieldLook {}, unit: 1u32, unit_at: 0u64 }
+    Field { ed, secret: false, dx: 0.0, dy: 0.0, goal: -1.0, follow: true, place: rect(0.0, 0.0, 0.0, 0.0), look: FieldLook {}, unit: 1u32, unit_at: 0u64, most: if many { MANY_LINES } else { ONE_LINE } }
 }
 
 /// A field for a password.
@@ -121,7 +129,12 @@ pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.
     let cursor = f.ed.cursor
     let row = breaks(f.ed.text[0u64..cursor])
     let x = f.x_of(t, cursor)
-    if f.follow {
+    // A field that is not written in shows where its text begins.
+    if !look.focused && f.ed.single_line {
+        f.dx = 0.0
+        f.follow = true
+    }
+    if f.follow && look.focused {
         f.follow = false
         // A little room beside the caret, so that the next letter is seen.
         f.dx = std.f32.max(std.f32.min(f.dx, x), x + 2.0 - r.w)
@@ -155,7 +168,11 @@ pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.
                 let b = f.x_of(t, std.num.min(f.ed.mark_at + f.ed.mark_len, hi))
                 p.fill(mut t, rect(r.x + a - f.dx, y + look.line - 3.0, b - a, 1.5), .{ color: look.caret })
             }
-            p.bytes(mut t, r.x - f.dx, y + 0.5 * look.line, f.shown(lo, hi), .{ face: look.face, size: look.size, color: look.ink })
+            let b = f.shown(lo, hi)
+            let how = Type { face: look.face, size: look.size, color: look.ink }
+            // Of a line that is longer than any screen only what is seen is drawn.
+            let (from_, to_, skip) = if b.len() <= LONG { (0u64, b.len(), 0.0f32) } else { seen_part(t, b, f.dx, r.w, how) }
+            p.bytes(mut t, r.x - f.dx + skip, y + 0.5 * look.line, b[from_..to_], how)
         }
         lo = std.num.min(hi + 1u64, f.ed.text.len())
     }
@@ -166,6 +183,19 @@ pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.
         p.caret = .Some((std.f32.clamp(at.x, r.x, r.x + r.w), std.f32.clamp(at.y, r.y, r.y + r.h), h))
     }
     p.unclip()
+}
+
+/// A line up to this long is drawn whole.
+const LONG: u64 = 512u64
+
+/// The bytes of a long line that lie in `w` units after `dx`, with a little
+/// at both sides, and where the first of them is.
+fn seen_part(t: ovel.core.Tree, b: [u8], dx: f32, w: f32, how: Type) -> (u64, u64, f32) {
+    let face = t.face(how.face)
+    let k = times(t, face, how.size)
+    let from = t.fonts[face].pos_at(b, 0u64, b.len(), (dx - 40.0) / k)
+    let to = t.fonts[face].pos_at(b, 0u64, b.len(), (dx + w + 40.0) / k)
+    (from, std.num.max(to, from), t.fonts[face].x_at(b, 0u64, from) * k)
 }
 
 /// A line of text that is known to fit, from its bytes.
@@ -183,7 +213,14 @@ fn Field.moved(mut f: Field, t: ovel.core.Tree) {
 
 /// A letter, or what was pasted.
 pub fn Field.on_text(mut f: Field, t: ovel.core.Tree, s: str) {
-    f.ed.insert(s)
+    let b = std.bytes.of_str(s)
+    let taken = std.num.max(f.ed.cursor, f.ed.anchor) - std.num.min(f.ed.cursor, f.ed.anchor)
+    let have = f.ed.text.len() - taken
+    let n = std.num.min(b.len(), f.most - std.num.min(have, f.most))
+    // A character is taken whole or not at all.
+    while n > 0u64 && n < b.len() && !ovel.text.starts_char(b[n]) { n = n - 1u64 }
+    if n == 0u64 && b.len() > 0u64 { return }
+    f.ed.insert(s[0u64..n])
     f.moved(t)
 }
 
@@ -201,7 +238,12 @@ pub fn Field.on_key(mut f: Field, t: ovel.core.Tree, key: u32, mods: u8) -> ovel
         let had = if f.secret { f.ed.cursor == f.ed.anchor } else { true }
         // A password stays where it is: no copy of it leaves the field.
         if f.secret && !had && is_taking(key, mods) { return .Done }
-        let r = ovel.controls.edit_key(mut f.ed, key, mods, lo, hi)
+        // Nor does a word key say where its words begin: it goes to the end.
+        let word = f.secret && (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_ALT)) != 0u8
+        if word && (key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE) && had { f.ed.place(if key == ovel.input.KEY_BACKSPACE { lo } else { hi }, true) }
+        let key_ = if word && key == ovel.input.KEY_LEFT { ovel.input.KEY_HOME } else if word && key == ovel.input.KEY_RIGHT { ovel.input.KEY_END } else { key }
+        let plain = key_ != key || (word && (key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE))
+        let r = ovel.controls.edit_key(mut f.ed, key_, if plain { mods & ovel.input.MOD_SHIFT } else { mods }, lo, hi)
         if r.took() { f.moved(t) }
         return r
     }
