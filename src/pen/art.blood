@@ -12,6 +12,11 @@ pub const ICON_OPEN: str = "M7.500 11v-3a4.500 4.500 0 0 1 8.600 -1.800M7 11h10a
 /// A tick.
 pub const ICON_CHECK: str = "M5 12.6l4.600 4.600L19 7.400"
 pub const ICON_DOWN: str = "M6 9.5l6 6 6-6"
+pub const ICON_NEXT: str = "M9.500 6l6 6-6 6"
+pub const ICON_FILE: str = "M7 3.500h7l4.500 4.500v11a1.500 1.500 0 0 1 -1.500 1.500h-10a1.500 1.500 0 0 1 -1.500 -1.500v-14a1.500 1.500 0 0 1 1.500 -1.500zM13.500 3.700v4.800h4.800"
+pub const ICON_FOLDER: str = "M5 5.500h4.500l2 2.500h7.500a1.800 1.800 0 0 1 1.800 1.800v7.400a1.800 1.800 0 0 1 -1.800 1.800h-14a1.800 1.800 0 0 1 -1.800 -1.800v-9.900a1.800 1.800 0 0 1 1.800 -1.800z"
+/// Bring it here.
+pub const ICON_FETCH: str = "M12 4.500v10.500M7.500 10.800l4.500 4.500 4.500-4.500M5 19.500h14"
 pub const ICON_UP: str = "M6 14.5l6-6 6 6"
 pub const ICON_AGAIN: str = "M19.5 12a7.5 7.5 0 1 1 -2.4 -5.5L19.5 8.8M19.5 4v4.8h-4.8"
 pub const ICON_PLAY: str = "M8 5.5v13l10.5-6.5z"

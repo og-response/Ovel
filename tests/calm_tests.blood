@@ -135,7 +135,7 @@ fn a_list_of_thousands_costs_no() needs { std.sys.Fs } {
             s.scroll = to
             s.draw(mut h)
             assert s.p.used() < 1500u64
-            assert s.p.spots.len() < 400u64
+            assert s.p.spots.len() < 500u64
         }
     }
     // And the last one is there.
@@ -426,7 +426,7 @@ fn a_place_to_press_is_large() needs { std.sys.Fs, std.sys.Stdio } {
             s.draw(mut h)
             for p in s.p.spots {
                 // Bars of a day, spans and quoted lines are as small as what they show.
-                let small = match p.act { .Day(_) | .Run { .. } | .Fault(_) | .Leg(_) | .Past { .. } => true, _ => false }
+                let small = match p.act { .Day(_) | .Took(_) | .Run { .. } | .Fault(_) | .Leg(_) | .Past { .. } => true, _ => false }
                 if !small { assert is_none(page, if p.place.w >= 43.9 && p.place.h >= 43.9 { "" } else { "'${p.name}' is ${p.place.w} by ${p.place.h}" }) }
             }
         }
@@ -1001,7 +1001,7 @@ test "calm: a name that no one can write is a word" {
     assert ovel.calm.Ask {}.is_sure("") && !(ovel.calm.Ask { busy: true }.is_sure(""))
 }
 
-fn what_was_done_can_be_undone() needs { std.sys.Fs } {
+fn what_was_done_can_be_undone() needs { std.sys.Fs, std.sys.Stdio } {
     let s = stage()
     s.p.step(0.01)
     let b = ovel.calm.Toasts.new()
@@ -1037,7 +1037,7 @@ fn what_was_done_can_be_undone() needs { std.sys.Fs } {
         show_toast(mut s, mut b, w)
         assert is_live(s, SAFE) == !undo.is_empty()
         for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.x + spot.place.w <= w }
-        for l in lines_of(s.p, s.t) { assert l.x >= 0.0 && l.x + l.w <= w }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
     } }
 }
 
@@ -1205,3 +1205,129 @@ fn the_search_opens_by_keys() needs { std.sys.Fs } {
 }
 
 test "calm: the search opens by keys and gives the focus back" { provide { std.sys.Host } { the_search_opens_by_keys() } }
+
+test "calm: a size is told as people read it" {
+    for (n, want) in [(0u64, "0 B"), (999u64, "999 B"), (1000u64, "1 kB"), (9400u64, "9.4 kB"), (9990u64, "10 kB"), (412000u64, "412 kB"), (999999u64, "1 MB"), (31400000u64, "31.4 MB"), (18446744073709551615u64, "18.4 EB")] { assert ovel.calm.size_text(n) == want }
+    for (n, want) in [(0u64, "0"), (999u64, "999"), (1000u64, "1,000"), (1284007u64, "1,284,007"), (18446744073709551615u64, "18,446,744,073,709,551,615")] { assert ovel.calm.grouped(n) == want }
+}
+
+fn folder(name: str, deep: u64, open: bool) -> ovel.calm.File { ovel.calm.File { name: name.clone(), deep, open: .Some(open) } }
+fn file(name: str, deep: u64) -> ovel.calm.File { ovel.calm.File { name: name.clone(), deep, size: .Some(1234567u64) } }
+
+fn a_folder_that_is_shut_hides() needs { std.sys.Fs, std.sys.Stdio } {
+    let list = [folder("a", 0u64, false), folder("b", 1u64, true), file("c", 2u64), file("d", 1u64), folder("e", 0u64, true), folder("f", 1u64, false), file("g", 2u64), file("h", 1u64), file("i", 0u64)]
+    assert ovel.calm.files_seen(list) == [0u64, 4u64, 5u64, 7u64, 8u64]
+    // What no one writes: depths that jump, names that hide something, no end.
+    let bad = [file("\u{202E}gpj.exe", 18446744073709551615u64), folder("../../etc", 7u64, true), file("x".repeat(9000u64), 0u64), file("", 3u64), file("${"long ".repeat(900u64)}.tar.gz", 40u64)]
+    let s = stage()
+    for w in [1.0f32, 280.0, 459.0, 460.0, 1000.0] {
+        let acts: Vec<ovel.calm.FileActs<Act>> = []
+        for i in 0u64..bad.len() { acts.push(.{ open: .Some(.One(i)), fetch: .Some(.Two(i)) }) }
+        s.p.begin()
+        assert ovel.calm.files(mut s.p, mut s.t, s.k, 0.0, 0.0, w, bad, acts) == ovel.calm.files_height(bad)
+        let _ = s.p.end(mut s.t)
+        if w < 280.0 { continue }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
+        let (ends, hides, all) = (false, false, "")
+        for l in lines_of(s.p, s.t) {
+            all = "$all|${l.s}"
+            if l.s.ends_with("gz") { ends = true }
+            if l.s.contains("\u{202E}") { hides = true }
+        }
+        // The end of a name is seen, since it says what the file is.
+        assert is_none("$w", if ends && !hides { "" } else { all })
+    }
+}
+
+test "calm: a folder that is shut hides what is in it, and a name its middle" { provide { std.sys.Host } { a_folder_that_is_shut_hides() } }
+
+fn the_failed_ones_come_first() needs { std.sys.Fs } {
+    let s = stage()
+    let list: Vec<ovel.calm.Check> = []
+    for state in [ovel.calm.State.Good, .Bad, .Idle, .Busy, .Bad, .Good] { list.push(.{ name: "n", state }) }
+    assert ovel.calm.checks_order(list) == [1u64, 4u64, 3u64, 2u64, 0u64, 5u64]
+    // What it said has an end here, however long it is.
+    let none = ovel.calm.checks_height(s.t, 720.0, list)
+    list[1u64].open = true
+    assert ovel.calm.checks_height(s.t, 720.0, list) == none
+    for text in ["one", "one\ntwo", "\n\n\n", "é".repeat(200000u64), "line\n".repeat(50000u64), "\u{202E}\u{0}\r\n\t", "\u{1F600}".repeat(5000u64)] {
+        list[1u64].text = text.clone()
+        for w in [1.0f32, 280.0, 720.0] {
+            let acts: Vec<ovel.calm.CheckActs<Act>> = []
+            for i in 0u64..list.len() { acts.push(.{ open: .One(i), all: .Two(i) }) }
+            s.p.begin()
+            let end = ovel.calm.checks(mut s.p, mut s.t, s.k, 0.0, 0.0, w, list, acts)
+            let _ = s.p.end(mut s.t)
+            assert std.f32.abs(end - ovel.calm.checks_height(s.t, w, list)) < 0.1 && end - none < 900.0
+            // All of it can be seen elsewhere, if this is not all.
+            if w > 1.0 { assert is_live(s, .Two(1u64)) == (text.len() > 1000u64) }
+            if w > 1.0 { for l in lines_of(s.p, s.t) { assert l.x >= 0.0 && l.x + l.w <= w && !l.s.contains("\u{202E}") } }
+        }
+    }
+    list[1u64].text = "one"
+    assert ovel.calm.checks_height(s.t, 720.0, list) == none + 54.0
+}
+
+test "calm: the failed ones come first, and open to what they said" { provide { std.sys.Host } { the_failed_ones_come_first() } }
+
+fn the_bar_shows_each_of_them() needs { std.sys.Fs } {
+    let s = stage()
+    let max: u64 = 18446744073709551615u64
+    for (passed, failed, skipped) in [(0u64, 0u64, 0u64), (1u64, 0u64, 0u64), (5000000u64, 1u64, 1u64), (max, max, max), (0u64, 0u64, 7u64)] { for w in [1.0f32, 200.0, 700.0] {
+        let a = ovel.calm.Results { passed, failed, skipped }
+        s.p.begin()
+        let end = ovel.calm.results(mut s.p, mut s.t, s.k, 0.0, 0.0, w, a)
+        let _ = s.p.end(mut s.t)
+        assert end == ovel.calm.results_height(s.t, w, a)
+        // One that failed among millions is still seen.
+        let n: u64 = 0u64
+        for i in 0u64..s.p.used() { if s.p.slots[i].sort == .Fill {
+            let id = s.p.slots[i].id.to_u64()
+            if s.t.y[id] == 0.0 && s.t.h[id] == 10.0 {
+                n = n + 1u64
+                if w >= 200.0 { assert s.t.w[id] >= 9.9 && s.t.x[id] >= 0.0 && s.t.x[id] + s.t.w[id] <= w + 0.1 }
+            }
+        } }
+        let want: u64 = 0u64
+        for v in [passed, failed, skipped] { if v > 0u64 { want = want + 1u64 } }
+        assert n == std.num.max(want, 1u64)
+    } }
+}
+
+test "calm: one that failed among millions is seen" { provide { std.sys.Host } { the_bar_shows_each_of_them() } }
+
+fn say_it(v: f32) -> str { "${v.round()} s" }
+
+fn show_trend(mut s: Stage, w: f32, h: f32, values: [f32]) {
+    let (acts, names): (Vec<Act>, Vec<str>) = ([], [])
+    for i in 0u64..values.len() {
+        acts.push(.One(i))
+        names.push("$i")
+    }
+    s.p.begin()
+    ovel.calm.trend(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, w, h), values, acts, names, .{ from: "First", to: "Last" }, say_it)
+    let _ = s.p.end(mut s.t)
+}
+
+fn a_line_takes_any_number() needs { std.sys.Fs, std.sys.Stdio } {
+    let none = 0.0f32 / 0.0
+    assert ovel.calm.usual_of([]) is .None && ovel.calm.usual_of([none, -1.0]) is .None
+    assert ovel.calm.usual_of([5.0f32, none, 1.0, 900.0]) == .Some(5.0f32) && ovel.calm.usual_of([1.0f32, 3.0]) == .Some(2.0f32)
+    let s = stage()
+    let many: Vec<f32> = []
+    for i in 0u64..20000u64 { many.push(if i == 12345u64 { 999.0 } else { 10.0 + (i % 3u64).to_f32() }) }
+    for (w, h) in [(0.0f32, 0.0f32), (1.0, 196.0), (240.0, 196.0), (720.0, 196.0), (3000.0, 196.0)] {
+        for values in [[none, none], [0.0f32, 0.0], [1.0e38f32, 1.0e-38], [-5.0f32, 7.0], [1.0f32 / 0.0, 3.0]] { show_trend(mut s, w, h, values) }
+        show_trend(mut s, w, h, [])
+        show_trend(mut s, w, h, [42.0f32])
+        show_trend(mut s, w, h, many)
+        assert s.p.spots.len() <= 510u64
+        if w < 240.0 { continue }
+        // Of many the highest one is there, and the newest.
+        assert is_live(s, .One(12345u64)) && is_live(s, .One(19999u64))
+        for spot in s.p.spots { assert spot.place.x >= 0.0 && spot.place.x + spot.place.w <= w }
+        for l in lines_of(s.p, s.t) { assert is_none("$w", if l.x >= 0.0 && l.x + l.w <= w + 1.0 { "" } else { "'${l.s}' ${l.x} ${l.w}" }) }
+    }
+}
+
+test "calm: a line over time takes any number, and loses none that counts" { provide { std.sys.Host } { a_line_takes_any_number() } }

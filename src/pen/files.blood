@@ -1,0 +1,141 @@
+/// Files and folders in the calm look: folders that open, how large each thing
+/// is, and a button that fetches it.
+namespace ovel.calm
+
+/// A file, or a folder.
+@derive(Eq, Show)
+pub struct File {
+    name: str
+    /// How deep it lies in folders: 0 at the top.
+    deep: u64 = 0
+    /// Whether a folder is open, and `.None` for a file.
+    open: Option<bool> = .None
+    /// In bytes, if that is known.
+    size: Option<u64> = .None
+    /// It is being fetched: it is not fetched a second time meanwhile.
+    busy: bool = false
+    /// Why it was not fetched.
+    wrong: str = ""
+}
+
+/// What can be done with one of them: open it, and fetch it.
+pub struct FileActs<A> {
+    open: Option<A> = .None
+    fetch: Option<A> = .None
+}
+
+pub const FILE_H: f32 = 52.0
+
+/// Which of `list` are seen: those in a folder that is shut are not. The list
+/// has each folder before what is in it.
+pub fn files_seen(list: [File]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // How deep the folder is that is shut, around what comes now.
+    let shut: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if shut is .Some(d) { if list[i].deep > d { continue } }
+        shut = if list[i].open == .Some(false) { .Some(list[i].deep) } else { .None }
+        out.push(i)
+    }
+    out
+}
+
+pub fn files_height(list: [File]) -> f32 { FILE_H * files_seen(list).len().to_f32() }
+
+/// A size as people read it, such as "12.4 MB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1000u64 { return "$bytes B" }
+    let (v, i) = (bytes, 0u64)
+    let names = ["kB", "MB", "GB", "TB", "PB", "EB"]
+    while v >= 1000000u64 && i + 1u64 < names.len() {
+        v = v / 1000u64
+        i = i + 1u64
+    }
+    let tenth = (v + 50u64) / 100u64
+    // What is rounded up to the next one is told in it.
+    if tenth >= 10000u64 && i + 1u64 < names.len() { return "1 ${names[i + 1u64]}" }
+    if tenth >= 1000u64 || tenth % 10u64 == 0u64 { "${(v + 500u64) / 1000u64} ${names[i]}" } else { "${tenth / 10u64}.${tenth % 10u64} ${names[i]}" }
+}
+
+/// A list of files on a card that is `w` wide, from `x` and `y`: each row is
+/// `FILE_H` high. A press on a folder opens it. A name that is too long is cut
+/// in its middle, since its end says what it is. Gives back where it ends.
+pub fn files<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, list: [File], acts: [FileActs<A>]) -> f32 requires list.len() == acts.len() {
+    let seen = files_seen(list)
+    let narrow = w < 460.0
+    let step: f32 = if narrow { 14.0 } else { 22.0 }
+    let (first, last) = p.near(y, FILE_H, seen.len())
+    for j in first..last {
+        let f = list[seen[j]]
+        let act = acts[seen[j]]
+        let r = ovel.pen.rect(x, y + FILE_H * j.to_f32(), w, FILE_H)
+        let mid = r.y + 0.5 * FILE_H
+        let name = named(ends_of(f.name))
+        let size = if f.size is .Some(n) { size_text(n) } else { "" }
+        let wrong = one_line(f.wrong)
+        let right = x + w - CARD_PAD
+        let says = act.fetch is .Some(_)
+        if act.open is .Some(go) {
+            let wide = w - 20.0 - (if says { TOUCH + 4.0 } else { 0.0 })
+            row_back(mut p, mut t, k, ovel.pen.rect(x + 10.0, r.y, std.f32.max(wide, 1.0), FILE_H), go.clone(), match f.open { .Some(true) => "$name, open", .Some(false) => "$name, shut", .None => name.clone() })
+        }
+        // Deeper than this it is told by the order alone.
+        let at = x + CARD_PAD + step * std.num.min(f.deep, 6u64).to_f32()
+        if f.open is .Some(o) { p.icon(mut t, ovel.pen.rect(at - 3.0, mid - 7.0, 14.0, 14.0), if o { ICON_DOWN } else { ICON_NEXT }, 24.0, 2.6, k.quiet) }
+        p.icon(mut t, ovel.pen.rect(at + 16.0, mid - 10.0, 20.0, 20.0), if f.open is .Some(_) { ICON_FOLDER } else { ICON_FILE }, 24.0, 1.8, if f.open is .Some(_) { k.accent } else { k.quiet })
+        if act.fetch is .Some(go) {
+            if f.busy {
+                arc(mut p, mut t, right - 18.0, mid, 8.0, 2.2, k.quiet)
+                p.hold(ovel.pen.rect(right - 40.0, mid - 22.0, TOUCH, TOUCH), go.clone(), "Fetching $name")
+            } else { round(mut p, mut t, k, right - 40.0, mid, TOUCH, ICON_FETCH, "", go.clone(), if size.is_empty() { "Fetch $name" } else { "Fetch $name, $size" }, .Link) }
+            right = right - 52.0
+        }
+        let from = at + 46.0
+        let low = !wrong.is_empty() || (narrow && !size.is_empty())
+        if !narrow && !size.is_empty() {
+            let wide = ovel.pen.width(t, size, small(0u32))
+            let _ = p.text(mut t, right, mid, size, ovel.pen.Type { side: .Right, room: 120.0, ..small(k.quiet) })
+            right = right - std.f32.min(wide, 120.0) - 20.0
+        }
+        let room = std.f32.max(right - from, 1.0)
+        both_ends(mut p, mut t, from, if low { mid - 9.0 } else { mid }, room, name, if f.open is .Some(_) { strong(k.ink) } else { plain(k.ink) })
+        if low {
+            let under = if wrong.is_empty() { size } else { wrong }
+            let _ = p.text(mut t, from, mid + 10.0, under, ovel.pen.Type { room, ..small(if f.wrong.is_empty() { k.quiet } else { k.bad }) })
+        }
+    }
+    y + FILE_H * seen.len().to_f32()
+}
+
+/// A name without the middle of one that is longer than any row, so that its
+/// end is never what is lost.
+fn ends_of(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() <= 300u64 { return s.clone() }
+    let (a, z) = (200u64, b.len() - 60u64)
+    while a > 0u64 && !ovel.text.starts_char(b[a]) { a = a - 1u64 }
+    while z < b.len() && !ovel.text.starts_char(b[z]) { z = z + 1u64 }
+    "${std.text.from_utf8_lossy(b[0u64..a])}…${std.text.from_utf8_lossy(b[z..b.len()])}"
+}
+
+/// One line with its beginning and its end, and what is too much left out
+/// between them.
+fn both_ends<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, x: f32, mid: f32, room: f32, s: str, how: ovel.pen.Type) {
+    let b = std.bytes.of_str(s)
+    // The end: a few letters, and no more than a third of the room.
+    let (at, end) = (b.len(), 0.0f32)
+    for _ in 0u64..12u64 {
+        if at == 0u64 { break }
+        let to = ovel.text.prev_char(b, at)
+        let wide = ovel.pen.width(t, std.text.from_utf8_lossy(b[to..b.len()]), how)
+        if wide > 0.34 * room { break }
+        at = to
+        end = wide
+    }
+    if ovel.pen.width(t, s, how) <= room || end <= 0.0 || at == 0u64 {
+        let _ = p.text(mut t, x, mid, s, ovel.pen.Type { room, ..how })
+        return
+    }
+    let n = p.text(mut t, x, mid, std.text.from_utf8_lossy(b[0u64..at]), ovel.pen.Type { room: std.f32.max(room - end - 1.0, 1.0), ..how })
+    let _ = p.text(mut t, x + n, mid, std.text.from_utf8_lossy(b[at..b.len()]), how)
+}

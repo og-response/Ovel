@@ -54,6 +54,12 @@ pub enum Act {
     Sure
     SaveOven
     /// The search over everything, its field, and the two ways out of it.
+    /// A check that opens, a file, fetching it, and a point of the chart.
+    Said(u64)
+    AllSaid
+    Folder(u64)
+    Fetch(u64)
+    Took(u64)
     Search
     Seek
     Beyond
@@ -129,6 +135,10 @@ pub struct Screen {
     gone_at: f64
     toasts: ovel.calm.Toasts
     finder: ovel.calm.Finder
+    /// The check that is open, the folders that are shut, and what is fetched.
+    said: Option<u64>
+    shut: Vec<u64>
+    fetching: Option<u64>
     /// What is searched for, and above 0 while it is.
     sought: str
     seeking: f32
@@ -184,6 +194,9 @@ pub fn open(mut h: ovel.host.HeadlessHost, dark: bool, strip: bool) -> Screen {
         gone_at: -9.0
         toasts: ovel.calm.Toasts.new()
         finder: ovel.calm.Finder.new()
+        said: .Some(0u64)
+        shut: [4u64]
+        fetching: .None
         sought: ""
         seeking: 0.0
         asks: false
@@ -314,6 +327,11 @@ pub fn Screen.step(mut s: Screen, dt: f32) {
             s.refused = s.fields[NAME].content().trim().is_empty() || s.data == .Worst
             if s.flipping is .Some(i) { s.flips[i] = !s.flips[i] }
             s.flipping = .None
+            if s.fetching is .Some(i) {
+                s.fetching = .None
+                s.toasts.say("${ovel.calm.named(trays(s.data)[i].name)} was fetched")
+                return
+            }
             if s.asks && s.asked.busy {
                 s.asked = ovel.calm.Ask { busy: false, wrong: if s.data == .Worst { "The bakery refused it: ${bread(s.data, 9u64)} still bakes in it" } else { "" }, ..s.asked }
                 if s.data != .Worst {
@@ -342,7 +360,7 @@ pub fn Screen.act(mut s: Screen, a: Act) {
     match a {
         .Page(i) => s.visit(i)
         .Recipe => s.visit(RECIPE)
-        .Batch | .Dial(_) | .Run { .. } | .Past { .. } | .Day(_) | .Row(_) => s.visit(BATCH)
+        .Batch | .Took(_) | .Dial(_) | .Run { .. } | .Past { .. } | .Day(_) | .Row(_) => s.visit(BATCH)
         .Oven(_) => s.visit(OVEN)
         .Account => {
             s.menu = true
@@ -461,6 +479,19 @@ pub fn Screen.act(mut s: Screen, a: Act) {
             s.asked = ovel.calm.Ask { busy: true, wrong: "", ..s.asked }
             s.saving = SAVE_S
         } }
+        .Said(i) => { s.said = if s.said == .Some(i) { .None } else { .Some(i) } }
+        .AllSaid => { s.did = "All of it, if this were real" }
+        .Folder(i) => {
+            let (left, was): (Vec<u64>, bool) = ([], false)
+            for j in s.shut { if j == i { was = true } else { left.push(j) } }
+            if !was { left.push(i) }
+            s.shut = left
+        }
+        .Fetch(i) => {
+            if s.fetching is .Some(_) { return }
+            s.fetching = .Some(i)
+            s.saving = SAVE_S
+        }
         .Search => {
             s.finder.show()
             s.sought = ""
@@ -766,6 +797,10 @@ fn Screen.words(s: Screen) -> ovel.calm.Tip {
         }
         .Run { lane, i } => .{ title: bread(d, lane + i), line: if d == .Worst { bread(d, lane) } else if lane % 3u64 == 1u64 && i == 3u64 { "Batch ${30u64 + i}, went cold after 12 min" } else { "Batch ${30u64 + i}, ${36u64 + 3u64 * i} min" }, state: if lane % 3u64 == 1u64 && i == 3u64 { .Some(.Bad) } else { .None } }
         .Past { row, i } => .{ title: if d == .Worst { bread(d, i) } else { "Batch ${12u64 + i}" }, line: if d == .Worst { bread(d, row + 4u64) } else if is_cold(row, i) { "Went cold after 12 min" } else { "${31u64 + (i * 7u64 + row) % 17u64} min, ${1u64 + i} Dec" }, state: .Some(if is_cold(row, i) { .Bad } else { .Good }) }
+        .Took(i) => {
+            let all = times_of(d)
+            .{ title: if i < all.len() { minutes(all[i]) } else { "" }, line: if d == .Worst { bread(d, i) } else { "Batch ${i + 1u64}, ${1u64 + i % 28u64} December" } }
+        }
         .Account => .{ title: if s.menu { "" } else { baker(d, 0u64).0 }, line: "Your account" }
         .Try(20) => .{ title: "Copy" }
         .Try(21) => .{ title: "Add" }
@@ -1006,6 +1041,7 @@ fn Screen.batch(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
         let _ = ovel.calm.quote(mut s.p, mut t, k, x + 20.0, ey, w - 40.0, lines, to, "Show this line")
         y = e.y + e.h + 14.0
     }
+    y = s.outcome(mut t, x, y, w)
     let (name, _) = baker(d, 1u64)
     let f = ovel.pen.rect(x, y, w, 24.0 + 2.0 * ovel.calm.FACT_H)
     ovel.calm.card(mut s.p, mut t, k, f)
@@ -1013,6 +1049,46 @@ fn Screen.batch(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -
     ovel.calm.rule(mut s.p, mut t, k, f, next)
     let _ = ovel.calm.fact(mut s.p, mut t, k, f, next, "Recipe", bread(d, 0u64), .Some(("Change it", Act.Recipe)))
     f.y + f.h
+}
+
+/// What came of a batch: how long it took beside the others, what was tasted,
+/// and what is there to take home.
+fn Screen.outcome(mut s: Screen, mut t: ovel.core.Tree, x: f32, y0: f32, w: f32) -> f32 {
+    let (k, d) = (s.k, s.data)
+    let (values, took, names): (Vec<f32>, Vec<Act>, Vec<str>) = (times_of(d), [], [])
+    let th = ovel.calm.trend_height(values)
+    let g = ovel.pen.rect(x, y0, w, ovel.calm.CARD_TOP + th + 26.0)
+    let gy = ovel.calm.titled(mut s.p, mut t, k, g, "How long it takes", .None)
+    for i in 0u64..values.len() {
+        took.push(.Took(i))
+        names.push("Batch ${i + 1u64}, ${minutes(values[i])}")
+    }
+    ovel.calm.trend(mut s.p, mut t, k, ovel.pen.rect(x + 20.0, gy + 6.0, w - 40.0, th), values, took, names, .{ from: "1 December", to: "Today", none: "It was never baked", unit: 60.0 }, minutes)
+    let y = g.y + g.h + 14.0
+    let list = tastes(d)
+    for i in 0u64..list.len() { list[i].open = s.said == .Some(i) }
+    let all = count_of(d)
+    let acts: Vec<ovel.calm.CheckActs<Act>> = []
+    for i in 0u64..list.len() { acts.push(.{ open: .Said(i), all: .AllSaid }) }
+    let top = ovel.calm.results_height(t, w - 40.0, all)
+    let c = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + 8.0 + top + 14.0 + ovel.calm.checks_height(t, w, list) + 10.0)
+    let cy = ovel.calm.titled(mut s.p, mut t, k, c, "Tasted", .None) + 8.0
+    let _ = ovel.calm.results(mut s.p, mut t, k, x + 20.0, cy, w - 40.0, all)
+    let _ = ovel.calm.checks(mut s.p, mut t, k, x, cy + top + 14.0, w, list, acts)
+    y = c.y + c.h + 14.0
+    let goods = trays(d)
+    if goods.is_empty() { return y }
+    let does: Vec<ovel.calm.FileActs<Act>> = []
+    for i in 0u64..goods.len() {
+        let folder = goods[i].open is .Some(_)
+        if folder { goods[i].open = .Some(!s.shut.contains(i)) }
+        goods[i].busy = s.fetching == .Some(i)
+        does.push(.{ open: if folder { .Some(.Folder(i)) } else { .None }, fetch: .Some(.Fetch(i)) })
+    }
+    let f = ovel.pen.rect(x, y, w, ovel.calm.CARD_TOP + ovel.calm.files_height(goods) + 12.0)
+    let fy = ovel.calm.titled(mut s.p, mut t, k, f, "To take home", .None)
+    let _ = ovel.calm.files(mut s.p, mut t, k, x, fy, w, goods, does)
+    f.y + f.h + 14.0
 }
 
 fn Screen.recipe(mut s: Screen, mut t: ovel.core.Tree, x0: f32, y0: f32, w0: f32) -> f32 {

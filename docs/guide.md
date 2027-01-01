@@ -518,6 +518,9 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`cards`](../src/pen/cards.blood) | `titled`, a card with a title and a link; `notice`, what needs someone, with one or two buttons; `empty` and `nothing`; `quote`, lines of a log; `rule` |
 | [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `row_with`, the same with a `trail`; `avatar`; `fact`, a label with its value and a link |
 | [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`trend`](../src/pen/trend.blood) | `trend`, one value over time as a line, with the last one and the usual one |
+| [`results`](../src/pen/results.blood) | `results`, how many checks passed, failed and were left out, as one bar; `checks`, each of them, the failed ones first, which opens to what it said |
+| [`files`](../src/pen/files.blood) | `files`, files in folders that open, with their sizes and a button that fetches each; `size_text` |
 | [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
 | [`pick`](../src/pen/pick.blood) | `choice`, a button that opens a list of names, `choice_list`, the list, and `Choices`, what it keeps; `labelled_choice`, the same with its name; `switch`, something that is on or off, as a row |
 | [`times`](../src/pen/times.blood) | `times`, when something happens by itself; `Plan`, what was set, in words and with the next times |
@@ -568,6 +571,8 @@ toasts.offer("Oven 2 was taken away", "Undo")
 if toasts.step(dt) { gone = .None }
 ovel.calm.toast(mut p, mut h.tree, k, w, tall, mut toasts, Act.Undo)
 ```
+
+`files` and `checks` show a name as it came, without what hides in it, and never use it as a path. What is fetched is known by its act, so look up where it lies by that, and not by the name.
 
 What a press means comes back from `Pen.release` and `Pen.on_key` as the app's own value, here an `Act`.
 
