@@ -380,6 +380,24 @@ test "calm: ten thousand of anything are as many as fit" { provide { std.sys.Hos
 
 // ------------------------------------------------------------------ places
 
+fn the_name_of_a_lane_is_pressed_where() needs { std.sys.Fs } {
+    for w in [340.0f32, 719.0, 720.0, 1100.0] {
+        let s = stage()
+        s.p.begin()
+        let spans: Vec<ovel.calm.Span<Act>> = [.{ from: 0.0, to: 1.0, state: .Busy, name: "b", act: .Two(1) }]
+        ovel.calm.lanes(mut s.p, mut s.t, s.k, ovel.pen.rect(0.0, 0.0, w, ovel.calm.lanes_height(w, 2u64)), [.{ name: "a", spans, act: .Some(Act.One(1)) }, .{ name: "c" }], ["1"])
+        let _ = s.p.end(mut s.t)
+        let (name, span): (u64, u64) = (0u64, 0u64)
+        for i in 0u64..s.p.spots.len() { if s.p.spots[i].act == .One(1) { name = i + 1u64 } else if s.p.spots[i].act == .Two(1) { span = i + 1u64 } }
+        // The one without a press has no place for one, and they do not lie over each other.
+        assert s.p.spots.len() == 2u64 && name > 0u64 && span > 0u64
+        let (a, b) = (s.p.spots[name - 1u64].place, s.p.spots[span - 1u64].place)
+        assert a.h >= 44.0 && (a.x + a.w <= b.x || a.y + a.h <= b.y)
+    }
+}
+
+test "calm: the name of a lane is pressed where there is something behind it" { provide { std.sys.Host } { the_name_of_a_lane_is_pressed_where() } }
+
 fn a_button_keeps_its_width_while() needs { std.sys.Fs } {
     let s = stage()
     for (label, doing) in [("Save", "Saving…"), ("Save all of it now", "…"), ("Save", "")] {

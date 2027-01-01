@@ -570,7 +570,7 @@ Parts for a pen in one look, light and dark: white cards on a quiet ground, one 
 | [`page`](../src/pen/page.blood) | `column`, `page_light`, `header`, `header_with`, the same with a search; `hero`, `heading`, `page_bar` |
 | [`cards`](../src/pen/cards.blood) | `titled`, a card with a title and a link; `notice`, what needs someone, with one or two buttons; `empty` and `nothing`; `quote`, lines of a log; `rule` |
 | [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `row_with`, the same with a `trail`; `avatar`; `fact`, a label with its value and a link |
-| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `trail`, the last results of one thing as small bars; `lanes`, the same for several with an axis, whose names can be pressed; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
 | [`trend`](../src/pen/trend.blood) | `trend`, one value over time as a line, with the last one and the usual one |
 | [`results`](../src/pen/results.blood) | `results`, how many checks passed, failed and were left out, as one bar; `checks`, each of them, the failed ones first, which opens to what it said |
 | [`files`](../src/pen/files.blood) | `files`, files in folders that open, with their sizes and a button that fetches each; `size_text` |
