@@ -1048,6 +1048,16 @@ int32_t ovel_window_explore(const uint8_t *path, size_t len) {
     return stat(dir, &s) == 0 && S_ISDIR(s.st_mode) ? hand_over(path, len) : 0;
 }
 
+// Open a document that `open_file` let through, if it is a file that is there.
+int32_t ovel_window_open_file(const uint8_t *path, size_t len) {
+    char name[PATH_BYTES + 1];
+    struct stat s;
+    if (!len || len > PATH_BYTES || path[0] != '/') return 0;
+    memcpy(name, path, len);
+    name[len] = 0;
+    return stat(name, &s) == 0 && S_ISREG(s.st_mode) ? hand_over(path, len) : 0;
+}
+
 // Turn all that has arrived into events.
 static void pump(void) {
     while (XPending(H.d)) {

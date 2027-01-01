@@ -131,8 +131,8 @@ pub enum PointerButton {
 pub const MULTI_CLICK_MS: u32 = 500u32
 /// How far apart, in units, the presses of a double click may be.
 pub const MULTI_CLICK_DIST: f32 = 4.0
-/// How far the pointer goes, in units, before a press becomes a drag: less
-/// is a hand that shook during a click.
+/// How far the pointer goes, in the kit's measures, before a press becomes a
+/// drag: less is a hand that shook during a click.
 pub const DRAG_START: f32 = 4.0
 
 /// A drag of `node`, which holds the pointer until the button comes up.
@@ -225,7 +225,8 @@ pub fn InputState.pointer_move(mut st: InputState, t: ovel.core.Tree, px: f32, p
         if first {
             let (ax, ay) = (px - st.press_x, py - st.press_y)
             let far = ax * ax + ay * ay
-            if far == 0.0 || far < st.drag_after * st.drag_after { return .Nothing }
+            let after = st.drag_after * t.kit
+            if far == 0.0 || far < after * after { return .Nothing }
             st.dragging = true
         }
         let d = st.drag_at(t, px, py)
@@ -285,9 +286,9 @@ pub fn InputState.pointer_down(mut st: InputState, t: ovel.core.Tree, px: f32, p
 
 /// Give the pointer to `node` until the button comes up: call it after a
 /// press on something that can be dragged. The drag starts once the pointer
-/// is `after` units from the press: `DRAG_START` for what a click also works
-/// on, 0 for a slider or a selection, which follow at once. Does nothing
-/// when no button is down.
+/// is `after` of the kit's measures from the press (`Tree.set_kit_unit`):
+/// `DRAG_START` for what a click also works on, 0 for a slider or a
+/// selection, which follow at once. Does nothing when no button is down.
 ///
 /// A drag of 0 leaves the click count alone, so a hand that shakes between
 /// the presses of a double click over text still selects the word.

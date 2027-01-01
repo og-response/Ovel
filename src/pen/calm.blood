@@ -288,10 +288,12 @@ pub struct ButtonLook {
     busy: bool = false
     /// At most this wide, 0 for no limit: a longer label ends in "…".
     most: f32 = 0.0
+    /// The size of the label, smaller in a dense bar.
+    size: f32 = 15.0
 }
 
 pub fn button_width(t: ovel.core.Tree, label: str, icon: str, how: ButtonLook) -> f32 {
-    let w = std.f32.max(how.room, ovel.pen.width(t, label, strong(0u32)) + mark_room(label, icon, how) + 2.0 * side_pad(how))
+    let w = std.f32.max(how.room, ovel.pen.width(t, label, sized(0u32, how.size)) + mark_room(label, icon, how) + 2.0 * side_pad(how))
     if how.most > 0.0 { std.f32.min(w, how.most) } else { w }
 }
 
@@ -325,7 +327,7 @@ fn button_named<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.
     let color = if how.off { k.quiet } else { match how.kind { .Main => k.on_button, .Link => k.accent, .Bad => k.bad, _ => k.ink } }
     let mark = mark_room(label, icon, how)
     let room = std.f32.max(w - 2.0 * side_pad(how) - mark, 1.0)
-    let text = std.f32.min(ovel.pen.width(t, label, strong(0u32)), room)
+    let text = std.f32.min(ovel.pen.width(t, label, sized(0u32, how.size)), room)
     let at = x + 0.5 * (w - mark - text)
     if how.busy {
         arc(mut p, mut t, at + 0.5 * ICON, mid, 7.5, 2.2, color)
@@ -333,7 +335,7 @@ fn button_named<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.
         p.icon(mut t, ovel.pen.rect(at, mid - 0.5 * ICON, ICON, ICON), icon, 24.0, 2.0, color)
     }
     // A hair more than it needs, so that a label that fits is not cut.
-    let _ = p.text(mut t, at + mark, mid, label, ovel.pen.Type { room: room + 0.5, ..strong(color) })
+    let _ = p.text(mut t, at + mark, mid, label, ovel.pen.Type { room: room + 0.5, ..sized(color, how.size) })
     // A press area of 44 units, also for a control that is lower.
     let (pw, ph) = (std.f32.max(r.w, TOUCH), std.f32.max(how.h, TOUCH))
     let place = ovel.pen.rect(r.x - 0.5 * (pw - r.w), mid - 0.5 * ph, pw, ph)
@@ -417,7 +419,15 @@ pub struct SegmentsLook {
     room: f32 = 0.0
     /// On a card they lie in a tray, and not on the light.
     on_card: bool = false
+    /// How high the tray is, and the room above and below the chosen part.
+    h: f32 = 44.0
+    inset: f32 = 4.0
+    /// The size of the names.
+    size: f32 = 15.0
 }
+
+/// A strong text of `size`.
+fn sized(color: u32, size: f32) -> ovel.pen.Type { ovel.pen.Type { size, ..strong(color) } }
 
 /// The least room beside a name when there is little.
 const LEAST_PAD: f32 = 7.0
@@ -428,7 +438,7 @@ fn segment_sizes(t: ovel.core.Tree, names: [str], how: SegmentsLook) -> Vec<f32>
     let n = names.len().to_f32()
     let bare: f32 = 0.0
     for s in names {
-        let w = ovel.pen.width(t, s, strong(0u32))
+        let w = ovel.pen.width(t, s, sized(0u32, how.size))
         out.push(w)
         bare = bare + w
     }
@@ -471,26 +481,29 @@ pub fn segments_as<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.co
     let sizes = segment_sizes(t, names, how)
     let w: f32 = 6.0
     for s in sizes { w = w + s + 2.0 }
-    p.fill(mut t, ovel.pen.rect(x, mid - 22.0, w, 44.0), .{ color: if how.on_card { k.tray } else { k.glass }, radius: 22.0, edge: if how.on_card { 0u32 } else { k.glass_edge } })
+    // The chosen part and the room that answers the pointer, both around `mid`.
+    let part = std.f32.max(how.h - 2.0 * how.inset, 1.0)
+    let up = 0.5 * part
+    p.fill(mut t, ovel.pen.rect(x, mid - 0.5 * how.h, w, how.h), .{ color: if how.on_card { k.tray } else { k.glass }, radius: 0.5 * how.h, edge: if how.on_card { 0u32 } else { k.glass_edge } })
     if on is .Some(i) { if i < names.len() {
         let at: f32 = 4.0
         for j in 0u64..i { at = at + sizes[j] + 2.0 }
         // The thumb goes to the next name when it is chosen with the pointer.
         let left = p.slide(acts[0u64], .Place, at, ovel.pen.SLIDE_S)
         let wide = p.slide(acts[0u64], .Size, sizes[i], ovel.pen.SLIDE_S)
-        let r = ovel.pen.rect(x + left, mid - 18.0, wide, 36.0)
-        if k.shadow != 0u32 { lift(mut p, mut t, r, 18.0) }
-        p.fill(mut t, r, .{ color: k.thumb, radius: 18.0 })
+        let r = ovel.pen.rect(x + left, mid - up, wide, part)
+        if k.shadow != 0u32 { lift(mut p, mut t, r, up) }
+        p.fill(mut t, r, .{ color: k.thumb, radius: up })
     } }
     let at = x + 4.0
     for i in 0u64..names.len() {
         let one = sizes[i]
-        let r = ovel.pen.rect(at, mid - 18.0, one, 36.0)
+        let r = ovel.pen.rect(at, mid - up, one, part)
         let chosen = on == .Some(i)
         let d = touch(mut p, acts[i])
-        if !chosen && d.hover + d.press > 0.0 { p.fill(mut t, pushed(p, r, d.press), .{ color: thin(k.hover, d.hover + 0.6 * d.press), radius: 18.0 }) }
-        if d.ring { focus_ring(mut p, mut t, k, r, 18.0) }
-        let set = if chosen { strong(k.ink) } else { plain(mix(k.quiet, k.ink, d.hover)) }
+        if !chosen && d.hover + d.press > 0.0 { p.fill(mut t, pushed(p, r, d.press), .{ color: thin(k.hover, d.hover + 0.6 * d.press), radius: up }) }
+        if d.ring { focus_ring(mut p, mut t, k, r, up) }
+        let set = if chosen { sized(k.ink, how.size) } else { ovel.pen.Type { size: how.size, ..plain(mix(k.quiet, k.ink, d.hover)) } }
         let _ = p.text(mut t, at + 0.5 * one, mid, names[i], ovel.pen.Type { side: .Center, room: std.f32.max(one - 2.0 * LEAST_PAD, 1.0) + 0.5, ..set })
         let wide = std.f32.max(one + 2.0, if how.room > 0.0 { 0.0 } else { TOUCH })
         p.spot(ovel.pen.rect(at - 0.5 * (wide - one), mid - 22.0, wide, 44.0), acts[i].clone(), names[i])
