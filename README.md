@@ -99,6 +99,10 @@ Organza is retained too. In its own scenes Ovel's median frame is 2.8Ã— to 16.6Ã
     <td><a href="docs/guide.md#money"><img src="docs/images/money.webp" alt="Three screens of an app about money: what one has, what is left of a month's limits, and a keypad for what was just paid"></a></td>
     <td><a href="docs/guide.md#money"><img src="docs/images/money-dark.webp" alt="The same three screens in the dark, with the month in a large ring"></a></td>
   </tr>
+  <tr>
+    <td><a href="docs/guide.md#one-look-for-everything"><img src="docs/images/look.webp" alt="Buttons, fields, sliders, a calendar and a table as white cards without edges, under a blue light"></a></td>
+    <td><a href="docs/guide.md#one-look-for-everything"><img src="docs/images/look-dark.webp" alt="A sidebar, a chat, a chart and a log in the same look in the dark, with a violet accent"></a></td>
+  </tr>
 </table>
 
 And for a whole app: [the calm look](docs/guide.md#the-calm-look), pages that are drawn from their state, by day and at night, in a window and in a browser.
@@ -153,6 +157,8 @@ fn run() needs { ovel_window.Native } {
     }
 }
 ```
+
+How all of it looks is that one `theme`. With `ovel.ledger.look(ovel.ledger.SAPPHIRE, false).theme()` in its place every component has [the look of the last two pictures](docs/guide.md#one-look-for-everything), in one of six colors, light or dark.
 
 For an app of your own, clone Ovel next to it and put both in one workspace: `Workspace { members: ["app", "Ovel", "Ovel/window"] }`. In the app's `package.blood`:
 

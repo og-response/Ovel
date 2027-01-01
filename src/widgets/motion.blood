@@ -415,13 +415,16 @@ pub struct HoverCard {
 }
 
 pub fn hover_card(mut t: ovel.core.Tree, layer: u16, theme: ovel.visual.Theme, initials: str, title: str, body: str, action: str, w: f32) -> HoverCard {
+    let theme = theme.lifted()
     let line = ovel.widgets.text_height(t, 1u64)
     let h = 8.0 + 24.0 + 7.0 + 15.0 + 8.0
     let root = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, 0u32, theme.text)
     t.set_group(root, true)
     t.set_visible(root, false)
-    let shadow = t.add_node(root, ovel.core.KIND_BOX, layer, -8.0, -5.0, w + 16.0, h + 16.0, 0x00000070u32, theme.text)
-    t.set_soft(shadow, 10.0)
+    if theme.bare { let _ = ovel.widgets.shadow(mut t, root, layer, theme, 0.0, 0.0, w, h) } else {
+        let shadow = t.add_node(root, ovel.core.KIND_BOX, layer, -8.0, -5.0, w + 16.0, h + 16.0, 0x00000070u32, theme.text)
+        t.set_soft(shadow, 10.0)
+    }
     let panel = ovel.widgets.sheet(mut t, root, layer, theme, 0.0, 0.0, w, h, theme.radius + 2.0, theme.surface).node_id
     let av = ovel.display.avatar(mut t, panel, layer, theme, initials, 8.0, 8.0, 24.0, theme.accent)
     let title_id = t.add_node(panel, ovel.core.KIND_TEXT, layer, 38.0, 9.0, w - 46.0, line, 0u32, theme.text)

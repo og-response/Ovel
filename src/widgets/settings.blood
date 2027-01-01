@@ -87,10 +87,11 @@ fn small(s: str) -> str {
 /// the settings scroll. `side` is how wide the list of the pages is.
 pub fn settings(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, pages: [ovel.sidebar.Item], list: [Setting], side: f32, x: f32, y: f32, w: f32, h: f32) -> Settings requires pages.len() > 0u64 && w > side + 4.0 * AROUND {
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.bg, theme.text)
-    t.set_radius(node, 2.0 * theme.radius)
-    t.set_edge(node, theme.border)
+    let corner = theme.card_corner(2.0 * theme.radius)
+    t.set_radius(node, corner)
+    t.set_edge(node, theme.edge())
     let back = t.add_node(node, ovel.core.KIND_BOX, layer, x + 0.5, y + 0.5, side - 0.5, h - 1.0, theme.surface, theme.text)
-    t.set_radius(back, 2.0 * theme.radius - 0.5)
+    t.set_radius(back, corner - 0.5)
     let glass = ovel.display.smooth_icon(mut t, back, layer, ovel.icons.SEARCH, x + 10.0, y + 11.0, 8.0, theme.text_muted)
     let search = ovel.controls.text_input(mut t, back, layer, theme, "Search settings", x + 19.0, y + 7.0, side - 25.0)
     t.set_bg(search.box_id, 0u32)
@@ -118,7 +119,7 @@ pub fn settings(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
             t.set_fg(title, theme.text_muted)
             let box_id = t.add_node(view, ovel.core.KIND_BOX, inner, left, y, wide, 1.0, theme.surface, theme.text)
             t.set_radius(box_id, theme.radius + 1.5)
-            t.set_edge(box_id, theme.border)
+            t.set_edge(box_id, theme.edge())
             s.groups.push(Group { title, has_title: list[i].group != "", box_id, page })
         }
         let words_h = if list[i].hint == "" { line } else { 2.0 * line + 1.0 }

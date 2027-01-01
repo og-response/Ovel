@@ -114,7 +114,8 @@ pub fn toggle_group(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.
     let n = names.len()
     let track = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, 0.0, 15.0, theme.surface_alt, theme.text)
     t.set_radius(track, theme.radius)
-    let g = ToggleGroup { track, items: Vec.with_capacity<u32>(n), on: Vec.with_capacity<bool>(n), on_bg: theme.accent, on_ink: theme.accent_ink(), off_ink: theme.text_muted }
+    let (on_bg, on_ink) = theme.chosen_pair()
+    let g = ToggleGroup { track, items: Vec.with_capacity<u32>(n), on: Vec.with_capacity<bool>(n), on_bg, on_ink, off_ink: theme.text_muted }
     let pen = x + 1.0
     for i in 0..n {
         let w = ovel.widgets.text_width(t, names[i]) + 6.0

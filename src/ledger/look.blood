@@ -107,6 +107,15 @@ pub fn Look.theme(l: Look) -> ovel.visual.Theme {
         radius: 18.0 * l.pt
         on_accent: if l.dark { l.on_action } else { 0xFFFFFFFFu32 }
         shadow: l.shade
+        action: l.action
+        on_action: l.on_action
+        thumb: l.thumb
+        fill: l.fill
+        soft: l.soft
+        raised: l.raised
+        deep_shadow: l.deep_shade
+        card_radius: 26.0 * l.pt
+        bare: true
     }
 }
 

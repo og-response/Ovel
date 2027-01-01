@@ -94,7 +94,7 @@ pub fn countdown(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
         let w = n.to_f32() * wide + 2.0 * pad
         let back = t.add_node(node, ovel.core.KIND_BOX, layer, pen, y, w, tall, theme.surface_alt, theme.text)
         t.set_radius(back, std.f32.min(3.0 + 1.5 * size, 0.3 * tall))
-        t.set_edge(back, theme.border)
+        t.set_edge(back, theme.edge())
         t.set_sheen(back, theme.sheen)
         for k in 0..n {
             let cx = pen + pad + (k.to_f32() + 0.5) * wide
@@ -358,7 +358,7 @@ pub fn pick_bars(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.vis
     let n = names.len()
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
     let line = ovel.widgets.text_height(t, 1u64)
-    let b = PickBars { node, bars: Vec.with_capacity<Bar>(n), chosen, foot: y + h - line - 3.0, room: std.f32.max(h - line - 3.0, BAR_LOW), rest: mix(theme.surface, theme.text, 0.13), lit: theme.accent, ink: theme.text, faint: theme.text_muted }
+    let b = PickBars { node, bars: Vec.with_capacity<Bar>(n), chosen, foot: y + h - line - 3.0, room: std.f32.max(h - line - 3.0, BAR_LOW), rest: mix(theme.surface, theme.text, 0.13), lit: theme.level(), ink: theme.text, faint: theme.text_muted }
     let pitch = (w + BAR_GAP) / n.to_f32()
     let wide = std.f32.clamp(pitch - BAR_GAP, 1.0, BAR_MOST)
     let most = most_of(values)
@@ -493,7 +493,7 @@ pub fn dot_columns(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
         let on = i >= from && i < to
         let last = i + 1u64 == n || (i + 1u64 >= from && i + 1u64 < to) != on || i + 1u64 - first == TOGETHER
         if !last { continue }
-        let node = t.add_node(parent, ovel.core.KIND_PATH, layer, x + first.to_f32() * wide, y, (i + 1u64 - first).to_f32() * wide, h, 0u32, if on { theme.accent } else { pale })
+        let node = t.add_node(parent, ovel.core.KIND_PATH, layer, x + first.to_f32() * wide, y, (i + 1u64 - first).to_f32() * wide, h, 0u32, if on { theme.level() } else { pale })
         shape.comes_back()
         round(mut shape, 0.5 * wide, 0.5 * d.pitch, side * DOT_R)
         shape.again((i + 1u64 - first).to_u32(), rows.to_u32(), (i - first).to_f32() * wide, (rows - 1u64).to_f32() * d.pitch)

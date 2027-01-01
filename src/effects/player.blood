@@ -36,7 +36,7 @@ pub fn waveform(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visu
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, n.to_f32() * (BAR + GAP) - GAP, h, 0u32, theme.text)
     t.set_radius(node, 2.0)
     t.set_focusable(node, true)
-    let v = Waveform { node, bars: Vec.with_capacity<u32>(n), loud: Vec.with_capacity<f32>(n), at: ovel.motion.glide(clamp01(place), 0.3), painted: 0.0, rest: mix(theme.surface, theme.text_muted, 0.45), played: theme.accent }
+    let v = Waveform { node, bars: Vec.with_capacity<u32>(n), loud: Vec.with_capacity<f32>(n), at: ovel.motion.glide(clamp01(place), 0.3), painted: 0.0, rest: mix(theme.surface, theme.text_muted, 0.45), played: theme.level() }
     for i in 0..n {
         let bar = t.add_node(node, ovel.core.KIND_BOX, layer, x + i.to_f32() * (BAR + GAP), y, BAR, h, v.rest, theme.text)
         t.set_radius(bar, 100.0)
@@ -145,11 +145,11 @@ pub fn play_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.v
         let under = t.add_node(parent, ovel.core.KIND_BOX, layer, x - 1.0, y + 0.12 * size, size + 2.0, size + 1.0, ovel.display.with_alpha(theme.shadow, (theme.shadow & 255u32) / 2u32), theme.text)
         t.set_soft(under, 0.36 * size)
     }
-    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size, size, theme.accent, theme.text)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size, size, theme.main_fill(), theme.text)
     t.set_radius(node, 100.0)
     t.set_sheen(node, 40u8)
     t.set_focusable(node, true)
-    let sign = t.add_node(node, ovel.core.KIND_PATH, layer, x + SIGN_X * size, y + SIGN_Y * size, 0.4 * size, 0.46 * size, 0u32, theme.accent_ink())
+    let sign = t.add_node(node, ovel.core.KIND_PATH, layer, x + SIGN_X * size, y + SIGN_Y * size, 0.4 * size, 0.46 * size, 0u32, theme.main_ink())
     let b = PlayButton { node, sign, on, size, at: ovel.motion.glide(if on { 1.0 } else { 0.0 }, 0.22), shape: ovel.path.Path.new(), step: SIGNS + 1u32 }
     b.paint(mut t)
     b
@@ -216,7 +216,7 @@ pub struct RoundToggle {
 pub fn round_toggle(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, code: u32, x: f32, y: f32, size: f32, on: bool) -> RoundToggle requires size > 0.0 {
     let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, size, size, 0u32, theme.text)
     t.set_radius(node, 100.0)
-    t.set_edge(node, theme.border)
+    t.set_edge(node, theme.edge())
     t.set_sheen(node, theme.sheen)
     t.set_focusable(node, true)
     let side = 0.42 * size
