@@ -13,6 +13,8 @@ pub enum Act {
     Account
     Away
     Theme(u64)
+    /// A page from the menu of the account.
+    Mine
     Leave
     Show(u64)
     Field(u64)
@@ -372,6 +374,10 @@ pub fn Screen.act(mut s: Screen, a: Act) {
             s.p.focus = .Some(.Account)
         }
         .Theme(i) => { s.theme = i }
+        .Mine => {
+            s.menu = false
+            s.visit(RECIPES)
+        }
         .Leave => {
             s.did = "Signed out, if this were real"
             s.menu = false
@@ -770,8 +776,8 @@ fn Screen.pass(mut s: Screen, mut t: ovel.core.Tree, w: f32, tall: f32) -> bool 
     let under: f32 = if s.away { ovel.calm.pill_height(t, w, gone) } else { 0.0 }
     ovel.calm.toast(mut s.p, mut t, k, w, low - under, mut s.toasts, Act.Undo)
     let (name, note) = baker(s.data, 0u64)
-    let m = ovel.calm.Menu { name, note, choices: ["Auto", "Light", "Night"], chosen: s.theme, button: "Sign out" }
-    ovel.calm.menu(mut s.p, mut t, k, w, tall, x + cw, 74.0, s.menu, m, .{ away: Act.Away, choices: [Act.Theme(0), Act.Theme(1), Act.Theme(2)], button: Act.Leave })
+    let m = ovel.calm.Menu { name, note, choices: ["Auto", "Light", "Night"], chosen: s.theme, links: ["Your recipes"], button: "Sign out" }
+    ovel.calm.menu(mut s.p, mut t, k, w, tall, x + cw, 74.0, s.menu, m, .{ away: Act.Away, choices: [Act.Theme(0), Act.Theme(1), Act.Theme(2)], button: Act.Leave, links: [Act.Mine] })
     if s.page == OVEN { for i in 0u64..s.lists.len() {
         let names = s.names_of(i)
         let picks = Vec.with_capacity<Act>(names.len())

@@ -11,6 +11,8 @@ pub struct Menu {
     /// Names of which one is chosen, such as the themes, or none.
     choices: Vec<str> = []
     chosen: u64 = 0
+    /// Pages that are reached from here, a row for each, or none.
+    links: Vec<str> = []
     /// What the button below says, and while it does it.
     button: str = ""
     doing: str = ""
@@ -22,6 +24,7 @@ pub struct MenuActs<A> {
     away: A
     choices: Vec<A>
     button: A
+    links: Vec<A> = []
 }
 
 const MENU_W: f32 = 264.0
@@ -32,13 +35,14 @@ const OVER_SHADOW: u32 = 0x00000034
 /// by `h`. Draw it after the page, also while it is closed: it then goes the
 /// way it came. While it is open Tab stays in it; the app closes it on Escape
 /// and gives the focus back to the button that opened it.
-pub fn menu<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, right: f32, top: f32, open: bool, m: Menu, acts: MenuActs<A>) requires m.choices.len() == acts.choices.len() {
+pub fn menu<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, right: f32, top: f32, open: bool, m: Menu, acts: MenuActs<A>) requires m.choices.len() == acts.choices.len() && m.links.len() == acts.links.len() {
     let see = p.ease(acts.away, .Open, if open { 1.0 } else { 0.0 }, if open { ovel.pen.COME_S } else { ovel.pen.GO_S })
     if see <= 0.0 { return }
     let wide = std.f32.max(std.f32.min(MENU_W, w - 24.0), 1.0)
     let inner = std.f32.max(wide - 2.0 * CARD_PAD, 1.0)
     let some = !m.choices.is_empty()
-    let tall = 68.0 + (if some { 56.0 } else { 0.0 }) + (if m.button.is_empty() { 0.0 } else { 64.0 })
+    let links = if m.links.is_empty() { 0.0 } else { TOUCH * m.links.len().to_f32() + 8.0 }
+    let tall = 68.0 + (if some { 56.0 } else { 0.0 }) + links + (if m.button.is_empty() { 0.0 } else { 64.0 })
     let (was, mute) = (p.veil, p.mute)
     p.veil = was * see
     p.mute = mute || !open
@@ -60,6 +64,12 @@ pub fn menu<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree
         let _ = segments_as(mut p, mut t, k, x + 0.5 * (wide - sw), at + 24.0, m.choices, .Some(m.chosen), acts.choices, how)
         at = at + 56.0
     }
+    for i in 0u64..m.links.len() {
+        let line = ovel.pen.rect(x + 10.0, at + TOUCH * i.to_f32(), std.f32.max(wide - 20.0, 1.0), TOUCH)
+        row_back(mut p, mut t, k, line, acts.links[i].clone(), named(m.links[i]))
+        let _ = p.text(mut t, x + CARD_PAD, line.y + 0.5 * TOUCH, named(m.links[i]), ovel.pen.Type { room: inner, ..plain(k.ink) })
+    }
+    at = at + links
     if !m.button.is_empty() {
         let doing = if m.doing.is_empty() { m.button.clone() } else { m.doing.clone() }
         let _ = action(mut p, mut t, k, x + CARD_PAD, at + 22.0, m.button, doing, "", acts.button.clone(), m.busy, .{ h: TOUCH, room: inner, most: inner })
