@@ -1,0 +1,414 @@
+/// Ovel Pen — a screen drawn from its state, again and again. The app says
+/// what the screen looks like now, from the back to the front, and the pen
+/// walks over the nodes of the last time: what is the same costs nothing,
+/// what changed is patched, and what is no longer drawn is hidden. So a
+/// screen that shows data from a server needs no code to move from one
+/// state to the next, and the tree never holds more nodes than the fullest
+/// screen had.
+///
+///     p.begin(t)
+///     p.fill(mut t, card, .{ color: white, radius: 26.0 })
+///     let _ = p.text(mut t, 20.0, 30.0, "Right now", .{ size: 15.0, color: ink })
+///     p.spot(card, .OpenBuild(7), "Open build 7")
+///     if p.end(mut t) { /* what is under the pointer changed: draw again */ }
+///
+/// `A` is what a press means to the app, such as an enum of its own.
+namespace ovel.pen
+
+/// A rect in units.
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> ovel.layout.Rect { ovel.layout.Rect { x, y, w, h } }
+
+/// `r` with `by` less at each side.
+pub fn inset(r: ovel.layout.Rect, by: f32) -> ovel.layout.Rect { rect(r.x + by, r.y + by, std.f32.max(r.w - 2.0 * by, 0.0), std.f32.max(r.h - 2.0 * by, 0.0)) }
+
+/// Whether the point is in `r`.
+pub fn holds(r: ovel.layout.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// What two rects share, with no size when that is nothing.
+pub fn shared(a: ovel.layout.Rect, b: ovel.layout.Rect) -> ovel.layout.Rect {
+    let x = std.f32.max(a.x, b.x)
+    let y = std.f32.max(a.y, b.y)
+    rect(x, y, std.f32.max(std.f32.min(a.x + a.w, b.x + b.w) - x, 0.0), std.f32.max(std.f32.min(a.y + a.h, b.y + b.h) - y, 0.0))
+}
+
+/// What a node of the pen is: one that turns into another starts anew.
+@derive(Copy, Eq, Show)
+enum Sort { Fill, Soft, Text, Shape, Picture, Clip }
+
+fn Sort.kind(s: Sort) -> u8 {
+    match s {
+        .Fill | .Soft => ovel.core.KIND_BOX
+        .Text => ovel.core.KIND_TEXT
+        .Shape => ovel.core.KIND_PATH
+        .Picture => ovel.core.KIND_IMAGE
+        .Clip => ovel.core.KIND_SCROLL
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Slot {
+    id: u32
+    sort: Sort
+    layer: u16
+    /// The layer a clip once got for what it holds; 0 for none.
+    inner: u16
+}
+
+/// How a box is filled.
+@derive(Copy, Eq, Show)
+pub struct Paint {
+    color: u32 = 0u32
+    radius: f32 = 0.0
+    /// A thin line inside the box's edge; 0 is none.
+    edge: u32 = 0u32
+    /// Light on the top: `Tree.set_sheen`.
+    sheen: u8 = 0u8
+}
+
+/// Which side of `x` a text lies.
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Center, Right }
+
+/// How a text is set.
+@derive(Copy, Eq, Show)
+pub struct Type {
+    /// `ovel.core.FONT_UI`, `FONT_MONO`, `FONT_STRONG` or `FONT_TITLE`.
+    face: u64 = 0u64
+    /// The height of its em in units.
+    size: f32 = 15.0
+    color: u32 = 0x000000FFu32
+    side: Side = .Left
+    /// The most room it takes: a longer text ends in "…". 0 is no limit.
+    room: f32 = 0.0
+    /// Added between two letters, in ems: large letters stand closer, such as -0.03.
+    track: f32 = 0.0
+}
+
+/// Where a press does something.
+@derive(Eq)
+pub struct Spot<A> {
+    place: ovel.layout.Rect
+    act: A
+    /// What it is, in words: for who does not see it.
+    name: str
+    cursor: ovel.host.CursorShape
+    /// Tab stops here.
+    tab: bool
+}
+
+/// The middle of a line of text lies this part of its em above the baseline.
+const MIDDLE: f32 = 0.3636
+
+pub struct Pen<A> {
+    slots: Vec<Slot>
+    at: u64
+    layer: u16
+    clip: ovel.layout.Rect
+    outer: Vec<(u16, ovel.layout.Rect)>
+    spots: Vec<Spot<A>>
+    /// What lies under the pointer, was pressed and not let go, and has the keyboard.
+    hot: Option<A>
+    held: Option<A>
+    focus: Option<A>
+    /// The keyboard chose the focus, so it is shown.
+    by_key: bool
+    pointer: Option<(f32, f32)>
+    /// Where the caret of the field with the focus is: for the host's `set_text_caret`.
+    caret: Option<(f32, f32, f32)>
+}
+
+pub fn Pen.new<A>() -> Pen<A> {
+    Pen {
+        slots: []
+        at: 0u64
+        layer: 0u16
+        clip: rect(0.0, 0.0, 0.0, 0.0)
+        outer: []
+        spots: []
+        hot: .None
+        held: .None
+        focus: .None
+        by_key: false
+        pointer: .None
+        caret: .None
+    }
+}
+
+/// Start the screen anew. It is `w` by `h` units.
+pub fn Pen.begin<A>(mut p: Pen<A>, w: f32, h: f32) {
+    p.at = 0u64
+    p.layer = 0u16
+    p.clip = rect(0.0, 0.0, w, h)
+    p.outer.clear()
+    p.spots.clear()
+    p.caret = .None
+}
+
+/// The screen is whole: what it no longer has is hidden. True when the
+/// pointer now lies over something else, so that the screen shows it once it
+/// is drawn again.
+pub fn Pen.end<A: std.Eq + std.Clone>(mut p: Pen<A>, mut t: ovel.core.Tree) -> bool requires p.outer.len() == 0u64 {
+    for k in p.at..p.slots.len() { t.set_visible(p.slots[k].id, false) }
+    let was = p.hot.clone()
+    p.hot = p.under()
+    was != p.hot
+}
+
+/// How many nodes the last screen used.
+pub fn Pen.used<A>(p: Pen<A>) -> u64 { p.at }
+
+/// The next node, as one of this sort.
+fn Pen.take<A>(mut p: Pen<A>, mut t: ovel.core.Tree, sort: Sort) -> u32 {
+    let k = p.at
+    p.at = k + 1u64
+    if k == p.slots.len() {
+        let id = t.add_node(ovel.core.NO_NODE, sort.kind(), p.layer, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
+        p.slots.push(Slot { id, sort, layer: p.layer, inner: 0u16 })
+        return id
+    }
+    let s = p.slots[k]
+    if s.sort != sort || s.layer != p.layer {
+        t.recast(s.id, sort.kind(), p.layer)
+        p.slots[k] = Slot { sort, layer: p.layer, ..s }
+    }
+    t.set_visible(s.id, true)
+    s.id
+}
+
+/// A box.
+pub fn Pen.fill<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, how: Paint) {
+    let id = p.take(mut t, .Fill)
+    let _ = t.set_rect(id, r.x, r.y, r.w, r.h)
+    t.set_bg(id, how.color)
+    t.set_edge(id, how.edge)
+    t.set_sheen(id, how.sheen)
+    t.set_radius(id, std.f32.min(how.radius, 0.5 * std.f32.min(r.w, r.h)))
+}
+
+/// A shadow: a box that fades over `reach` units inside its edges.
+pub fn Pen.soft<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, color: u32, reach: f32) {
+    let id = p.take(mut t, .Soft)
+    let _ = t.set_rect(id, r.x, r.y, r.w, r.h)
+    t.set_bg(id, color)
+    t.set_soft(id, reach)
+}
+
+/// The image `image` of the host's `draw_list.images`, stretched over `r`.
+pub fn Pen.picture<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, image: u32, radius: f32) {
+    let id = p.take(mut t, .Picture)
+    let _ = t.set_rect(id, r.x, r.y, r.w, r.h)
+    t.set_fg(id, 0x000000FFu32)
+    t.set_image(id, image)
+    t.set_radius(id, radius)
+}
+
+/// A shape whose corners are in units from the corner of `r`.
+pub fn Pen.shape<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, path: ovel.path.Path, color: u32) {
+    let id = p.take(mut t, .Shape)
+    let _ = t.set_rect(id, r.x, r.y, r.w, r.h)
+    t.set_path(id, path)
+    t.set_fg(id, color)
+}
+
+/// An icon from SVG path data on a square of `view` units, drawn with a line
+/// `line` of those wide, or filled for 0.
+pub fn Pen.icon<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect, data: str, view: f32, line: f32, color: u32) {
+    let path = ovel.path.Path.new()
+    path.comes_back()
+    path.svg(data, view, view, r.w, r.h, line)
+    p.shape(mut t, r, path, color)
+}
+
+/// What is drawn until `unclip` is cut off at `r`, and so are its spots.
+pub fn Pen.clip_to<A>(mut p: Pen<A>, mut t: ovel.core.Tree, r: ovel.layout.Rect) {
+    let k = p.at
+    let id = p.take(mut t, .Clip)
+    let _ = t.set_rect(id, r.x, r.y, r.w, r.h)
+    // A layer lies above the one its clip is in.
+    if p.slots[k].inner <= p.layer { p.slots[k].inner = t.add_scroll_layer(id) }
+    p.outer.push((p.layer, p.clip))
+    p.layer = p.slots[k].inner
+    p.clip = shared(p.clip, r)
+}
+
+pub fn Pen.unclip<A>(mut p: Pen<A>) requires p.outer.len() > 0u64 {
+    let n = p.outer.len() - 1u64
+    let (layer, clip) = p.outer[n]
+    p.outer.truncate(n)
+    p.layer = layer
+    p.clip = clip
+}
+
+// ------------------------------------------------------------------ text
+
+/// How many times its font's own size a text of `size` is.
+fn times(t: ovel.core.Tree, f: u64, size: f32) -> f32 { std.f32.min(size * t.unit_px / t.fonts[f].base, ovel.core.MAX_TEXT_SIZE) }
+
+/// How wide `s` is.
+pub fn width(t: ovel.core.Tree, s: str, how: Type) -> f32 {
+    let f = t.face(how.face)
+    let b = std.bytes.of_str(s)
+    let n = ovel.text.count_chars(b, 0u64, b.len()).to_f32()
+    t.fonts[f].run_w(b, 0u64, b.len()) * times(t, f, how.size) + n * how.track * how.size
+}
+
+/// `s`, or as much of it as fits `how.room` with "…" at its end.
+pub fn fitted(t: ovel.core.Tree, s: str, how: Type) -> str {
+    if how.room <= 0.0 || width(t, s, how) <= how.room { return s.clone() }
+    let f = t.face(how.face)
+    let b = std.bytes.of_str(s)
+    let left = (how.room - width(t, "…", how)) / times(t, f, how.size)
+    if left <= 0.0 { return "…" }
+    let to = t.fonts[f].pos_at(b, 0u64, b.len(), left)
+    // The nearest place may lie half a letter past the room.
+    while to > 0u64 && t.fonts[f].x_at(b, 0u64, to) > left { to = ovel.text.prev_char(b, to) }
+    while to > 0u64 && b[to - 1u64] == 32u8 { to = to - 1u64 }
+    "${std.text.from_utf8_lossy(b[0u64..to])}…"
+}
+
+/// One line of text, its left, middle or right at `x` and its middle at
+/// `mid`. Gives back how wide it is.
+pub fn Pen.text<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, mid: f32, s: str, how: Type) -> f32 {
+    let shown = fitted(t, s, how)
+    let w = width(t, shown, how)
+    if shown.is_empty() { return 0.0 }
+    let left = match how.side { .Left => x, .Center => x - 0.5 * w, .Right => x - w }
+    let f = t.face(how.face)
+    let k = times(t, f, how.size)
+    let top = mid + MIDDLE * how.size - t.fonts[f].metrics_at(k).0 / t.fonts[f].zoom - t.fonts[f].pad
+    if how.track == 0.0 {
+        p.run(mut t, left, top, std.bytes.of_str(shown), f, k, how.color)
+        return w
+    }
+    let b = std.bytes.of_str(shown)
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < b.len() {
+        let next = ovel.text.next_char(b, i)
+        let at = left + t.fonts[f].x_at(b, 0u64, i) * k + n.to_f32() * how.track * how.size
+        if b[i] != 32u8 { p.run(mut t, at, top, b[i..next], f, k, how.color) }
+        i = next
+        n = n + 1u64
+    }
+    w
+}
+
+/// A text node for `b` with its first letter at `x`.
+fn Pen.run<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, top: f32, b: [u8], f: u64, k: f32, color: u32) {
+    let id = p.take(mut t, .Text)
+    let (w, h) = (t.fonts[f].box_w_at(b, k) + 1.0, t.fonts[f].box_h_at(1u64, k))
+    let _ = t.set_rect(id, x - t.fonts[f].pad, top, w, h)
+    t.set_mono(id, f == ovel.core.FONT_MONO)
+    t.set_face(id, if f == ovel.core.FONT_MONO { ovel.core.FONT_UI } else { f })
+    t.set_text_size(id, k)
+    t.set_fg(id, color)
+    t.set_text_bytes(id, b)
+}
+
+/// Text over as many lines as it needs in a width of `w`, each `line` high,
+/// from `y` down. Gives back how high it is. `most` lines are drawn, the last
+/// one with "…" if there are more.
+pub fn Pen.lines<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, line: f32, most: u64, s: str, how: Type) -> f32 {
+    let f = t.face(how.face)
+    let b = std.bytes.of_str(s)
+    let rows: Vec<ovel.text.WrapLine> = []
+    t.fonts[f].wrap_into(b, w / times(t, f, how.size), mut rows)
+    let n = std.num.min(rows.len(), most)
+    for i in 0u64..n {
+        let from = rows[i].start.to_u64()
+        let to = if i + 1u64 == n && n < rows.len() { b.len() } else { from + rows[i].len.to_u64() }
+        let _ = p.text(mut t, x, y + (i.to_f32() + 0.5) * line, std.text.from_utf8_lossy(b[from..to]), Type { room: w, ..how })
+    }
+    n.to_f32() * line
+}
+
+// ------------------------------------------------------------------ presses
+
+/// A press on `r` means `act`. Spots that lie over each other: the last one counts.
+pub fn Pen.spot<A>(mut p: Pen<A>, r: ovel.layout.Rect, move act: A, name: str) { p.spot_as(r, move act, name, .Pointer, true) }
+
+/// `spot` with a cursor of its own, and out of Tab's way without `tab`.
+pub fn Pen.spot_as<A>(mut p: Pen<A>, r: ovel.layout.Rect, move act: A, name: str, cursor: ovel.host.CursorShape, tab: bool) {
+    let place = shared(r, p.clip)
+    if place.w <= 0.0 || place.h <= 0.0 { return }
+    p.spots.push(Spot { place, act, name: name.clone(), cursor, tab })
+}
+
+/// The spot at a point.
+pub fn Pen.find<A>(p: Pen<A>, x: f32, y: f32) -> Option<u64> {
+    let k = p.spots.len()
+    while k > 0u64 {
+        k = k - 1u64
+        if holds(p.spots[k].place, x, y) { return .Some(k) }
+    }
+    .None
+}
+
+fn Pen.under<A: std.Eq + std.Clone>(p: Pen<A>) -> Option<A> {
+    let .Some((x, y)) = p.pointer else { return .None }
+    let .Some(k) = p.find(x, y) else { return .None }
+    .Some(p.spots[k].act.clone())
+}
+
+/// The cursor for where the pointer is.
+pub fn Pen.cursor<A>(p: Pen<A>) -> ovel.host.CursorShape {
+    let .Some((x, y)) = p.pointer else { return .Default }
+    let .Some(k) = p.find(x, y) else { return .Default }
+    p.spots[k].cursor
+}
+
+/// The pointer is here, or `.None` once it left. True when it lies over
+/// something else now: draw the screen again.
+pub fn Pen.point<A: std.Eq + std.Clone>(mut p: Pen<A>, at: Option<(f32, f32)>) -> bool {
+    p.pointer = at
+    let was = p.hot.clone()
+    p.hot = p.under()
+    was != p.hot
+}
+
+/// The button went down. What lies there waits for the release, and has the
+/// focus from now on.
+pub fn Pen.press<A: std.Eq + std.Clone>(mut p: Pen<A>) -> Option<A> {
+    p.held = p.under()
+    p.focus = p.held.clone()
+    p.by_key = false
+    p.held.clone()
+}
+
+/// The button was let go: what was pressed, if the pointer is still over it.
+pub fn Pen.release<A: std.Eq + std.Clone>(mut p: Pen<A>) -> Option<A> {
+    let was = p.held.clone()
+    p.held = .None
+    if was == p.under() { was } else { .None }
+}
+
+/// Move the focus to the next spot that Tab stops at, or the one before.
+pub fn Pen.tab<A: std.Eq + std.Clone>(mut p: Pen<A>, back: bool) {
+    p.by_key = true
+    let n = p.spots.len()
+    let at: Option<u64> = .None
+    for k in 0u64..n { if p.focus == .Some(p.spots[k].act.clone()) { at = .Some(k) } }
+    for step in 1u64..=n {
+        let k = match at {
+            .Some(i) => if back { (i + n - step) % n } else { (i + step) % n }
+            .None => if back { n - step } else { step - 1u64 }
+        }
+        if p.spots[k].tab {
+            p.focus = .Some(p.spots[k].act.clone())
+            return
+        }
+    }
+    p.focus = .None
+}
+
+/// Where the spot with the focus is, to bring it into view.
+pub fn Pen.focused_place<A: std.Eq + std.Clone>(p: Pen<A>) -> Option<ovel.layout.Rect> {
+    for s in p.spots { if p.focus == .Some(s.act.clone()) { return .Some(s.place) } }
+    .None
+}
+
+pub fn Pen.is_hot<A: std.Eq + std.Clone>(p: Pen<A>, act: A) -> bool { p.hot == .Some(act.clone()) }
+pub fn Pen.is_held<A: std.Eq + std.Clone>(p: Pen<A>, act: A) -> bool { p.held == .Some(act.clone()) && p.is_hot(act) }
+pub fn Pen.is_focused<A: std.Eq + std.Clone>(p: Pen<A>, act: A) -> bool { p.focus == .Some(act.clone()) }
+/// Whether `act` has the focus and the keyboard gave it, so that it shows a ring.
+pub fn Pen.is_ringed<A: std.Eq + std.Clone>(p: Pen<A>, act: A) -> bool { p.by_key && p.is_focused(act) }

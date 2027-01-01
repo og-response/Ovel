@@ -795,6 +795,37 @@ pub fn Tree.add_node(
     id
 }
 
+/// Make node `id` one of `kind` in layer `layer_id`, as if it had just been
+/// added there: no size, no text, no colors, and none of what was set on it.
+/// Its place among the others stays. For a view that draws something else
+/// with the nodes it has, as `ovel.pen` does; no other may hold the id, as a
+/// layer that it clips, or a parent, still counts on it.
+pub fn Tree.recast(mut t: Tree, id: u32, kind: u8, layer_id: u16)
+    requires id.to_u64() < t.kinds.len() && layer_id.to_u64() < t.layers.len() && kind != KIND_MARKS && t.kinds[id.to_u64()] != KIND_MARKS
+{
+    let i = id.to_u64()
+    t.set_text_size(id, 1.0)
+    t.set_inks(id, [])
+    t.set_text_bytes(id, [])
+    if t.kinds[i] == KIND_GLASS { t.set_blur(id, 0.0) }
+    if (t.flags[i] & FLAG_VISIBLE) == 0u8 { t.alpha_gen = t.alpha_gen + 1u64 }
+    let waits = t.flags[i] & FLAG_DIRTY
+    t.kinds[i] = kind
+    t.layer_ids[i] = layer_id
+    t.flags[i] = FLAG_VISIBLE | waits | (if kind == KIND_BUTTON { FLAG_FOCUSABLE } else { 0u8 })
+    t.x[i] = 0.0
+    t.y[i] = 0.0
+    t.w[i] = 0.0
+    t.h[i] = 0.0
+    t.bg[i] = 0u32
+    t.fg[i] = 0u32
+    t.radius[i] = 0.0
+    t.sheen[i] = 0u8
+    t.faces[i] = 0u8
+    t.opacity[i] = 1.0
+    mark_dirty(mut t, id)
+}
+
 /// Paint node `from` and those added after it right after node `after`: over
 /// it, and under what was over it until now. A view that needs more rows later
 /// calls this once it added them, so a menu or a popup made before them stays

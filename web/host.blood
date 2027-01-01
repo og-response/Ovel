@@ -32,6 +32,8 @@ pub extern service Page {
     fn text_into(mut out: [u8]) = "ovel_web_text_into"
     fn present(px: [u32], x: i32, y: i32, w: i32, h: i32) = "ovel_web_present"
     fn now() -> f64 = "ovel_web_now"
+    fn later(ms: i32) = "ovel_web_later"
+    fn zone(at: f64) -> i32 = "ovel_web_zone"
     fn title(s: [u8]) = "ovel_web_title"
     fn cursor(shape: i32) = "ovel_web_cursor"
     fn caret(x: i32, y: i32, h: i32) = "ovel_web_caret"
@@ -79,7 +81,7 @@ pub enum Event {
     /// What any window tells.
     Ui(ovel.host.Event)
     /// The address changed by the browser's Back or Forward: the path with
-    /// its query, such as `/builds/7?tab=log`.
+    /// its query and its `#` part, such as `/builds/7?tab=log#errors`.
     Path(str)
     /// The answer to `ask`. `status` is 0 when the server was not reached.
     Reply { id: u32, status: u32, body: Vec<u8> }
@@ -276,6 +278,17 @@ fn turn_bytes(src: [u32], mut dst: [u32]) requires src.len() == dst.len() {
     for i in 0u64..src.len() { dst[i] = src[i].swap_bytes() }
 }
 
+/// Take a turn in `ms` milliseconds, though nothing came: for a clock, or a
+/// time that is left. The last call counts.
+pub fn WebHost.wake_in(w: WebHost, ms: u32) needs { Page } {
+    let _ = w
+    Page.later(std.num.min(ms, 86400000u32).to_i32())
+}
+
+/// How far the visitor's clock was ahead of UTC at a time, in minutes. The
+/// time is in milliseconds since 1970.
+pub fn zone_minutes(at: i64) -> i32 needs { Page } { Page.zone(at.to_f64()) }
+
 /// What the tab says.
 pub fn WebHost.set_title(w: WebHost, title: str) needs { Page } {
     let _ = w
@@ -352,7 +365,7 @@ pub fn asset(name: str) -> Option<Vec<u8>> needs { Page } {
     if n < 0i32 { .None } else { .Some(bytes(n)) }
 }
 
-/// The page's address on its site, with the query.
+/// The page's address on its site, with the query and what follows a `#`.
 pub fn path() -> str needs { Page } { text(Page.path()) }
 
 /// Change the address without loading the page again. With `replace` it takes

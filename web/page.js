@@ -322,7 +322,8 @@ const assets = new Map();
 const read = (ptr, len) => decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0));
 const poke = (ptr, v) => new DataView(memory.buffer).setInt32(ptr >>> 0, v, true);
 const CURSORS = ["default", "pointer", "text", "ew-resize", "ns-resize"];
-const where = () => location.pathname + location.search;
+const where = () => location.pathname + location.search + location.hash;
+let alarm = 0;
 
 const page = {
   ovel_web_info(w, h, s, dark) {
@@ -346,6 +347,11 @@ const page = {
     view.putImageData(new ImageData(new Uint8ClampedArray(memory.buffer, ptr >>> 0, len * 4), w, h), x, y);
   },
   ovel_web_now: () => performance.now(),
+  ovel_web_later(ms) {
+    clearTimeout(alarm);
+    alarm = setTimeout(wake, ms);
+  },
+  ovel_web_zone: (at) => -new Date(at).getTimezoneOffset(),
   ovel_web_title(ptr, len) { document.title = read(ptr, len); },
   ovel_web_cursor(shape) { canvas.style.cursor = CURSORS[shape] ?? "default"; },
   ovel_web_caret(x, y, h) {

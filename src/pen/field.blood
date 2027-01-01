@@ -1,0 +1,288 @@
+/// A text field for the pen: the text, its caret and its selection. Lines do
+/// not wrap; a longer one moves under the caret. What is around it, a box, a
+/// label or a hint, is the app's.
+namespace ovel.pen
+
+/// How a field is drawn.
+@derive(Copy, Eq, Show)
+pub struct FieldLook {
+    face: u64 = 0u64
+    size: f32 = 15.0
+    /// From one line to the next.
+    line: f32 = 24.0
+    ink: u32 = 0x000000FFu32
+    muted: u32 = 0x777777FFu32
+    /// Behind what is selected.
+    select: u32 = 0x1F62EE40u32
+    caret: u32 = 0x1F62EEFFu32
+    focused: bool = false
+}
+
+pub struct Field {
+    ed: ovel.text.TextEditor
+    /// Each character is shown as a dot, and nothing can be copied.
+    secret: bool
+    /// The part that is seen starts here.
+    dx: f32
+    dy: f32
+    /// Where Up and Down aim for, across shorter lines; below 0 until the caret moved.
+    goal: f32
+    /// The caret moved: the next time it is drawn, it is brought into view.
+    follow: bool
+    place: ovel.layout.Rect
+    look: FieldLook
+    /// What the last press took, which a drag goes on by: 1 characters, 2
+    /// words, 3 lines; and where it was.
+    unit: u32
+    unit_at: u64
+}
+
+/// A field with `text` in it, on one line or on many.
+pub fn Field.new(text: str, many: bool) -> Field {
+    let ed = ovel.text.TextEditor.new(text)
+    ed.single_line = !many
+    Field { ed, secret: false, dx: 0.0, dy: 0.0, goal: -1.0, follow: true, place: rect(0.0, 0.0, 0.0, 0.0), look: FieldLook {}, unit: 1u32, unit_at: 0u64 }
+}
+
+/// A field for a password.
+pub fn Field.hidden() -> Field { Field { secret: true, ..Field.new("", false) } }
+
+/// What was typed, without what an input method has not finished.
+pub fn Field.content(f: Field) -> str { f.ed.content() }
+
+/// Put `text` in place of what is there, which cannot be undone.
+pub fn Field.set(mut f: Field, text: str) {
+    let many = !f.ed.single_line
+    f.ed = ovel.text.TextEditor.new(text)
+    f.ed.single_line = !many
+    f.follow = true
+    f.goal = -1.0
+    f.dx = 0.0
+    f.dy = 0.0
+}
+
+/// The start of the line that byte `at` is in, and its end.
+fn line_at(b: [u8], at: u64) -> (u64, u64) {
+    let lo = at
+    while lo > 0u64 && b[lo - 1u64] != 10u8 { lo = lo - 1u64 }
+    let hi = at
+    while hi < b.len() && b[hi] != 10u8 { hi = hi + 1u64 }
+    (lo, hi)
+}
+
+fn breaks(b: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for c in b { if c == 10u8 { n = n + 1u64 } }
+    n
+}
+
+/// How many lines there are.
+pub fn Field.line_count(f: Field) -> u64 { breaks(f.ed.text) + 1u64 }
+
+const DOT: str = "•"
+
+/// Bytes `lo` to `hi` as they are shown.
+fn Field.shown(f: Field, lo: u64, hi: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if !f.secret {
+        for c in f.ed.text[lo..hi] { out.push(c) }
+        return out
+    }
+    for _ in 0u64..ovel.text.count_chars(f.ed.text, lo, hi) { for c in std.bytes.of_str(DOT) { out.push(c) } }
+    out
+}
+
+/// How far into its line byte `at` is.
+fn Field.x_of(f: Field, t: ovel.core.Tree, at: u64) -> f32 {
+    let (lo, _) = line_at(f.ed.text, at)
+    let b = f.shown(lo, at)
+    let face = t.face(f.look.face)
+    t.fonts[face].run_w(b, 0u64, b.len()) * times(t, face, f.look.size)
+}
+
+/// The place in the line from `lo` to `hi` that is nearest to `x`.
+fn Field.at_x(f: Field, t: ovel.core.Tree, lo: u64, hi: u64, x: f32) -> u64 {
+    let face = t.face(f.look.face)
+    let b = f.shown(lo, hi)
+    let to = t.fonts[face].pos_at(b, 0u64, b.len(), x / times(t, face, f.look.size))
+    if !f.secret { return lo + to }
+    let n = to / DOT.len()
+    let at = lo
+    for _ in 0u64..n { at = ovel.text.next_char(f.ed.text, at) }
+    at
+}
+
+/// The text of `f` in `r`, with `hint` while there is none. One line lies in
+/// the middle of `r`, many start at its top.
+pub fn Pen.field<A>(mut p: Pen<A>, mut t: ovel.core.Tree, mut f: Field, r: ovel.layout.Rect, hint: str, look: FieldLook) {
+    f.place = r
+    f.look = look
+    let n = f.line_count()
+    let cursor = f.ed.cursor
+    let row = breaks(f.ed.text[0u64..cursor])
+    let x = f.x_of(t, cursor)
+    if f.follow {
+        f.follow = false
+        // A little room beside the caret, so that the next letter is seen.
+        f.dx = std.f32.max(std.f32.min(f.dx, x), x + 2.0 - r.w)
+        if !f.ed.single_line {
+            let top = row.to_f32() * look.line
+            f.dy = std.f32.max(std.f32.min(f.dy, top), top + look.line - r.h)
+        }
+    }
+    let over = std.f32.max(n.to_f32() * look.line - r.h, 0.0)
+    f.dy = if f.ed.single_line { 0.0 } else { std.f32.clamp(f.dy, 0.0, over) }
+    let y0 = if f.ed.single_line { r.y + 0.5 * (r.h - look.line) } else { r.y - f.dy }
+    p.clip_to(mut t, r)
+    if f.ed.text.len() == 0u64 {
+        let _ = p.text(mut t, r.x, y0 + 0.5 * look.line, hint, .{ face: look.face, size: look.size, color: look.muted, room: r.w })
+    }
+    let (from, to) = (std.num.min(cursor, f.ed.anchor), std.num.max(cursor, f.ed.anchor))
+    let lo: u64 = 0u64
+    for i in 0u64..n {
+        let (_, hi) = line_at(f.ed.text, lo)
+        let y = y0 + i.to_f32() * look.line
+        if y + look.line > r.y && y < r.y + r.h {
+            if look.focused && from < to && from <= hi && to > lo {
+                let a = f.x_of(t, std.num.max(from, lo))
+                // A line that is taken with its break shows a little more.
+                let b = if to > hi { f.x_of(t, hi) + 6.0 } else { f.x_of(t, to) }
+                p.fill(mut t, rect(r.x + a - f.dx, y, b - a, look.line), .{ color: look.select })
+            }
+            let marked = f.ed.mark_len > 0u64 && f.ed.mark_at >= lo && f.ed.mark_at <= hi
+            if marked {
+                let a = f.x_of(t, f.ed.mark_at)
+                let b = f.x_of(t, std.num.min(f.ed.mark_at + f.ed.mark_len, hi))
+                p.fill(mut t, rect(r.x + a - f.dx, y + look.line - 3.0, b - a, 1.5), .{ color: look.caret })
+            }
+            p.bytes(mut t, r.x - f.dx, y + 0.5 * look.line, f.shown(lo, hi), .{ face: look.face, size: look.size, color: look.ink })
+        }
+        lo = std.num.min(hi + 1u64, f.ed.text.len())
+    }
+    if look.focused {
+        let h = std.f32.min(look.size * 1.35, look.line)
+        let at = rect(r.x + x - f.dx, y0 + row.to_f32() * look.line + 0.5 * (look.line - h), 1.5, h)
+        if from == to { p.fill(mut t, at, .{ color: look.caret }) }
+        p.caret = .Some((std.f32.clamp(at.x, r.x, r.x + r.w), std.f32.clamp(at.y, r.y, r.y + r.h), h))
+    }
+    p.unclip()
+}
+
+/// A line of text that is known to fit, from its bytes.
+pub fn Pen.bytes<A>(mut p: Pen<A>, mut t: ovel.core.Tree, x: f32, mid: f32, b: [u8], how: Type) {
+    if b.len() == 0u64 { return }
+    let f = t.face(how.face)
+    let k = times(t, f, how.size)
+    p.run(mut t, x, mid + MIDDLE * how.size - t.fonts[f].metrics_at(k).0 / t.fonts[f].zoom - t.fonts[f].pad, b, f, k, how.color)
+}
+
+fn Field.moved(mut f: Field, t: ovel.core.Tree) {
+    f.follow = true
+    f.goal = f.x_of(t, f.ed.cursor)
+}
+
+/// A letter, or what was pasted.
+pub fn Field.on_text(mut f: Field, t: ovel.core.Tree, s: str) {
+    f.ed.insert(s)
+    f.moved(t)
+}
+
+/// The unfinished text of an input method, `""` once it ends.
+pub fn Field.set_marked(mut f: Field, t: ovel.core.Tree, s: str, lo: u64, hi: u64) {
+    f.ed.set_marked(s, lo, hi)
+    f.moved(t)
+}
+
+/// A key, as `ovel.controls.TextInput.on_key` takes it.
+pub fn Field.on_key(mut f: Field, t: ovel.core.Tree, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    let (lo, hi) = line_at(f.ed.text, f.ed.cursor)
+    let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
+    if !(up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN) {
+        let had = if f.secret { f.ed.cursor == f.ed.anchor } else { true }
+        // A password stays where it is: no copy of it leaves the field.
+        if f.secret && !had && is_taking(key, mods) { return .Done }
+        let r = ovel.controls.edit_key(mut f.ed, key, mods, lo, hi)
+        if r.took() { f.moved(t) }
+        return r
+    }
+    if f.ed.single_line || (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_ALT)) != 0u8 { return .Ignored }
+    let extend = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
+    let steps = if page { std.num.max((f.place.h / f.look.line).to_u64(), 2u64) - 1u64 } else { 1u64 }
+    let line = (lo, hi)
+    for _ in 0u64..steps {
+        if up && line.0 > 0u64 {
+            line = line_at(f.ed.text, line.0 - 1u64)
+        } else if !up && line.1 < f.ed.text.len() {
+            line = line_at(f.ed.text, line.1 + 1u64)
+        }
+    }
+    let (a, b) = line
+    let goal = if f.goal < 0.0 { f.x_of(t, f.ed.cursor) } else { f.goal }
+    f.goal = goal
+    // Past the first or the last line the caret goes to the end of the text.
+    let to = if a == lo { if up { 0u64 } else { f.ed.text.len() } } else { f.at_x(t, a, b, goal) }
+    f.ed.place(to, extend)
+    f.follow = true
+    if a == lo { f.goal = f.x_of(t, to) }
+    .Done
+}
+
+/// The keys that put the selection on the clipboard.
+fn is_taking(key: u32, mods: u8) -> bool {
+    let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    (ctrl && (key == 99u32 || key == 67u32 || key == 120u32 || key == 88u32 || key == ovel.input.KEY_INSERT)) || (shift && !ctrl && key == ovel.input.KEY_DELETE)
+}
+
+/// The place in the text under a point of the screen.
+fn Field.at_point(f: Field, t: ovel.core.Tree, px: f32, py: f32) -> u64 {
+    let n = f.line_count()
+    let row = if f.ed.single_line { 0u64 } else { std.num.min(std.f32.max((py - f.place.y + f.dy) / f.look.line, 0.0).to_u64(), n - 1u64) }
+    let line = line_at(f.ed.text, 0u64)
+    for _ in 0u64..row { line = line_at(f.ed.text, line.1 + 1u64) }
+    f.at_x(t, line.0, line.1, px - f.place.x + f.dx)
+}
+
+/// A press in the field: `clicks` is 2 for a word and 3 for a line, and with
+/// `extend` the selection reaches up to there.
+pub fn Field.on_press(mut f: Field, t: ovel.core.Tree, px: f32, py: f32, clicks: u32, extend: bool) {
+    f.unit = if extend { 1u32 } else { std.num.clamp(clicks, 1u32, 3u32) }
+    f.ed.place(f.at_point(t, px, py), extend)
+    f.unit_at = f.ed.cursor
+    if f.unit > 1u32 { f.take_units(f.unit_at) }
+    f.moved(t)
+}
+
+/// The pointer that pressed the field is here now.
+pub fn Field.on_drag(mut f: Field, t: ovel.core.Tree, px: f32, py: f32) {
+    let at = f.at_point(t, px, py)
+    if f.unit == 1u32 { f.ed.place(at, true) } else { f.take_units(at) }
+    f.moved(t)
+}
+
+/// Select whole words or lines from where the press was up to `at`.
+fn Field.take_units(mut f: Field, at: u64) {
+    let (a, b) = (std.num.min(at, f.unit_at), std.num.max(at, f.unit_at))
+    let (lo, hi) = if f.unit == 2u32 && !f.secret {
+        f.ed.select_word(a)
+        let lo = std.num.min(f.ed.cursor, f.ed.anchor)
+        f.ed.select_word(b)
+        (lo, std.num.max(f.ed.cursor, f.ed.anchor))
+    } else {
+        (line_at(f.ed.text, a).0, std.num.min(line_at(f.ed.text, b).1 + 1u64, f.ed.text.len()))
+    }
+    let back = at < f.unit_at
+    f.ed.place(if back { hi } else { lo }, false)
+    f.ed.place(if back { lo } else { hi }, true)
+}
+
+/// The wheel over the field. False when there is nothing more that way.
+pub fn Field.on_wheel(mut f: Field, dy: f32) -> bool {
+    if f.ed.single_line { return false }
+    let over = std.f32.max(f.line_count().to_f32() * f.look.line - f.place.h, 0.0)
+    let to = std.f32.clamp(f.dy + dy, 0.0, over)
+    if to == f.dy { return false }
+    f.dy = to
+    true
+}

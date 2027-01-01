@@ -820,7 +820,7 @@ pub fn TextInput.caret_at(ti: TextInput, t: ovel.core.Tree) -> Option<(f32, f32,
 
 /// Ctrl or Cmd with a letter, and the older Insert and Delete keys.
 /// `.Ignored` for anything else.
-priv fn TextInput.shortcut(mut ti: TextInput, key: u32, mods: u8) -> KeyReply {
+fn shortcut(mut ed: ovel.text.TextEditor, key: u32, mods: u8) -> KeyReply {
     let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
     let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
     // Ctrl with Alt is AltGr on many keyboards, and types a letter.
@@ -829,21 +829,71 @@ priv fn TextInput.shortcut(mut ti: TextInput, key: u32, mods: u8) -> KeyReply {
     let copy = ctrl && (k == 99u32 || (k == ovel.input.KEY_INSERT && !shift))
     let cut = (ctrl && k == 120u32) || (shift && !ctrl && k == ovel.input.KEY_DELETE)
     if copy || cut {
-        let s = ti.ed.selected()
+        let s = ed.selected()
         // With nothing selected the clipboard keeps what it has.
         if s.is_empty() { return .Done }
         if copy { return .Copy(s) }
-        ti.ed.delete_selection()
+        ed.delete_selection()
         return .Cut(s)
     }
     if (ctrl && k == 118u32) || (shift && !ctrl && k == ovel.input.KEY_INSERT) { return .Paste }
     if !ctrl { return .Ignored }
     if k == 97u32 {
-        ti.ed.select_all()
+        ed.select_all()
     } else if k == 122u32 && !shift {
-        let _ = ti.ed.undo()
+        let _ = ed.undo()
     } else if k == 121u32 || k == 122u32 {
-        let _ = ti.ed.redo()
+        let _ = ed.redo()
+    } else {
+        return .Ignored
+    }
+    .Done
+}
+
+/// What a key does to the text of any field, as `TextInput.on_key` lists it,
+/// but for the keys that go by lines: Up, Down and the page keys. The line
+/// with the caret starts at byte `lo` and ends at `hi`. `.Ignored` leaves the
+/// text and the caret as they are.
+pub fn edit_key(mut ed: ovel.text.TextEditor, key: u32, mods: u8, lo: u64, hi: u64) -> KeyReply {
+    let r = shortcut(mut ed, key, mods)
+    if r.took() { return r }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let ctrl = (mods & ovel.input.MOD_CTRL) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let cmd = (mods & ovel.input.MOD_META) != 0u8
+    let word = (ctrl || alt) && !(ctrl && alt) && !cmd
+    let plain = !ctrl && !cmd
+    let back = key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_LEFT || key == ovel.input.KEY_HOME
+    let line_end = if back { lo } else { hi }
+    if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        if word {
+            ed.delete_word(back)
+        } else if cmd {
+            if ed.cursor == ed.anchor { ed.place(line_end, true) }
+            ed.delete_selection()
+        } else if ctrl {
+            return .Ignored
+        } else if back {
+            ed.backspace()
+        } else {
+            ed.delete_forward()
+        }
+    } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
+        if word {
+            ed.move_word(back, shift)
+        } else if cmd {
+            ed.place(line_end, shift)
+        } else if ctrl {
+            return .Ignored
+        } else if back {
+            ed.move_left(shift)
+        } else {
+            ed.move_right(shift)
+        }
+    } else if key == ovel.input.KEY_HOME || key == ovel.input.KEY_END {
+        ed.place(if plain { line_end } else if back { 0u64 } else { ed.text.len() }, shift)
+    } else if key == ovel.input.KEY_ENTER && !ed.single_line && plain {
+        ed.insert("\n")
     } else {
         return .Ignored
     }
@@ -868,17 +918,9 @@ priv fn TextInput.shortcut(mut ti: TextInput, key: u32, mods: u8) -> KeyReply {
 /// and the page keys are left to the host (`.Ignored`).
 pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> KeyReply {
     if focused != ti.box_id { return .Ignored }
-    let r = ti.shortcut(key, mods)
-    if r.took() {
-        ti.after_edit(mut t)
-        return r
-    }
     let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
     let ctrl = (mods & ovel.input.MOD_CTRL) != 0u8
-    let alt = (mods & ovel.input.MOD_ALT) != 0u8
     let cmd = (mods & ovel.input.MOD_META) != 0u8
-    let word = (ctrl || alt) && !(ctrl && alt) && !cmd
-    let plain = !ctrl && !cmd
     let li = ti.line_of(ti.ed.cursor)
     let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
     if up || key == ovel.input.KEY_DOWN || key == ovel.input.KEY_PAGE_DOWN {
@@ -895,42 +937,9 @@ pub fn TextInput.on_key(mut ti: TextInput, mut t: ovel.core.Tree, focused: u32, 
         if jump { ti.after_edit(mut t) } else { ti.refresh(mut t) }
         return .Done
     }
-    let back = key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_LEFT || key == ovel.input.KEY_HOME
-    let line_end = ti.pos_at(t, li, if back { 0.0 } else { 1.0e30 })
-    if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
-        if word {
-            ti.ed.delete_word(back)
-        } else if cmd {
-            if ti.ed.cursor == ti.ed.anchor { ti.ed.place(line_end, true) }
-            ti.ed.delete_selection()
-        } else if ctrl {
-            return .Ignored
-        } else if back {
-            ti.ed.backspace()
-        } else {
-            ti.ed.delete_forward()
-        }
-    } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
-        if word {
-            ti.ed.move_word(back, shift)
-        } else if cmd {
-            ti.ed.place(line_end, shift)
-        } else if ctrl {
-            return .Ignored
-        } else if back {
-            ti.ed.move_left(shift)
-        } else {
-            ti.ed.move_right(shift)
-        }
-    } else if key == ovel.input.KEY_HOME || key == ovel.input.KEY_END {
-        ti.ed.place(if plain { line_end } else if back { 0u64 } else { ti.ed.text.len() }, shift)
-    } else if key == ovel.input.KEY_ENTER && !ti.ed.single_line && plain {
-        ti.ed.insert("\n")
-    } else {
-        return .Ignored
-    }
-    ti.after_edit(mut t)
-    .Done
+    let r = edit_key(mut ti.ed, key, mods, ti.pos_at(t, li, 0.0), ti.pos_at(t, li, 1.0e30))
+    if r.took() { ti.after_edit(mut t) }
+    r
 }
 
 /// The byte whose caret position is nearest to the screen point (`px`,
