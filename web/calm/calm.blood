@@ -1,0 +1,56 @@
+/// The components of the calm look in a browser. The screen itself is
+/// `src/demo/calm.blood`; here it only meets the page. Its address can say
+/// what to show: `?page=recipes&data=worst&theme=night`.
+namespace ovel_web_calm
+
+pub struct App {
+    web: ovel_web.WebHost
+    s: ovel.calm_demo.Screen
+}
+
+fn font(name: str, size: f32) -> ovel.font.Font needs { ovel_web.Page } {
+    let .Some(data) = ovel_web.asset(name) else { return ovel.font.Font.bitmap() }
+    ovel.font.Font.from_ttf(move data, size) ?? ovel.font.Font.bitmap()
+}
+
+fn open_app() -> App needs { ovel_web.Page } {
+    let web = ovel_web.WebHost.open(0xF2F2F6FFu32)
+    web.host.tree.set_zoom(1.0)
+    web.host.tree.set_fonts(font("/Inter-Regular.ttf", 15.0), font("/JetBrainsMonoNL-Regular.ttf", 13.0))
+    web.host.tree.set_heading_fonts(font("/Inter-SemiBold.ttf", 15.0), font("/Inter-SemiBold.ttf", 60.0))
+    web.set_title("Ovel, the calm look")
+    let s = ovel.calm_demo.open(mut web.host, web.dark, true)
+    let at = ovel_web.path().split("?")
+    if at.len() == 2u64 { s.set(at[1u64]) }
+    App { web, s }
+}
+
+fn App.turn(mut a: App) -> bool needs { ovel_web.Page } {
+    let events = a.web.poll()
+    a.s.gentle = a.web.gentle
+    a.s.step(a.web.elapsed())
+    for e in events {
+        let .Ui(said) = e else { continue }
+        match a.s.on_event(mut a.web.host, said) {
+            .Copy(text) => a.web.set_clipboard(text)
+            .Paste => { if a.web.clipboard() is .Some(text) { let _ = a.s.on_event(mut a.web.host, .Text(text)) } }
+            .Nothing => {}
+        }
+        // What the next event meets is what this one left.
+        a.s.draw(mut a.web.host)
+    }
+    a.s.draw(mut a.web.host)
+    a.web.set_text_caret(a.s.caret())
+    // The counts on the page go on, once a second.
+    a.web.wake_in(1000u32)
+    a.web.frame() || a.s.moves()
+}
+
+@export("ovel_web_start")
+pub fn start() -> u64 needs { ovel_web.Page } { std.hot.box_new(open_app()) }
+
+@export("ovel_web_turn")
+pub fn turn(app: u64) -> u32 needs { ovel_web.Page } {
+    let more = std.hot.with_box_mut(app) { mut a: App => a.turn() }
+    if more { 1u32 } else { 0u32 }
+}

@@ -483,7 +483,9 @@ Typing goes through a field of the page's own that lies under the caret (`set_te
 
 `ask` sends a request and its answer comes as a `Reply` event, `listen` opens a stream of events, `go` and `path` are the address and its history, and `keep` and `kept` a small store. An address has to be on the page's own site, and text of the app is never read as HTML. The page needs only `script-src 'self' 'wasm-unsafe-eval'` and `connect-src 'self'` of its Content-Security-Policy. A module that stops shows a message and a button that loads the page again.
 
-`web/demo/` is a log of 100,000 lines in a page; `web/demo/build.sh` builds it.
+`gentle` is true while the system asks for less motion, and follows it, and `elapsed` is the time since the last turn. `page.js` belongs to the host it came with: take both from one version of Ovel.
+
+`web/demo/` is a log of 100,000 lines in a page; `web/demo/build.sh` builds it. `web/calm/` has every component of [the calm look](#the-calm-look) with good data and with the worst; `web/calm/build.sh` builds that one.
 
 ## A whole app
 
@@ -493,15 +495,57 @@ Typing goes through a field of the page's own that lies under the caret (`set_te
 
 For an app whose screens follow from its state. `Pen.begin`, then draw the whole screen with `fill`, `text`, `lines`, `icon`, `picture`, `clip_to` and the rest, then `Pen.end`. The pen gives each call the node that the same call had in the last frame and writes only what differs, so the frame after a change repaints what changed, as with a tree that is kept by hand.
 
-`spot` says that a rect does something: what it does is a value of the app's own type, with a name. The pen answers which spot is under the pointer, held, or has the focus, and `tab` goes through them in the order they were drawn, also those that are scrolled out of sight.
+`spot` says that a rect does something: what it does is a value of the app's own type, with a name. The pen answers which spot is under the pointer, held, or has the focus, and `tab` goes through them in the order they were drawn, also those that are scrolled out of sight. Two spots with the same act are two stops for Tab. `hold` keeps a rect to itself and does nothing, as a button that is off does, so that no press falls through to what lies below. What is drawn after `over` is a layer of its own, such as a menu: Tab stays in it. The pointer still reaches what lies below, so draw a spot first that covers the page and closes the layer.
 
-`Field` is a text field for it, on one line or on many, with the keys, the undo and the selection of `TextInput`. A `hidden` one shows dots and gives nothing to copy.
+Motion needs no objects of its own. `ease(act, way, to, secs)` gives the value between where it was and `to`, `slide` the same for a place, and `turn` the angle of something that goes round. Call `step` with the seconds since the last frame before `begin`, and draw again while `moves` is true. A change in the middle goes on from where it is, and after a press of a key it is there at once. With `gentle` set, nothing slides or turns; colors still fade. A window does not know yet whether the system asks for that, so an app sets it itself; a web page has it from `WebHost.gentle`.
+
+Text is shown as text: characters that are not seen but change what is, such as those that turn the direction around, join letters or are icons of Ovel's own, are left out, and a text is read only as far as it can be seen, so 10 MB in one line cost no more than a line. `seen` gives what is shown. `near` says which of many rows are in sight, so a list of thousands draws as much as a window holds.
+
+`Field` is a text field for it, on one line or on many, with the keys, the undo and the selection of `TextInput`. A `hidden` one shows dots and gives nothing to copy, and its words are not told by the word keys either. It takes as much as it has room for, and shows its beginning while it has no focus.
 
 ### The calm look
 
-[`src/pen/calm.blood`](../src/pen/calm.blood)
+[`src/pen/calm.blood`](../src/pen/calm.blood) and the files beside it
 
-Parts for a pen in one look, light and dark: white cards on a quiet ground, one large phrase, and a light from above in the color of the state. `Look` has the colors; `card`, `button`, `round`, `segments`, `entry`, `tile`, `ring` and `badge` are the small parts, `day` shows what ran when as bars, and `legs` the steps of one thing with the time they took. A state is never told by its color alone.
+Parts for a pen in one look, light and dark: white cards on a quiet ground, one large phrase, and a light from above in the color of the state. `Look.light()` and `Look.night()` have the colors. Every part is a function that draws into a rect or at a place, and those whose height depends on the data give back where they end.
+
+| File | Parts |
+| --- | --- |
+| [`calm`](../src/pen/calm.blood) | `card`, `button`, `action`, `round`, `segments`, `entry`, `tile`, `ring`, `badge` |
+| [`page`](../src/pen/page.blood) | `column`, `page_light`, `header`, `hero`, `heading`, `page_bar` |
+| [`cards`](../src/pen/cards.blood) | `titled`, a card with a title and a link; `notice`, what needs someone, with one or two buttons; `empty` and `nothing`; `quote`, lines of a log; `rule` |
+| [`rows`](../src/pen/rows.blood) | `row`, with a tile, a sign or letters, a value, a state, a ring and a button; `avatar`; `fact`, a label with its value and a link |
+| [`time`](../src/pen/time.blood) | `day`, what ran when as bars; `lanes`, the same for several with an axis; `legs`, the steps of one thing with the time they took; `dials`, rings of what runs |
+| [`forms`](../src/pen/forms.blood) | `labelled`, a field with its name and what is wrong; `icon_picker`, `color_picker`; `part_card`, one step of several that can be edited; `form_end`, the button and what the save said |
+| [`over`](../src/pen/over.blood) | `menu`, of an account; `pill`, a note above the page; `refusal`, why something did not work |
+| [`art`](../src/pen/art.blood) | `Art`, the pictures of the lights and the tiles, made once; `TILE_ICONS`, `TILE_HUES` |
+
+```blood
+fn draw(mut h: ovel.host.HeadlessHost, mut p: ovel.pen.Pen<Act>, k: ovel.calm.Look, art: ovel.calm.Art, dt: f32) {
+    let (w, tall) = h.size()
+    p.step(dt)
+    p.tall = tall
+    p.begin()
+    ovel.calm.page_light(mut p, mut h.tree, art, .Good, 0.0, w)
+    let (x, wide) = ovel.calm.column(w)
+    let y = ovel.calm.hero(mut p, mut h.tree, k, x, 24.0, wide, .{ big: "All in order", rest: "3 baking" }) + 24.0
+    let card = ovel.pen.rect(x, y, wide, ovel.calm.card_height(1u64))
+    let top = ovel.calm.titled(mut p, mut h.tree, k, card, "Last batches", .Some(("See all", Act.All)))
+    ovel.calm.row(mut p, mut h.tree, k, ovel.pen.rect(x, top, wide, ovel.calm.ROW_H), .{ title: "Rye loaf", note: "4 steps", value: "Came out well", when: "08:10", state: .Some(.Good) }, .Some(Act.Open(0)), .Some(.{ label: "Bake", act: Act.Bake(0) }))
+    let _ = p.end(mut h.tree)
+}
+```
+
+What a press means comes back from `Pen.release` and `Pen.on_key` as the app's own value, here an `Act`.
+
+- A state is never told by its color alone: a sign or a word goes with it. Every text has a contrast of 4.5 to 1, by day and at night.
+- Buttons, rows, tiles and links take a press on at least 44 by 44. The steps, bars and lines of a log are smaller, so give the same way by a button or a link too.
+- A time that goes on every second, such as "2:41 left", does not shake what stands after it: say `counts` in the `Hero`, `Dial`, `Row`, `Leg` or `Lane` that has it. Leave it out for one that changes once a minute.
+- `action` is a button that works: while it does, it keeps the width it has and takes no second press.
+- Words that come from someone, such as a name, cannot put a sign of Ovel's own, a second line or another direction into the page. What is too long ends in `…`, and a part never draws out of its rect.
+- On a window less than 720 wide the header goes over two lines; the parts need no less than 320.
+
+To see all of them: `blood run ovel_gallery.main --release -- --calm-window` opens the pages in a window, `-- --calm DIR` writes them as pictures, and `web/calm/` has them for a browser. Its address says what to show, such as `?page=recipes&data=worst&theme=night`. The pages themselves are [`src/demo/calm.blood`](../src/demo/calm.blood).
 
 ### A log
 

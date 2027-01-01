@@ -48,6 +48,7 @@ pub extern service Page {
     fn ask(id: i32, method: [u8], path: [u8], body: [u8]) -> i32 = "ovel_web_ask"
     fn listen(id: i32, path: [u8]) -> i32 = "ovel_web_listen"
     fn hush(id: i32) = "ovel_web_hush"
+    fn gentle() -> i32 = "ovel_web_gentle"
 }
 
 // Event kinds and what `a` to `e` hold, as in page.js. Pixels, not units.
@@ -65,6 +66,7 @@ const EV_THEME: i32 = 14i32
 const EV_SCROLL: i32 = 16i32
 const EV_LOST: i32 = 17i32
 const EV_MARKED: i32 = 18i32
+const EV_GENTLE: i32 = 19i32
 const EV_PATH: i32 = 32i32
 const EV_REPLY: i32 = 33i32
 const EV_LINE: i32 = 34i32
@@ -96,6 +98,9 @@ pub struct WebHost {
     host: ovel.host.HeadlessHost
     /// The system's theme is dark.
     dark: bool
+    /// The visitor asked the system for less motion: for `Pen.gentle`. It is
+    /// kept up to date by `poll`.
+    gentle: bool
     /// The page has the keyboard focus.
     focused: bool
     /// The next `present` copies the whole frame, not only its damage.
@@ -123,6 +128,7 @@ pub fn WebHost.open(clear_rgba: u32) -> WebHost needs { Page } {
     WebHost {
         host
         dark: dark != 0i32
+        gentle: Page.gentle() != 0i32
         focused: true
         full: true
         shown_cursor: .Default
@@ -217,6 +223,8 @@ priv fn WebHost.take(mut w: WebHost, at: u64, mut out: Vec<Event>) needs { Page 
     } else if kind == EV_THEME {
         w.dark = a != 0i32
         out.push(.Ui(.Theme { dark: w.dark }))
+    } else if kind == EV_GENTLE {
+        w.gentle = a != 0i32
     } else if kind == EV_PATH {
         out.push(.Path(text(a)))
     } else if kind == EV_REPLY {
@@ -228,13 +236,16 @@ priv fn WebHost.take(mut w: WebHost, at: u64, mut out: Vec<Event>) needs { Page 
     }
 }
 
+/// The seconds since the last `frame`, and no more than one slow frame takes:
+/// for what the app moves itself, such as `Pen.step`, before it calls `frame`.
+pub fn WebHost.elapsed(w: WebHost) -> f32 needs { Page } { std.f32.clamp(((Page.now() - w.last_ms) / 1000.0).to_f32(), 0.0, MAX_STEP_S) }
+
 /// Step the host by the time since the last frame and show what changed.
 /// True when the page should call again for the next one: give it back from
 /// `ovel_web_turn`.
 pub fn WebHost.frame(mut w: WebHost) -> bool needs { Page } {
-    let now = Page.now()
-    let dt = std.f32.clamp(((now - w.last_ms) / 1000.0).to_f32(), 0.0, MAX_STEP_S)
-    w.last_ms = now
+    let dt = w.elapsed()
+    w.last_ms = Page.now()
     if w.host.needs_frame() { let _ = w.host.step_frame(dt) }
     w.present()
     w.host.needs_frame()

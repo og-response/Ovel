@@ -1,0 +1,181 @@
+/// What a page is made of: its column, the light from above, its header, the
+/// one large phrase that says how things are, and a heading.
+namespace ovel.calm
+
+/// The column of a page in a window `w` wide: where it starts, and how wide
+/// it is. A phone has less room beside it.
+pub fn column(w: f32) -> (f32, f32) {
+    let m: f32 = if w < 720.0 { 16.0 } else { 40.0 }
+    let wide = std.f32.clamp(w - 2.0 * m, 1.0, 1480.0)
+    ((0.5 * (w - wide)).round(), wide)
+}
+
+const LIGHT_TALL: f32 = 400.0
+const LIGHT_S: f32 = 0.28
+
+/// The light at the top of a page `w` wide, in the color of how things are.
+/// Draw it first. When that changes, one light becomes the other.
+pub fn page_light<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, art: Art, s: State, y: f32, w: f32) {
+    let r = ovel.pen.rect(0.0, y, w, LIGHT_TALL)
+    // The one that is now lies below, and the last one goes away over it.
+    p.picture(mut t, r, art.light(s), 0.0)
+    let now = place_of(s).to_u32()
+    for i in 0u32..4u32 {
+        let k = p.ease_page(.Light(i), if i == now { 1.0 } else { 0.0 }, LIGHT_S)
+        if i == now || k <= 0.0 || art.lights.is_empty() { continue }
+        p.veil = k
+        p.picture(mut t, r, art.lights[i.to_u64() % art.lights.len()], 0.0)
+        p.veil = 1.0
+    }
+}
+
+/// The bar at the right that shows how far down a page is: `tall` is its
+/// whole height, `scroll` how much of it is above a window of `w` by `h`.
+pub fn page_bar<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: f32, h: f32, tall: f32, scroll: f32) {
+    if !(tall > h + 0.5) || h <= 60.0 { return }
+    let thumb = std.f32.max(h * h / tall, 40.0)
+    let at = std.f32.clamp(scroll / (tall - h), 0.0, 1.0) * (h - thumb)
+    p.fill(mut t, ovel.pen.rect(w - 8.0, at + 3.0, 5.0, thumb - 6.0), .{ color: (k.ink & 0xFFFFFF00u32) | 0x4Cu32, radius: 2.5 })
+}
+
+/// What the top of a page says.
+@derive(Eq, Show)
+pub struct Header {
+    /// The app's mark, SVG path data on 24 units, drawn with a line `line` of
+    /// those wide or filled for 0; and its name.
+    mark: str = ""
+    line: f32 = 0.0
+    name: str = ""
+    /// Below the first pages: a button back stands in place of the mark, and
+    /// then where one is, in one part or two.
+    deep: bool = false
+    here: str = ""
+    more: str = ""
+    /// The first pages, and which of them this one belongs to.
+    pages: Vec<str> = []
+    on: Option<u64> = .None
+    /// The letters of who is signed in, or "" for no one.
+    letters: str = ""
+}
+
+pub struct HeaderActs<A> {
+    back: A
+    pages: Vec<A>
+    account: A
+}
+
+/// Whether the pages get a line of their own.
+fn is_folded(t: ovel.core.Tree, h: Header, w: f32) -> bool { w < 820.0 || 0.5 * (w - segments_width(t, h.pages, 18.0)) < 190.0 }
+
+/// How high `header` is in a column of `w`.
+pub fn header_height(t: ovel.core.Tree, h: Header, w: f32) -> f32 { if !h.pages.is_empty() && is_folded(t, h, w) { 118.0 } else { 64.0 } }
+
+/// The header of a page in the column from `x`, `w` wide, with its upper
+/// edge at `y`. Gives back where the page goes on.
+pub fn header<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: Header, acts: HeaderActs<A>) -> f32 requires h.pages.len() == acts.pages.len() {
+    let mid = y + 42.0
+    let folded = is_folded(t, h, w)
+    let some = !h.pages.is_empty()
+    let account = if h.letters.is_empty() { 0.0 } else { 60.0 }
+    let room = if folded || !some { w - account } else { 0.5 * (w - segments_width(t, h.pages, 18.0)) - 20.0 }
+    if h.deep {
+        round(mut p, mut t, k, x, mid, 44.0, ICON_BACK, "", acts.back.clone(), "Back", .Glass)
+        let (here, more) = (one_line(h.here), one_line(h.more))
+        let first = if more.is_empty() { here } else { "$here," }
+        // The second part is the nearer one, so the first leaves it some room.
+        let left = std.f32.max(room - 56.0, 1.0)
+        let need = if more.is_empty() { 0.0 } else { std.f32.min(ovel.pen.width(t, more, plain(0u32)) + 4.0, 0.45 * left) }
+        let n = p.text(mut t, x + 56.0, mid, first, ovel.pen.Type { room: std.f32.max(left - need, 1.0), ..strong(k.ink) })
+        if !more.is_empty() && left - n > 28.0 { let _ = p.text(mut t, x + 60.0 + n, mid, more, ovel.pen.Type { room: left - n - 4.0, ..plain(k.ink) }) }
+    } else {
+        let at = if h.mark.is_empty() { x } else { x + 36.0 }
+        if !h.mark.is_empty() { p.icon(mut t, ovel.pen.rect(x, mid - 13.0, 26.0, 26.0), h.mark, 24.0, h.line, k.ink) }
+        let _ = p.text(mut t, at, mid, one_line(h.name), .{ face: STRONG, size: HEADING, color: k.ink, track: -0.02, room: std.f32.max(room - (at - x), 1.0) })
+    }
+    // Tab goes through them as they are read: across, and then down.
+    if account > 0.0 && (folded || !some) { round(mut p, mut t, k, x + w - 44.0, mid, 44.0, "", h.letters, acts.account.clone(), "Your account", .Glass) }
+    if some {
+        let how = SegmentsLook { room: w }
+        let wide = segments_width_as(t, h.pages, how)
+        let _ = segments_as(mut p, mut t, k, x + 0.5 * (w - wide), if folded { mid + 54.0 } else { mid }, h.pages, h.on, acts.pages, how)
+        if account > 0.0 && !folded { round(mut p, mut t, k, x + w - 44.0, mid, 44.0, "", h.letters, acts.account.clone(), "Your account", .Glass) }
+    }
+    if some && folded { y + 118.0 } else { y + 64.0 }
+}
+
+/// One large phrase, with a line above it and one below.
+@derive(Eq, Show)
+pub struct Hero {
+    above: str = ""
+    big: str
+    /// Below: the part that counts, and the rest, which is quiet.
+    strong: str = ""
+    rest: str = ""
+    /// The last number of `strong` or `rest` goes on every second, such as in
+    /// "2:41 left"; not for one that changes once a minute.
+    counts: bool = false
+}
+
+/// The least size of the large phrase. A longer one goes over up to three lines.
+const HERO_LEAST: f32 = 30.0
+
+/// What the page is about, in the middle of the column. The phrase gets
+/// smaller until it fits. Gives back where the page goes on.
+pub fn hero<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, h: Hero) -> f32 {
+    let cx = x + 0.5 * w
+    let _ = p.text(mut t, cx, y + 35.0, one_line(h.above), .{ color: k.quiet, side: .Center, room: w })
+    let big = named(h.big)
+    let size: f32 = if w < 820.0 { 44.0 } else { HERO }
+    let how = ovel.pen.Type { face: ovel.core.FONT_TITLE, size, color: k.ink, side: .Center, track: -0.035, room: w }
+    let wide = ovel.pen.width(t, big, how)
+    if wide > w { size = size * w / wide * 0.998 }
+    let low = y
+    if size >= HERO_LEAST {
+        let _ = p.text(mut t, cx, y + 79.0, big, ovel.pen.Type { size, ..how })
+    } else {
+        let tall = p.lines(mut t, cx, y + 58.0, w, 36.0, 3u64, big, ovel.pen.Type { size: HERO_LEAST, ..how })
+        low = y + tall - 42.0
+    }
+    let (first, rest) = (one_line(h.strong), one_line(h.rest))
+    let more = (rest.strip_prefix("·") ?? rest).trim().clone()
+    if first.is_empty() && more.is_empty() { return low + 118.0 }
+    let (a, b) = (ovel.pen.Type { counts: h.counts, ..strong(k.ink) }, ovel.pen.Type { counts: h.counts, ..plain(k.quiet) })
+    let tail = if first.is_empty() || more.is_empty() { more.clone() } else { " · $more" }
+    let (n, m) = (ovel.pen.width(t, first, a), ovel.pen.width(t, tail, b))
+    if n + m <= w {
+        let at = cx - 0.5 * (n + m)
+        let _ = p.text(mut t, at, low + 125.0, first, a)
+        let _ = p.text(mut t, at + n, low + 125.0, tail, b)
+        return low + 142.0
+    }
+    // On a phone the two parts go below each other.
+    let end = low + 125.0
+    if !first.is_empty() {
+        let _ = p.text(mut t, cx, end, first, ovel.pen.Type { side: .Center, room: w, ..a })
+        end = end + 22.0
+    }
+    if !more.is_empty() {
+        let _ = p.text(mut t, cx, end, more, ovel.pen.Type { side: .Center, room: w, ..b })
+        end = end + 22.0
+    }
+    end - 5.0
+}
+
+/// The title of a page that is a list or a form, with a button at its right
+/// for what can be added; on a phone a long title keeps its line and the
+/// button goes below. Gives back where the page goes on.
+pub fn heading<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, title: str, add: Option<(str, A)>) -> f32 {
+    let how = ovel.pen.Type { face: ovel.core.FONT_TITLE, size: 34.0, color: k.ink, track: -0.03 }
+    let what = named(title)
+    let .Some((label, act)) = add else {
+        let _ = p.text(mut t, x, y + 50.0, what, ovel.pen.Type { room: w, ..how })
+        return y + 88.0
+    }
+    let look = ButtonLook { kind: .Main, h: TOUCH, pad: 20.0, most: w }
+    let bw = button_width(t, label, "", look)
+    let beside = std.f32.max(w - bw - 20.0, 1.0)
+    let below = ovel.pen.width(t, what, how) > beside && beside < 260.0
+    let _ = p.text(mut t, x, y + 50.0, what, ovel.pen.Type { room: if below { w } else { beside }, ..how })
+    let _ = button(mut p, mut t, k, if below { x } else { x + w - bw }, if below { y + 102.0 } else { y + 50.0 }, label, "", act.clone(), look)
+    if below { y + 140.0 } else { y + 88.0 }
+}

@@ -13,7 +13,7 @@ const encoder = new TextEncoder();
 
 // Event kinds, as in host.blood.
 const RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, KEY = 7, TEXT = 8, IME = 9, SCALE = 10, LEAVE = 11;
-const FOCUS = 13, THEME = 14, SCROLL = 16, LOST = 17, MARKED = 18, PATH = 32, REPLY = 33, LINE = 34, LINK = 35;
+const FOCUS = 13, THEME = 14, SCROLL = 16, LOST = 17, MARKED = 18, GENTLE = 19, PATH = 32, REPLY = 33, LINE = 34, LINK = 35;
 const SHIFT = 1, CTRL = 2, ALT = 4, META = 8;
 // Events wait here for the app, and texts beside them in the same order.
 const queue = [];
@@ -394,9 +394,11 @@ const page = {
   ovel_web_ask: (id, m, mn, p, pn, b, bn) => ask(id, read(m, mn), read(p, pn), read(b, bn)),
   ovel_web_listen: (id, p, pn) => listen(id, read(p, pn)),
   ovel_web_hush: hush,
+  ovel_web_gentle: () => (less.matches ? 1 : 0),
 };
 
 const night = matchMedia("(prefers-color-scheme: dark)");
+const less = matchMedia("(prefers-reduced-motion: reduce)");
 const start = async () => {
   const names = (canvas.dataset.assets ?? "").split(/\s+/).filter(Boolean);
   const bytes = async (path) => {
@@ -415,6 +417,7 @@ const start = async () => {
   app = wasm.ovel_web_start();
   assets.clear();
   night.addEventListener("change", () => say(THEME, night.matches ? 1 : 0));
+  less.addEventListener("change", () => say(GENTLE, less.matches ? 1 : 0));
   addEventListener("popstate", () => say(PATH, put(where())));
   addEventListener("focus", () => say(FOCUS, 1));
   addEventListener("blur", () => say(FOCUS, 0));

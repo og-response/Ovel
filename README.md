@@ -97,6 +97,12 @@ Organza is retained too. In its own scenes Ovel's median frame is 2.8Ã— to 16.6Ã
   </tr>
 </table>
 
+And for a whole app: [the calm look](docs/guide.md#the-calm-look), pages that are drawn from their state, by day and at night, in a window and in a browser.
+
+<p align="center">
+  <a href="docs/guide.md#the-calm-look"><img src="docs/images/calm.webp" width="840" alt="Two pages of a made-up bakery in the calm look. By day: the phrase Oven 2 stopped under a red light, and cards of what needs someone. At night: three ovens with bars of what they baked since 06:00."></a>
+</p>
+
 ## Quick start
 
 With [Blood](https://github.com/anomalyco/blood) 0.0.30:

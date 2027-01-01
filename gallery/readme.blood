@@ -465,6 +465,7 @@ fn draw_readme(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
         let fb = render(page, 2.0, move fonts).fb
         std.sys.Fs.write("${dir}/${name}.${fb.width}x${fb.height}.rgba", rgba(fb, 32.0))?
     }
+    if calm_pair()? is .Some(fb) { std.sys.Fs.write("${dir}/calm.${fb.width}x${fb.height}.rgba", rgba(fb, 32.0))? }
     let r = race(move Pair { name: "color", ours: kinds[0u64].ours, theirs: kinds[0u64].theirs }, sheet_fonts()?)
     let file = std.sys.Fs.open("${dir}/race.${r.s.fb.width}x${r.s.fb.height}.rgba", .Truncate)?
     // The end comes first: where the picture does not move, it shows that.

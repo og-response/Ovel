@@ -1,0 +1,93 @@
+/// The pages of the calm look, which `src/demo/calm.blood` draws: as
+/// pictures, and in a window where everything can be pressed.
+namespace ovel_gallery
+
+const CALM_PAGES: [str; 6] = ["today", "ovens", "recipes", "recipe", "batch", "parts"]
+
+/// The fonts of the calm look at the sizes it has them most.
+fn calm_fonts() -> Option<Fonts> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(ui) = font("Inter-Regular.ttf", 15.0)? else { return .None }
+    let .Some(mono) = font("JetBrainsMonoNL-Regular.ttf", 13.0)? else { return .None }
+    let .Some(strong) = font("Inter-SemiBold.ttf", 15.0)? else { return .None }
+    let .Some(title) = font("Inter-SemiBold.ttf", 60.0)? else { return .None }
+    .Some(Fonts { ui, mono, strong, title })
+}
+
+/// A page `w` and `h` units large at `zoom`; `query` says which one, as in the
+/// address of `web/calm`.
+fn calm_page(query: str, w: f32, h: f32, zoom: f32, move fonts: Fonts) -> ovel.host.HeadlessHost {
+    let host = ovel.host.HeadlessHost.new(ovel.host.WindowSpec { width: (w * zoom).to_u32(), height: (h * zoom).to_u32(), clear_rgba: 0xFFu32, transparent_glass: false })
+    host.tree.set_zoom(zoom)
+    fonts.wear(mut host.tree)
+    let s = ovel.calm_demo.open(mut host, false, false)
+    s.set(query)
+    s.draw(mut host)
+    let _ = host.step_frame(0.0)
+    host
+}
+
+/// Every page in light and at night, as wide as a desk and as a phone.
+fn draw_calm(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    for name in CALM_PAGES {
+        for theme in ["light", "night"] {
+            let .Some(wide) = calm_fonts()? else { return }
+            std.sys.Fs.write("${dir}/gallery-calm-$name-$theme.ppm", ppm(calm_page("page=$name&theme=$theme", 1440.0, 900.0, 1.0, move wide).fb))?
+            let .Some(small) = calm_fonts()? else { return }
+            std.sys.Fs.write("${dir}/gallery-calm-$name-$theme-phone.ppm", ppm(calm_page("page=$name&theme=$theme", 390.0, 844.0, 2.0, move small).fb))?
+        }
+    }
+    std.sys.Stdio.eprintln("wrote the pages of the calm look to ${dir}")
+}
+
+/// Two pages side by side for the README: one by day, one at night.
+fn calm_pair() -> Option<ovel.render.FrameBuffer> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(day) = calm_fonts()? else { return .None }
+    let .Some(night) = calm_fonts()? else { return .None }
+    let a = calm_page("page=today&theme=light", 560.0, 700.0, 1.5, move day)
+    let b = calm_page("page=ovens&theme=night", 560.0, 700.0, 1.5, move night)
+    let (w, h) = (a.fb.width, a.fb.height)
+    let both = ovel.render.FrameBuffer.new(2u32 * w, h, 0xFFu32)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            both.pixels[(2u32 * y * w + x).to_u64()] = a.fb.pixels[(y * w + x).to_u64()]
+            both.pixels[(2u32 * y * w + w + x).to_u64()] = b.fb.pixels[(y * w + x).to_u64()]
+        }
+    }
+    .Some(both)
+}
+
+/// Open the pages in a window and run until the user closes it. False when
+/// there is no window.
+fn run_calm(move fonts: Fonts) -> bool needs { ovel_window.Native } {
+    let spec = ovel.host.WindowSpec { width: 1200u32, height: 800u32, clear_rgba: 0xF2F2F6FFu32, transparent_glass: false }
+    let .Some(window) = ovel_window.WindowHost.open(spec, "Ovel, the calm look") else { return false }
+    window.set_min_size(320u32, 320u32)
+    fonts.wear(mut window.host.tree)
+    let s = ovel.calm_demo.open(mut window.host, false, true)
+    s.draw(mut window.host)
+    let _ = window.frame()
+    let last = std.perf.now_ns()
+    loop {
+        let events = window.poll(true)
+        let now = std.perf.now_ns()
+        s.step((now - last).to_f32() / 1.0e9)
+        last = now
+        for e in events {
+            if e is .CloseRequest {
+                window.close()
+                return true
+            }
+            match s.on_event(mut window.host, e) {
+                .Copy(text) => { let _ = window.set_clipboard(text) }
+                .Paste => { if window.clipboard() is .Some(text) { let _ = s.on_event(mut window.host, .Text(text)) } }
+                .Nothing => {}
+            }
+            // What the next event meets is what this one left.
+            s.draw(mut window.host)
+        }
+        s.draw(mut window.host)
+        window.set_text_caret(s.caret())
+        window.host.ticking = s.moves()
+        let _ = window.frame()
+    }
+}

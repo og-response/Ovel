@@ -1,0 +1,173 @@
+/// Rows of a list in the calm look: something with its picture, its name and
+/// how it is, a person, and a fact.
+namespace ovel.calm
+
+/// What a row starts with.
+@derive(Eq, Show)
+pub enum Lead {
+    Bare
+    /// A tile: its face, from `Art.face`, and its icon.
+    Tile { face: u32, icon: str }
+    /// The sign of a state.
+    Sign(State)
+    /// A sign in the middle of where other rows have a tile.
+    Under(State)
+    /// A round picture of someone: the letters of their name, see `initials`.
+    Letters(str)
+}
+
+/// What a row says.
+@derive(Eq, Show)
+pub struct Row {
+    lead: Lead = .Bare
+    title: str
+    note: str = ""
+    /// At the right: how it is, and when. A sign of the state stands before it.
+    value: str = ""
+    when: str = ""
+    state: Option<State> = .None
+    /// Or a small ring, for how far it is, from 0 to 1.
+    part: Option<f32> = .None
+    /// The last number of `value` or `when` goes on every second, such as in
+    /// "2:41 left"; not for one that changes once a minute.
+    counts: bool = false
+}
+
+/// A button at the end of a row, beside the press on the row itself.
+pub struct RowButton<A> {
+    label: str
+    act: A
+    /// While it is at work it says this, and keeps its width.
+    doing: str = ""
+    busy: bool = false
+    off: bool = false
+}
+
+pub const ROW_H: f32 = 60.0
+
+/// The letters that stand for a name: the first ones of its first word and
+/// its last, and a dash for a name without letters.
+pub fn initials(name: str) -> str {
+    let (first, last) = ("", "")
+    let fresh = true
+    for c in one_line(name).chars() {
+        if is_space(c) {
+            fresh = true
+            continue
+        }
+        // Signs and digits stand for no one, and neither does an emoji.
+        if !fresh || !is_letter(c) { continue }
+        fresh = false
+        let one = ""
+        one.push_char(c)
+        if first.is_empty() { first = one } else { last = one }
+    }
+    if first.is_empty() { return "–" }
+    "${first.upper()}${last.upper()}"
+}
+
+fn is_letter(c: u32) -> bool { (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 0xC0u32 && c < 0x2000u32 && c != 0xD7u32 && c != 0xF7u32 && !(c >= 0x300u32 && c < 0x370u32)) || (c >= 0x2C00u32 && c < 0xE000u32 && !(c >= 0x3000u32 && c < 0x3041u32)) }
+
+/// What lies behind a row that can be pressed, and its press: it answers the
+/// pointer and the keyboard. Draw the row over it.
+pub fn row_back<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, move act: A, name: str) {
+    let d = touch(mut p, act)
+    if d.hover + d.press > 0.0 || d.ring { p.fill(mut t, r, .{ color: thin(k.hover, std.f32.max(d.hover + 0.6 * d.press, if d.ring { 1.0 } else { 0.0 })), radius: 16.0 }) }
+    if d.ring { frame(mut p, mut t, r, 16.0, 2.0, k.accent) }
+    p.spot(r, move act, name)
+}
+
+/// A round picture with letters, `size` wide, around the point.
+pub fn avatar<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, cx: f32, cy: f32, size: f32, letters: str) {
+    p.fill(mut t, ovel.pen.rect(cx - 0.5 * size, cy - 0.5 * size, size, size), .{ color: k.tray, radius: 0.5 * size })
+    let _ = p.text(mut t, cx, cy, letters, .{ face: STRONG, size: SMALL, color: k.ink, side: .Center, room: std.f32.max(size - 10.0, 1.0) })
+}
+
+/// One row on a card: `r` is as wide as the card and `ROW_H` high. A press on
+/// it means `act`, unless there is none. On a phone, where a button takes the
+/// place of what stands at the right, that goes into the line of the note.
+pub fn row<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, w: Row, act: Option<A>, button_: Option<RowButton<A>>) {
+    let title = named(w.title)
+    let (note, value, when) = (one_line(w.note), one_line(w.value), one_line(w.when))
+    if act is .Some(go) {
+        let said = if value.is_empty() { title.clone() } else { "$title, $value" }
+        row_back(mut p, mut t, k, ovel.pen.rect(r.x + 10.0, r.y, r.w - 20.0, r.h), go.clone(), said)
+    }
+    let mid = r.y + 0.5 * r.h
+    let x = r.x + CARD_PAD
+    match w.lead {
+        .Bare => {}
+        .Tile { face, icon } => {
+            tile(mut p, mut t, x, mid - 22.0, 44.0, face, icon)
+            x = x + 58.0
+        }
+        .Sign(s) => {
+            badge(mut p, mut t, k, x + 14.0, mid, s)
+            x = x + 36.0
+        }
+        .Under(s) => {
+            badge(mut p, mut t, k, x + 22.0, mid, s)
+            x = x + 60.0
+        }
+        .Letters(s) => {
+            avatar(mut p, mut t, k, x + 22.0, mid, 44.0, s)
+            x = x + 58.0
+        }
+    }
+    let right = r.x + r.w - CARD_PAD
+    let fold = false
+    if button_ is .Some(b) {
+        fold = r.w < 460.0
+        let how = ButtonLook { h: 36.0, pad: 16.0, off: b.off, most: std.f32.max((if fold { 0.34 } else { 0.4 }) * r.w, TOUCH) }
+        // On a phone the arc alone says that it is at work.
+        let doing = if fold { "" } else if b.doing.is_empty() { b.label.clone() } else { b.doing.clone() }
+        let bw = action_width(t, b.label, doing, "", how)
+        let _ = action(mut p, mut t, k, right - bw, mid, b.label, doing, "", b.act.clone(), b.busy, how)
+        right = right - bw - 20.0
+    }
+    let mark = if w.state is .Some(_) { 22.0 } else if w.part is .Some(_) { 29.0 } else { 0.0 }
+    let (top, low) = if note.is_empty() && !(fold && !value.is_empty()) { (mid, mid) } else { (mid - 9.0, mid + 9.0) }
+    if !fold && !(value.is_empty() && when.is_empty()) {
+        // A name gets at least half of what is there.
+        let most = std.f32.max(0.5 * (right - x) - mark, 1.0)
+        let (a, b) = (ovel.pen.Type { counts: w.counts, ..plain(k.ink) }, ovel.pen.Type { counts: w.counts, ..small(k.quiet) })
+        let vw = std.f32.min(ovel.pen.width(t, value, a), most)
+        let ww = std.f32.min(ovel.pen.width(t, when, b), most)
+        let vy = if when.is_empty() { mid } else { mid - 9.0 }
+        let _ = p.text(mut t, right, vy, value, ovel.pen.Type { side: .Right, room: most + 0.5, ..a })
+        let _ = p.text(mut t, right, if value.is_empty() { mid } else { mid + 9.0 }, when, ovel.pen.Type { side: .Right, room: most + 0.5, ..b })
+        if !value.is_empty() { mark_of(mut p, mut t, k, w, right - vw - 14.0, vy) }
+        right = right - std.f32.max(if value.is_empty() { 0.0 } else { vw + mark }, ww) - 20.0
+    }
+    let room = std.f32.max(right - x, 1.0)
+    let _ = p.text(mut t, x, top, title, ovel.pen.Type { room, ..strong(k.ink) })
+    if fold && !value.is_empty() {
+        if mark > 0.0 { mark_of(mut p, mut t, k, w, x + 8.0, mid + 9.0) }
+        let said = if note.is_empty() { value } else { "$value · $note" }
+        let _ = p.text(mut t, x + mark, mid + 9.0, said, ovel.pen.Type { room: std.f32.max(room - mark, 1.0), ..small(k.quiet) })
+    } else if !note.is_empty() {
+        let _ = p.text(mut t, x, low, note, ovel.pen.Type { room, ..small(k.quiet) })
+    }
+}
+
+/// The sign or the small ring of a row, around the point.
+fn mark_of<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, w: Row, cx: f32, cy: f32) {
+    if w.state is .Some(s) { badge(mut p, mut t, k, cx, cy, s) } else if w.part is .Some(v) { ring(mut p, mut t, k, cx - 3.0, cy, 9.0, 3.0, part_of(v), k.accent) }
+}
+
+pub const FACT_H: f32 = 60.0
+
+/// What something is called and what it is, one below the other on the card
+/// `r`, from `y` down, with a link at the right that leads to it.
+pub fn fact<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, y: f32, label: str, value: str, link: Option<(str, A)>) -> f32 {
+    let room = std.f32.max(r.w - 2.0 * CARD_PAD, 1.0)
+    if link is .Some((name, act)) {
+        let how = ButtonLook { kind: .Link, most: 0.4 * room }
+        let w = button_width(t, name, "", how)
+        let _ = button(mut p, mut t, k, r.x + r.w - CARD_PAD - w, y + 31.0, name, "", act.clone(), how)
+        room = std.f32.max(room - w - 20.0, 1.0)
+    }
+    let _ = p.text(mut t, r.x + CARD_PAD, y + 22.0, named(label), ovel.pen.Type { room, ..strong(k.ink) })
+    let _ = p.text(mut t, r.x + CARD_PAD, y + 41.0, named(value), ovel.pen.Type { room, ..small(k.quiet) })
+    y + FACT_H
+}

@@ -1,0 +1,81 @@
+/// The pictures of the calm look: the light of a page, the faces of its
+/// tiles, and a set of icons, each SVG path data on a square of 24 units that
+/// was drawn for Ovel.
+namespace ovel.calm
+
+pub const ICON_SEARCH: str = "M16.4 16.4L20.5 20.5M4.5 11a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0"
+pub const ICON_PLUS: str = "M12 5v14M5 12h14"
+pub const ICON_BACK: str = "M14.5 6l-6 6 6 6"
+pub const ICON_DOWN: str = "M6 9.5l6 6 6-6"
+pub const ICON_UP: str = "M6 14.5l6-6 6 6"
+pub const ICON_AGAIN: str = "M19.5 12a7.5 7.5 0 1 1 -2.4 -5.5L19.5 8.8M19.5 4v4.8h-4.8"
+pub const ICON_PLAY: str = "M8 5.5v13l10.5-6.5z"
+pub const ICON_STOP: str = "M7 7h10v10h-10z"
+pub const ICON_CLOSE: str = "M6.5 6.5l11 11M17.5 6.5l-11 11"
+pub const ICON_COPY: str = "M9 9h10v10h-10zM5 15v-10h10"
+
+/// What a tile can have on it: what it is called, and the icon.
+pub const TILE_ICONS: [(str, str); 8] = [
+    ("Window", "M5.5 5h13a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-13a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM3.5 10h17"),
+    ("Ring", "M12 4.5c3 0 5 3.2 5 7.5s-2 7.5-5 7.5-5-3.2-5-7.5 2-7.5 5-7.5z"),
+    ("Bars", "M5 19v-6M9.7 19v-11M14.3 19v-8M19 19v-14"),
+    ("Spark", "M12 3.5c.8 5.5 3 7.7 8.5 8.5-5.5.8-7.7 3-8.5 8.5-.8-5.5-3-7.7-8.5-8.5 5.5-.8 7.7-3 8.5-8.5z"),
+    ("Globe", "M3.5 12a8.5 8.5 0 1 0 17 0a8.5 8.5 0 1 0 -17 0M3.5 12h17M12 3.5c5 5 5 12 0 17c-5-5-5-12 0-17"),
+    ("Box", "M12 3.5l8 4.3v8.4l-8 4.3-8-4.3v-8.4zM4 7.8l8 4.3 8-4.3M12 12.1v8.4"),
+    ("Phone", "M8.5 3.5h7a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1 -1.5 1.5h-7a1.5 1.5 0 0 1 -1.5 -1.5v-14a1.5 1.5 0 0 1 1.5 -1.5zM11 17.5h2"),
+    ("Code", "M8.5 7l-5 5 5 5M15.5 7l5 5-5 5"),
+]
+
+/// The colors of a tile: what each is called, its top and its lower edge.
+pub const TILE_HUES: [(str, u32, u32); 8] = [
+    ("Blue", 0x7AA2FFFF, 0x2F5FE8FF),
+    ("Violet", 0xB79BFFFF, 0x7446EAFF),
+    ("Teal", 0x63DCE2FF, 0x12909FFF),
+    ("Graphite", 0x8C8C98FF, 0x3E3E48FF),
+    ("Pink", 0xFF9CCBFF, 0xD83E8CFF),
+    ("Amber", 0xFFC46BFF, 0xE07B12FF),
+    ("Green", 0x7EDC9AFF, 0x1F9A52FF),
+    ("Red", 0xFF9A8BFF, 0xD9452FFF),
+]
+
+/// The pictures of one look, as ids in the host's `draw_list.images`. Make
+/// them once for each look, and give them back with `drop` when it changes.
+pub struct Art {
+    dark: bool
+    /// The light of a page, by `State`.
+    lights: Vec<u32>
+    /// The faces of tiles, by `TILE_HUES`.
+    faces: Vec<u32>
+}
+
+fn add_made(mut images: ovel.image.Images, move made: (u32, u32, Vec<u32>)) -> u32 {
+    let (w, h, px) = move made
+    images.add(w, h, move px)
+}
+
+pub fn Art.make(mut images: ovel.image.Images, k: Look) -> Art {
+    let much: f32 = if k.dark { 0.34 } else { 0.36 }
+    let lights: Vec<u32> = []
+    for (glow, part) in [(0x5FD38CFFu32, 0.85f32), (0xFF6E5AFFu32, 1.0f32), (0x5C93FFFFu32, 0.9f32), (0x9AA0C0FFu32, 0.6f32)] { lights.push(add_made(mut images, light_picture(k.ground, glow, much * part))) }
+    let faces: Vec<u32> = []
+    for (_, top, low) in TILE_HUES { faces.push(add_made(mut images, slope_picture(top, low))) }
+    Art { dark: k.dark, lights, faces }
+}
+
+pub fn Art.drop(mut a: Art, mut images: ovel.image.Images) {
+    for id in a.lights { let _ = images.remove(id) }
+    for id in a.faces { let _ = images.remove(id) }
+    a.lights.clear()
+    a.faces.clear()
+}
+
+fn place_of(s: State) -> u64 { match s { .Good => 0u64, .Bad => 1u64, .Busy => 2u64, .Idle => 3u64 } }
+
+/// The picture of the light for a state.
+pub fn Art.light(a: Art, s: State) -> u32 { if a.lights.is_empty() { ovel.image.NO_IMAGE } else { a.lights[place_of(s) % a.lights.len()] } }
+
+/// The face of a tile in color `i`, of any number: they come again after the last.
+pub fn Art.face(a: Art, i: u64) -> u32 { if a.faces.is_empty() { ovel.image.NO_IMAGE } else { a.faces[i % a.faces.len()] } }
+
+/// The icon of a tile, of any number too.
+pub fn tile_icon(i: u64) -> str { TILE_ICONS[i % TILE_ICONS.len()].1.clone() }

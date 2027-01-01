@@ -1,0 +1,175 @@
+/// Cards of the calm look: one with a title, one for what needs someone, one
+/// that says that there is nothing yet, and what lies on them.
+namespace ovel.calm
+
+/// Where the title of a card ends, and its first row begins.
+pub const CARD_TOP: f32 = 50.0
+
+/// How high a card is that has a title and `n` rows.
+pub fn card_height(n: u64) -> f32 { CARD_TOP + ROW_H * n.to_f32() + 12.0 }
+
+/// A card with a title, and a link that leads to all of what it shows a part
+/// of. Gives back where its first row begins.
+pub fn titled<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, title: str, link: Option<(str, A)>) -> f32 {
+    card(mut p, mut t, k, r)
+    let room = std.f32.max(r.w - 2.0 * CARD_PAD, 1.0)
+    if link is .Some((name, act)) {
+        let how = ButtonLook { kind: .Link, most: 0.5 * room }
+        let w = button_width(t, name, "", how)
+        let _ = button(mut p, mut t, k, r.x + r.w - CARD_PAD - w, r.y + 29.0, name, "", act.clone(), how)
+        room = std.f32.max(room - w - 20.0, 1.0)
+    }
+    let _ = p.text(mut t, r.x + CARD_PAD, r.y + 29.0, named(title), ovel.pen.Type { room, ..strong(k.ink) })
+    r.y + CARD_TOP
+}
+
+/// A thin line across a card, between two things that it holds.
+pub fn rule<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, y: f32) { p.fill(mut t, ovel.pen.rect(r.x + CARD_PAD, y, r.w - 2.0 * CARD_PAD, 1.0), .{ color: k.line }) }
+
+// ------------------------------------------------------------------ notice
+
+/// Something that needs someone: what it is, what is the matter, and when or
+/// why, and up to two things to do about it.
+@derive(Eq, Show)
+pub struct Notice {
+    face: u32
+    icon: str
+    title: str
+    /// What is the matter, in the color of `state`, and more about it.
+    reason: str
+    note: str = ""
+    state: State = .Bad
+    /// What to do next, and something else that can be done, or "".
+    main: str = ""
+    other: str = ""
+    /// The first notice of a page has the filled button, the others do not.
+    loud: bool = true
+}
+
+/// How the buttons of a notice lie: beside the text, below it, or below each
+/// other at full width.
+@derive(Copy, Eq, Show)
+enum Lie { Beside, Below, Stacked }
+
+const NOTICE_BUTTON: ButtonLook = ButtonLook { kind: .Quiet }
+
+fn notice_lie(t: ovel.core.Tree, n: Notice, w: f32) -> (Lie, f32, f32) {
+    let a = if n.main.is_empty() { 0.0 } else { button_width(t, n.main, "", NOTICE_BUTTON) }
+    let b = if n.other.is_empty() { 0.0 } else { button_width(t, n.other, "", NOTICE_BUTTON) }
+    let both = a + b + (if a > 0.0 && b > 0.0 { 16.0 } else { 0.0 })
+    let lie: Lie = if w >= 680.0 && both < 0.55 * w { .Beside } else if both <= w - 2.0 * CARD_PAD { .Below } else { .Stacked }
+    (lie, a, b)
+}
+
+pub fn notice_height(t: ovel.core.Tree, n: Notice, w: f32) -> f32 {
+    let (lie, a, b) = notice_lie(t, n, w)
+    if a + b == 0.0 { return 96.0 }
+    match lie { .Beside => 96.0, .Below => 158.0, .Stacked => if a > 0.0 && b > 0.0 { 214.0 } else { 158.0 } }
+}
+
+/// A card for something that needs someone. `main` and `other` are what its
+/// buttons mean. Gives back where it ends.
+pub fn notice<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, n: Notice, main: A, other: A) -> f32 {
+    let (lie, a, b) = notice_lie(t, n, w)
+    let r = ovel.pen.rect(x, y, w, notice_height(t, n, w))
+    card(mut p, mut t, k, r)
+    tile(mut p, mut t, x + CARD_PAD, y + 22.0, 52.0, n.face, n.icon)
+    let right = x + w - CARD_PAD
+    let taken = if lie == .Beside && a + b > 0.0 { a + b + (if a > 0.0 && b > 0.0 { 16.0 } else { 0.0 }) + 28.0 } else { 0.0 }
+    let room = std.f32.max(w - 88.0 - CARD_PAD - taken, 1.0)
+    let (reason, note) = (one_line(n.reason), one_line(n.note))
+    let bare = reason.is_empty() && note.is_empty()
+    let _ = p.text(mut t, x + 88.0, y + (if bare { 48.0 } else { 36.0 }), named(n.title), .{ face: STRONG, size: HEADING, color: k.ink, room })
+    let did = p.text(mut t, x + 88.0, y + 60.0, reason, ovel.pen.Type { room, ..plain(k.of(n.state)) })
+    let gap: f32 = if did > 0.0 { 4.0 } else { 0.0 }
+    if !note.is_empty() && room - did > 44.0 { let _ = p.text(mut t, x + 88.0 + gap + did, y + 60.0, note, ovel.pen.Type { room: room - did - gap, ..plain(k.quiet) }) }
+    let loud = ButtonLook { kind: if n.loud { .Main } else { .Quiet } }
+    match lie {
+        .Beside | .Below => {
+            let mid = if lie == .Beside { y + 48.0 } else { y + 114.0 }
+            if b > 0.0 { let _ = button(mut p, mut t, k, right - a - b - (if a > 0.0 { 16.0 } else { 0.0 }), mid, n.other, "", other.clone(), NOTICE_BUTTON) }
+            if a > 0.0 { let _ = button(mut p, mut t, k, right - a, mid, n.main, "", main.clone(), loud) }
+        }
+        .Stacked => {
+            let wide = std.f32.max(w - 2.0 * CARD_PAD, 1.0)
+            let mid = y + 114.0
+            if a > 0.0 {
+                let _ = button(mut p, mut t, k, x + CARD_PAD, mid, n.main, "", main.clone(), ButtonLook { room: wide, most: wide, ..loud })
+                mid = mid + 56.0
+            }
+            if b > 0.0 { let _ = button(mut p, mut t, k, x + CARD_PAD, mid, n.other, "", other.clone(), ButtonLook { room: wide, most: wide, ..NOTICE_BUTTON }) }
+        }
+    }
+    r.y + r.h
+}
+
+// ------------------------------------------------------------------ nothing
+
+/// That there is nothing yet, or nothing any more, and the one thing to do.
+@derive(Eq, Show)
+pub struct Empty {
+    title: str
+    more: str = ""
+    /// What the button says, or "" for none.
+    button: str = ""
+}
+
+/// How high the words and the button of `e` are.
+fn empty_body(t: ovel.core.Tree, e: Empty, w: f32) -> (u64, u64, f32) {
+    let a = ovel.pen.lines_in(t, w, 2u64, named(e.title), ovel.pen.Type { size: HEADING, ..strong(0u32) })
+    let b = ovel.pen.lines_in(t, w, 4u64, one_line(e.more), plain(0u32))
+    let words = 26.0 * a.to_f32() + (if b > 0u64 { 4.0 + 22.0 * b.to_f32() } else { 0.0 })
+    (a, b, words + (if e.button.is_empty() { 0.0 } else { 24.0 + 48.0 }))
+}
+
+/// Draw `e` in the middle of `r`, without a card: for a part of one.
+pub fn nothing<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, e: Empty, act: A) {
+    let w = std.f32.clamp(r.w - 2.0 * CARD_PAD, 1.0, 520.0)
+    let (_, b, tall) = empty_body(t, e, w)
+    let cx = r.x + 0.5 * r.w
+    let y = r.y + std.f32.max(0.5 * (r.h - tall), 0.0)
+    y = y + p.lines(mut t, cx, y, w, 26.0, 2u64, named(e.title), ovel.pen.Type { size: HEADING, side: .Center, ..strong(k.ink) })
+    if b > 0u64 {
+        let more = one_line(e.more)
+        let wide = ovel.pen.balanced(t, w, 4u64, more, plain(0u32))
+        y = y + 4.0 + p.lines(mut t, cx, y + 4.0, wide, 22.0, 4u64, more, ovel.pen.Type { side: .Center, ..plain(k.quiet) })
+    }
+    if e.button.is_empty() { return }
+    let how = ButtonLook { kind: .Main, most: w }
+    let _ = button(mut p, mut t, k, cx - 0.5 * button_width(t, e.button, "", how), y + 48.0, e.button, "", act.clone(), how)
+}
+
+/// A card that says that there is nothing, and what to do about it. It is as
+/// high as `r`, or as high as its words need. Gives back where it ends.
+pub fn empty<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, e: Empty, act: A) -> f32 {
+    let (_, _, tall) = empty_body(t, e, std.f32.clamp(r.w - 2.0 * CARD_PAD, 1.0, 520.0))
+    let all = ovel.pen.rect(r.x, r.y, r.w, std.f32.max(r.h, tall + 56.0))
+    card(mut p, mut t, k, all)
+    nothing(mut p, mut t, k, all, e, act)
+    all.y + all.h
+}
+
+// ------------------------------------------------------------------ quote
+
+const QUOTE_ROW: f32 = 24.0
+
+pub fn quote_height(n: u64) -> f32 { if n == 0u64 { 0.0 } else { QUOTE_ROW * n.to_f32() + 20.0 } }
+
+/// Lines that are quoted from somewhere, such as the errors of a log, in a
+/// box of their own on a card. A press on one means its act, such as to show
+/// it where it stands; `name` says what that is. Gives back where it ends.
+pub fn quote<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, lines: [str], acts: [A], name: str) -> f32 requires lines.len() == acts.len() {
+    if lines.is_empty() { return y }
+    p.fill(mut t, ovel.pen.rect(x, y, w, quote_height(lines.len())), .{ color: k.bad_soft, radius: 14.0 })
+    for i in 0u64..lines.len() {
+        let r = ovel.pen.rect(x, y + 10.0 + QUOTE_ROW * i.to_f32(), w, QUOTE_ROW)
+        let d = touch(mut p, acts[i])
+        // Concentric with the box: 14 less the 6 between them.
+        let back = ovel.pen.rect(r.x + 6.0, r.y, r.w - 12.0, r.h)
+        if d.hover + d.press > 0.0 { p.fill(mut t, back, .{ color: thin(k.bad, 0.10 * d.hover + 0.08 * d.press), radius: 8.0 }) }
+        if d.ring { frame(mut p, mut t, back, 8.0, 2.0, k.accent) }
+        let _ = p.text(mut t, x + 14.0, r.y + 0.5 * QUOTE_ROW, lines[i], .{ face: ovel.core.FONT_MONO, size: SMALL, color: mix(k.bad, k.ink, 0.5 * d.hover), room: std.f32.max(w - 28.0, 1.0) })
+        p.spot(r, acts[i].clone(), name)
+    }
+    y + quote_height(lines.len())
+}

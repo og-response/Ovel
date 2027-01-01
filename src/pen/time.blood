@@ -1,0 +1,327 @@
+/// Time in the calm look: the bars of a day, the steps of one thing, rings
+/// around what runs now, and a lane for each that did something.
+namespace ovel.calm
+
+/// One bar of a day: where it is, from 0 to 1, and how high.
+@derive(Copy, Eq, Show)
+pub struct Bar {
+    at: f32
+    high: f32
+    state: State
+}
+
+const BAR_W: f32 = 9.0
+const BAR_STEP: f32 = 14.0
+
+/// A number from 0 to 1, and 0 for what is none.
+fn part_of(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+/// The bars of a day in `r`, standing on its lower edge, each at its time.
+/// Those that would lie over each other move apart, and where there is no
+/// room left they become one, as high as the highest and bad if one of them
+/// is. A bad one has a cross, so that its color is not all that tells. A
+/// press on a bar means its act; Tab passes by them, so what they lead to has
+/// to be in reach elsewhere too.
+pub fn day<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, bars: [Bar], acts: [A], names: [str]) requires bars.len() == acts.len() && bars.len() == names.len() {
+    for (x0, i) in bar_places(bars, std.f32.clamp(r.w, 0.0, 8000.0)) {
+        let b = bars[i]
+        let x = r.x + x0
+        let h = std.f32.max(part_of(b.high) * r.h, BAR_W)
+        let d = touch(mut p, acts[i])
+        let color = match b.state { .Good | .Idle => k.bar, .Bad => k.bad, .Busy => k.accent }
+        p.fill(mut t, ovel.pen.rect(x, r.y + r.h - h, BAR_W, h), .{ color: mix(color, k.ink, 0.25 * d.hover + 0.15 * d.press), radius: 0.5 * BAR_W })
+        if b.state == .Bad { cross(mut p, mut t, k, x + 0.5 * BAR_W, r.y + r.h - h + 0.5 * BAR_W, 12.0) }
+        p.spot_as(ovel.pen.rect(x - 2.5, r.y, BAR_STEP, r.h + 6.0), acts[i].clone(), names[i], .Pointer, false)
+    }
+}
+
+/// Where the bars stand in a width of `w`, from left to right, and which one
+/// of `bars` each place shows.
+fn bar_places(bars: [Bar], w: f32) -> Vec<(f32, u64)> {
+    let end = std.f32.max(w - BAR_W, 0.0)
+    let most = (end / BAR_STEP).to_u64() + 1u64
+    let order = Vec.with_capacity<(f32, u64)>(bars.len())
+    for i in 0u64..bars.len() { order.push((part_of(bars[i].at) * end, i)) }
+    order.sort_by { (a: (f32, u64), b: (f32, u64)) -> std.Ordering => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) } }
+    let out: Vec<(f32, u64)> = []
+    for (want, i) in order {
+        let n = out.len()
+        if n == 0u64 {
+            out.push((want, i))
+            continue
+        }
+        let (last, was) = out[n - 1u64]
+        let x = std.f32.max(want, last + BAR_STEP)
+        // Too far from its time, or no place left: one bar stands for both.
+        if n < most && x - want <= 3.0 * BAR_STEP { out.push((x, i)) } else if weight_of(bars[i]) > weight_of(bars[was]) { out[n - 1u64] = (last, i) }
+    }
+    // What went past the right end moves back, and the ones before it along.
+    let edge = end
+    let j = out.len()
+    while j > 0u64 && out[j - 1u64].0 > edge {
+        j = j - 1u64
+        out[j] = (std.f32.max(edge, 0.0), out[j].1)
+        edge = edge - BAR_STEP
+    }
+    out
+}
+
+fn weight_of(b: Bar) -> f32 { part_of(b.high) + heft(b.state) }
+
+/// Which state counts when two become one.
+fn heft(s: State) -> f32 { match s { .Bad => 20.0, .Busy => 10.0, _ => 0.0 } }
+
+/// One step of something that goes on: what it is called, how long it took,
+/// and `weight`, its share of the width.
+@derive(Eq, Show)
+pub struct Leg {
+    name: str
+    note: str
+    state: State
+    weight: f32
+    /// It has not begun, or never will.
+    empty: bool
+    /// The last number of `note` goes on every second, such as in "2:41".
+    counts: bool = false
+}
+
+pub const LEGS_H: f32 = 54.0
+
+/// The least width of a leg; where there are more of them than fit, several
+/// become one, bad if one of them is.
+const LEG_W: f32 = 6.0
+
+/// Steps one after the other in `r`, as wide as the time they took, but
+/// never so narrow that their names are lost while there is room.
+pub fn legs<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, list: [Leg], acts: [A], chosen: Option<u64>) requires list.len() == acts.len() {
+    if list.is_empty() || !(r.w > LEG_W) { return }
+    let most = std.num.max((r.w / LEG_W).to_u64(), 1u64)
+    // How many of the list each leg stands for.
+    let each = (list.len() + most - 1u64) / most
+    let count = (list.len() + each - 1u64) / each
+    let n = count.to_f32()
+    let gap = std.f32.min(3.0, 0.25 * r.w / n)
+    let room = r.w - gap * (n - 1.0)
+    let heads = Vec.with_capacity<u64>(count)
+    let least = Vec.with_capacity<f32>(count)
+    let shares = Vec.with_capacity<f32>(count)
+    let (sum, share) = (0.0f32, 0.0f32)
+    for c in 0u64..count {
+        let (head, heavy) = (c * each, 0.0f32)
+        for i in c * each..std.num.min((c + 1u64) * each, list.len()) {
+            if heft(list[i].state) > heft(list[head].state) { head = i }
+            heavy = heavy + (if list[i].weight > 0.0 { std.f32.min(list[i].weight, 1.0e9) } else { 0.0 })
+        }
+        let l = list[head]
+        let mark = if l.state == .Bad && !l.empty { 17.0 } else { 0.0 }
+        let w = if each > 1u64 { 1.0 } else { std.f32.min(std.f32.max(ovel.pen.width(t, named(l.name), strong(0u32)) + mark, ovel.pen.width(t, one_line(l.note), leg_note(l, 0u32))) + 14.0, 180.0) }
+        heads.push(head)
+        least.push(w)
+        shares.push(heavy)
+        sum = sum + w
+        share = share + heavy
+    }
+    let squeeze = std.f32.min(room / sum, 1.0)
+    let rest = std.f32.max(room - sum, 0.0)
+    let x = r.x
+    for c in 0u64..count {
+        let i = heads[c]
+        let l = list[i]
+        let w = least[c] * squeeze + (if share > 0.0 { rest * (shares[c] / share) } else { rest / n })
+        let d = touch(mut p, acts[i])
+        let color = match l.state { .Good => k.accent, .Bad => k.bad, .Busy => k.accent, .Idle => k.track }
+        let bar = ovel.pen.rect(x, r.y, w, 9.0)
+        if l.empty {
+            p.fill(mut t, bar, .{ color: thin(k.hover, d.hover + 0.6 * d.press), radius: 4.5, edge: k.bar })
+        } else {
+            p.fill(mut t, bar, .{ color: mix(color, k.ink, 0.2 * d.hover + 0.15 * d.press), radius: 4.5 })
+        }
+        // Around the name too, and clear of the next one.
+        if d.ring { frame(mut p, mut t, ovel.pen.rect(x - 5.0, r.y - 6.0, w + 4.0, r.h + 10.0), 8.0, 2.0, k.accent) }
+        let text = w - 6.0
+        // Less room than a few letters need shows none.
+        if text >= 22.0 {
+            let bad = l.state == .Bad && !l.empty
+            let mark: f32 = if bad && text >= 30.0 { 17.0 } else { 0.0 }
+            if mark > 0.0 { p.fill(mut t, ovel.pen.rect(x, r.y + 22.5, 13.0, 13.0), .{ color: k.bad, radius: 6.5 })
+                cross(mut p, mut t, k, x + 6.5, r.y + 29.0, 15.0) }
+            let _ = p.text(mut t, x + mark, r.y + 29.0, named(l.name), ovel.pen.Type { room: text - mark, ..strong(if l.empty { k.quiet } else if chosen == .Some(i) && bad { k.bad } else { k.ink }) })
+            let (note, set) = (one_line(l.note), leg_note(l, k.quiet))
+            // Half a time says nothing.
+            if text >= 56.0 || ovel.pen.width(t, note, set) <= text { let _ = p.text(mut t, x, r.y + 46.0, note, ovel.pen.Type { room: text, ..set }) }
+        }
+        p.spot(ovel.pen.rect(x - 0.5 * gap, r.y - 6.0, w + gap, r.h + 10.0), acts[i].clone(), named(l.name))
+        x = x + w + gap
+    }
+}
+
+fn leg_note(l: Leg, color: u32) -> ovel.pen.Type { ovel.pen.Type { counts: l.counts, ..small(color) } }
+
+/// `how` with digits that all take the same room, for numbers in columns.
+pub fn even(how: ovel.pen.Type) -> ovel.pen.Type { ovel.pen.Type { even: true, ..how } }
+
+// ------------------------------------------------------------------ now
+
+/// Something that runs now: how far it is, its tile, what it is called, and
+/// what is left in words, such as "2 min left".
+@derive(Eq, Show)
+pub struct Dial {
+    /// From 0 to 1.
+    part: f32
+    face: u32
+    icon: str
+    name: str
+    note: str = ""
+    left: str = ""
+    /// The last number of `left` goes on every second, such as in "2:41 left";
+    /// not for one that changes once a minute.
+    counts: bool = false
+}
+
+pub const DIALS_H: f32 = 156.0
+/// The least width of one.
+const DIAL_W: f32 = 88.0
+
+/// How many dials fit side by side in `w`.
+pub fn dials_in(w: f32) -> u64 { if w >= DIAL_W { (w / DIAL_W).to_u64() } else { 1u64 } }
+
+/// Rings side by side from `x`, in `w`, each around a tile with its name
+/// below. Those that do not fit are left out: `dials_in` tells how many do,
+/// so that the app can say how many more there are and lead to them.
+pub fn dials<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, y: f32, w: f32, list: [Dial], acts: [A]) requires list.len() == acts.len() {
+    let n = std.num.min(list.len(), dials_in(w))
+    if n == 0u64 { return }
+    let one = w / n.to_f32()
+    for i in 0u64..n {
+        let g = list[i]
+        let cx = (x + (i.to_f32() + 0.5) * one).round()
+        let cy = y + 43.0
+        let d = touch(mut p, acts[i])
+        let wide = std.f32.min(one - 8.0, 200.0)
+        let back = ovel.pen.rect(cx - 0.5 * wide, y, wide, DIALS_H)
+        if d.hover + d.press > 0.0 { p.fill(mut t, back, .{ color: thin(k.hover, d.hover + 0.6 * d.press), radius: 18.0 }) }
+        if d.ring { frame(mut p, mut t, back, 18.0, 2.0, k.accent) }
+        ring(mut p, mut t, k, cx, cy, 35.0, 6.0, part_of(g.part), k.accent)
+        tile(mut p, mut t, cx - 20.0, cy - 20.0, 40.0, g.face, g.icon)
+        let room = std.f32.max(wide - 8.0, 1.0)
+        let set = ovel.pen.Type { side: .Center, room, ..strong(k.ink) }
+        let _ = p.text(mut t, cx, y + 98.0, named(g.name), set)
+        let _ = p.text(mut t, cx, y + 116.0, one_line(g.note), ovel.pen.Type { side: .Center, room, ..small(k.quiet) })
+        let _ = p.text(mut t, cx, y + 136.0, one_line(g.left), ovel.pen.Type { side: .Center, room, counts: g.counts, ..small(k.ink) })
+        p.spot(back, acts[i].clone(), "${named(g.name)}, ${one_line(g.note)}, ${one_line(g.left)}")
+    }
+}
+
+// ------------------------------------------------------------------ lanes
+
+/// Something that was done on a lane, from and to a part of its width.
+@derive(Eq)
+pub struct Span<A> {
+    from: f32
+    to: f32
+    state: State
+    name: str
+    act: A
+}
+
+/// One that does things, such as a machine, and what it did.
+@derive(Eq)
+pub struct Lane<A> {
+    name: str
+    note: str = ""
+    state: State = .Idle
+    spans: Vec<Span<A>> = []
+    /// The last number of `note` goes on every second, such as in "2:41 left".
+    counts: bool = false
+}
+
+fn lanes_folded(w: f32) -> bool { w < 720.0 }
+fn lane_h(w: f32) -> f32 { if lanes_folded(w) { 112.0 } else { 76.0 } }
+
+/// How high `lanes` is for `n` lanes on a card `w` wide.
+pub fn lanes_height(w: f32, n: u64) -> f32 { 54.0 + lane_h(w) * n.to_f32() }
+
+/// What a lane draws of its spans: where, and which one it stands for.
+@derive(Copy, Eq, Show)
+struct Piece { x0: f32, x1: f32, at: u64 }
+
+/// The spans of a lane that is `w` wide, from left to right. None is too
+/// narrow to see, and those that would lie over each other are one.
+fn pieces<A>(spans: [Span<A>], w: f32) -> Vec<Piece> {
+    let order = Vec.with_capacity<Piece>(spans.len())
+    for i in 0u64..spans.len() {
+        let s = spans[i]
+        if s.to < 0.0 || s.from > 1.0 || s.to != s.to || s.from != s.from { continue }
+        let (a, b) = (part_of(s.from) * w, part_of(s.to) * w)
+        let wide = std.f32.max(b - a, match s.state { .Bad => 9.0, .Busy => 7.0, _ => 5.0 })
+        // What is at the end keeps its width to the left.
+        let x0 = std.f32.max(std.f32.min(a, w - wide), 0.0)
+        order.push(Piece { x0, x1: std.f32.min(x0 + wide, w), at: i })
+    }
+    order.sort_by { (a: Piece, b: Piece) -> std.Ordering => if a.x0 < b.x0 { std.Ordering.Less } else if a.x0 > b.x0 { std.Ordering.Greater } else { a.at.cmp(b.at) } }
+    let out: Vec<Piece> = []
+    for o in order {
+        let n = out.len()
+        if n > 0u64 { if o.x0 < out[n - 1u64].x1 {
+            let last = out[n - 1u64]
+            out[n - 1u64] = Piece { x0: last.x0, x1: std.f32.max(last.x1, o.x1), at: if heft(spans[o.at].state) > heft(spans[last.at].state) { o.at } else { last.at } }
+            continue
+        } }
+        out.push(o)
+    }
+    out
+}
+
+/// A row for each of `list` on the card `r`, which the app draws first: its
+/// name, and what it did when. `axis` names places from the left end to the
+/// right, such as times of the day, at the same distance from each other.
+/// Tab stops at what goes on now and passes by the rest, so what that leads
+/// to has to be in reach elsewhere too.
+pub fn lanes<A: std.Eq + std.Clone>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, r: ovel.layout.Rect, list: [Lane<A>], axis: [str]) {
+    let folded = lanes_folded(r.w)
+    let (lx, lw) = if folded { (r.x + CARD_PAD, std.f32.max(r.w - 2.0 * CARD_PAD, 1.0)) } else { (r.x + 300.0, r.w - 320.0) }
+    let step = lane_h(r.w)
+    let (first, last) = p.near(r.y + 12.0, step, list.len())
+    for i in first..last {
+        let g = list[i]
+        let y = r.y + 12.0 + step * i.to_f32()
+        if i > 0u64 { rule(mut p, mut t, k, r, y) }
+        let mid = y + (if folded { 24.0 } else { 0.5 * step - 9.0 })
+        badge(mut p, mut t, k, r.x + 30.0, mid, g.state)
+        let room = if folded { std.f32.max(r.w - 68.0, 1.0) } else { 236.0 }
+        let _ = p.text(mut t, r.x + 48.0, mid, named(g.name), ovel.pen.Type { room, ..strong(k.ink) })
+        let _ = p.text(mut t, r.x + 48.0, mid + 19.0, one_line(g.note), ovel.pen.Type { room, counts: g.counts, ..small(k.quiet) })
+        let by = if folded { y + 66.0 } else { y + 0.5 * step - 14.0 }
+        p.fill(mut t, ovel.pen.rect(lx, by, lw, 28.0), .{ color: k.ground, radius: 9.0 })
+        for o in pieces(g.spans, lw) {
+            let s = g.spans[o.at]
+            let act = s.act.clone()
+            let d = touch(mut p, act)
+            let place = ovel.pen.rect(lx + o.x0, by, o.x1 - o.x0, 28.0)
+            let color = match s.state { .Bad => k.bad, .Busy => k.accent, _ => k.bar }
+            p.fill(mut t, place, .{ color: mix(color, k.ink, 0.25 * d.hover + 0.15 * d.press), radius: 7.0 })
+            if s.state == .Bad { cross(mut p, mut t, k, place.x + 0.5 * place.w, by + 14.0, 13.0) }
+            if d.ring { focus_ring(mut p, mut t, k, place, 7.0) }
+            p.spot_as(ovel.pen.rect(place.x - 2.0, by - 8.0, place.w + 4.0, TOUCH), move act, named(s.name), .Pointer, s.state == .Busy)
+        }
+    }
+    axis_of(mut p, mut t, k, lx, r.y + r.h - 18.0, lw, axis)
+}
+
+/// The names of places along `w`. Where they have no room only the ends are
+/// named, and with the one in the middle if there is room for that.
+fn axis_of<A>(mut p: ovel.pen.Pen<A>, mut t: ovel.core.Tree, k: Look, x: f32, mid: f32, w: f32, names: [str]) {
+    let n = names.len()
+    if n == 0u64 { return }
+    let wide: f32 = 0.0
+    for s in names { wide = std.f32.max(wide, ovel.pen.width(t, one_line(s), small(0u32))) }
+    let fit = (w / (wide + 16.0)).to_u64()
+    for i in 0u64..n {
+        let ends = i == 0u64 || i + 1u64 == n
+        let middle = n % 2u64 == 1u64 && i == n / 2u64
+        if n > fit && !ends && !(middle && fit >= 3u64) { continue }
+        let side: ovel.pen.Side = if i == 0u64 { .Left } else if i + 1u64 == n { .Right } else { .Center }
+        let at = if n == 1u64 { 0.0 } else { w * i.to_f32() / (n - 1u64).to_f32() }
+        let _ = p.text(mut t, x + at, mid, one_line(names[i]), ovel.pen.Type { side, room: if fit < 2u64 { 0.45 * w } else { 0.0 }, ..small(k.quiet) })
+    }
+}
