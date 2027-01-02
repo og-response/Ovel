@@ -1,0 +1,98 @@
+namespace ovel.bento_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn run(mut b: ovel.bento.Bento, mut t: ovel.core.Tree) -> u64 {
+    let frames = 0u64
+    while b.tick(mut t, 0.016) && frames < 4000u64 { frames = frames + 1u64 }
+    frames
+}
+
+/// A wide card, a small one, a tall one, and two more under the first.
+fn make(mut t: ovel.core.Tree) -> ovel.bento.Bento {
+    let b = ovel.bento.bento(mut t, NO, 0u16, theme(), 4u64, 2u64, 0.0, 0.0, 306.0, 166.0)
+    for (cols, rows) in [(2u64, 1u64), (1u64, 1u64), (1u64, 2u64), (1u64, 1u64), (2u64, 1u64)] {
+        let _ = b.add(mut t, ovel.bento.Tile { title: "Orders", line: "214 this week", cols, rows })
+    }
+    b
+}
+
+fn opacity(t: ovel.core.Tree, id: u32) -> f32 { t.opacity[id.to_u64()] }
+
+test "bento: cards take the first free place, and one without room is refused" {
+    let t = ovel.core.Tree.new()
+    let b = make(mut t)
+    assert b.cards.len() == 5u64
+    assert b.cards[3].x == 0.0 && b.cards[3].y == 86.0 && b.cards[4].x == 78.0 && b.cards[4].y == 86.0
+    let none = b.add(mut t, ovel.bento.Tile { title: "x", line: "y" })
+    assert none.node == NO && b.cards.len() == 5u64
+    let s = ovel.bento.bento(mut t, NO, 0u16, theme(), 2u64, 1u64, 0.0, 0.0, 100.0, 40.0)
+    let wide = s.add(mut t, ovel.bento.Tile { title: "a very long title that cannot fit here", line: "", cols: 99u64, rows: 99u64 })
+    assert wide.node != NO && wide.w == 86.0 && wide.h >= 0.0
+}
+
+test "bento: they come in one after another, then nothing moves or is written" {
+    let t = ovel.core.Tree.new()
+    let b = make(mut t)
+    assert opacity(t, b.card_node(0u64)) == 0.0
+    for _ in 0..8u64 { let _ = b.tick(mut t, 0.016) }
+    assert opacity(t, b.card_node(0u64)) > opacity(t, b.card_node(1u64)) && opacity(t, b.card_node(4u64)) == 0.0
+    assert run(mut b, mut t) < 150u64
+    for i in 0..5u64 { assert opacity(t, b.card_node(i)) == 1.0 }
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    b.replay(mut t)
+    assert opacity(t, b.card_node(0u64)) == 0.0
+    b.set_shown(false)
+    assert !b.tick(mut t, 0.016)
+    b.set_shown(true)
+    b.finish(mut t)
+    assert opacity(t, b.card_node(4u64)) == 1.0 && !b.tick(mut t, 0.016)
+}
+
+test "bento: a hovered card lifts, and only that card is written" {
+    let t = ovel.core.Tree.new()
+    let b = make(mut t)
+    b.finish(mut t)
+    let _ = written(mut t)
+    let layer = b.cards[0].layer.to_u64()
+    b.on_hover(t, b.cards[0].face)
+    for _ in 0..6u64 {
+        assert b.tick(mut t, 0.016)
+        // The deep shadow, the mark and the face; the rest only slides.
+        assert written(mut t) <= 4u64
+    }
+    let _ = run(mut b, mut t)
+    assert t.layers[layer].scroll_y > 0.0 && opacity(t, b.cards[0].arrow) == 1.0
+    b.on_hover(t, NO)
+    let _ = run(mut b, mut t)
+    assert opacity(t, b.cards[0].arrow) == 0.0 && t.layers[layer].scroll_y == 0.0
+}
+
+test "bento: a press and the keys open a card, and the arrows go by place" {
+    let t = ovel.core.Tree.new()
+    let b = make(mut t)
+    b.finish(mut t)
+    let st = ovel.input.InputState.new()
+    assert b.take_opened() is .None && !b.on_click(mut t, NO) && !b.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+    assert b.on_click(mut t, b.cards[1].stage) && (b.take_opened() ?? 99u64) == 1u64 && b.take_opened() is .None
+    st.focus(b.card_node(1u64))
+    b.on_focus(st.focused)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && st.focused == b.card_node(2u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_LEFT) && st.focused == b.card_node(1u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == b.card_node(4u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_LEFT) && st.focused == b.card_node(3u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_UP) && st.focused == b.card_node(0u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_END) && st.focused == b.card_node(4u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_SPACE) && (b.take_opened() ?? 99u64) == 4u64
+    assert t.can_focus(b.card_node(4u64)) && !t.can_focus(b.card_node(0u64))
+    assert !b.on_key(mut t, mut st, ovel.input.KEY_TAB)
+}

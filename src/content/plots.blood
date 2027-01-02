@@ -1,0 +1,1546 @@
+/// Ovel Plots — three charts that answer the pointer and the keys: a radar of
+/// several series over a few axes, a funnel of stages with the share that
+/// goes on from each, and a treemap whose groups can be gone into. Each is
+/// made once. A change then writes only the nodes it moves, and a chart at
+/// rest writes nothing and asks for no frames.
+///
+///     let r = ovel.plots.radar_chart(mut t, root, 0u16, theme, axes, series, values, "", 8.0, 8.0, 304.0, 164.0)
+///     r.on_move(mut t, px, py)          // the pointer picks a series or an axis
+///     r.on_key(mut t, focused, key)
+///     r.tick(mut t, dt_s)               // true while something moves
+namespace ovel.plots
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// No series, axis, stage or tile.
+pub const NONE: u64 = 18446744073709551615u64
+
+const SWATCH: f32 = 5.0
+const HIGH: f32 = 1.0e30
+
+/// Not a number becomes 0.
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+/// A value the charts can draw: what is no number, negative or endless is 0.
+fn size_of(v: f32) -> f32 { if v > 0.0 && v < HIGH { v } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * clamp01(k) + 0.5).to_u32()) }
+
+fn tint(c: u32, a: u32) -> u32 { ovel.display.with_alpha(c, a) }
+
+/// Runs a little past the end and comes back, as a thing with weight does.
+fn settle(p: f32) -> f32 {
+    let u = clamp01(p) - 1.0
+    1.0 + 2.1 * u * u * u + 1.1 * u * u
+}
+
+/// Slow away, fast in the middle, slow to rest.
+fn ease_both(p: f32) -> f32 {
+    let q = clamp01(p)
+    if q < 0.5 { return 4.0 * q * q * q }
+    let u = 2.0 - 2.0 * q
+    1.0 - 0.5 * u * u * u
+}
+
+/// Append `v` as a count: thousands set apart, one digit after the point
+/// when it is not whole.
+fn push_count(mut out: std.bytes.Bytes, v: f32) {
+    let a = std.f32.min(std.f32.abs(size_of(std.f32.abs(v))), 1.0e15)
+    let tenths = (a.to_f64() * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    if v < 0.0 && tenths > 0u64 { out.push_byte(45u8) }
+    let unit: u64 = 1u64
+    while whole / unit >= 1000u64 { unit = unit * 1000u64 }
+    out.push_u64(whole / unit)
+    while unit > 1u64 {
+        unit = unit / 1000u64
+        let part = whole / unit % 1000u64
+        out.push_byte(44u8)
+        out.push_byte(48u8 + (part / 100u64).to_u8())
+        out.push_byte(48u8 + (part / 10u64 % 10u64).to_u8())
+        out.push_byte(48u8 + (part % 10u64).to_u8())
+    }
+    if tenths % 10u64 != 0u64 {
+        out.push_byte(46u8)
+        out.push_byte(48u8 + (tenths % 10u64).to_u8())
+    }
+}
+
+fn counted(v: f32, unit: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_count(mut b, v)
+    b.push_str(unit)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// A share as a whole percent; a share too small to round to 1 says so.
+fn percent(part: f32, all: f32) -> str {
+    let p = if all > 0.0 { 100.0 * size_of(part) / all } else { 0.0 }
+    if p > 0.0 && p < 0.5 { return "<1%" }
+    "${std.f32.min(p, 100000.0).round().to_u32()}%"
+}
+
+/// The pointer in the coordinates of node `id`'s layer, if it is seen there.
+fn local(t: ovel.core.Tree, id: u32, px: f32, py: f32) -> Option<(f32, f32)> {
+    let v = t.layer_view(t.layer_ids[id.to_u64()])
+    if px < v.x0 || px >= v.x1 || py < v.y0 || py >= v.y1 { return .None }
+    .Some((px + v.dx, py + v.dy))
+}
+
+/// A word with its left edge at `x`.
+fn word(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, f: u64, s: str, x: f32, y: f32, ink: u32) -> u32 {
+    let id = ovel.widgets.label_in(mut t, parent, layer, theme, f, s, x, y).node_id
+    t.set_fg(id, ink)
+    id
+}
+
+/// Put `s` in text node `id` and make the node as wide as it.
+fn say(mut t: ovel.core.Tree, id: u32, s: str) -> f32 {
+    t.set_text(id, s)
+    let i = id.to_u64()
+    let w = t.fonts[t.face(t.font_of(i))].box_w_at(s, t.text_size(i))
+    let _ = t.set_rect(id, t.x[i], t.y[i], w, t.h[i])
+    w
+}
+
+// ------------------------------------------------------------------ the panel with values
+
+/// A small raised panel: a title and a few rows of a color, a name and a
+/// value. It is as large as it was made for and hidden until shown.
+struct Tip {
+    shadow: u32
+    panel: u32
+    title: u32
+    marks: Vec<u32>
+    names: Vec<u32>
+    values: Vec<u32>
+    w: f32
+    h: f32
+    line: f32
+}
+
+fn tip(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, rows: u64, name_w: f32, value_w: f32, title_w: f32) -> Tip {
+    let line = ovel.widgets.text_height(t, 1u64)
+    let w = std.f32.max(name_w + value_w + SWATCH + 18.0, title_w + 8.0).ceil()
+    let h = line * (rows + 1u64).to_f32() + 8.0
+    let shadow = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w + 16.0, h + 16.0, theme.over_shadow(0x00000058u32), theme.text)
+    t.set_soft(shadow, 12.0)
+    let panel = t.add_node(shadow, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, theme.over(theme.surface_alt), theme.text)
+    t.set_radius(panel, std.f32.max(theme.radius, 3.0))
+    t.set_edge(panel, theme.edge())
+    let title = t.add_node(panel, ovel.core.KIND_TEXT, layer, 0.0, 0.0, w - 4.0, line, 0u32, theme.text)
+    t.set_face(title, ovel.core.FONT_STRONG)
+    let p = Tip { shadow, panel, title, marks: Vec.new<u32>(), names: Vec.new<u32>(), values: Vec.new<u32>(), w, h, line }
+    for _ in 0..rows {
+        let m = t.add_node(panel, ovel.core.KIND_BOX, layer, 0.0, 0.0, SWATCH, SWATCH, 0u32, theme.text)
+        t.set_radius(m, 1.5)
+        p.marks.push(m)
+        p.names.push(t.add_node(panel, ovel.core.KIND_TEXT, layer, 0.0, 0.0, name_w, line, 0u32, theme.text_muted))
+        p.values.push(t.add_node(panel, ovel.core.KIND_TEXT, layer, 0.0, 0.0, value_w + 4.0, line, 0u32, theme.text))
+    }
+    t.set_visible(shadow, false)
+    p
+}
+
+/// Set row `k`; a color of 0 leaves its mark out.
+fn Tip.row(p: Tip, mut t: ovel.core.Tree, k: u64, color: u32, name: str, value: str) {
+    t.set_bg(p.marks[k], color)
+    t.set_text(p.names[k], ovel.widgets.ellipsized(t, name, t.w[p.names[k].to_u64()]))
+    let _ = say(mut t, p.values[k], value)
+}
+
+/// Show it with its corner at (`x`, `y`), held inside the box given.
+fn Tip.show(p: Tip, mut t: ovel.core.Tree, title: str, x: f32, y: f32, bx: f32, by: f32, bw: f32, bh: f32) {
+    let px = std.f32.max(std.f32.min(x, bx + bw - p.w), bx).round()
+    let py = std.f32.max(std.f32.min(y, by + bh - p.h), by).round()
+    t.move_to(p.shadow, px - 8.0, py - 5.0)
+    t.move_to(p.panel, px, py)
+    t.set_text(p.title, ovel.widgets.ellipsized(t, title, p.w - 4.0))
+    t.move_to(p.title, px + 2.0, py + 3.0)
+    for k in 0..p.marks.len() {
+        let ry = py + 4.0 + p.line * (k + 1u64).to_f32()
+        t.move_to(p.marks[k], px + 4.0, ry + 0.5 * (p.line - SWATCH))
+        t.move_to(p.names[k], px + 5.0 + SWATCH, ry)
+        t.move_to(p.values[k], px + p.w - 3.0 - t.w[p.values[k].to_u64()], ry)
+    }
+    t.set_visible(p.shadow, true)
+}
+
+fn Tip.hide(p: Tip, mut t: ovel.core.Tree) { t.set_visible(p.shadow, false) }
+
+// ================================================================== radar
+
+/// Fewer axes make no shape, and more cannot be told apart.
+pub const AXES_LEAST: u64 = 3u64
+pub const AXES_MOST: u64 = 12u64
+const SERIES_MOST: u64 = 8u64
+const RINGS: u64 = 4u64
+const GROW_S: f32 = 0.75
+const LAG_S: f32 = 0.09
+const DIM_S: f32 = 0.22
+const DOT: f32 = 3.5
+const STROKE: f32 = 1.0
+
+@derive(Copy)
+struct Series {
+    color: u32
+    fill: u32
+    /// 1 when shown in full, small while another is picked.
+    lit: ovel.motion.Glide
+    /// The legend's swatch, name and the area that the pointer hits.
+    row: u32
+    mark: u32
+    name: u32
+    /// Where the fill's node lies.
+    ox: f32
+    oy: f32
+}
+
+/// Several series over 3 to 12 axes, as filled shapes around a middle.
+pub struct Radar {
+    /// The whole chart; it takes the focus.
+    node: u32
+    series: Vec<Series>
+    axes: u64
+    names: Vec<str>
+    unit: str
+    /// What each shape set out from and goes to, series after series.
+    from: Vec<f32>
+    to: Vec<f32>
+    top: f32
+    cx: f32
+    cy: f32
+    r: f32
+    /// Seconds since the shapes set out.
+    time: f32
+    spoke: u32
+    lines: Vec<u32>
+    dots: Vec<u32>
+    labels: Vec<u32>
+    readings: Vec<u32>
+    scale: u32
+    tip: Tip
+    /// The axis and the series under the pointer or the keys, and the series
+    /// that a press pinned.
+    axis: u64
+    over: u64
+    pinned: u64
+    ink: u32
+    faint: u32
+    path: ovel.path.Path
+}
+
+/// A radar of `series` over the axes `names`, `w` x `h` with its words.
+/// `values` holds a value for each axis, series after series, and `unit`
+/// follows each. A wide box has the legend beside the chart.
+pub fn radar_chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], series: [str], values: [f32], unit: str, x: f32, y: f32, w: f32, h: f32) -> Radar requires names.len() >= AXES_LEAST && names.len() <= AXES_MOST && series.len() <= SERIES_MOST && values.len() == series.len() * names.len() {
+    let n = names.len()
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let aside = w >= 1.5 * h && series.len() > 1u64
+    let legend_w: f32 = 0.0
+    if aside {
+        for s in series { legend_w = std.f32.max(legend_w, ovel.widgets.text_width(t, s)) }
+        legend_w = std.f32.min(legend_w + SWATCH + 6.0, 0.28 * w)
+    }
+    let legend_h = if aside || series.len() < 2u64 { 0.0 } else { line + 3.0 }
+    let label_w: f32 = 0.0
+    for s in names { label_w = std.f32.max(label_w, ovel.widgets.text_width(t, s)) }
+    label_w = std.f32.min(label_w, 0.24 * w)
+    let plot_w = w - legend_w
+    let r = std.f32.max(std.f32.min(0.5 * (h - legend_h) - line - 4.0, 0.5 * plot_w - label_w - 4.0), 6.0)
+    let cx = (x + legend_w + 0.5 * plot_w).round()
+    let cy = (y + legend_h + 0.5 * (h - legend_h)).round()
+    let most: f32 = 0.0
+    for v in values { most = std.f32.max(most, size_of(v)) }
+    let top = if most > 0.0 { ovel.charts.Axis.around(0.0, most).most() } else { 1.0 }
+    let path = ovel.path.Path.new()
+
+    // The ground: a faint disc in the shape of the axes, its rings and spokes.
+    let ground = t.add_node(node, ovel.core.KIND_PATH, layer, cx - r, cy - r, 2.0 * r, 2.0 * r, 0u32, tint(theme.text, 9u32))
+    path.clear()
+    for a in 0..n {
+        let (px, py) = ovel.path.on_circle(r, r, r, a.to_f32() / n.to_f32())
+        path.point(px, py)
+    }
+    path.close()
+    t.set_path(ground, path)
+    let hair = 1.0 / t.zoom
+    let web = t.add_marks(node, layer, n * (RINGS + 1u64), cx - r - 1.0, cy - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0)
+    let list = t.marks_of(web)
+    for a in 0..n {
+        let (from, to) = (a.to_f32() / n.to_f32(), (a + 1u64).to_f32() / n.to_f32())
+        for k in 1..=RINGS {
+            let far = r * k.to_f32() / RINGS.to_f32()
+            let (ax, ay) = ovel.path.on_circle(cx, cy, far, from)
+            let (bx, by) = ovel.path.on_circle(cx, cy, far, to)
+            t.put_mark(list, a * (RINGS + 1u64) + k - 1u64, ovel.core.line_mark(ax, ay, bx, by, std.f32.max(hair, 0.35), tint(theme.text, if k == RINGS { 52u32 } else { 26u32 })))
+        }
+        let (ex, ey) = ovel.path.on_circle(cx, cy, r, from)
+        t.put_mark(list, a * (RINGS + 1u64) + RINGS, ovel.core.line_mark(cx, cy, ex, ey, std.f32.max(hair, 0.35), tint(theme.text, 26u32)))
+    }
+    t.end_marks(web, list)
+    let spoke = t.add_node(node, ovel.core.KIND_LINE, layer, cx, cy, 0.0, 0.0, tint(theme.text, 140u32), theme.text)
+    t.set_visible(spoke, false)
+
+    let c = Radar {
+        node
+        series: Vec.new<Series>()
+        axes: n
+        names: Vec.new<str>()
+        unit: unit.clone()
+        from: Vec.with_capacity<f32>(values.len())
+        to: Vec.with_capacity<f32>(values.len())
+        top
+        cx
+        cy
+        r
+        time: 0.0
+        spoke
+        lines: Vec.new<u32>()
+        dots: Vec.new<u32>()
+        labels: Vec.new<u32>()
+        readings: Vec.new<u32>()
+        scale: NO_NODE
+        tip: Tip { shadow: NO_NODE, panel: NO_NODE, title: NO_NODE, marks: Vec.new<u32>(), names: Vec.new<u32>(), values: Vec.new<u32>(), w: 0.0, h: 0.0, line: 0.0 }
+        axis: NONE
+        over: NONE
+        pinned: NONE
+        ink: theme.text
+        faint: theme.text_muted
+        path
+    }
+    for s in names { c.names.push(s.clone()) }
+    for v in values {
+        c.from.push(0.0)
+        c.to.push(size_of(v))
+    }
+    for s in 0..series.len() {
+        let color = ovel.charts.series_color(theme, s)
+        let fill = t.add_node(node, ovel.core.KIND_PATH, layer, cx, cy, 0.0, 0.0, 0u32, color)
+        c.series.push(Series { color, fill, lit: ovel.motion.glide(1.0, DIM_S), row: NO_NODE, mark: NO_NODE, name: NO_NODE, ox: cx, oy: cy })
+    }
+    for s in 0..series.len() {
+        for _ in 0..n { c.lines.push(t.add_node(node, ovel.core.KIND_LINE, layer, cx, cy, 0.0, 0.0, c.series[s].color, theme.text)) }
+    }
+    for s in 0..series.len() {
+        for _ in 0..n {
+            let d = t.add_node(node, ovel.core.KIND_BOX, layer, cx, cy, DOT, DOT, c.series[s].color, theme.text)
+            t.set_radius(d, 100.0)
+            c.dots.push(d)
+        }
+    }
+    c.scale = word(mut t, node, layer, theme, ovel.core.FONT_UI, counted(top, ""), cx + 3.5, cy - r + 2.0, faded(theme.text_muted, 0.85))
+    t.set_text_size(c.scale, 0.8)
+
+    // The names around, each with room under it for a reading.
+    for a in 0..n {
+        let turn = a.to_f32() / n.to_f32()
+        let (sx, sy) = ovel.path.on_circle(0.0, 0.0, 1.0, turn)
+        let (px, py) = (cx + sx * (r + 3.0), cy + sy * (r + 3.0))
+        let room = if sx > 0.2 { x + w - px } else if sx < -0.2 { px - x - legend_w } else { 2.0 * label_w }
+        let name = ovel.widgets.ellipsized(t, names[a], room)
+        let nw = ovel.widgets.text_width(t, name)
+        let lx = if sx > 0.2 { px } else if sx < -0.2 { px - nw } else { px - 0.5 * nw }
+        // At the top and the bottom the reading stands after the name, at the sides under it.
+        let upright = std.f32.abs(sx) <= 0.2
+        let ly = py - line * (1.0 - sy) * (if upright { 0.5 } else { 1.0 })
+        c.labels.push(word(mut t, node, layer, theme, ovel.core.FONT_UI, name, lx, ly, theme.text_muted))
+        let reading = word(mut t, node, layer, theme, ovel.core.FONT_STRONG, "", px, if upright { ly } else { ly + line - 1.0 }, theme.text)
+        t.set_visible(reading, false)
+        c.readings.push(reading)
+    }
+
+    // The legend.
+    if series.len() > 1u64 {
+        let step = line + 4.0
+        let pen = x
+        let ry = if aside { (y + 0.5 * (h - step * series.len().to_f32() + 4.0)).round() } else { y }
+        for s in 0..series.len() {
+            let one = c.series[s]
+            let name = ovel.widgets.ellipsized(t, series[s], if aside { legend_w - SWATCH - 4.0 } else { w / series.len().to_f32() - SWATCH - 6.0 })
+            let wide = SWATCH + 3.0 + ovel.widgets.text_width(t, name)
+            one.row = t.add_node(node, ovel.core.KIND_BOX, layer, pen, ry, wide, line, 0u32, theme.text)
+            one.mark = t.add_node(one.row, ovel.core.KIND_BOX, layer, pen, ry + 0.5 * (line - SWATCH), SWATCH, SWATCH, one.color, theme.text)
+            t.set_radius(one.mark, 1.5)
+            one.name = word(mut t, one.row, layer, theme, ovel.core.FONT_UI, name, pen + SWATCH + 2.0, ry, theme.text)
+            c.series[s] = one
+            if aside { ry = ry + step } else { pen = pen + wide + 6.0 }
+        }
+    }
+
+    let name_w: f32 = 0.0
+    for s in series { name_w = std.f32.max(name_w, ovel.widgets.text_width(t, s)) }
+    let title_w: f32 = 0.0
+    for s in names { title_w = std.f32.max(title_w, ovel.widgets.face_width(t, ovel.core.FONT_STRONG, s)) }
+    let value_w = ovel.widgets.text_width(t, counted(top, unit)) + 8.0
+    c.tip = tip(mut t, node, layer, theme, series.len(), std.f32.min(name_w, 0.4 * w), value_w, std.f32.min(title_w, 0.5 * w))
+    for s in 0..series.len() {
+        c.fit(mut t, s)
+        c.draw(mut t, s)
+        c.paint(mut t, s)
+    }
+    c
+}
+
+/// How far out value `a` of series `s` is now, in units.
+fn Radar.reach(c: Radar, s: u64, a: u64) -> f32 {
+    let k = s * c.axes + a
+    let p = settle((c.time - LAG_S * s.to_f32()) / GROW_S)
+    let v = c.from[k] + (c.to[k] - c.from[k]) * p
+    c.r * std.f32.clamp(v / c.top, 0.0, 1.04)
+}
+
+fn Radar.corner(c: Radar, s: u64, a: u64) -> (f32, f32) {
+    ovel.path.on_circle(c.cx, c.cy, c.reach(s, a), a.to_f32() / c.axes.to_f32())
+}
+
+/// Give the fill of series `s` a box that holds it all the way from where it
+/// is to where it goes: the box stays, so each frame draws into one place.
+fn Radar.fit(mut c: Radar, mut t: ovel.core.Tree, s: u64) {
+    let (x0, y0, x1, y1) = (c.cx, c.cy, c.cx, c.cy)
+    for a in 0..c.axes {
+        let k = s * c.axes + a
+        let far = c.r * std.f32.clamp(1.1 * std.f32.max(c.from[k], c.to[k]) / c.top, 0.0, 1.1)
+        let (px, py) = ovel.path.on_circle(c.cx, c.cy, far, a.to_f32() / c.axes.to_f32())
+        x0 = std.f32.min(x0, px)
+        y0 = std.f32.min(y0, py)
+        x1 = std.f32.max(x1, px)
+        y1 = std.f32.max(y1, py)
+    }
+    let one = c.series[s]
+    one.ox = x0.floor()
+    one.oy = y0.floor()
+    c.series[s] = one
+    let _ = t.set_rect(one.fill, one.ox, one.oy, x1.ceil() - one.ox, y1.ceil() - one.oy)
+}
+
+/// The shape of series `s` where it is now.
+fn Radar.draw(mut c: Radar, mut t: ovel.core.Tree, s: u64) {
+    let one = c.series[s]
+    c.path.clear()
+    for a in 0..c.axes {
+        let (px, py) = c.corner(s, a)
+        c.path.point(px - one.ox, py - one.oy)
+        let (qx, qy) = c.corner(s, (a + 1u64) % c.axes)
+        t.set_line(c.lines[s * c.axes + a], px, py, qx, qy, STROKE)
+        let d = c.dots[s * c.axes + a]
+        let side = t.w[d.to_u64()]
+        t.move_to(d, px - 0.5 * side, py - 0.5 * side)
+    }
+    c.path.close()
+    t.set_path(one.fill, c.path)
+}
+
+/// The inks of series `s` at how lit it is.
+fn Radar.paint(c: Radar, mut t: ovel.core.Tree, s: u64) {
+    let one = c.series[s]
+    let lit = one.lit.at
+    // A shape that is picked is filled more than the others.
+    let wash = 0.16 + 0.12 * std.f32.max(if s == c.chosen() { lit } else { 0.0 }, 0.0)
+    t.set_fg(one.fill, tint(one.color, (255.0 * wash * lit).to_u32()))
+    let ink = faded(one.color, 0.25 + 0.75 * lit)
+    for a in 0..c.axes {
+        t.set_bg(c.lines[s * c.axes + a], ink)
+        t.set_bg(c.dots[s * c.axes + a], ink)
+    }
+    if one.mark != NO_NODE {
+        t.set_bg(one.mark, ink)
+        t.set_fg(one.name, mix(c.faint, c.ink, lit))
+    }
+}
+
+/// The node that takes the focus and with it the keys.
+pub fn Radar.focus_node(c: Radar) -> u32 { c.node }
+
+/// The series that shows: the one under the pointer or keys, else the pinned
+/// one; `NONE` for all alike.
+pub fn Radar.chosen(c: Radar) -> u64 { if c.over != NONE { c.over } else { c.pinned } }
+
+/// The axis whose values show, `NONE` for none.
+pub fn Radar.axis_shown(c: Radar) -> u64 { c.axis }
+
+/// Pick axis `a` and series `s`, either `NONE`, and write what that changes.
+pub fn Radar.pick(mut c: Radar, mut t: ovel.core.Tree, a: u64, s: u64) {
+    let axis = if a < c.axes { a } else { NONE }
+    let over = if s < c.series.len() { s } else { NONE }
+    if axis == c.axis && over == c.over { return }
+    let was = c.axis
+    c.axis = axis
+    c.over = over
+    c.show(mut t, was)
+}
+
+fn Radar.show(mut c: Radar, mut t: ovel.core.Tree, was: u64) {
+    let who = c.chosen()
+    for s in 0..c.series.len() {
+        let one = c.series[s]
+        one.lit.go(if who == NONE || who == s { 1.0 } else { 0.16 })
+        c.series[s] = one
+        c.paint(mut t, s)
+        for a in 0..c.axes {
+            let d = c.dots[s * c.axes + a]
+            let side = if a == c.axis { DOT + 1.5 } else { DOT }
+            if t.w[d.to_u64()] != side {
+                let (px, py) = c.corner(s, a)
+                let _ = t.set_rect(d, px - 0.5 * side, py - 0.5 * side, side, side)
+            }
+        }
+    }
+    for a in [was, c.axis] {
+        if a < c.axes { t.set_fg(c.labels[a], if a == c.axis { c.ink } else { c.faint }) }
+    }
+    t.set_visible(c.scale, who == NONE && c.axis == NONE)
+    for a in 0..c.axes {
+        let on = who != NONE
+        t.set_visible(c.readings[a], on)
+        let (sx, _) = ovel.path.on_circle(0.0, 0.0, 1.0, a.to_f32() / c.axes.to_f32())
+        let label = c.labels[a].to_u64()
+        let w = if on { say(mut t, c.readings[a], counted(c.to[who * c.axes + a], c.unit)) } else { 0.0 }
+        // A name at the top or the bottom makes room for the reading after it.
+        if std.f32.abs(sx) <= 0.2 {
+            let both = t.w[label] + if on { w } else { 0.0 }
+            let x = c.cx + sx * (c.r + 3.0) - 0.5 * both
+            t.move_to(c.labels[a], x, t.y[label])
+            t.move_to(c.readings[a], x + t.w[label], t.y[label])
+        } else if on {
+            let x = if sx > 0.0 { t.x[label] } else { t.x[label] + t.w[label] - w }
+            t.move_to(c.readings[a], x, t.y[c.readings[a].to_u64()])
+        }
+        if on { t.set_fg(c.readings[a], mix(c.series[who].color, c.ink, 0.25)) }
+    }
+    t.set_visible(c.spoke, c.axis != NONE)
+    if c.axis == NONE {
+        c.tip.hide(mut t)
+        return
+    }
+    let turn = c.axis.to_f32() / c.axes.to_f32()
+    let (ex, ey) = ovel.path.on_circle(c.cx, c.cy, c.r, turn)
+    t.set_line(c.spoke, c.cx, c.cy, ex, ey, 0.6)
+    for s in 0..c.series.len() {
+        let name = if c.series[s].name == NO_NODE { "" } else { t.text_str(c.series[s].name) }
+        c.tip.row(mut t, s, c.series[s].color, name, counted(c.to[s * c.axes + c.axis], c.unit))
+    }
+    // Beside the end of the axis, on the side away from the middle.
+    let n = c.node.to_u64()
+    // Past the name of the axis too, so that it is not half covered.
+    let label = c.labels[c.axis].to_u64()
+    let x = if ex >= c.cx - 0.5 { std.f32.max(ex + 8.0, t.x[label] + t.w[label]) } else { std.f32.min(ex - 8.0, t.x[label]) - c.tip.w }
+    let y = ey - 0.5 * c.tip.h
+    // Where the box ends and the panel would be pushed back over the name, it goes under or over it.
+    if x + c.tip.w > t.x[n] + t.w[n] || x < t.x[n] {
+        y = if ey <= c.cy { t.y[label] + 2.0 * t.h[label] } else { t.y[label] - c.tip.h - 1.0 }
+    }
+    c.tip.show(mut t, c.names[c.axis], x, y, t.x[n], t.y[n], t.w[n], t.h[n])
+}
+
+/// Show other values, in the order `radar_chart` takes them: the shapes
+/// glide there. The outer ring follows the largest.
+pub fn Radar.set_values(mut c: Radar, mut t: ovel.core.Tree, values: [f32]) requires values.len() == c.to.len() {
+    let most: f32 = 0.0
+    let same = true
+    for k in 0..values.len() {
+        most = std.f32.max(most, size_of(values[k]))
+        if size_of(values[k]) != c.to[k] { same = false }
+    }
+    if same { return }
+    let top = if most > 0.0 { ovel.charts.Axis.around(0.0, most).most() } else { 1.0 }
+    for s in 0..c.series.len() {
+        for a in 0..c.axes {
+            let k = s * c.axes + a
+            // Where it is now, measured on the new scale.
+            c.from[k] = c.reach(s, a) / c.r * top
+        }
+    }
+    for k in 0..values.len() { c.to[k] = size_of(values[k]) }
+    c.top = top
+    c.time = 0.0
+    let _ = say(mut t, c.scale, counted(top, ""))
+    for s in 0..c.series.len() { c.fit(mut t, s) }
+    if c.axis != NONE || c.chosen() != NONE { c.show(mut t, c.axis) }
+}
+
+fn Radar.done(c: Radar) -> f32 { GROW_S + LAG_S * c.series.len().to_f32() }
+
+/// Let `dt_s` pass. True while a shape still moves.
+pub fn Radar.tick(mut c: Radar, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let grows = c.time < c.done()
+    if grows {
+        c.time = std.f32.min(c.time + std.f32.max(dt_s, 0.0), c.done())
+        for s in 0..c.series.len() { c.draw(mut t, s) }
+    }
+    let dims = false
+    for s in 0..c.series.len() {
+        let one = c.series[s]
+        if one.lit.rests() { continue }
+        dims = one.lit.step(dt_s) || dims
+        c.series[s] = one
+        c.paint(mut t, s)
+    }
+    dims || c.time < c.done()
+}
+
+/// Be at rest at once, as an app does when it turns motion off.
+pub fn Radar.finish(mut c: Radar, mut t: ovel.core.Tree) {
+    c.time = c.done()
+    for s in 0..c.series.len() {
+        let one = c.series[s]
+        one.lit.jump(one.lit.goal)
+        c.series[s] = one
+        c.draw(mut t, s)
+        c.paint(mut t, s)
+    }
+}
+
+/// The pointer is at (`px`, `py`) of the window. Over the legend it picks a
+/// series; around the middle it picks the nearest axis, and a corner of a
+/// shape picks that series too. True when something is picked.
+pub fn Radar.on_move(mut c: Radar, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let .Some((x, y)) = local(t, c.node, px, py) else {
+        c.pick(mut t, NONE, NONE)
+        return false
+    }
+    for s in 0..c.series.len() {
+        let row = c.series[s].row
+        if row == NO_NODE { continue }
+        let i = row.to_u64()
+        if x >= t.x[i] - 2.0 && x < t.x[i] + t.w[i] + 2.0 && y >= t.y[i] - 2.0 && y < t.y[i] + t.h[i] + 2.0 {
+            c.pick(mut t, NONE, s)
+            return true
+        }
+    }
+    let (dx, dy) = (x - c.cx, y - c.cy)
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    if far > c.r + 6.0 || far < 3.0 {
+        c.pick(mut t, NONE, NONE)
+        return false
+    }
+    let turn = std.f32.atan2(dx, -dy) / ovel.path.TURN
+    if turn < 0.0 { turn = turn + 1.0 }
+    let a = (turn * c.axes.to_f32()).round().to_u64() % c.axes
+    let near: f32 = 5.0
+    let who = NONE
+    for s in 0..c.series.len() {
+        let (qx, qy) = c.corner(s, a)
+        let d = std.f32.sqrt((qx - x) * (qx - x) + (qy - y) * (qy - y))
+        if d < near {
+            near = d
+            who = s
+        }
+    }
+    c.pick(mut t, a, who)
+    true
+}
+
+/// A press on a name in the legend keeps that series lit, and a second one
+/// lets it go.
+pub fn Radar.on_click(mut c: Radar, mut t: ovel.core.Tree, node: u32) -> bool {
+    for s in 0..c.series.len() {
+        if c.series[s].row != NO_NODE && ovel.cards.is_in(t, node, c.series[s].row) {
+            c.pinned = if c.pinned == s { NONE } else { s }
+            c.show(mut t, c.axis)
+            return true
+        }
+    }
+    ovel.cards.is_in(t, node, c.node)
+}
+
+/// Left and Right go round the axes, Up and Down through the series (and all
+/// of them), Home and End to the first and last axis, Escape lets go.
+pub fn Radar.on_key(mut c: Radar, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.node { return false }
+    let n = c.axes
+    let m = c.series.len()
+    let (a, s) = (c.axis, c.over)
+    if key == ovel.input.KEY_LEFT {
+        a = if a == NONE { n - 1u64 } else { (a + n - 1u64) % n }
+    } else if key == ovel.input.KEY_RIGHT {
+        a = if a == NONE { 0u64 } else { (a + 1u64) % n }
+    } else if key == ovel.input.KEY_HOME {
+        a = 0u64
+    } else if key == ovel.input.KEY_END {
+        a = n - 1u64
+    } else if key == ovel.input.KEY_DOWN && m > 0u64 {
+        s = if s == NONE { 0u64 } else if s + 1u64 == m { NONE } else { s + 1u64 }
+    } else if key == ovel.input.KEY_UP && m > 0u64 {
+        s = if s == NONE { m - 1u64 } else if s == 0u64 { NONE } else { s - 1u64 }
+    } else if key == ovel.input.KEY_ESCAPE && (a != NONE || s != NONE || c.pinned != NONE) {
+        c.pinned = NONE
+        c.axis = NONE
+        c.over = NONE
+        c.show(mut t, a)
+        return true
+    } else {
+        return false
+    }
+    c.pick(mut t, a, s)
+    true
+}
+
+// ================================================================== funnel
+
+const STAGES_MOST: u64 = 10u64
+const RISE_S: f32 = 0.7
+const STEP_S: f32 = 0.08
+/// How much of a stage's width its side takes to come to the next height.
+const BEND: f32 = 0.6
+const SAMPLES: u64 = 20u64
+/// The two soft layers around a shape: how much taller, and how strong.
+const HALOS: [(f32, u32); 3] = [(1.26, 26u32), (1.13, 58u32), (1.0, 255u32)]
+
+@derive(Copy)
+struct Stage {
+    /// The column: what the pointer hits.
+    cell: u32
+    back: u32
+    shapes: (u32, u32, u32)
+    figure: u32
+    name: u32
+    /// The share that goes on to the next stage; `NO_NODE` for the last.
+    pill: u32
+    value: f32
+    /// Heights as parts of the band: what it set out from and goes to.
+    from: f32
+    to: f32
+    lit: ovel.motion.Glide
+}
+
+/// Stages that narrow, with their counts and the share that goes on.
+pub struct Funnel {
+    node: u32
+    stages: Vec<Stage>
+    unit: str
+    left: f32
+    wide: f32
+    mid: f32
+    band: f32
+    time: f32
+    tip: Tip
+    chosen: u64
+    ink: u32
+    faint: u32
+    color: u32
+    path: ovel.path.Path
+}
+
+/// A funnel of the stages `names` with their counts `values`, from left to
+/// right in a box `w` x `h`. `unit` follows each count in the panel. At most
+/// ten stages are shown.
+pub fn funnel_chart(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, names: [str], values: [f32], unit: str, x: f32, y: f32, w: f32, h: f32) -> Funnel requires names.len() == values.len() && names.len() > 0u64 {
+    let n = std.num.min(names.len(), STAGES_MOST)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let big = t.fonts[t.face(ovel.core.FONT_STRONG)].box_h_at(1u64, 1.5)
+    let wide = w / n.to_f32()
+    let head = 2.0 + line + big
+    let foot = line + 6.0
+    let band = std.f32.max(h - head - foot - 4.0, 8.0) / HALOS[0u64].0
+    let mid = (y + head + 2.0 + 0.5 * std.f32.max(h - head - foot - 4.0, 8.0)).round()
+    let color = theme.level()
+    let c = Funnel {
+        node
+        stages: Vec.with_capacity<Stage>(n)
+        unit: unit.clone()
+        left: x
+        wide
+        mid
+        band
+        time: 0.0
+        tip: Tip { shadow: NO_NODE, panel: NO_NODE, title: NO_NODE, marks: Vec.new<u32>(), names: Vec.new<u32>(), values: Vec.new<u32>(), w: 0.0, h: 0.0, line: 0.0 }
+        chosen: NONE
+        ink: theme.text
+        faint: theme.text_muted
+        color
+        path: ovel.path.Path.new()
+    }
+    let most: f32 = 0.0
+    for i in 0..n { most = std.f32.max(most, size_of(values[i])) }
+    let hair = std.f32.max(1.0 / t.zoom, 0.35)
+    for i in 0..n {
+        let left = x + i.to_f32() * wide
+        let cell = t.add_node(node, ovel.core.KIND_BOX, layer, left, y, wide, h, 0u32, theme.text)
+        let back = t.add_node(cell, ovel.core.KIND_BOX, layer, left + 1.0, y, wide - 2.0, h, 0u32, theme.text)
+        t.set_radius(back, std.f32.max(theme.radius, 4.0))
+        if i > 0u64 {
+            let _ = t.add_node(cell, ovel.core.KIND_BOX, layer, left, y + 2.0, hair, h - 4.0, tint(theme.text, 26u32), theme.text)
+        }
+        let value = size_of(values[i])
+        let figure = word(mut t, cell, layer, theme, ovel.core.FONT_STRONG, "", left + 5.0, y + 1.0, theme.text)
+        t.set_text_size(figure, 1.5)
+        let _ = t.set_rect(figure, left + 5.0, y + 1.0, wide - 7.0, big)
+        t.set_text(figure, counted(value, ""))
+        if t.fonts[t.face(ovel.core.FONT_STRONG)].box_w_at(t.text(figure), 1.5) > wide - 7.0 { t.set_text_size(figure, 1.0) }
+        let name = word(mut t, cell, layer, theme, ovel.core.FONT_UI, ovel.widgets.ellipsized(t, names[i], wide - 7.0), left + 5.0, y + big, theme.text_muted)
+        let one = t.add_node(cell, ovel.core.KIND_PATH, layer, left, mid, 0.0, 0.0, 0u32, 0u32)
+        let two = t.add_node(cell, ovel.core.KIND_PATH, layer, left, mid, 0.0, 0.0, 0u32, 0u32)
+        let three = t.add_node(cell, ovel.core.KIND_PATH, layer, left, mid, 0.0, 0.0, 0u32, 0u32)
+        let to = if most > 0.0 { std.f32.max(value / most, 0.03) } else { 0.03 }
+        c.stages.push(Stage { cell, back, shapes: (one, two, three), figure, name, pill: NO_NODE, value, from: 0.0, to, lit: ovel.motion.glide(1.0, DIM_S) })
+    }
+    // The pills lie over the line between two columns.
+    for i in 0..n - 1u64 {
+        let one = c.stages[i]
+        let text = percent(size_of(values[i + 1u64]), one.value)
+        let pw = std.f32.min(ovel.widgets.text_width(t, text) + 8.0, wide - 2.0)
+        let left = (x + (i + 1u64).to_f32() * wide - 0.5 * pw).round()
+        let back = t.add_node(node, ovel.core.KIND_BOX, layer, left, y + h - line - 3.0, pw, line + 2.0, theme.over(theme.surface_alt), theme.text)
+        t.set_radius(back, 100.0)
+        t.set_edge(back, theme.edge())
+        let pill = t.add_node(back, ovel.core.KIND_BUTTON, layer, left, y + h - line - 2.0, pw, line, 0u32, theme.text)
+        t.set_focusable(pill, false)
+        t.set_text(pill, text)
+        one.pill = pill
+        c.stages[i] = one
+    }
+    let value_w: f32 = ovel.widgets.text_width(t, counted(most, unit))
+    let title_w: f32 = 0.0
+    for i in 0..n { title_w = std.f32.max(title_w, ovel.widgets.face_width(t, ovel.core.FONT_STRONG, names[i])) }
+    let name_w = std.f32.max(ovel.widgets.text_width(t, "Of the first"), ovel.widgets.text_width(t, "Stopped here"))
+    c.tip = tip(mut t, node, layer, theme, 3u64, name_w, std.f32.max(value_w, ovel.widgets.text_width(t, "100%")), std.f32.min(title_w, 0.5 * w))
+    for i in 0..n { c.fit(mut t, i) }
+    for i in 0..n {
+        c.draw(mut t, i)
+        c.paint(mut t, i)
+    }
+    c
+}
+
+/// The height of stage `i` now, as a part of the band.
+fn Funnel.high(c: Funnel, i: u64) -> f32 {
+    let s = c.stages[i]
+    s.from + (s.to - s.from) * settle((c.time - STEP_S * i.to_f32()) / RISE_S)
+}
+
+/// The box of the shapes of stage `i`: as tall as it will ever get on this way.
+fn Funnel.fit(mut c: Funnel, mut t: ovel.core.Tree, i: u64) {
+    let s = c.stages[i]
+    let next = if i + 1u64 < c.stages.len() { c.stages[i + 1u64] } else { s }
+    let most = std.f32.max(std.f32.max(s.from, s.to), std.f32.max(next.from, next.to))
+    let x = c.left + i.to_f32() * c.wide
+    for (id, k) in [(s.shapes.0, 0u64), (s.shapes.1, 1u64), (s.shapes.2, 2u64)] {
+        let half = (0.5 * std.f32.min(most * 1.08, 1.05) * HALOS[k].0 * c.band).ceil() + 1.0
+        let _ = t.set_rect(id, x, c.mid - half, c.wide, 2.0 * half)
+    }
+}
+
+/// The shapes of stage `i`: flat, then a smooth side to the next height.
+fn Funnel.draw(mut c: Funnel, mut t: ovel.core.Tree, i: u64) {
+    let s = c.stages[i]
+    let a = c.high(i)
+    let b = if i + 1u64 < c.stages.len() { c.high(i + 1u64) } else { a }
+    for (id, k) in [(s.shapes.0, 0u64), (s.shapes.1, 1u64), (s.shapes.2, 2u64)] {
+        let n = id.to_u64()
+        let mid = 0.5 * t.h[n]
+        let scale = 0.5 * HALOS[k].0 * c.band
+        let bend = BEND * c.wide
+        let flat = c.wide - bend
+        c.path.clear()
+        // Along the top from left to right, then back along the bottom.
+        c.path.point(0.0, mid - a * scale)
+        for j in 0..=SAMPLES {
+            let u = j.to_f32() / SAMPLES.to_f32()
+            let v = a + (b - a) * u * u * (3.0 - 2.0 * u)
+            c.path.point(flat + u * bend, mid - v * scale)
+        }
+        for j in 0..=SAMPLES {
+            let u = (SAMPLES - j).to_f32() / SAMPLES.to_f32()
+            let v = a + (b - a) * u * u * (3.0 - 2.0 * u)
+            c.path.point(flat + u * bend, mid + v * scale)
+        }
+        c.path.point(0.0, mid + a * scale)
+        c.path.close()
+        t.set_path(id, c.path)
+    }
+}
+
+fn Funnel.paint(c: Funnel, mut t: ovel.core.Tree, i: u64) {
+    let s = c.stages[i]
+    let lit = s.lit.at
+    // Each stage is a little quieter than the one before it.
+    let deep = faded(c.color, 1.0 - 0.34 * i.to_f32() / std.num.max(c.stages.len() - 1u64, 1u64).to_f32())
+    for (id, k) in [(s.shapes.0, 0u64), (s.shapes.1, 1u64), (s.shapes.2, 2u64)] {
+        t.set_fg(id, faded(tint(deep, (deep & 255u32) * HALOS[k].1 / 255u32), lit))
+    }
+    t.set_fg(s.figure, mix(c.faint, c.ink, (lit - 0.4) / 0.6))
+}
+
+/// The node that takes the focus and with it the keys.
+pub fn Funnel.focus_node(c: Funnel) -> u32 { c.node }
+
+/// The stage whose values show, `NONE` for none.
+pub fn Funnel.stage(c: Funnel) -> u64 { c.chosen }
+
+/// Show the values of stage `i`, or none for a place past the last.
+pub fn Funnel.mark(mut c: Funnel, mut t: ovel.core.Tree, i: u64) {
+    let to = if i < c.stages.len() { i } else { NONE }
+    if to == c.chosen { return }
+    c.chosen = to
+    for k in 0..c.stages.len() {
+        let s = c.stages[k]
+        s.lit.go(if to == NONE || to == k { 1.0 } else { 0.4 })
+        c.stages[k] = s
+        t.set_bg(s.back, if k == to { tint(c.ink, 13u32) } else { 0u32 })
+        t.set_fg(s.name, if k == to { c.ink } else { c.faint })
+    }
+    c.show_tip(mut t)
+}
+
+fn Funnel.show_tip(c: Funnel, mut t: ovel.core.Tree) {
+    let i = c.chosen
+    if i == NONE {
+        c.tip.hide(mut t)
+        return
+    }
+    let s = c.stages[i]
+    c.tip.row(mut t, 0u64, c.color, "Count", counted(s.value, c.unit))
+    c.tip.row(mut t, 1u64, 0u32, "Of the first", percent(s.value, c.stages[0u64].value))
+    let lost = if i == 0u64 { 0.0 } else { std.f32.max(c.stages[i - 1u64].value - s.value, 0.0) }
+    c.tip.row(mut t, 2u64, 0u32, "Stopped here", if i == 0u64 { "-" } else { counted(lost, c.unit) })
+    let n = c.node.to_u64()
+    // Beside the column, so that its shape stays in sight.
+    let left = c.left + i.to_f32() * c.wide
+    let x = if left + c.wide + c.tip.w + 2.0 <= t.x[n] + t.w[n] { left + c.wide + 2.0 } else { left - c.tip.w - 2.0 }
+    c.tip.show(mut t, t.text_str(s.name), x, c.mid - 0.5 * c.tip.h, t.x[n], t.y[n], t.w[n], t.h[n])
+}
+
+/// Show other counts: the shapes glide there.
+pub fn Funnel.set_values(mut c: Funnel, mut t: ovel.core.Tree, values: [f32]) requires values.len() >= c.stages.len() {
+    let most: f32 = 0.0
+    let same = true
+    for i in 0..c.stages.len() {
+        most = std.f32.max(most, size_of(values[i]))
+        if size_of(values[i]) != c.stages[i].value { same = false }
+    }
+    if same { return }
+    let now = Vec.with_capacity<f32>(c.stages.len())
+    for i in 0..c.stages.len() { now.push(c.high(i)) }
+    for i in 0..c.stages.len() {
+        let s = c.stages[i]
+        s.value = size_of(values[i])
+        s.from = now[i]
+        s.to = if most > 0.0 { std.f32.max(s.value / most, 0.03) } else { 0.03 }
+        c.stages[i] = s
+        t.set_text(s.figure, counted(s.value, ""))
+    }
+    for i in 0..c.stages.len() - 1u64 {
+        t.set_text(c.stages[i].pill, percent(c.stages[i + 1u64].value, c.stages[i].value))
+    }
+    c.time = 0.0
+    for i in 0..c.stages.len() { c.fit(mut t, i) }
+    c.show_tip(mut t)
+}
+
+fn Funnel.done(c: Funnel) -> f32 { RISE_S + STEP_S * c.stages.len().to_f32() }
+
+pub fn Funnel.tick(mut c: Funnel, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.time < c.done() {
+        c.time = std.f32.min(c.time + std.f32.max(dt_s, 0.0), c.done())
+        for i in 0..c.stages.len() { c.draw(mut t, i) }
+    }
+    let dims = false
+    for i in 0..c.stages.len() {
+        let s = c.stages[i]
+        if s.lit.rests() { continue }
+        dims = s.lit.step(dt_s) || dims
+        c.stages[i] = s
+        c.paint(mut t, i)
+    }
+    dims || c.time < c.done()
+}
+
+/// Be at rest at once.
+pub fn Funnel.finish(mut c: Funnel, mut t: ovel.core.Tree) {
+    c.time = c.done()
+    for i in 0..c.stages.len() {
+        let s = c.stages[i]
+        s.lit.jump(s.lit.goal)
+        c.stages[i] = s
+        c.draw(mut t, i)
+        c.paint(mut t, i)
+    }
+}
+
+/// The pointer is at (`px`, `py`) of the window: the column under it shows.
+pub fn Funnel.on_move(mut c: Funnel, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let n = c.node.to_u64()
+    if local(t, c.node, px, py) is .Some(p) {
+        let (x, y) = (p.0 - t.x[n], p.1 - t.y[n])
+        if x >= 0.0 && x < t.w[n] && y >= 0.0 && y < t.h[n] {
+            c.mark(mut t, (x / c.wide).to_u64())
+            return true
+        }
+    }
+    c.mark(mut t, NONE)
+    false
+}
+
+/// A press on a column shows it, for a screen without a pointer.
+pub fn Funnel.on_click(mut c: Funnel, mut t: ovel.core.Tree, node: u32) -> bool {
+    for i in 0..c.stages.len() {
+        if ovel.cards.is_in(t, node, c.stages[i].cell) {
+            c.mark(mut t, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Left, Right, Home and End go from stage to stage; Escape lets go.
+pub fn Funnel.on_key(mut c: Funnel, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.node { return false }
+    let last = c.stages.len() - 1u64
+    let at = c.chosen
+    let to = if key == ovel.input.KEY_LEFT {
+        if at == NONE { last } else { std.num.max(at, 1u64) - 1u64 }
+    } else if key == ovel.input.KEY_RIGHT {
+        if at == NONE { 0u64 } else { std.num.min(at + 1u64, last) }
+    } else if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        last
+    } else if key == ovel.input.KEY_ESCAPE && at != NONE {
+        NONE
+    } else {
+        return false
+    }
+    c.mark(mut t, to)
+    true
+}
+
+// ================================================================== treemap
+
+const ITEMS_MOST: u64 = 96u64
+const GROUPS_MOST: u64 = 12u64
+const ZOOM_S: f32 = 0.52
+const GROUP_GAP: f32 = 1.5
+const TILE_GAP: f32 = 0.4
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+fn no_rect() -> Rect { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+fn between(a: Rect, b: Rect, k: f32) -> Rect {
+    Rect { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, w: a.w + (b.w - a.w) * k, h: a.h + (b.h - a.h) * k }
+}
+
+fn shrunk(r: Rect, by: f32) -> Rect {
+    let dx = std.f32.min(by, 0.5 * r.w)
+    let dy = std.f32.min(by, 0.5 * r.h)
+    Rect { x: r.x + dx, y: r.y + dy, w: r.w - 2.0 * dx, h: r.h - 2.0 * dy }
+}
+
+/// Where `r` goes when `from` is stretched to fill `to`.
+fn stretched(r: Rect, from: Rect, to: Rect) -> Rect {
+    let kx = to.w / std.f32.max(from.w, 1.0)
+    let ky = to.h / std.f32.max(from.h, 1.0)
+    Rect { x: to.x + (r.x - from.x) * kx, y: to.y + (r.y - from.y) * ky, w: r.w * kx, h: r.h * ky }
+}
+
+/// The worst ratio of sides in a strip of areas along `side`.
+fn worst(sum: f32, most: f32, least: f32, side: f32) -> f32 {
+    let (s2, side2) = (sum * sum, side * side)
+    std.f32.max(side2 * most / s2, s2 / (side2 * least))
+}
+
+fn area_of(sizes: [f32], order: [u64], k: u64, scale: f64) -> f32 { (sizes[order[k]].to_f64() * scale).to_f32() }
+
+/// Cut `area` into rectangles with the shares of `sizes`, as near to square
+/// as it can. They are laid in strips along the shorter side, largest first;
+/// a strip takes another one while its worst shape gets no worse. A size of
+/// 0 gets an empty rectangle.
+pub fn squarify(sizes: [f32], area: Rect) -> Vec<Rect> {
+    let out = Vec.with_capacity<Rect>(sizes.len())
+    let order = Vec.with_capacity<u64>(sizes.len())
+    let total: f64 = 0.0
+    for i in 0..sizes.len() {
+        out.push(no_rect())
+        if size_of(sizes[i]) == 0.0 { continue }
+        total = total + sizes[i].to_f64()
+        // Kept in order, largest first; equal ones stay as they came.
+        order.push(i)
+        let k = order.len() - 1u64
+        while k > 0u64 && sizes[order[k - 1u64]] < sizes[i] {
+            order[k] = order[k - 1u64]
+            k = k - 1u64
+        }
+        order[k] = i
+    }
+    if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 { return out }
+    let scale = (area.w * area.h).to_f64() / total
+    let rest = area
+    let first: u64 = 0u64
+    while first < order.len() {
+        let side = std.f32.max(std.f32.min(rest.w, rest.h), 0.001)
+        let most = std.f32.max(area_of(sizes, order, first, scale), 1.0e-6)
+        let sum = most
+        let end = first + 1u64
+        while end < order.len() {
+            let next = std.f32.max(area_of(sizes, order, end, scale), 1.0e-6)
+            if worst(sum + next, most, next, side) > worst(sum, most, std.f32.max(area_of(sizes, order, end - 1u64, scale), 1.0e-6), side) { break }
+            sum = sum + next
+            end = end + 1u64
+        }
+        let across = rest.w >= rest.h
+        let thick = std.f32.min(sum / side, if across { rest.w } else { rest.h })
+        let pen = if across { rest.y } else { rest.x }
+        for k in first..end {
+            let long = area_of(sizes, order, k, scale) / sum * side
+            out[order[k]] = if across { Rect { x: rest.x, y: pen, w: thick, h: long } } else { Rect { x: pen, y: rest.y, w: long, h: thick } }
+            pen = pen + long
+        }
+        rest = if across { Rect { x: rest.x + thick, y: rest.y, w: rest.w - thick, h: rest.h } } else { Rect { x: rest.x, y: rest.y + thick, w: rest.w, h: rest.h - thick } }
+        first = end
+    }
+    out
+}
+
+@derive(Copy)
+struct Tile {
+    node: u32
+    name: u32
+    figure: u32
+    group: u64
+    value: f32
+    ink: u32
+    fill: u32
+    /// In the view of everything, and alone with its group.
+    whole: Rect
+    alone: Rect
+    from: Rect
+    to: Rect
+    now: Rect
+    see_from: f32
+    see_to: f32
+    see: f32
+}
+
+@derive(Copy)
+struct Group {
+    head: u32
+    word: u32
+    total: f32
+    /// Its part of the whole view, with its header.
+    rect: Rect
+    head_rect: Rect
+    from: Rect
+    to: Rect
+    see_from: f32
+    see_to: f32
+}
+
+/// Rectangles whose areas are shares, in groups that can be gone into.
+pub struct Treemap {
+    node: u32
+    tiles: Vec<Tile>
+    groups: Vec<Group>
+    titles: Vec<str>
+    names: Vec<str>
+    unit: str
+    area: Rect
+    /// The path above the map: "All", and the group one is in.
+    root: u32
+    here: u32
+    total: u32
+    ring: u32
+    tip: Tip
+    inside: u64
+    chosen: u64
+    glide: ovel.motion.Glide
+    all: f32
+    ink: u32
+    faint: u32
+}
+
+/// A treemap of the items `names` with their `values`, each in the group
+/// `group_of` says (an index into `groups`). `unit` follows the values. At
+/// most 96 items and 12 groups are shown.
+pub fn treemap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, groups: [str], names: [str], group_of: [u32], values: [f32], unit: str, x: f32, y: f32, w: f32, h: f32) -> Treemap requires names.len() == values.len() && names.len() == group_of.len() && groups.len() > 0u64 {
+    let n = std.num.min(names.len(), ITEMS_MOST)
+    let m = std.num.min(groups.len(), GROUPS_MOST)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let area = Rect { x, y: y + line + 3.0, w, h: std.f32.max(h - line - 3.0, 4.0) }
+
+    let all_word = ovel.widgets.text_width(t, "All")
+    let root = t.add_node(node, ovel.core.KIND_BUTTON, layer, x, y, all_word + 2.0, line, 0u32, theme.text)
+    t.set_focusable(root, false)
+    t.set_face(root, ovel.core.FONT_STRONG)
+    t.set_text(root, "All")
+    let here = word(mut t, node, layer, theme, ovel.core.FONT_STRONG, "", x + all_word + 4.0, y, theme.text)
+    let total = word(mut t, node, layer, theme, ovel.core.FONT_UI, "", x, y, theme.text_muted)
+
+    let sums = Vec.with_capacity<f32>(m)
+    for _ in 0..m { sums.push(0.0) }
+    let sizes = Vec.with_capacity<f32>(n)
+    let whose = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let g = std.num.min(group_of[i].to_u64(), m - 1u64)
+        whose.push(g)
+        sizes.push(size_of(values[i]))
+        sums[g] = sums[g] + sizes[i]
+    }
+    let all: f32 = 0.0
+    for s in sums { all = all + s }
+    let parts = squarify(sums, area)
+
+    let view = t.add_node(node, ovel.core.KIND_SCROLL, layer, area.x, area.y, area.w, area.h, 0u32, theme.text)
+    let cut = t.add_scroll_layer(view)
+    let tm = Treemap {
+        node
+        tiles: Vec.with_capacity<Tile>(n)
+        groups: Vec.with_capacity<Group>(m)
+        titles: Vec.new<str>()
+        names: Vec.new<str>()
+        unit: unit.clone()
+        area
+        root
+        here
+        total
+        ring: NO_NODE
+        tip: Tip { shadow: NO_NODE, panel: NO_NODE, title: NO_NODE, marks: Vec.new<u32>(), names: Vec.new<u32>(), values: Vec.new<u32>(), w: 0.0, h: 0.0, line: 0.0 }
+        inside: NONE
+        chosen: NONE
+        glide: ovel.motion.glide(1.0, ZOOM_S)
+        all
+        ink: theme.text
+        faint: theme.text_muted
+    }
+    for i in 0..n {
+        tm.names.push(names[i].clone())
+        tm.tiles.push(Tile { node: NO_NODE, name: NO_NODE, figure: NO_NODE, group: whose[i], value: sizes[i], ink: theme.text, fill: 0u32, whole: no_rect(), alone: no_rect(), from: no_rect(), to: no_rect(), now: no_rect(), see_from: 1.0, see_to: 1.0, see: 1.0 })
+    }
+    for g in 0..m {
+        tm.titles.push(groups[g].clone())
+        let part = shrunk(parts[g], 0.5 * GROUP_GAP)
+        // A group large enough has its name above its tiles.
+        let has_head = part.w >= 34.0 && part.h >= 2.6 * line
+        let tall = if has_head { line + 1.0 } else { 0.0 }
+        let head_rect = Rect { x: part.x, y: part.y, w: part.w, h: tall }
+        let body = Rect { x: part.x, y: part.y + tall, w: part.w, h: part.h - tall }
+
+        let members = Vec.new<u64>()
+        for i in 0..n { if whose[i] == g { members.push(i) } }
+        let own = Vec.with_capacity<f32>(members.len())
+        for i in members { own.push(sizes[i]) }
+        let near = squarify(own, body)
+        let lone = squarify(own, area)
+        // The largest of a group has its full color, the others are paler.
+        let color = ovel.charts.series_color(theme, g)
+        for k in 0..members.len() {
+            let i = members[k]
+            let rank: u64 = 0u64
+            for j in 0..members.len() {
+                if own[j] > own[k] || (own[j] == own[k] && j < k) { rank = rank + 1u64 }
+            }
+            let pale = 0.5 * rank.to_f32() / std.num.max(members.len() - 1u64, 1u64).to_f32()
+            let tile = tm.tiles[i]
+            tile.fill = mix(color, theme.surface | 255u32, pale)
+            tile.ink = theme.ink_on(tile.fill)
+            tile.whole = near[k]
+            tile.alone = lone[k]
+            tile.from = near[k]
+            tile.to = near[k]
+            tile.now = near[k]
+            tm.tiles[i] = tile
+        }
+        let head = t.add_node(view, ovel.core.KIND_BOX, cut, head_rect.x, head_rect.y, head_rect.w, head_rect.h, 0u32, theme.text)
+        let text = ovel.widgets.ellipsized(t, groups[g], part.w)
+        let title = word(mut t, head, cut, theme, ovel.core.FONT_UI, text, head_rect.x, head_rect.y - 1.0, theme.text_muted)
+        t.set_visible(head, has_head)
+        tm.groups.push(Group { head, word: title, total: sums[g], rect: parts[g], head_rect, from: head_rect, to: head_rect, see_from: 1.0, see_to: 1.0 })
+    }
+    for i in 0..n {
+        let tile = tm.tiles[i]
+        tile.node = t.add_node(view, ovel.core.KIND_BOX, cut, 0.0, 0.0, 0.0, 0.0, tile.fill, theme.text)
+        t.set_radius(tile.node, 2.5)
+        t.set_sheen(tile.node, 26u8)
+        tile.name = t.add_node(tile.node, ovel.core.KIND_TEXT, cut, 0.0, 0.0, 0.0, line, 0u32, tile.ink)
+        t.set_face(tile.name, ovel.core.FONT_STRONG)
+        tile.figure = t.add_node(tile.node, ovel.core.KIND_TEXT, cut, 0.0, 0.0, 0.0, line, 0u32, tile.ink)
+        tm.tiles[i] = tile
+    }
+    tm.ring = t.add_node(view, ovel.core.KIND_BOX, cut, 0.0, 0.0, 0.0, 0.0, 0u32, theme.text)
+    t.set_radius(tm.ring, 3.0)
+    t.set_edge(tm.ring, theme.text)
+    t.set_visible(tm.ring, false)
+
+    let title_w: f32 = 0.0
+    for i in 0..n { title_w = std.f32.max(title_w, ovel.widgets.face_width(t, ovel.core.FONT_STRONG, names[i])) }
+    let name_w = std.f32.max(ovel.widgets.text_width(t, "Of the group"), ovel.widgets.text_width(t, "Of all"))
+    let value_w = std.f32.max(ovel.widgets.text_width(t, counted(all, unit)), ovel.widgets.text_width(t, "100%"))
+    tm.tip = tip(mut t, node, layer, theme, 3u64, name_w, value_w, std.f32.min(title_w, 0.5 * w))
+    tm.words(mut t)
+    tm.path_words(mut t)
+    for i in 0..n { tm.stand(mut t, i) }
+    tm
+}
+
+/// What each tile says at the size it goes to; one too small says less.
+fn Treemap.words(mut c: Treemap, mut t: ovel.core.Tree) {
+    let line = ovel.widgets.text_height(t, 1u64)
+    for i in 0..c.tiles.len() {
+        let tile = c.tiles[i]
+        let r = shrunk(tile.to, TILE_GAP)
+        let room = r.w - 4.0
+        let named = tile.see_to > 0.0 && r.h >= line + 2.0 && ovel.widgets.face_width(t, ovel.core.FONT_STRONG, c.names[i]) <= room
+        let text = counted(tile.value, c.unit)
+        let figured = named && r.h >= 2.0 * line + 2.0 && ovel.widgets.text_width(t, text) <= room
+        t.set_visible(tile.name, named)
+        t.set_visible(tile.figure, figured)
+        if named {
+            t.set_text(tile.name, c.names[i])
+            let n = tile.name.to_u64()
+            let _ = t.set_rect(tile.name, t.x[n], t.y[n], ovel.widgets.face_width(t, ovel.core.FONT_STRONG, c.names[i]), line)
+        }
+        if figured { let _ = say(mut t, tile.figure, text) }
+    }
+}
+
+fn Treemap.path_words(c: Treemap, mut t: ovel.core.Tree) {
+    let inside = c.inside != NONE
+    t.set_fg(c.root, if inside { c.faint } else { c.ink })
+    t.set_visible(c.here, inside)
+    if inside {
+        let w = say(mut t, c.here, ovel.widgets.ellipsized(t, "/  ${c.titles[c.inside]}", 0.6 * c.area.w))
+        let i = c.here.to_u64()
+        let _ = t.set_rect(c.here, t.x[i], t.y[i], w + 4.0, t.h[i])
+    }
+    let n = c.node.to_u64()
+    let w = say(mut t, c.total, counted(if inside { c.groups[c.inside].total } else { c.all }, c.unit))
+    t.move_to(c.total, t.x[n] + t.w[n] - w, t.y[n])
+}
+
+/// Write tile `i` where it is now.
+fn Treemap.stand(c: Treemap, mut t: ovel.core.Tree, i: u64) {
+    let tile = c.tiles[i]
+    let r = shrunk(tile.now, TILE_GAP)
+    let shown = tile.see > 0.001 && r.w > 0.2 && r.h > 0.2
+    t.set_visible(tile.node, shown)
+    if !shown { return }
+    let _ = t.set_rect(tile.node, r.x, r.y, r.w, r.h)
+    t.set_radius(tile.node, std.f32.min(2.5, 0.5 * std.f32.min(r.w, r.h)))
+    // A tile that is picked comes forward; the rest step back a little.
+    let lit = if c.chosen == NONE || c.chosen == i { 1.0 } else { 0.66 }
+    t.set_bg(tile.node, faded(tile.fill, tile.see * lit))
+    t.move_to(tile.name, r.x + 2.0, r.y + 1.5)
+    t.move_to(tile.figure, r.x + 2.0, r.y + 1.5 + t.h[tile.name.to_u64()] - 1.0)
+    // Words come in once their tile is nearly there.
+    let words = tile.see * if c.glide.at >= 1.0 { 1.0 } else { clamp01(2.2 * c.glide.at - 1.2) }
+    t.set_fg(tile.name, faded(tile.ink, words))
+    t.set_fg(tile.figure, faded(tile.ink, 0.78 * words))
+}
+
+fn Treemap.stand_head(c: Treemap, mut t: ovel.core.Tree, g: u64, k: f32) {
+    let one = c.groups[g]
+    if one.head_rect.h <= 0.0 { return }
+    let r = between(one.from, one.to, k)
+    let see = one.see_from + (one.see_to - one.see_from) * clamp01(2.0 * k)
+    t.set_visible(one.head, see > 0.001)
+    let _ = t.set_rect(one.head, r.x, r.y, r.w, r.h)
+    t.move_to(one.word, r.x, r.y - 1.0)
+    t.set_fg(one.word, faded(c.faint, see))
+}
+
+/// The node that takes the focus and with it the keys.
+pub fn Treemap.focus_node(c: Treemap) -> u32 { c.node }
+
+/// The group one is in, `NONE` at the top.
+pub fn Treemap.inside(c: Treemap) -> u64 { c.inside }
+
+/// The item whose values show, `NONE` for none.
+pub fn Treemap.item(c: Treemap) -> u64 { c.chosen }
+
+/// The node of item `i`'s tile.
+pub fn Treemap.node_of(c: Treemap, i: u64) -> u32 requires i < c.tiles.len() { c.tiles[i].node }
+
+/// Go into group `g`, or out to all of them for `NONE`. The tiles glide: a
+/// group grows to fill the map while the others leave past its edges.
+pub fn Treemap.enter(mut c: Treemap, mut t: ovel.core.Tree, g: u64) {
+    let to = if g < c.groups.len() && c.groups[g].total > 0.0 { g } else { NONE }
+    if to == c.inside { return }
+    c.mark(mut t, NONE)
+    // The group that is stretched over the map, or back from it.
+    let pivot = if to != NONE { to } else { c.inside }
+    c.inside = to
+    let from = shrunk(c.groups[pivot].rect, 0.5 * GROUP_GAP)
+    for i in 0..c.tiles.len() {
+        let tile = c.tiles[i]
+        tile.from = tile.now
+        tile.see_from = tile.see
+        tile.to = if to == NONE { tile.whole } else if tile.group == to { tile.alone } else { stretched(tile.whole, from, c.area) }
+        tile.see_to = if to == NONE || tile.group == to { 1.0 } else { 0.0 }
+        c.tiles[i] = tile
+    }
+    let k = c.glide.at
+    for i in 0..c.groups.len() {
+        let one = c.groups[i]
+        let now = between(one.from, one.to, if c.glide.rests() { 1.0 } else { ease_both(k) })
+        one.see_from = if c.glide.rests() { one.see_to } else { one.see_from + (one.see_to - one.see_from) * clamp01(2.0 * ease_both(k)) }
+        one.from = now
+        one.to = if to == NONE { one.head_rect } else { stretched(one.head_rect, from, c.area) }
+        one.see_to = if to == NONE { 1.0 } else { 0.0 }
+        c.groups[i] = one
+    }
+    c.glide = ovel.motion.glide(0.0, ZOOM_S)
+    c.glide.go(1.0)
+    // `glide` counts the time; the way itself is eased both ends.
+    c.words(mut t)
+    c.path_words(mut t)
+    for i in 0..c.tiles.len() { c.stand(mut t, i) }
+}
+
+/// Let `dt_s` pass. True while the tiles glide.
+pub fn Treemap.tick(mut c: Treemap, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if c.glide.rests() { return false }
+    let _ = c.glide.step(std.f32.max(dt_s, 0.0))
+    let p = clamp01(c.glide.time / c.glide.secs)
+    let k = ease_both(p)
+    let done = c.glide.rests()
+    for i in 0..c.tiles.len() {
+        let tile = c.tiles[i]
+        tile.now = if done { tile.to } else { between(tile.from, tile.to, k) }
+        tile.see = if done { tile.see_to } else { tile.see_from + (tile.see_to - tile.see_from) * clamp01(1.6 * k) }
+        c.tiles[i] = tile
+        c.stand(mut t, i)
+    }
+    for g in 0..c.groups.len() { c.stand_head(mut t, g, if done { 1.0 } else { k }) }
+    !done
+}
+
+/// Be where it goes at once.
+pub fn Treemap.finish(mut c: Treemap, mut t: ovel.core.Tree) {
+    if !c.glide.rests() { let _ = c.tick(mut t, 2.0 * ZOOM_S) }
+}
+
+/// Show the values of item `i`, or none for a place past the last.
+pub fn Treemap.mark(mut c: Treemap, mut t: ovel.core.Tree, i: u64) {
+    let to = if i < c.tiles.len() && c.tiles[i].see_to > 0.0 && c.tiles[i].value > 0.0 { i } else { NONE }
+    if to == c.chosen { return }
+    c.chosen = to
+    for k in 0..c.tiles.len() { c.stand(mut t, k) }
+    t.set_visible(c.ring, to != NONE)
+    if to == NONE {
+        c.tip.hide(mut t)
+        return
+    }
+    let tile = c.tiles[to]
+    let r = shrunk(tile.to, TILE_GAP)
+    let _ = t.set_rect(c.ring, r.x, r.y, r.w, r.h)
+    c.tip.row(mut t, 0u64, tile.fill, c.titles[tile.group], counted(tile.value, c.unit))
+    c.tip.row(mut t, 1u64, 0u32, "Of the group", percent(tile.value, c.groups[tile.group].total))
+    c.tip.row(mut t, 2u64, 0u32, "Of all", percent(tile.value, c.all))
+    let n = c.node.to_u64()
+    // Beside the tile where there is room, else over it.
+    let x = if r.x + r.w + c.tip.w + 2.0 <= t.x[n] + t.w[n] { r.x + r.w + 2.0 } else if r.x - c.tip.w - 2.0 >= t.x[n] { r.x - c.tip.w - 2.0 } else { r.x + 0.5 * (r.w - c.tip.w) }
+    c.tip.show(mut t, c.names[to], x, r.y + 0.5 * (r.h - c.tip.h), t.x[n], t.y[n], t.w[n], t.h[n])
+}
+
+/// The pointer is at (`px`, `py`) of the window: the tile under it shows.
+pub fn Treemap.on_move(mut c: Treemap, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let found = NONE
+    if c.glide.rests() {
+        if local(t, c.node, px, py) is .Some(p) {
+            let a = c.area
+            if p.0 >= a.x && p.0 < a.x + a.w && p.1 >= a.y && p.1 < a.y + a.h {
+                for i in 0..c.tiles.len() {
+                    let tile = c.tiles[i]
+                    let r = tile.to
+                    if tile.see_to > 0.0 && p.0 >= r.x && p.0 < r.x + r.w && p.1 >= r.y && p.1 < r.y + r.h { found = i }
+                }
+            }
+        }
+    }
+    c.mark(mut t, found)
+    found != NONE
+}
+
+/// A press on a tile or a group's name goes into the group; one on "All"
+/// goes out. Inside, a press on a tile shows its values.
+pub fn Treemap.on_click(mut c: Treemap, mut t: ovel.core.Tree, node: u32) -> bool {
+    if ovel.cards.is_in(t, node, c.root) {
+        c.enter(mut t, NONE)
+        return true
+    }
+    for g in 0..c.groups.len() {
+        if ovel.cards.is_in(t, node, c.groups[g].head) {
+            c.enter(mut t, g)
+            return true
+        }
+    }
+    // The ring lies over the tile that is shown: a press on it is one on the tile.
+    let on_ring = c.chosen != NONE && ovel.cards.is_in(t, node, c.ring)
+    for i in 0..c.tiles.len() {
+        if (on_ring && i == c.chosen) || ovel.cards.is_in(t, node, c.tiles[i].node) {
+            if c.inside == NONE { c.enter(mut t, c.tiles[i].group) } else { c.mark(mut t, i) }
+            return true
+        }
+    }
+    ovel.cards.is_in(t, node, c.node)
+}
+
+/// The nearest tile from the one shown in the direction of the key; with
+/// none shown, the largest.
+fn Treemap.beside(c: Treemap, dx: f32, dy: f32) -> u64 {
+    let best = NONE
+    let score: f32 = HIGH
+    for i in 0..c.tiles.len() {
+        let tile = c.tiles[i]
+        if tile.see_to <= 0.0 || tile.value <= 0.0 || i == c.chosen { continue }
+        let s = if c.chosen == NONE {
+            -tile.value
+        } else {
+            let a = c.tiles[c.chosen].to
+            let b = tile.to
+            let ox = b.x + 0.5 * b.w - a.x - 0.5 * a.w
+            let oy = b.y + 0.5 * b.h - a.y - 0.5 * a.h
+            let ahead = ox * dx + oy * dy
+            // Only what lies past this side of the tile.
+            let past = if dx > 0.0 { b.x >= a.x + a.w - 0.5 } else if dx < 0.0 { b.x + b.w <= a.x + 0.5 } else if dy > 0.0 { b.y >= a.y + a.h - 0.5 } else { b.y + b.h <= a.y + 0.5 }
+            if !past || ahead <= 0.0 { continue }
+            ahead + 2.0 * std.f32.abs(ox * dy + oy * dx)
+        }
+        if s < score {
+            score = s
+            best = i
+        }
+    }
+    best
+}
+
+/// The arrows go from tile to tile, Enter or Space into the group of the one
+/// shown, Escape or Backspace out again.
+pub fn Treemap.on_key(mut c: Treemap, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused != c.node { return false }
+    let dx: f32 = if key == ovel.input.KEY_LEFT { -1.0 } else if key == ovel.input.KEY_RIGHT { 1.0 } else { 0.0 }
+    let dy: f32 = if key == ovel.input.KEY_UP { -1.0 } else if key == ovel.input.KEY_DOWN { 1.0 } else { 0.0 }
+    if dx != 0.0 || dy != 0.0 {
+        let to = c.beside(dx, dy)
+        if to != NONE { c.mark(mut t, to) }
+        return true
+    }
+    if (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) && c.chosen != NONE && c.inside == NONE {
+        c.enter(mut t, c.tiles[c.chosen].group)
+        return true
+    }
+    if key == ovel.input.KEY_ESCAPE || key == ovel.input.KEY_BACKSPACE {
+        if c.chosen != NONE && key == ovel.input.KEY_ESCAPE {
+            c.mark(mut t, NONE)
+            return true
+        }
+        if c.inside != NONE {
+            c.enter(mut t, NONE)
+            return true
+        }
+    }
+    false
+}

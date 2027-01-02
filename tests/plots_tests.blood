@@ -1,0 +1,215 @@
+// The radar, the funnel and the treemap of plots.blood.
+namespace ovel.plots_tests
+
+const NO: u32 = 4294967295u32
+const NONE: u64 = 18446744073709551615u64
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn radar(mut t: ovel.core.Tree) -> ovel.plots.Radar {
+    ovel.plots.radar_chart(mut t, NO, 0u16, theme(), ["Speed", "Power", "Range", "Comfort", "Price"], ["One", "Two", "Three"], [8.0, 6.0, 4.0, 9.0, 5.0, 3.0, 9.0, 7.0, 4.0, 8.0, 5.0, 5.0, 9.0, 6.0, 2.0], " pts", 0.0, 0.0, 304.0, 164.0)
+}
+
+fn funnel(mut t: ovel.core.Tree) -> ovel.plots.Funnel {
+    ovel.plots.funnel_chart(mut t, NO, 0u16, theme(), ["Visits", "Sign ups", "Trials", "Orders"], [12000.0, 4800.0, 1900.0, 820.0], "", 0.0, 0.0, 304.0, 164.0)
+}
+
+fn map(mut t: ovel.core.Tree) -> ovel.plots.Treemap {
+    ovel.plots.treemap(mut t, NO, 0u16, theme(), ["Media", "Work"], ["Video", "Photos", "Music", "Mail", "Code"], [0u32, 0u32, 0u32, 1u32, 1u32], [40.0, 25.0, 10.0, 15.0, 10.0], " GB", 0.0, 0.0, 304.0, 164.0)
+}
+
+test "radar: grows from the middle, then rests and writes nothing" {
+    let t = ovel.core.Tree.new()
+    let r = radar(mut t)
+    let _ = written(mut t)
+    assert r.tick(mut t, 0.016)
+    // Lines, dots and fills of three series over five axes.
+    assert written(mut t) <= 3u64 * 11u64
+    for _ in 0..200u64 { let _ = r.tick(mut t, 0.016) }
+    let _ = written(mut t)
+    assert !r.tick(mut t, 0.016)
+    assert t.dirty_len() == 0u64
+}
+
+test "radar: the keys pick an axis and a series, and Escape lets go" {
+    let t = ovel.core.Tree.new()
+    let r = radar(mut t)
+    r.finish(mut t)
+    assert !r.on_key(mut t, NO, ovel.input.KEY_RIGHT)
+    let node = 0u32
+    assert r.on_key(mut t, node, ovel.input.KEY_RIGHT)
+    assert r.axis_shown() == 0u64
+    assert r.on_key(mut t, node, ovel.input.KEY_LEFT)
+    assert r.axis_shown() == 4u64
+    assert r.on_key(mut t, node, ovel.input.KEY_DOWN)
+    assert r.chosen() == 0u64
+    assert r.on_key(mut t, node, ovel.input.KEY_ESCAPE)
+    assert r.axis_shown() == NONE && r.chosen() == NONE
+    assert !r.on_key(mut t, node, ovel.input.KEY_ESCAPE)
+}
+
+test "radar: the pointer over the legend picks a series, outside nothing" {
+    let t = ovel.core.Tree.new()
+    let r = radar(mut t)
+    r.finish(mut t)
+    let _ = written(mut t)
+    // The legend stands at the left, its three rows around the middle.
+    let found = NONE
+    for y in 0..164u64 {
+        if r.on_move(mut t, 3.0, y.to_f32()) {
+            found = r.chosen()
+            break
+        }
+    }
+    assert found == 0u64
+    assert !r.on_move(mut t, 500.0, 500.0)
+    assert r.chosen() == NONE
+}
+
+test "radar: other values glide there, and the same ones write nothing" {
+    let t = ovel.core.Tree.new()
+    let r = radar(mut t)
+    r.finish(mut t)
+    let _ = written(mut t)
+    r.set_values(mut t, [8.0, 6.0, 4.0, 9.0, 5.0, 3.0, 9.0, 7.0, 4.0, 8.0, 5.0, 5.0, 9.0, 6.0, 2.0])
+    assert t.dirty_len() == 0u64
+    assert !r.tick(mut t, 0.016)
+    r.set_values(mut t, [80.0, 6.0, 4.0, 9.0, 5.0, 3.0, 9.0, 7.0, 4.0, 8.0, 5.0, 5.0, 9.0, 6.0, 2.0])
+    assert r.tick(mut t, 0.016)
+}
+
+test "radar: no numbers, no series and long names are safe" {
+    let t = ovel.core.Tree.new()
+    let nan = 0.0f32 / 0.0f32
+    let a = ovel.plots.radar_chart(mut t, NO, 0u16, theme(), ["A very long name of an axis that goes on", "B", "C"], ["S"], [nan, -5.0, 1.0e38], "", 0.0, 0.0, 120.0, 80.0)
+    a.finish(mut t)
+    let b = ovel.plots.radar_chart(mut t, NO, 0u16, theme(), ["A", "B", "C"], [], [], "", 0.0, 0.0, 20.0, 20.0)
+    assert !b.on_move(mut t, 100.0, 100.0)
+    let _ = b.on_key(mut t, 0u32, ovel.input.KEY_DOWN)
+}
+
+test "funnel: rises, rests, and the keys go from stage to stage" {
+    let t = ovel.core.Tree.new()
+    let f = funnel(mut t)
+    assert f.tick(mut t, 0.016)
+    for _ in 0..200u64 { let _ = f.tick(mut t, 0.016) }
+    let _ = written(mut t)
+    assert !f.tick(mut t, 0.016)
+    assert t.dirty_len() == 0u64
+    assert f.on_key(mut t, 0u32, ovel.input.KEY_RIGHT)
+    assert f.stage() == 0u64
+    assert f.on_key(mut t, 0u32, ovel.input.KEY_END)
+    assert f.stage() == 3u64
+    assert f.on_key(mut t, 0u32, ovel.input.KEY_ESCAPE)
+    assert f.stage() == NONE
+    assert !f.on_key(mut t, 0u32, ovel.input.KEY_ESCAPE)
+}
+
+test "funnel: the pointer picks the column under it" {
+    let t = ovel.core.Tree.new()
+    let f = funnel(mut t)
+    assert f.on_move(mut t, 100.0, 80.0)
+    assert f.stage() == 1u64
+    assert !f.on_move(mut t, 400.0, 80.0)
+    assert f.stage() == NONE
+}
+
+test "funnel: zeros, one stage and too many stages are safe" {
+    let t = ovel.core.Tree.new()
+    let a = ovel.plots.funnel_chart(mut t, NO, 0u16, theme(), ["Only"], [0.0], "", 0.0, 0.0, 60.0, 30.0)
+    a.finish(mut t)
+    let names = Vec.new<str>()
+    let values = Vec.new<f32>()
+    for i in 0..30u64 {
+        names.push("Stage $i")
+        values.push(0.0f32 / 0.0f32)
+    }
+    let b = ovel.plots.funnel_chart(mut t, NO, 0u16, theme(), names, values, "", 0.0, 0.0, 300.0, 100.0)
+    let key_node = b.focus_node()
+    assert b.on_key(mut t, key_node, ovel.input.KEY_END)
+    assert b.stage() == 9u64
+}
+
+test "squarify: areas are the shares and stay inside" {
+    let out = ovel.plots.squarify([6.0, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0, 0.0], ovel.plots.Rect { x: 0.0, y: 0.0, w: 60.0, h: 40.0 })
+    let sizes = [6.0f32, 6.0, 4.0, 3.0, 2.0, 2.0, 1.0, 0.0]
+    for i in 0..8u64 {
+        let r = out[i]
+        assert std.f32.abs(r.w * r.h - sizes[i] * 100.0) < 1.0
+        assert r.x >= -0.01 && r.y >= -0.01 && r.x + r.w <= 60.01 && r.y + r.h <= 40.01
+        if sizes[i] > 0.0 { assert std.f32.max(r.w / r.h, r.h / r.w) < 4.0 }
+    }
+}
+
+test "treemap: a press goes into a group, Escape comes back" {
+    let t = ovel.core.Tree.new()
+    let m = map(mut t)
+    let _ = written(mut t)
+    assert !m.tick(mut t, 0.016)
+    assert m.on_click(mut t, m.node_of(3u64))
+    assert m.inside() == 1u64
+    assert m.tick(mut t, 0.1)
+    for _ in 0..100u64 { let _ = m.tick(mut t, 0.016) }
+    let _ = written(mut t)
+    assert !m.tick(mut t, 0.016)
+    assert t.dirty_len() == 0u64
+    // Only the group's own tiles are left, and they fill the map.
+    assert t.shown(m.node_of(3u64)) && !t.shown(m.node_of(0u64))
+    assert m.on_key(mut t, 0u32, ovel.input.KEY_ESCAPE)
+    assert m.inside() == NONE
+    m.finish(mut t)
+    assert t.shown(m.node_of(0u64))
+}
+
+test "treemap: a press where the pointer shows a tile goes into its group" {
+    let t = ovel.core.Tree.new()
+    let m = map(mut t)
+    let i = m.node_of(0u64).to_u64()
+    let (x, y) = (t.x[i] + 3.0, t.y[i] + 3.0)
+    assert m.on_move(mut t, x, y)
+    let st = ovel.input.InputState.new()
+    let hit = st.pointer_down(t, x, y, .Left, 0u8, 0u32).unwrap_or(NO)
+    assert m.on_click(mut t, hit)
+    assert m.inside() == 0u64
+}
+
+test "treemap: the arrows go between tiles and Enter goes in" {
+    let t = ovel.core.Tree.new()
+    let m = map(mut t)
+    assert m.on_key(mut t, 0u32, ovel.input.KEY_RIGHT)
+    assert m.item() == 0u64
+    assert m.on_key(mut t, 0u32, ovel.input.KEY_RIGHT)
+    assert m.item() != 0u64
+    assert m.on_key(mut t, 0u32, ovel.input.KEY_ENTER)
+    assert m.inside() != NONE && m.item() == NONE
+    assert m.on_key(mut t, 0u32, ovel.input.KEY_BACKSPACE)
+    assert m.inside() == NONE
+}
+
+test "treemap: nothing, not a number and far too many are safe" {
+    let t = ovel.core.Tree.new()
+    let a = ovel.plots.treemap(mut t, NO, 0u16, theme(), ["G"], [], [], [], "", 0.0, 0.0, 10.0, 10.0)
+    let _ = a.on_key(mut t, 0u32, ovel.input.KEY_RIGHT)
+    assert a.item() == NONE
+    let names = Vec.new<str>()
+    let of = Vec.new<u32>()
+    let values = Vec.new<f32>()
+    for i in 0..300u64 {
+        names.push("Item $i")
+        of.push(i.to_u32())
+        values.push(if i % 3u64 == 0u64 { 0.0f32 / 0.0f32 } else { i.to_f32() })
+    }
+    let b = ovel.plots.treemap(mut t, NO, 0u16, theme(), ["One", "Two"], names, of, values, "", 0.0, 0.0, 300.0, 150.0)
+    b.enter(mut t, 99u64)
+    assert b.inside() == NONE
+    b.enter(mut t, 1u64)
+    b.finish(mut t)
+    assert b.inside() == 1u64
+}

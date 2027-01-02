@@ -1,0 +1,139 @@
+namespace ovel.terminal_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn make(mut t: ovel.core.Tree) -> ovel.terminal.Terminal {
+    ovel.terminal.terminal(mut t, NO, 0u16, theme(), "shop", 0.0, 0.0, 240.0, 120.0)
+}
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn run(mut s: ovel.terminal.Terminal, mut t: ovel.core.Tree) -> u64 {
+    let frames = 0u64
+    while s.tick(mut t, 0.016) && frames < 4000u64 { frames = frames + 1u64 }
+    frames
+}
+
+test "terminal: a command is typed, and its output comes line by line" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    s.command(mut t, "pack --today")
+    s.print(mut t, ovel.terminal.OK, "made\nplanned")
+    assert s.len() == 0u64 && !s.is_idle()
+    for _ in 0..8u64 { let _ = s.tick(mut t, 0.016) }
+    assert s.len() == 0u64 && s.typing == "pack --today" && t.text_str(s.live).starts_with("$$ pa")
+    for _ in 0..40u64 { let _ = s.tick(mut t, 0.016) }
+    assert s.len() >= 1u64 && s.len() <= 3u64
+    assert run(mut s, mut t) < 100u64
+    assert s.len() == 3u64 && s.is_idle() && s.text() == "$$ pack --today\nmade\nplanned"
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "terminal: a spinner writes one node a step, and stops when hidden or still" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    s.set_work(mut t, "Sending")
+    for _ in 0..40u64 { let _ = s.tick(mut t, 0.016) }
+    let _ = written(mut t)
+    let most = 0u64
+    for _ in 0..60u64 {
+        assert s.tick(mut t, 0.016)
+        most = std.num.max(most, written(mut t))
+    }
+    assert most == 1u64
+    s.set_shown(false)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.set_shown(true)
+    s.set_still(mut t, true)
+    assert !s.tick(mut t, 0.016)
+    s.print(mut t, ovel.terminal.PLAIN, "at once")
+    assert s.len() == 1u64
+    s.set_work(mut t, "")
+    assert s.work == ""
+}
+
+test "terminal: a typed line is handed over once, and history comes back" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    let st = ovel.input.InputState.new()
+    st.focus(s.node)
+    assert !s.on_text(mut t, s.node, "no")
+    s.set_accepts(mut t, true)
+    s.on_focus(mut t, s.node)
+    assert s.on_text(mut t, s.node, "lsx") && s.on_key(mut t, s.node, ovel.input.KEY_BACKSPACE, 0u8)
+    assert s.typed_line() == "ls" && s.take_entered() is .None
+    assert s.on_key(mut t, s.node, ovel.input.KEY_ENTER, 0u8)
+    assert (s.take_entered() ?? "") == "ls" && s.take_entered() is .None && s.text() == "$$ ls"
+    assert s.typed_line() == "" && s.on_key(mut t, s.node, ovel.input.KEY_UP, 0u8) && s.typed_line() == "ls"
+    assert s.on_key(mut t, s.node, ovel.input.KEY_DOWN, 0u8) && s.typed_line() == ""
+    // Pasted lines enter one line only, and the rest is not lost in a run.
+    assert s.on_text(mut t, s.node, "a\nb") && (s.take_entered() ?? "") == "a" && s.typed_line() == ""
+    // While something is at work Enter keeps the line.
+    s.set_work(mut t, "busy")
+    let _ = s.tick(mut t, 0.1)
+    assert s.on_text(mut t, s.node, "wait") && s.on_key(mut t, s.node, ovel.input.KEY_ENTER, 0u8)
+    assert s.take_entered() is .None && s.typed_line() == "wait"
+    assert s.on_key(mut t, s.node, 99u32, ovel.input.MOD_CTRL) && s.take_interrupt() && !s.take_interrupt()
+    assert !s.on_key(mut t, s.node, ovel.input.KEY_TAB, 0u8)
+}
+
+test "terminal: it scrolls back, says what is new, and goes to the end" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    for i in 0..40u64 { s.print(mut t, ovel.terminal.PLAIN, "line ${i}") }
+    s.finish(mut t)
+    let end = s.scroll.value
+    assert end > 0.0 && s.follows
+    assert s.on_key(mut t, s.node, ovel.input.KEY_PAGE_UP, 0u8)
+    let _ = run(mut s, mut t)
+    assert !s.follows && s.scroll.value < end
+    let here = s.scroll.value
+    s.print(mut t, ovel.terminal.OK, "new one")
+    let _ = run(mut s, mut t)
+    assert s.scroll.value == here && s.unseen == 1u64 && t.text_str(s.jump).starts_with("1 new") && t.shown(s.jump)
+    assert s.on_click(mut t, s.jump)
+    let _ = run(mut s, mut t)
+    assert s.follows && s.scroll.value > end && !t.shown(s.jump)
+    // The wheel at an end is for what is around.
+    let w = ovel.input.Wheel { layer: s.layer, view: s.node, dx: 0.0, dy: 30.0 }
+    assert !s.on_wheel(mut t, w)
+    assert s.on_wheel(mut t, ovel.input.Wheel { dy: -30.0, ..w })
+}
+
+test "terminal: a copy takes the whole text, with long lines whole" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    let long = "word word word word word word word word word word word word word word word word"
+    s.print(mut t, ovel.terminal.PLAIN, long)
+    s.finish(mut t)
+    assert s.len() > 1u64 && s.text() == long
+    assert s.on_click(mut t, s.copy_button) && (s.take_copy() ?? "") == long && s.take_copy() is .None
+    assert run(mut s, mut t) > 10u64
+    assert s.on_key(mut t, s.copy_button, ovel.input.KEY_ENTER, 0u8) && s.take_copy() is .Some(_)
+}
+
+test "terminal: hostile input stays safe and bounded" {
+    let t = ovel.core.Tree.new()
+    let s = make(mut t)
+    let big = Vec.new<u8>()
+    for _ in 0..3000u64 {
+        let bit: [u8] = "\u{e9}\t\r"
+        for c in bit { big.push(c) } }
+    s.print(mut t, 200u8, std.text.from_utf8_lossy(big))
+    s.command(mut t, "")
+    s.set_prompt(mut t, "a very long prompt that goes past the window for sure")
+    for i in 0..2000u64 { s.print(mut t, ovel.terminal.PLAIN, "n ${i}") }
+    let nodes = t.len()
+    s.finish(mut t)
+    assert s.len() == ovel.terminal.MOST_LINES && t.len() == nodes
+    let _ = s.tick(mut t, 0.0 / 0.0)
+    s.clear(mut t)
+    assert s.len() == 0u64 && s.text() == "" && s.scroll.value == 0.0
+}

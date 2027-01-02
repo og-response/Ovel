@@ -1,0 +1,346 @@
+/// Ovel Bento — a showcase of cards of unlike sizes on a grid. Each has a
+/// title, a line and room for a small living picture that the app draws. They
+/// come in one after another, rise under the pointer or the keys, and open at
+/// a press. Each card is a layer of its own that only slides, so nothing on it
+/// is laid out or written again while it moves.
+namespace ovel.bento
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+const GAP: f32 = 6.0
+const PAD: f32 = 7.0
+const MOST_SIDE: u64 = 12u64
+/// Room around a card for its shadow.
+const ROOM: f32 = 14.0
+/// Seconds between one card and the next, and how far each comes up.
+const STAGGER_S: f32 = 0.075
+const COME: f32 = 10.0
+/// How far a lifted card rises, and a pressed one goes down.
+const RISE: f32 = 2.5
+const DIP: f32 = 2.0
+
+/// What a card says, and how many columns and rows it takes.
+pub struct Tile {
+    title: str
+    line: str
+    cols: u64 = 1u64
+    rows: u64 = 1u64
+}
+
+/// Where the app draws a card's picture: put nodes under `node`, in `layer`
+/// and in this rect. `node` is `NO_NODE` when there was no room for the card.
+@derive(Copy)
+pub struct Stage {
+    node: u32
+    layer: u16
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+struct Card {
+    root: u32
+    /// The layer of all that is on it.
+    layer: u16
+    /// The shadow under a lifted card.
+    deep: u32
+    face: u32
+    /// The mark that says it opens.
+    arrow: u32
+    stage: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    come: ovel.visual.Spring
+    lift: ovel.visual.Spring
+    press: ovel.visual.Spring
+}
+
+/// A grid of cards.
+pub struct Bento {
+    node: u32
+    layer: u16
+    theme: ovel.visual.Theme
+    x: f32
+    y: f32
+    cell_w: f32
+    cell_h: f32
+    cols: u64
+    rows: u64
+    taken: Vec<bool>
+    cards: Vec<Card>
+    /// Seconds since they began to come in.
+    since: f32
+    over: u64
+    /// The card the keys are on, and whether the focus is there.
+    current: u64
+    keyed: bool
+    opened: Option<u64>
+    shown: bool
+}
+
+/// A grid of `cols` x `rows` cells in a box `w` x `h`.
+pub fn bento(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, cols: u64, rows: u64, x: f32, y: f32, w: f32, h: f32) -> Bento requires cols >= 1u64 && cols <= MOST_SIDE && rows >= 1u64 && rows <= MOST_SIDE && w > 0.0 && h > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let taken = Vec.with_capacity<bool>(cols * rows)
+    for _ in 0..cols * rows { taken.push(false) }
+    let cell_w = std.f32.max((w - (cols - 1u64).to_f32() * GAP) / cols.to_f32(), 1.0)
+    let cell_h = std.f32.max((h - (rows - 1u64).to_f32() * GAP) / rows.to_f32(), 1.0)
+    Bento { node, layer, theme, x, y, cell_w, cell_h, cols, rows, taken, cards: Vec.with_capacity<Card>(8u64), since: 0.0, over: std.u64.MAX, current: 0u64, keyed: false, opened: .None, shown: true }
+}
+
+/// The first place, row by row, where `cols` x `rows` cells are free.
+fn Bento.place(mut b: Bento, cols: u64, rows: u64) -> Option<(u64, u64)> {
+    for r in 0..b.rows {
+        for c in 0..b.cols {
+            if c + cols > b.cols || r + rows > b.rows { continue }
+            let free = true
+            for k in 0..cols * rows {
+                if b.taken[(r + k / cols) * b.cols + c + k % cols] { free = false }
+            }
+            if !free { continue }
+            for k in 0..cols * rows { b.taken[(r + k / cols) * b.cols + c + k % cols] = true }
+            return .Some((c, r))
+        }
+    }
+    .None
+}
+
+/// Add a card in the first free place. Draw its picture under the stage's
+/// node before the next one is added: a card is built in one go.
+pub fn Bento.add(mut b: Bento, mut t: ovel.core.Tree, tile: Tile) -> Stage {
+    let cols = std.num.clamp(tile.cols, 1u64, b.cols)
+    let rows = std.num.clamp(tile.rows, 1u64, b.rows)
+    let .Some((c, r)) = b.place(cols, rows) else { return Stage { node: NO_NODE, layer: b.layer, x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let th = b.theme
+    let x = b.x + c.to_f32() * (b.cell_w + GAP)
+    let y = b.y + r.to_f32() * (b.cell_h + GAP)
+    let w = cols.to_f32() * b.cell_w + (cols - 1u64).to_f32() * GAP
+    let h = rows.to_f32() * b.cell_h + (rows - 1u64).to_f32() * GAP
+    let corner = th.card_corner(8.0)
+    let i = b.cards.len()
+    // The card itself stays where it is and takes the focus. What is seen of
+    // it is in a layer that slides, with room around it for the shadow.
+    let root = t.add_node(b.node, ovel.core.KIND_BOX, b.layer, x, y, w, h, 0u32, th.text)
+    t.set_focusable(root, i == b.current)
+    let view = t.add_node(root, ovel.core.KIND_SCROLL, b.layer, x - ROOM, y - ROOM, w + 2.0 * ROOM, h + 2.0 * ROOM, 0u32, th.text)
+    t.set_paint_only(view, true)
+    let layer = t.add_scroll_layer(view)
+    let deep = t.add_node(view, ovel.core.KIND_BOX, layer, x - 7.0, y - 1.0, w + 14.0, h + 14.0, deeper(th), th.text)
+    t.set_soft(deep, 16.0)
+    t.set_opacity(deep, 0.0)
+    let _ = ovel.widgets.shadow(mut t, view, layer, th, x, y, w, h)
+    let face = t.add_node(view, ovel.core.KIND_BOX, layer, x, y, w, h, th.surface, th.text)
+    t.set_radius(face, corner)
+    t.set_edge(face, th.edge())
+    // Light along the upper rim, which only a dark card can show.
+    if th.is_dark() {
+        let rim = t.add_node(view, ovel.core.KIND_BOX, layer, x + corner, y + 0.5, std.f32.max(w - 2.0 * corner, 0.0), 0.5, 0xFFFFFF1Cu32, th.text)
+        t.set_paint_only(rim, true)
+    }
+    let line = ovel.widgets.text_height(t, 1u64)
+    let room = std.f32.max(w - 2.0 * PAD, 1.0)
+    let small = t.fonts[ovel.core.FONT_UI].pad
+    let below = y + h - PAD - line + small
+    let words = ovel.widgets.ellipsized(t, tile.line, room + 2.0 * small)
+    let sub = ovel.widgets.label(mut t, view, layer, th, words, x + PAD - small, below).node_id
+    t.set_fg(sub, th.text_muted)
+    let strong = t.face(ovel.core.FONT_STRONG)
+    // The title leaves room for the mark beside it.
+    let title_w = std.f32.max(room + 2.0 * small - 9.0, 1.0)
+    let name = ovel.widgets.label_in(mut t, view, layer, th, strong, fitted(t, strong, tile.title, title_w), x + PAD - small, below - line + 1.5).node_id
+    t.set_fg(name, th.text)
+    let arrow = ovel.widgets.label(mut t, view, layer, th, ovel.icons.text(ovel.icons.CHEVRON_RIGHT), x + w - PAD - 8.0, below - line + 1.5).node_id
+    t.set_fg(arrow, th.text_muted)
+    t.set_opacity(arrow, 0.0)
+    let sx = x + PAD
+    let sy = y + PAD
+    let sw = room
+    let sh = std.f32.max(below - line - 2.5 - sy, 0.0)
+    let stage = t.add_node(view, ovel.core.KIND_BOX, layer, sx, sy, sw, sh, 0u32, th.text)
+    b.cards.push(Card { root, layer, deep, face, arrow, stage, x, y, w, h, come: ovel.cards.spring(0.0, 0.55, 0.14), lift: ovel.cards.spring(0.0, 0.34, 0.22), press: ovel.cards.spring(0.0, 0.3, 0.35) })
+    b.stand(mut t, i)
+    Stage { node: stage, layer, x: sx, y: sy, w: sw, h: sh }
+}
+
+/// `s` in face `f`, cut with an ellipsis where it is wider than `w`.
+fn fitted(t: ovel.core.Tree, f: u64, s: str, w: f32) -> str {
+    if ovel.widgets.face_width(t, f, s) <= w { return s.clone() }
+    // The strong face is a little wider than the one it is measured in.
+    let k = ovel.widgets.text_width(t, s) / std.f32.max(ovel.widgets.face_width(t, f, s), 1.0)
+    ovel.widgets.ellipsized(t, s, w * std.f32.min(k, 1.0))
+}
+
+/// The shadow of what is lifted: the theme's, or none where it has none.
+fn deeper(th: ovel.visual.Theme) -> u32 { th.over_shadow(th.shadow) }
+
+fn Bento.stand(b: Bento, mut t: ovel.core.Tree, i: u64) {
+    let c = b.cards[i]
+    let come = c.come.value
+    let up = std.f32.clamp(c.lift.value, 0.0, 1.0)
+    t.set_opacity(c.root, std.f32.clamp(1.5 * come, 0.0, 1.0))
+    t.set_opacity(c.deep, up)
+    t.set_opacity(c.arrow, up)
+    // A lifted dark card is a little lighter: its shadow hardly shows there.
+    if b.theme.is_dark() { t.set_bg(c.face, ovel.render.lerp_rgba(b.theme.surface, b.theme.text, (9.0 * up).to_u32())) }
+    // A layer scrolled up by so much shows the card so much higher.
+    let raised = RISE * c.lift.value - DIP * c.press.value - COME * (1.0 - come)
+    let by = raised - t.layers[c.layer.to_u64()].scroll_y
+    if by != 0.0 { t.scroll_layer(c.layer, 0.0, by) }
+}
+
+// ---------------------------------------------------------------- time
+
+/// Let `dt_s` pass. False when every card rests.
+pub fn Bento.tick(mut b: Bento, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !b.shown { return false }
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let waits = b.since < b.cards.len().to_f32() * STAGGER_S
+    if waits { b.since = b.since + dt }
+    let moves = waits
+    for i in 0..b.cards.len() {
+        if b.since >= i.to_f32() * STAGGER_S && b.cards[i].come.target != 1.0 { b.cards[i].come.set_target(1.0) }
+        let c = b.cards[i].come
+        let l = b.cards[i].lift
+        let p = b.cards[i].press
+        if c.value == c.target && c.velocity == 0.0 && l.value == l.target && l.velocity == 0.0 && p.value == p.target && p.velocity == 0.0 { continue }
+        let a = ovel.cards.step(mut b.cards[i].come, dt, 0.002)
+        let d = ovel.cards.step(mut b.cards[i].lift, dt, 0.004)
+        let e = ovel.cards.step(mut b.cards[i].press, dt, 0.004)
+        moves = moves || a || d || e
+        b.stand(mut t, i)
+    }
+    moves
+}
+
+/// Every card is in and at rest, as when motion is off.
+pub fn Bento.finish(mut b: Bento, mut t: ovel.core.Tree) {
+    b.since = b.cards.len().to_f32() * STAGGER_S
+    for i in 0..b.cards.len() {
+        b.cards[i].come.set_target(1.0)
+        b.cards[i].come.value = 1.0
+        b.cards[i].come.velocity = 0.0
+        b.cards[i].lift.value = b.cards[i].lift.target
+        b.cards[i].lift.velocity = 0.0
+        b.cards[i].press.value = 0.0
+        b.cards[i].press.velocity = 0.0
+        b.stand(mut t, i)
+    }
+}
+
+/// Let them come in once more.
+pub fn Bento.replay(mut b: Bento, mut t: ovel.core.Tree) {
+    b.since = 0.0
+    for i in 0..b.cards.len() {
+        b.cards[i].come = ovel.cards.spring(0.0, 0.55, 0.14)
+        b.stand(mut t, i)
+    }
+}
+
+/// A grid that is not seen asks for no frames.
+pub fn Bento.set_shown(mut b: Bento, shown: bool) { b.shown = shown }
+
+// ---------------------------------------------------------------- the user
+
+/// The number of the card that `node` is on, or the number of cards.
+pub fn Bento.card_at(b: Bento, t: ovel.core.Tree, node: u32) -> u64 {
+    for i in 0..b.cards.len() { if ovel.cards.is_in(t, node, b.cards[i].root) { return i } }
+    b.cards.len()
+}
+
+/// The node of card `i`, which takes the focus.
+pub fn Bento.card_node(b: Bento, i: u64) -> u32 requires i < b.cards.len() { b.cards[i].root }
+
+fn Bento.aim(mut b: Bento) {
+    for i in 0..b.cards.len() {
+        let up: f32 = if i == b.over || (b.keyed && i == b.current) { 1.0 } else { 0.0 }
+        b.cards[i].lift.set_target(up)
+    }
+}
+
+/// The pointer is over node `node`.
+pub fn Bento.on_hover(mut b: Bento, t: ovel.core.Tree, node: u32) {
+    b.over = b.card_at(t, node)
+    b.aim()
+}
+
+/// The focus is on node `focused` now.
+pub fn Bento.on_focus(mut b: Bento, focused: u32) {
+    b.keyed = false
+    for i in 0..b.cards.len() {
+        if b.cards[i].root == focused {
+            b.keyed = true
+            b.current = i
+        }
+    }
+    b.aim()
+}
+
+fn Bento.choose(mut b: Bento, mut t: ovel.core.Tree, i: u64) {
+    t.set_focusable(b.cards[b.current].root, false)
+    t.set_focusable(b.cards[i].root, true)
+    b.current = i
+}
+
+/// Open card `i`; one past the end changes nothing.
+pub fn Bento.open(mut b: Bento, i: u64) {
+    if i >= b.cards.len() { return }
+    b.cards[i].press.value = 1.0
+    b.cards[i].press.set_target(0.0)
+    b.opened = .Some(i)
+}
+
+/// The card that was pressed, once. What opening it means is the app's.
+pub fn Bento.take_opened(mut b: Bento) -> Option<u64> { std.mem.replace(mut b.opened, .None) }
+
+/// A press on anything of a card that takes no focus of its own opens it.
+pub fn Bento.on_click(mut b: Bento, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = b.card_at(t, node)
+    if i == b.cards.len() { return false }
+    let up = node
+    while up != b.cards[i].root {
+        if t.can_focus(up) { return false }
+        up = t.parents[up.to_u64()]
+    }
+    b.choose(mut t, i)
+    b.open(i)
+    true
+}
+
+/// The card next to card `from` the way `key` points, by where they stand.
+fn Bento.next(b: Bento, from: u64, key: u32) -> Option<u64> {
+    let (ax, ay, aw, ah) = (b.cards[from].x, b.cards[from].y, b.cards[from].w, b.cards[from].h)
+    let best: Option<u64> = .None
+    let least: f32 = 1.0e30
+    for i in 0..b.cards.len() {
+        let (x, y, w, h) = (b.cards[i].x, b.cards[i].y, b.cards[i].w, b.cards[i].h)
+        let level = key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT
+        let along = if key == ovel.input.KEY_LEFT { ax - (x + w) } else if key == ovel.input.KEY_RIGHT { x - (ax + aw) } else if key == ovel.input.KEY_UP { ay - (y + h) } else { y - (ay + ah) }
+        if along < 0.0 { continue }
+        // How far it is to the side: nothing where the two overlap.
+        let aside = if level { std.f32.max(std.f32.max(y - (ay + ah), ay - (y + h)) + GAP, 0.0) } else { std.f32.max(std.f32.max(x - (ax + aw), ax - (x + w)) + GAP, 0.0) }
+        let off = if level { std.f32.abs(y - ay) } else { std.f32.abs(x - ax) }
+        let cost = along + 8.0 * aside + 0.1 * off
+        if cost < least {
+            least = cost
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The arrows, Home and End go to another card; Enter and Space open one.
+pub fn Bento.on_key(mut b: Bento, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if b.current >= b.cards.len() || st.focused != b.cards[b.current].root { return false }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        b.open(b.current)
+        return true
+    }
+    let to = if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { b.cards.len() - 1u64 } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN { b.next(b.current, key) ?? b.current } else { return false }
+    b.choose(mut t, to)
+    st.focus(b.cards[to].root)
+    b.on_focus(st.focused)
+    true
+}

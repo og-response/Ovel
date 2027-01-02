@@ -1,0 +1,850 @@
+/// Ovel Terminal — a window of commands and what they printed. It runs
+/// nothing: the app types commands into it, prints their output and says when
+/// something is at work, and hears which line was typed by hand. Output comes
+/// line by line. Only the rows that are seen have nodes, so a long history
+/// costs what a short one does.
+namespace ovel.terminal
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const MONO: u64 = ovel.core.FONT_MONO
+
+/// What a printed line is. It says the color, never a word of the line.
+pub const PLAIN: u8 = 0u8
+pub const MUTED: u8 = 1u8
+pub const OK: u8 = 2u8
+pub const WARN: u8 = 3u8
+pub const ERROR: u8 = 4u8
+/// A command, after the prompt.
+const COMMAND: u8 = 5u8
+
+/// Lines that are kept, each at most as wide as the window.
+pub const MOST_LINES: u64 = 500u64
+/// What waits to come out, at most: the oldest goes out at once for a newer one.
+const MOST_WAITING: u64 = 300u64
+/// Bytes of one printed or typed text that are taken.
+const MOST_BYTES: u64 = 4000u64
+const MOST_TYPED: u64 = 500u64
+const HISTORY: u64 = 50u64
+/// Line numbers above this start again from the front, so places stay exact.
+const REBASE: u64 = 20000u64
+
+const PAD: f32 = 7.0
+const LEAD: f32 = 1.5
+/// Typed commands: characters a second, and the longest one takes.
+const TYPING: f32 = 30.0
+const TYPING_MOST_S: f32 = 0.9
+const AFTER_TYPING_S: f32 = 0.22
+const LINE_S: f32 = 0.07
+const FADE_S: f32 = 0.22
+const BLINK_S: f32 = 0.55
+/// Turns of the spinner's steps a second, and steps a turn.
+const SPIN: f32 = 14.0
+const SPOKES: u32 = 14u32
+const COPIED_S: f32 = 1.4
+
+const WAIT_COMMAND: u8 = 0u8
+const WAIT_LINE: u8 = 1u8
+const WAIT_WORK: u8 = 2u8
+
+struct Line {
+    text: str
+    kind: u8
+    /// It goes on the line before it: a long one that was broken.
+    soft: bool
+    /// The clock when it came; it fades in from then.
+    born: f32
+}
+
+struct Waiting {
+    what: u8
+    kind: u8
+    text: str
+}
+
+@derive(Copy)
+struct Row {
+    bar: u32
+    text: u32
+    /// The number of the line on it, or `u64.MAX`.
+    line: u64
+    fading: bool
+}
+
+/// A terminal window. `node` is the part that takes the keys and scrolls.
+pub struct Terminal {
+    node: u32
+    layer: u16
+    theme: ovel.visual.Theme
+    prompt: str
+    accepts: bool
+    rows: Vec<Row>
+    lines: Vec<Line>
+    /// The number of `lines[0]`: numbers stay when old lines are dropped.
+    base: u64
+    waiting: Vec<Waiting>
+    /// Seconds until the next waiting thing comes.
+    gap: f32
+    /// The command that is being typed by the app, and how much of it is out.
+    typing: str
+    typed: f32
+    /// What is at work now; empty when nothing is.
+    work: str
+    editor: ovel.text.TextEditor
+    history: Vec<str>
+    /// Where in the history the keys are; its length means the new line.
+    back: u64
+    entered: Option<str>
+    interrupted: bool
+    copy: Option<str>
+    /// The live row, under the last line: prompt or spinner.
+    caret: u32
+    live: u32
+    spinner: u32
+    spoke: u32
+    /// The top of line 0 in the layer, and how tall a line is.
+    top: f32
+    pitch: f32
+    advance: f32
+    cols: u64
+    scroll: ovel.visual.Spring
+    follows: bool
+    /// Lines that came while it was scrolled back.
+    unseen: u64
+    jump: u32
+    jump_shown: u64
+    thumb: u32
+    copy_button: u32
+    copied: f32
+    focused: bool
+    clock: f32
+    blink: f32
+    blink_on: bool
+    still: bool
+    shown: bool
+}
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (std.f32.clamp(k, 0.0, 1.0) * 255.0 + 0.5).to_u32()) }
+
+fn tint(c: u32, a: u32) -> u32 { (c & 0xFFFFFF00u32) | a }
+
+/// A window of `w` x `h` with `title` in its bar.
+pub fn terminal(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, title: str, x: f32, y: f32, w: f32, h: f32) -> Terminal requires w >= 60.0 && h >= 50.0 {
+    let line = ovel.widgets.text_height(t, 1u64)
+    let bar = (line + 7.0).round()
+    let corner = theme.card_corner(7.0)
+    let _ = ovel.widgets.shadow(mut t, parent, layer, theme, x, y, w, h)
+    let frame = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.text)
+    t.set_radius(frame, corner)
+    t.set_edge(frame, theme.edge())
+    // Light on the upper rim, which only a dark window can show.
+    if theme.is_dark() {
+        let rim = t.add_node(frame, ovel.core.KIND_BOX, layer, x + corner, y + 0.5, w - 2.0 * corner, 0.5, 0xFFFFFF1Au32, theme.text)
+        t.set_paint_only(rim, true)
+    }
+    for k in 0..3u64 {
+        let dot = t.add_node(frame, ovel.core.KIND_BOX, layer, x + PAD + k.to_f32() * 6.0, y + 0.5 * bar - 1.75, 3.5, 3.5, mix(theme.surface, theme.text_muted, 0.38), theme.text)
+        t.set_radius(dot, 2.0)
+    }
+    let shown = ovel.widgets.ellipsized(t, title, std.f32.max(w - 70.0, 10.0))
+    let tw = ovel.widgets.text_width(t, shown)
+    let name = ovel.widgets.label(mut t, frame, layer, theme, shown, x + 0.5 * (w - tw), y + 0.5 * (bar - line)).node_id
+    t.set_fg(name, theme.text_muted)
+    let copy_button = t.add_node(frame, ovel.core.KIND_BUTTON, layer, x + w - 19.0, y + 0.5 * (bar - 13.0), 14.0, 13.0, 0u32, theme.text_muted)
+    t.set_radius(copy_button, theme.radius)
+    t.set_text(copy_button, ovel.icons.text(ovel.icons.COPY))
+    let rule = t.add_node(frame, ovel.core.KIND_BOX, layer, x + 0.5, y + bar, w - 1.0, 0.5, mix(theme.surface, theme.text, 0.1), theme.text)
+    t.set_paint_only(rule, true)
+
+    let node = t.add_node(frame, ovel.core.KIND_SCROLL, layer, x + 1.0, y + bar + 4.0, w - 2.0, h - bar - 8.0, 0u32, theme.text)
+    t.set_focusable(node, true)
+    let inner = t.add_scroll_layer(node)
+    let pitch = (t.fonts[MONO].box_h(1u64) + LEAD).round()
+    let advance = t.fonts[MONO].advance(48u32)
+    let cols = std.num.max(((w - 2.0 * PAD - 4.0) / advance).floor().to_u64(), 8u64)
+    let count = ((h - bar - 8.0) / pitch).ceil().to_u64() + 2u64
+    let rows = Vec.with_capacity<Row>(count)
+    for _ in 0..count {
+        let mark = t.add_node(node, ovel.core.KIND_BOX, inner, x + 2.5, y, 1.5, pitch - 3.0, theme.danger, theme.text)
+        t.set_radius(mark, 0.75)
+        let text = t.add_node(node, ovel.core.KIND_TEXT, inner, x, y, 1.0, t.fonts[MONO].box_h(1u64), 0u32, theme.text)
+        t.set_mono(text, true)
+        t.set_visible(mark, false)
+        t.set_visible(text, false)
+        rows.push(Row { bar: mark, text, line: std.u64.MAX, fading: false })
+    }
+    let caret = t.add_node(node, ovel.core.KIND_BOX, inner, x, y, advance, pitch - 2.0, 0u32, theme.text)
+    t.set_radius(caret, 1.0)
+    let live = t.add_node(node, ovel.core.KIND_TEXT, inner, x, y, 1.0, t.fonts[MONO].box_h(1u64), 0u32, theme.text)
+    t.set_mono(live, true)
+    let spinner = t.add_node(node, ovel.core.KIND_PATH, inner, x + PAD, y, 7.0, 7.0, 0u32, theme.level())
+    t.set_visible(spinner, false)
+
+    let thumb = t.add_node(frame, ovel.core.KIND_BOX, layer, x + w - 4.0, y + bar + 4.0, 2.0, 8.0, tint(theme.text_muted, 0x70u32), theme.text)
+    t.set_radius(thumb, 1.0)
+    t.set_visible(thumb, false)
+    let jump = t.add_node(frame, ovel.core.KIND_BUTTON, layer, x + w - 66.0, y + h - line - 9.0, 60.0, line + 4.0, mix(theme.surface, theme.text, 0.12), theme.text)
+    t.set_radius(jump, 0.5 * (line + 4.0))
+    t.set_visible(jump, false)
+
+    let term = Terminal {
+        node, layer: inner, theme, prompt: "$$", accepts: false, rows, lines: Vec.new<Line>(), base: 0u64, waiting: Vec.new<Waiting>(), gap: 0.0, typing: "", typed: 0.0, work: "", editor: ovel.text.TextEditor.new(""), history: Vec.new<str>(), back: 0u64, entered: .None, interrupted: false, copy: .None, caret, live, spinner, spoke: SPOKES, top: t.y[node.to_u64()], pitch, advance, cols, scroll: ovel.cards.spring(0.0, 0.26, 0.0), follows: true, unseen: 0u64, jump, jump_shown: 0u64, thumb, copy_button, copied: 0.0, focused: false, clock: 1.0, blink: 0.0, blink_on: true, still: false, shown: true
+    }
+    term.show(mut t)
+    term
+}
+
+// ---------------------------------------------------------------- what the app says
+
+/// What stands before a command; `$` until it is set.
+pub fn Terminal.set_prompt(mut s: Terminal, mut t: ovel.core.Tree, prompt: str) {
+    s.prompt = clean(prompt, 24u64)
+    s.unbind()
+    s.show(mut t)
+}
+
+/// Let a line be typed by hand. `take_entered` gives it.
+pub fn Terminal.set_accepts(mut s: Terminal, mut t: ovel.core.Tree, on: bool) {
+    s.accepts = on
+    s.show(mut t)
+}
+
+/// A command that the app runs: it is typed out, then stands with its output
+/// under it.
+pub fn Terminal.command(mut s: Terminal, mut t: ovel.core.Tree, text: str) {
+    s.wait(mut t, WAIT_COMMAND, PLAIN, clean(text, MOST_TYPED))
+}
+
+/// Output of the kind `kind`. A line break starts another line.
+pub fn Terminal.print(mut s: Terminal, mut t: ovel.core.Tree, kind: u8, text: str) {
+    let b: [u8] = text
+    let end = cut_at(b, MOST_BYTES)
+    let from = 0u64
+    for i in 0..=end {
+        if i < end && b[i] != 10u8 { continue }
+        // A break at the very end starts no empty line.
+        if i < end || i > from || from == 0u64 { s.wait(mut t, WAIT_LINE, std.num.min(kind, ERROR), clean(std.text.from_utf8_lossy(b[from..i]), MOST_BYTES)) }
+        from = i + 1u64
+    }
+}
+
+/// A spinner with `words` under the last line, from when what was printed
+/// before it is out; `""` takes it away.
+pub fn Terminal.set_work(mut s: Terminal, mut t: ovel.core.Tree, words: str) {
+    s.wait(mut t, WAIT_WORK, PLAIN, clean(words, 120u64))
+}
+
+/// Take every line away, and what waited to come.
+pub fn Terminal.clear(mut s: Terminal, mut t: ovel.core.Tree) {
+    s.lines.clear()
+    s.waiting.clear()
+    s.base = 0u64
+    s.typing = ""
+    s.work = ""
+    s.gap = 0.0
+    s.follows = true
+    s.unseen = 0u64
+    s.scroll = ovel.cards.spring(0.0, 0.26, 0.0)
+    t.scroll_layer(s.layer, 0.0, -s.offset(t))
+    s.unbind()
+    s.show(mut t)
+}
+
+/// A line typed by hand, once. The app runs it, or does not.
+pub fn Terminal.take_entered(mut s: Terminal) -> Option<str> { std.mem.replace(mut s.entered, .None) }
+
+/// True once after Ctrl+C asked to stop what is at work.
+pub fn Terminal.take_interrupt(mut s: Terminal) -> bool { std.mem.replace(mut s.interrupted, false) }
+
+/// Text for the clipboard, once: the copy button or Ctrl+Shift+C asked.
+pub fn Terminal.take_copy(mut s: Terminal) -> Option<str> { std.mem.replace(mut s.copy, .None) }
+
+/// Lines that are kept.
+pub fn Terminal.len(s: Terminal) -> u64 { s.lines.len() }
+
+/// What is typed by hand and not entered yet.
+pub fn Terminal.typed_line(s: Terminal) -> str { s.editor.content() }
+
+/// Nothing waits to come out.
+pub fn Terminal.is_idle(s: Terminal) -> bool { s.waiting.len() == 0u64 && s.typing == "" }
+
+/// All that was printed, commands after their prompt. What was broken to fit
+/// is one line again.
+pub fn Terminal.text(s: Terminal) -> str {
+    let out = Vec.new<u8>()
+    for i in 0..s.lines.len() {
+        let soft = s.lines[i].soft
+        if i > 0u64 && !soft { out.push(10u8) }
+        if s.lines[i].kind == COMMAND && !soft {
+            let p: [u8] = s.prompt
+            for c in p { out.push(c) }
+            out.push(32u8)
+        }
+        let b: [u8] = s.lines[i].text
+        for c in b { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------- lines
+
+/// Where to cut `b` to at most `most` bytes, never inside a character.
+fn cut_at(b: [u8], most: u64) -> u64 {
+    let end = std.num.min(b.len(), most)
+    while end > 0u64 && end < b.len() && !ovel.text.starts_char(b[end]) { end = end - 1u64 }
+    end
+}
+
+/// One line of at most `most` bytes: control bytes become spaces.
+fn clean(s: str, most: u64) -> str {
+    let b: [u8] = s
+    let end = cut_at(b, most)
+    let out = Vec.with_capacity<u8>(end)
+    for i in 0..end { out.push(if b[i] < 32u8 || b[i] == 127u8 { 32u8 } else { b[i] }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The byte after `n` characters from `from`.
+fn after_chars(b: [u8], from: u64, n: u64) -> u64 {
+    let i = from
+    let seen = 0u64
+    while i < b.len() && seen < n {
+        i = ovel.text.next_char(b, i)
+        seen = seen + 1u64
+    }
+    i
+}
+
+fn Terminal.wait(mut s: Terminal, mut t: ovel.core.Tree, what: u8, kind: u8, move text: str) {
+    if s.waiting.len() >= MOST_WAITING {
+        let w = s.waiting.remove(0u64) ?? Waiting { what: WAIT_LINE, kind: PLAIN, text: "" }
+        s.out(w)
+    }
+    s.waiting.push(Waiting { what, kind, text })
+    if s.still { s.finish(mut t) }
+}
+
+/// Let one waiting thing come at once.
+fn Terminal.out(mut s: Terminal, move w: Waiting) {
+    // A command that was being typed is over when something follows it.
+    s.settle_typing()
+    if w.what == WAIT_COMMAND {
+        s.work = ""
+        s.add(COMMAND, w.text)
+    } else if w.what == WAIT_LINE {
+        s.add(w.kind, w.text)
+    } else {
+        s.work = w.text.clone()
+    }
+}
+
+fn Terminal.settle_typing(mut s: Terminal) {
+    if s.typing == "" { return }
+    let text = std.mem.replace(mut s.typing, "")
+    s.add(COMMAND, text)
+}
+
+/// Keep a line, broken into rows as wide as the window.
+fn Terminal.add(mut s: Terminal, kind: u8, text: str) {
+    let b: [u8] = text
+    let from = 0u64
+    let soft = false
+    loop {
+        let used = if kind == COMMAND && !soft { ovel.text.count_chars(s.prompt, 0u64, s.prompt.len()) + 1u64 } else { 0u64 }
+        let room = std.num.max(s.cols, used + 4u64) - used
+        let end = after_chars(b, from, room)
+        if end < b.len() {
+            // Break after a space, unless that leaves the row half empty.
+            let at = end
+            while at > from && b[at - 1u64] != 32u8 { at = at - 1u64 }
+            if at > from + (end - from) / 2u64 { end = at }
+        }
+        s.lines.push(Line { text: std.text.from_utf8_lossy(b[from..end]), kind, soft, born: if s.still { 0.0 } else { s.clock } })
+        if !s.follows { s.unseen = s.unseen + 1u64 }
+        if s.lines.len() > MOST_LINES {
+            let _ = s.lines.remove(0u64) ?? Line { text: "", kind: PLAIN, soft: false, born: 0.0 }
+            s.base = s.base + 1u64
+        }
+        from = end
+        soft = true
+        if from >= b.len() { break }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+fn Terminal.ink(s: Terminal, kind: u8) -> u32 {
+    let th = s.theme
+    // Status colors are deepened on a light window, or they would be faint.
+    let deep: f32 = if th.is_dark() { 0.0 } else { 0.28 }
+    if kind == MUTED { th.text_muted } else if kind == OK { mix(th.ok, th.text, deep) } else if kind == WARN { mix(th.warn, th.text, deep) } else if kind == ERROR { mix(th.danger, th.text, deep) } else if kind == COMMAND { th.text } else { mix(th.text, th.text_muted, 0.3) }
+}
+
+/// The ink of the prompt.
+fn Terminal.mark(s: Terminal) -> u32 {
+    let th = s.theme
+    if th.is_dark() { th.accent_2 } else { mix(th.accent_2, th.text, 0.15) }
+}
+
+/// Every row is to be bound again.
+fn Terminal.unbind(mut s: Terminal) {
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        s.rows[i] = Row { line: std.u64.MAX, ..r }
+    }
+}
+
+/// How far the layer is scrolled now.
+fn Terminal.offset(s: Terminal, t: ovel.core.Tree) -> f32 { t.layers[s.layer.to_u64()].scroll_y }
+
+/// There is a row under the lines, for the prompt or the spinner.
+fn Terminal.has_live(s: Terminal) -> bool { s.typing != "" || s.work != "" || (s.accepts && s.waiting.len() == 0u64) }
+
+/// The least and the most that it scrolls.
+fn Terminal.ends(s: Terminal, t: ovel.core.Tree) -> (f32, f32) {
+    let first = s.base.to_f32() * s.pitch
+    let all = (s.lines.len() + (if s.has_live() { 1u64 } else { 0u64 })).to_f32() * s.pitch
+    (first, first + std.f32.max(all - t.h[s.node.to_u64()], 0.0))
+}
+
+/// Bring the rows, the live row, the scroll bar and the button up to date.
+fn Terminal.show(mut s: Terminal, mut t: ovel.core.Tree) {
+    if s.base > REBASE { s.rebase(mut t) }
+    let (first, last) = s.ends(t)
+    if s.follows {
+        s.scroll.set_target(last)
+        if s.still {
+            s.scroll.value = last
+            s.scroll.velocity = 0.0
+        }
+    } else if s.scroll.value < first {
+        s.scroll.value = first
+        s.scroll.set_target(std.f32.max(s.scroll.target, first))
+    }
+    s.place(mut t)
+}
+
+fn Terminal.rebase(mut s: Terminal, mut t: ovel.core.Tree) {
+    let off = s.base.to_f32() * s.pitch
+    t.scroll_layer(s.layer, 0.0, -std.f32.min(off, s.offset(t)))
+    s.scroll.value = std.f32.max(s.scroll.value - off, 0.0)
+    s.scroll.target = std.f32.max(s.scroll.target - off, 0.0)
+    s.base = 0u64
+    s.unbind()
+}
+
+/// Scroll to where the spring is and bind the rows that are seen there.
+fn Terminal.place(mut s: Terminal, mut t: ovel.core.Tree) {
+    let off = s.scroll.value
+    let had = s.offset(t)
+    if off != had { t.scroll_layer(s.layer, 0.0, off - had) }
+    let v = s.node.to_u64()
+    let (x, high) = (t.x[v] - 1.0, t.h[v])
+    let from = std.num.max((off / s.pitch).floor().to_u64(), s.base)
+    let n = s.rows.len()
+    let lift = 0.5 * (s.pitch - t.fonts[MONO].box_h(1u64))
+    for k in 0..n {
+        let line = from + k
+        let slot = line % n
+        let r = s.rows[slot]
+        let i = line - s.base
+        if i >= s.lines.len() {
+            if r.line != std.u64.MAX - 1u64 {
+                t.set_visible(r.text, false)
+                t.set_visible(r.bar, false)
+                s.rows[slot] = Row { line: std.u64.MAX - 1u64, fading: false, ..r }
+            }
+            continue
+        }
+        if r.line == line { continue }
+        let y = s.top + line.to_f32() * s.pitch
+        let (kind, soft) = (s.lines[i].kind, s.lines[i].soft)
+        let text = s.lines[i].text.clone()
+        let prompt = kind == COMMAND && !soft
+        let shown = if prompt { "${s.prompt} ${text}" } else { text }
+        let _ = t.set_rect(r.text, x + PAD - t.fonts[MONO].pad, y + lift, t.fonts[MONO].box_w(shown) + 2.0 * s.advance, t.fonts[MONO].box_h(1u64))
+        t.set_text(r.text, shown)
+        t.set_fg(r.text, s.ink(kind))
+        if prompt { t.set_inks(r.text, [ovel.core.Ink { at: 0u32, color: s.mark(), style: ovel.core.STYLE_BOLD }, ovel.core.Ink { at: s.prompt.len().to_u32(), color: 0u32 }]) } else { t.set_inks(r.text, []) }
+        t.set_visible(r.text, true)
+        t.move_to(r.bar, t.x[r.bar.to_u64()], y + 1.5)
+        t.set_visible(r.bar, kind == ERROR)
+        s.rows[slot] = Row { line, fading: true, ..r }
+        s.fade(mut t, slot)
+    }
+    s.place_live(mut t, x, lift)
+    // The scroll bar, once there is more than the window shows.
+    let (first, last) = s.ends(t)
+    let over = last - first
+    t.set_visible(s.thumb, over > 0.5)
+    if over > 0.5 {
+        let long = std.f32.max(high * high / (high + over), 8.0)
+        let at = std.f32.clamp((off - first) / over, 0.0, 1.0)
+        let _ = t.set_rect(s.thumb, t.x[s.thumb.to_u64()], t.y[v] + at * (high - long), 2.0, long)
+        t.set_opacity(s.thumb, if s.follows { 0.45 } else { 1.0 })
+    }
+    s.place_jump(mut t)
+}
+
+/// A new line comes in from nothing.
+fn Terminal.fade(mut s: Terminal, mut t: ovel.core.Tree, slot: u64) {
+    let r = s.rows[slot]
+    if !r.fading { return }
+    let i = r.line - s.base
+    let born = s.lines[i].born
+    let k = if born == 0.0 || s.still { 1.0 } else { std.f32.clamp((s.clock - born) / FADE_S, 0.0, 1.0) }
+    let on = ovel.motion.ease_out(k)
+    t.set_opacity(r.text, on)
+    t.set_opacity(r.bar, on)
+    if k >= 1.0 { s.rows[slot] = Row { fading: false, ..r } }
+}
+
+fn Terminal.place_live(mut s: Terminal, mut t: ovel.core.Tree, x: f32, lift: f32) {
+    let y = s.top + (s.base + s.lines.len()).to_f32() * s.pitch
+    let busy = s.work != "" && s.typing == ""
+    let has = s.has_live()
+    t.set_visible(s.spinner, busy)
+    t.set_visible(s.live, has)
+    t.set_visible(s.caret, has && !busy)
+    if !has { return }
+    let boxed = t.fonts[MONO].box_h(1u64)
+    let left = x + PAD - t.fonts[MONO].pad
+    if busy {
+        t.move_to(s.spinner, x + PAD, y + 0.5 * (s.pitch - 7.0))
+        s.turn(mut t)
+        let words = s.work.clone()
+        let _ = t.set_rect(s.live, left + 11.0, y + lift, t.fonts[MONO].box_w(words) + 2.0 * s.advance, boxed)
+        t.set_text(s.live, words)
+        t.set_inks(s.live, [])
+        t.set_fg(s.live, s.theme.text_muted)
+        return
+    }
+    // The prompt, and what is typed; a long line shows the part by the caret.
+    let head = ovel.text.count_chars(s.prompt, 0u64, s.prompt.len()) + 1u64
+    let room = std.num.max(s.cols, head + 4u64) - head - 1u64
+    let all = if s.typing != "" { s.typing.clone() } else { s.editor.content() }
+    let b: [u8] = all
+    let cursor = if s.typing != "" { after_chars(b, 0u64, s.typed.floor().to_u64()) } else { std.num.min(s.editor.cursor, b.len()) }
+    let end = if s.typing != "" { cursor } else { b.len() }
+    let before = ovel.text.count_chars(b, 0u64, cursor)
+    let skip = if before > room { before - room } else { 0u64 }
+    let lo = after_chars(b, 0u64, skip)
+    let hi = std.num.min(after_chars(b, lo, room + 1u64), end)
+    let part = std.text.from_utf8_lossy(b[lo..hi])
+    let shown = "${s.prompt} ${part}"
+    let _ = t.set_rect(s.live, left, y + lift, t.fonts[MONO].box_w(shown) + 2.0 * s.advance, boxed)
+    t.set_text(s.live, shown)
+    t.set_fg(s.live, s.theme.text)
+    t.set_inks(s.live, [ovel.core.Ink { at: 0u32, color: s.mark(), style: ovel.core.STYLE_BOLD }, ovel.core.Ink { at: s.prompt.len().to_u32(), color: 0u32 }])
+    let col = head + before - skip
+    let _ = t.set_rect(s.caret, x + PAD + col.to_f32() * s.advance, y + 1.0, s.advance, s.pitch - 2.0)
+    s.paint_caret(mut t)
+}
+
+/// Filled where the keys go, an outline where they do not.
+fn Terminal.paint_caret(s: Terminal, mut t: ovel.core.Tree) {
+    let c = s.mark()
+    let on = s.focused || s.typing != ""
+    t.set_bg(s.caret, if on { tint(c, 0x90u32) } else { 0u32 })
+    t.set_edge(s.caret, if on { 0u32 } else { tint(c, 0x90u32) })
+    t.set_opacity(s.caret, if s.blink_on || !on { 1.0 } else { 0.0 })
+}
+
+/// The spinner's arc where the clock has it; it is written once a step.
+fn Terminal.turn(mut s: Terminal, mut t: ovel.core.Tree) {
+    let spoke = if s.still { 0u32 } else { (s.clock * SPIN).floor().to_u64().to_u32() % SPOKES }
+    if spoke == s.spoke { return }
+    s.spoke = spoke
+    let from = spoke.to_f32() / SPOKES.to_f32()
+    let p = ovel.path.Path.new()
+    p.comes_back()
+    p.sector(3.5, 3.5, 2.1, 3.2, from, from + 0.7)
+    t.set_path(s.spinner, p)
+}
+
+fn Terminal.place_jump(mut s: Terminal, mut t: ovel.core.Tree) {
+    t.set_visible(s.jump, !s.follows)
+    if s.follows { return }
+    if s.jump_shown == s.unseen + 1u64 { return }
+    s.jump_shown = s.unseen + 1u64
+    let words = if s.unseen == 0u64 { "Latest" } else { "${std.num.min(s.unseen, 999u64)} new" }
+    let label = "${words} ${ovel.icons.text(ovel.icons.ARROW_DOWN)}"
+    let w = ovel.widgets.text_width(t, label) + 8.0
+    let j = s.jump.to_u64()
+    let right = t.x[j] + t.w[j]
+    let _ = t.set_rect(s.jump, right - w, t.y[j], w, t.h[j])
+    t.set_text(s.jump, label)
+}
+
+// ---------------------------------------------------------------- time
+
+/// Let `dt_s` pass. False when nothing moves: a terminal that is not typed
+/// into and has nothing at work asks for no frames.
+pub fn Terminal.tick(mut s: Terminal, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !s.shown || s.still { return false }
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    s.clock = s.clock + dt
+    let came = s.feed(dt)
+    if came { s.show(mut t) }
+    let moving = ovel.cards.step(mut s.scroll, dt, 0.05)
+    if s.scroll.value != s.offset(t) { s.place(mut t) }
+    let fading = false
+    for i in 0..s.rows.len() {
+        if !s.rows[i].fading { continue }
+        s.fade(mut t, i)
+        fading = fading || s.rows[i].fading
+    }
+    let busy = s.work != "" && s.typing == ""
+    if busy { s.turn(mut t) }
+    let blinks = s.focused && s.accepts && !busy && s.typing == "" && s.waiting.len() == 0u64
+    if blinks {
+        s.blink = s.blink + dt
+        if s.blink >= BLINK_S {
+            s.blink = 0.0
+            s.blink_on = !s.blink_on
+            s.paint_caret(mut t)
+        }
+    }
+    if s.copied > 0.0 {
+        s.copied = s.copied - dt
+        if s.copied <= 0.0 { s.plain_copy(mut t) }
+    }
+    !s.is_idle() || busy || moving || fading || blinks || s.copied > 0.0
+}
+
+/// Type on, or let the next waiting thing come. True when the rows changed.
+fn Terminal.feed(mut s: Terminal, dt: f32) -> bool {
+    if s.typing != "" {
+        let chars = ovel.text.count_chars(s.typing, 0u64, s.typing.len())
+        if s.typed < chars.to_f32() {
+            let was = s.typed.floor()
+            s.typed = std.f32.min(s.typed + dt * std.f32.max(TYPING, chars.to_f32() / TYPING_MOST_S), chars.to_f32())
+            return s.typed.floor() != was
+        }
+        s.gap = s.gap - dt
+        if s.gap > 0.0 { return false }
+        s.settle_typing()
+        return true
+    }
+    if s.waiting.len() == 0u64 { return false }
+    s.gap = s.gap - dt
+    if s.gap > 0.0 { return false }
+    // A long way to go is gone faster, several lines a frame.
+    let many = 1u64 + s.waiting.len() / 24u64
+    for _ in 0..many {
+        if s.waiting.len() == 0u64 { break }
+        let w = s.waiting.remove(0u64) ?? Waiting { what: WAIT_LINE, kind: PLAIN, text: "" }
+        if w.what == WAIT_COMMAND && w.text != "" {
+            s.work = ""
+            s.typing = w.text.clone()
+            s.typed = 0.0
+            s.gap = AFTER_TYPING_S
+            break
+        }
+        s.out(w)
+        s.gap = LINE_S
+    }
+    true
+}
+
+/// Put out all that waits, and end what moves.
+pub fn Terminal.finish(mut s: Terminal, mut t: ovel.core.Tree) {
+    s.settle_typing()
+    while s.waiting.len() > 0u64 {
+        let w = s.waiting.remove(0u64) ?? Waiting { what: WAIT_LINE, kind: PLAIN, text: "" }
+        s.out(w)
+    }
+    for i in 0..s.lines.len() {
+        if s.lines[i].born != 0.0 { s.lines[i].born = 0.0 }
+    }
+    s.gap = 0.0
+    s.blink_on = true
+    s.unbind()
+    s.show(mut t)
+    s.scroll.value = s.scroll.target
+    s.scroll.velocity = 0.0
+    s.place(mut t)
+    s.copied = 0.0
+    s.plain_copy(mut t)
+}
+
+/// Motion off: all comes at once and no frame is asked for.
+pub fn Terminal.set_still(mut s: Terminal, mut t: ovel.core.Tree, still: bool) {
+    s.still = still
+    if still { s.finish(mut t) }
+}
+
+/// A window that is not seen asks for no frames; it goes on when it is shown.
+pub fn Terminal.set_shown(mut s: Terminal, shown: bool) { s.shown = shown }
+
+// ---------------------------------------------------------------- the user
+
+/// Scroll by `dy` units. False at an end, so what is around can take it.
+fn Terminal.scroll_by(mut s: Terminal, mut t: ovel.core.Tree, dy: f32, glide: bool) -> bool {
+    let (first, last) = s.ends(t)
+    let was = if glide { s.scroll.target } else { s.scroll.value }
+    let to = std.f32.clamp(was + dy, first, last)
+    if !(to != was) { return false }
+    s.follows = to >= last - 0.5
+    if s.follows { s.unseen = 0u64 }
+    s.jump_shown = 0u64
+    s.scroll.set_target(to)
+    if !glide || s.still {
+        s.scroll.value = to
+        s.scroll.velocity = 0.0
+    }
+    s.place(mut t)
+    true
+}
+
+/// Back to the newest line.
+pub fn Terminal.to_end(mut s: Terminal, mut t: ovel.core.Tree) {
+    s.follows = true
+    s.unseen = 0u64
+    s.jump_shown = 0u64
+    s.show(mut t)
+}
+
+pub fn Terminal.on_wheel(mut s: Terminal, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != s.layer || !(w.dy == w.dy) { return false }
+    s.scroll_by(mut t, w.dy, false)
+}
+
+/// The focus is on node `focused` now.
+pub fn Terminal.on_focus(mut s: Terminal, mut t: ovel.core.Tree, focused: u32) {
+    let on = focused == s.node
+    if on == s.focused { return }
+    s.focused = on
+    s.blink = 0.0
+    s.blink_on = true
+    s.paint_caret(mut t)
+}
+
+fn Terminal.ask_copy(mut s: Terminal, mut t: ovel.core.Tree) {
+    s.copy = .Some(s.text())
+    t.set_text(s.copy_button, ovel.icons.text(ovel.icons.CHECK))
+    t.set_fg(s.copy_button, s.ink(OK))
+    if !s.still { s.copied = COPIED_S }
+}
+
+fn Terminal.plain_copy(s: Terminal, mut t: ovel.core.Tree) {
+    t.set_text(s.copy_button, ovel.icons.text(ovel.icons.COPY))
+    t.set_fg(s.copy_button, s.theme.text_muted)
+}
+
+/// A press on the copy button or on the way back to the newest line.
+pub fn Terminal.on_click(mut s: Terminal, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == s.copy_button {
+        s.ask_copy(mut t)
+        return true
+    }
+    if node != s.jump { return false }
+    s.to_end(mut t)
+    true
+}
+
+/// The line was changed by hand: show it, and go to it.
+fn Terminal.edited(mut s: Terminal, mut t: ovel.core.Tree) {
+    s.blink = 0.0
+    s.blink_on = true
+    s.to_end(mut t)
+}
+
+/// Typed text. A line break enters the line, as Enter does.
+pub fn Terminal.on_text(mut s: Terminal, mut t: ovel.core.Tree, focused: u32, text: str) -> bool {
+    if focused != s.node || !s.accepts { return false }
+    let b: [u8] = text
+    let from = 0u64
+    for i in 0..=b.len() {
+        if i < b.len() && b[i] != 10u8 { continue }
+        let part = clean(std.text.from_utf8_lossy(b[from..i]), MOST_TYPED)
+        let bytes: [u8] = part
+        let room = if s.editor.len() < MOST_TYPED { MOST_TYPED - s.editor.len() } else { 0u64 }
+        s.editor.insert(bytes[0u64..cut_at(bytes, room)])
+        // Pasted lines wait in the field: one break enters one line only.
+        if i < b.len() {
+            s.enter()
+            break
+        }
+        from = i + 1u64
+    }
+    s.edited(mut t)
+    true
+}
+
+fn Terminal.enter(mut s: Terminal) {
+    // While something comes out or is at work the line is kept, not entered.
+    if !s.is_idle() || s.work != "" { return }
+    let line = s.editor.content()
+    s.add(COMMAND, line.clone())
+    if line != "" {
+        if s.history.len() == 0u64 || s.history[s.history.len() - 1u64] != line { s.history.push(line.clone()) }
+        if s.history.len() > HISTORY { let _ = s.history.remove(0u64) ?? "" }
+        s.entered = .Some(line)
+    }
+    s.back = s.history.len()
+    s.editor = ovel.text.TextEditor.new("")
+}
+
+/// A key on the window or on its copy button.
+pub fn Terminal.on_key(mut s: Terminal, mut t: ovel.core.Tree, focused: u32, key: u32, mods: u8) -> bool {
+    if focused == s.copy_button || focused == s.jump {
+        if key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE { return false }
+        return s.on_click(mut t, focused)
+    }
+    if focused != s.node { return false }
+    let ctrl = (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    if ctrl && (key == 99u32 || key == 67u32 || key == ovel.input.KEY_INSERT) {
+        if shift || key == ovel.input.KEY_INSERT {
+            s.ask_copy(mut t)
+        } else if s.work != "" || !s.is_idle() {
+            s.interrupted = true
+        } else if s.accepts {
+            s.editor = ovel.text.TextEditor.new("")
+            s.edited(mut t)
+        } else {
+            s.ask_copy(mut t)
+        }
+        return true
+    }
+    let page = std.f32.max(t.h[s.node.to_u64()] - s.pitch, s.pitch)
+    if key == ovel.input.KEY_PAGE_UP { return s.scroll_by(mut t, -page, true) }
+    if key == ovel.input.KEY_PAGE_DOWN { return s.scroll_by(mut t, page, true) }
+    if !s.accepts {
+        if key == ovel.input.KEY_UP { return s.scroll_by(mut t, -s.pitch, true) }
+        if key == ovel.input.KEY_DOWN { return s.scroll_by(mut t, s.pitch, true) }
+        if key == ovel.input.KEY_HOME { return s.scroll_by(mut t, -1.0e9, true) }
+        if key == ovel.input.KEY_END { return s.scroll_by(mut t, 1.0e9, true) }
+        return false
+    }
+    if key == ovel.input.KEY_ENTER {
+        s.enter()
+    } else if key == ovel.input.KEY_BACKSPACE {
+        s.editor.backspace()
+    } else if key == ovel.input.KEY_DELETE {
+        s.editor.delete_forward()
+    } else if key == ovel.input.KEY_LEFT {
+        s.editor.move_left(false)
+    } else if key == ovel.input.KEY_RIGHT {
+        s.editor.move_right(false)
+    } else if key == ovel.input.KEY_HOME {
+        s.editor.place(0u64, false)
+    } else if key == ovel.input.KEY_END {
+        s.editor.place(s.editor.len(), false)
+    } else if key == ovel.input.KEY_UP {
+        if s.back == 0u64 { return true }
+        s.back = s.back - 1u64
+        s.editor = ovel.text.TextEditor.new(s.history[s.back])
+    } else if key == ovel.input.KEY_DOWN {
+        if s.back >= s.history.len() { return true }
+        s.back = s.back + 1u64
+        s.editor = ovel.text.TextEditor.new(if s.back < s.history.len() { s.history[s.back].clone() } else { "" })
+    } else if key == ovel.input.KEY_ESCAPE {
+        if s.editor.len() == 0u64 { return false }
+        s.editor = ovel.text.TextEditor.new("")
+    } else {
+        return false
+    }
+    s.edited(mut t)
+    true
+}

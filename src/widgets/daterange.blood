@@ -1,0 +1,950 @@
+/// Ovel Date range — a field that opens two months side by side. A press
+/// takes the first day, the span follows the pointer or the keys, and a
+/// second press takes the last one. Ready spans stand at the side. The
+/// library has no clock: the app says which day today is.
+namespace ovel.daterange
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+const FIELD_H: f32 = 13.0
+const CW: f32 = 15.0
+const CH: f32 = 12.0
+const MONTH_W: f32 = 7.0 * CW
+const GAP: f32 = 10.0
+/// From one month of the strip to the next.
+const PITCH: f32 = MONTH_W + GAP
+const VIEW_W: f32 = 2.0 * MONTH_W + GAP
+const PAD: f32 = 7.0
+const SIDE_W: f32 = 58.0
+const SIDE_GAP: f32 = 9.0
+const HEAD_H: f32 = 12.0
+const WEEK_H: f32 = 10.0
+const GRID_H: f32 = 6.0 * CH
+const FOOT_H: f32 = 15.0
+const VIEW_H: f32 = HEAD_H + WEEK_H + GRID_H
+/// A day's round mark, and how tall the band is.
+const MARK: f32 = 11.0
+const PRESET_H: f32 = 13.0
+const PRESET_STEP: f32 = 15.0
+/// How long the panel stays so that the chosen span can be seen.
+const LINGER_S: f32 = 0.55
+const SHADOW: f32 = 11.0
+
+/// How large the panel is.
+pub const PANEL_W: f32 = PAD + SIDE_W + SIDE_GAP + VIEW_W + PAD
+pub const PANEL_H: f32 = PAD + VIEW_H + 3.0 + FOOT_H
+
+const PRESETS: [str; 6] = ["Today", "Last 7 days", "Last 30 days", "This month", "Last month", "This year"]
+const WEEK: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+const SHORT: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Months and days are counted from January of the year 1; the last year
+/// is 9999.
+const MONTHS_ALL: i32 = 119988i32
+const DAY_MAX: i32 = 3652058i32
+/// A span that the keys or the pointer make is never longer than this.
+const REACH: i32 = 3660i32
+const MOST_BARRED: u64 = 4000u64
+
+fn year_start(y: i32) -> i32 {
+    let p = y - 1i32
+    365i32 * p + p / 4i32 - p / 100i32 + p / 400i32
+}
+
+/// The number of a day, 0 for Monday 1 January of the year 1. A year, month
+/// or day out of range is brought into it.
+pub fn day_number(date: (u32, u32, u32)) -> i32 {
+    let (y, m, d) = date
+    let y = std.num.min(std.num.max(y, 1u32), 9999u32)
+    let m = std.num.min(std.num.max(m, 1u32), 12u32)
+    let d = std.num.min(std.num.max(d, 1u32), ovel.pickers.days_in_month(y, m))
+    let n = year_start(y.to_i32()) + d.to_i32() - 1i32
+    for k in 1u32..m { n = n + ovel.pickers.days_in_month(y, k).to_i32() }
+    n
+}
+
+/// Year, month and day of day number `n`.
+pub fn date_of(n: i32) -> (u32, u32, u32) {
+    let day = clamp_day(n)
+    // 146097 days are 400 years; the guess is at most one year off.
+    let y = (day.to_i64() * 400i64 / 146097i64).to_i32() + 1i32
+    if year_start(y) > day { y = y - 1i32 }
+    if year_start(y + 1i32) <= day { y = y + 1i32 }
+    let year = y.to_u32()
+    let rest = (day - year_start(y)).to_u32()
+    let m = 1u32
+    while rest >= ovel.pickers.days_in_month(year, m) {
+        rest = rest - ovel.pickers.days_in_month(year, m)
+        m = m + 1u32
+    }
+    (year, m, rest + 1u32)
+}
+
+fn month_of(day: i32) -> i32 {
+    let (y, m, _) = date_of(day)
+    (y.to_i32() - 1i32) * 12i32 + m.to_i32() - 1i32
+}
+
+fn year_month(mi: i32) -> (u32, u32) {
+    ((mi / 12i32).to_u32() + 1u32, (mi % 12i32).to_u32() + 1u32)
+}
+
+fn first_day(mi: i32) -> i32 {
+    let (y, m) = year_month(mi)
+    day_number((y, m, 1u32))
+}
+
+fn last_day(mi: i32) -> i32 {
+    let (y, m) = year_month(mi)
+    day_number((y, m, ovel.pickers.days_in_month(y, m)))
+}
+
+fn clamp_day(n: i32) -> i32 { std.num.min(std.num.max(n, 0i32), DAY_MAX) }
+
+/// The left month of the two: never so near an end of time that a month
+/// beside them is missing.
+fn clamp_left(mi: i32) -> i32 { std.num.min(std.num.max(mi, 1i32), MONTHS_ALL - 3i32) }
+
+fn short_date(n: i32, with_year: bool) -> str {
+    let (y, m, d) = date_of(n)
+    let month = SHORT[(m - 1u32).to_u64()]
+    if with_year { "${d} ${month} ${y}" } else { "${d} ${month}" }
+}
+
+fn said(a: i32, b: i32) -> str {
+    let (ya, _, _) = date_of(a)
+    let (yb, _, _) = date_of(b)
+    if a == b { return short_date(a, true) }
+    "${short_date(a, ya != yb)} – ${short_date(b, true)}"
+}
+
+fn counted(n: i32) -> str { if n == 1i32 { "1 day" } else { "${n} days" } }
+
+@derive(Copy)
+struct Slot {
+    title: u32
+    /// A band for each week, the round marks of the two ends, the halo under
+    /// the pointer, the dot of today.
+    bands: u32
+    start: u32
+    end: u32
+    halo: u32
+    dot: u32
+    /// The first of its 42 days, which follow one another.
+    days: u32
+    month: i32
+}
+
+pub struct DateRange {
+    /// The field. Press it to open.
+    node: u32
+    text_id: u32
+    icon_id: u32
+    chip: u32
+    /// All that opens.
+    panel: u32
+    view: u32
+    strip: u16
+    pill: u32
+    presets: Vec<u32>
+    prev: u32
+    next: u32
+    slots: Vec<Slot>
+    status: u32
+    count: ovel.motion.RollingNumber
+    unit: u32
+    x: f32
+    y: f32
+    w: f32
+    /// The left of the two months, and the slot of the strip that shows it.
+    left: i32
+    at_slot: u64
+    slide: ovel.visual.Spring
+    scrolled: f32
+    today: i32
+    /// The chosen span, its first day and its last.
+    span: Option<(i32, i32)>
+    /// The first day of a span that is being chosen.
+    anchor: Option<i32>
+    /// The day under the keys, and the one under the pointer.
+    cursor: i32
+    over: Option<i32>
+    /// How far a span from the anchor can go without crossing a barred day.
+    reach: (i32, i32)
+    before: i32
+    after: i32
+    off_week: u8
+    off_days: Vec<i32>
+    /// A span may have barred days inside it; its ends never are barred.
+    spans_barred: bool
+    /// The panel closes by itself when a span was chosen.
+    closes: bool
+    open: bool
+    linger: f32
+    chosen: bool
+    /// The ends that are marked now, and how their marks grow.
+    marked: (i32, i32)
+    pop_a: ovel.visual.Spring
+    pop_b: ovel.visual.Spring
+    glide: ovel.visual.Spring
+    preset: u64
+    /// The ready span that Tab stops at.
+    rove: u64
+    said_count: i32
+    ink: u32
+    muted: u32
+    faint: u32
+    band: u32
+    mark: u32
+    on_mark: u32
+    dot_ink: u32
+    halo_ink: u32
+    field_ink: u32
+    field_text: u32
+}
+
+fn text_node(mut t: ovel.core.Tree, parent: u32, layer: u16, f: u64, s: str, x: f32, y: f32, w: f32, ink: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, ovel.widgets.text_height(t, 1u64), 0u32, ink)
+    t.set_face(id, f)
+    t.set_text(id, s)
+    id
+}
+
+fn button(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, ink: u32, radius: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BUTTON, layer, x, y, w, h, 0u32, ink)
+    t.set_radius(id, radius)
+    id
+}
+
+/// A box that only paints: a press goes through it to the day.
+fn paint_box(mut t: ovel.core.Tree, parent: u32, layer: u16, w: f32, h: f32, fill: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, w, h, fill, 0u32)
+    t.set_radius(id, 0.5 * h)
+    t.set_paint_only(id, true)
+    t.set_visible(id, false)
+    id
+}
+
+/// A field `w` units wide at (`x`, `y`). `today` is a year, a month and a
+/// day. The panel opens under the field and over what was made before it.
+pub fn date_range(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, today: (u32, u32, u32)) -> DateRange {
+    // Not a number and a field too narrow to read become what can be drawn.
+    let left_x = if x == x { x } else { 0.0 }
+    let top_y = if y == y { y } else { 0.0 }
+    let wide = if w >= 60.0 { std.f32.min(w, 100000.0) } else { 60.0 }
+    let now = day_number(today)
+    let line = ovel.widgets.text_height(t, 1u64)
+    let mid = 0.5 * (FIELD_H - line)
+
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, left_x, top_y, wide, FIELD_H, theme.surface_alt, theme.text)
+    t.set_radius(node, theme.radius)
+    t.set_edge(node, theme.edge())
+    t.set_focusable(node, true)
+    let icon_id = ovel.display.icon(mut t, node, layer, ovel.icons.CALENDAR, left_x + 3.0, top_y + 0.5 * (FIELD_H - ovel.display.ICON_H), theme.text_muted)
+    let text_id = text_node(mut t, node, layer, ovel.core.FONT_UI, "", left_x + 5.0 + ovel.display.ICON_W, top_y + mid, wide - ovel.display.ICON_W - 8.0, theme.text)
+    let chip = t.add_node(node, ovel.core.KIND_BUTTON, layer, left_x + wide - 10.0, top_y + 1.0, 8.0, FIELD_H - 2.0, 0u32, theme.text_muted)
+    t.set_radius(chip, std.f32.min(theme.radius, 4.5))
+    t.set_focusable(chip, false)
+
+    let up = theme.lifted()
+    let (px, py) = (left_x, top_y + FIELD_H + 3.0)
+    let corner = up.card_corner(up.radius + 3.0)
+    let faint = ovel.render.lerp_rgba(up.surface, up.text_muted, 115u32)
+    let panel = t.add_node(NO_NODE, ovel.core.KIND_BOX, layer, px, py, PANEL_W, PANEL_H, 0u32, up.text)
+    let shadow = t.add_node(panel, ovel.core.KIND_BOX, layer, px - SHADOW, py - SHADOW + 5.0, PANEL_W + 2.0 * SHADOW, PANEL_H + 2.0 * SHADOW, up.over_shadow(0x0000004Cu32), up.text)
+    t.set_soft(shadow, 2.0 * SHADOW)
+    let frame = t.add_node(panel, ovel.core.KIND_BOX, layer, px, py, PANEL_W, PANEL_H, up.surface, up.text)
+    t.set_radius(frame, corner)
+    t.set_edge(frame, up.edge())
+    t.set_sheen(frame, up.sheen / 2u8)
+
+    // The ready spans, and the pill that slides to the one that is chosen.
+    let pill = paint_box(mut t, panel, layer, SIDE_W, PRESET_H, up.hot())
+    t.set_radius(pill, std.f32.min(up.radius, 5.0))
+    let presets = Vec.with_capacity<u32>(6u64)
+    let top = py + PAD
+    for i in 0..6u64 {
+        let ry = top + i.to_f32() * PRESET_STEP
+        let row = button(mut t, panel, layer, px + PAD, ry, SIDE_W, PRESET_H, up.text, std.f32.min(up.radius, 5.0))
+        t.set_text(row, PRESETS[i])
+        presets.push(row)
+    }
+    let rule = t.add_node(panel, ovel.core.KIND_BOX, layer, px + PAD + SIDE_W + 0.5 * SIDE_GAP, py + PAD, 0.5, VIEW_H, ovel.display.with_alpha(up.text_muted, 48u32), up.text)
+    t.set_paint_only(rule, true)
+
+    let gx = px + PAD + SIDE_W + SIDE_GAP
+    let view = t.add_node(panel, ovel.core.KIND_SCROLL, layer, gx, py + PAD, VIEW_W, VIEW_H, 0u32, up.text)
+    let strip = t.add_scroll_layer(view)
+    let slots = Vec.with_capacity<Slot>(3u64)
+    for s in 0..3u64 {
+        let sx = gx + s.to_f32() * PITCH
+        let title = button(mut t, view, strip, sx, py + PAD, MONTH_W, HEAD_H, up.text, 0.0)
+        t.set_face(title, ovel.core.FONT_STRONG)
+        t.set_focusable(title, false)
+        for d in 0..7u64 {
+            let head = button(mut t, view, strip, sx + d.to_f32() * CW, py + PAD + HEAD_H - 1.0, CW, HEAD_H, up.text_muted, 0.0)
+            t.set_text(head, WEEK[d])
+            t.set_focusable(head, false)
+        }
+        let halo = paint_box(mut t, view, strip, MARK, MARK, ovel.display.with_alpha(up.text, 24u32))
+        let bands = t.len().to_u32()
+        for _ in 0..6u64 { let _ = paint_box(mut t, view, strip, MARK, MARK, 0u32) }
+        let start = paint_box(mut t, view, strip, MARK, MARK, up.level())
+        let end = paint_box(mut t, view, strip, MARK, MARK, up.level())
+        let days = t.len().to_u32()
+        for k in 0..42u64 {
+            let (cx, cy) = ((k % 7u64).to_f32() * CW, (k / 7u64).to_f32() * CH)
+            let id = button(mut t, view, strip, sx + cx, py + PAD + HEAD_H + WEEK_H + cy, CW, CH, up.text, 0.5 * MARK)
+            t.set_focusable(id, false)
+        }
+        let dot = paint_box(mut t, view, strip, 2.0, 2.0, up.accent_2)
+        slots.push(Slot { title, bands, start, end, halo, dot, days, month: -1i32 })
+    }
+    let prev = button(mut t, panel, layer, gx, py + PAD, HEAD_H, HEAD_H, up.text_muted, std.f32.min(up.radius, 6.0))
+    t.set_text(prev, ovel.icons.text(ovel.icons.CHEVRON_LEFT))
+    let next = button(mut t, panel, layer, gx + VIEW_W - HEAD_H, py + PAD, HEAD_H, HEAD_H, up.text_muted, std.f32.min(up.radius, 6.0))
+    t.set_text(next, ovel.icons.text(ovel.icons.CHEVRON_RIGHT))
+    // A title that slides passes under them.
+    t.set_bg(prev, up.surface)
+    t.set_bg(next, up.surface)
+
+    let fy = py + PAD + VIEW_H + 3.0
+    let seam = t.add_node(panel, ovel.core.KIND_BOX, layer, px + PAD, fy, PANEL_W - 2.0 * PAD, 0.5, ovel.display.with_alpha(up.text_muted, 48u32), up.text)
+    t.set_paint_only(seam, true)
+    let ty = fy + 0.5 * (FOOT_H - line)
+    let status = text_node(mut t, panel, layer, ovel.core.FONT_UI, "", px + PAD + 2.0, ty, PANEL_W - 2.0 * PAD - 60.0, up.text_muted)
+    let unit_w = ovel.widgets.face_width(t, ovel.core.FONT_UI, "days")
+    let ux = px + PANEL_W - PAD - 2.0 - unit_w
+    let unit = text_node(mut t, panel, layer, ovel.core.FONT_UI, "days", ux, ty, unit_w, up.text_muted)
+    let count = ovel.motion.rolling_figures(mut t, panel, layer, up.text, ovel.motion.Figures { face: ovel.core.FONT_STRONG, w: 26.0, align: 1.0 }, "", ux - 28.0, ty, 4u64)
+
+    let r = DateRange {
+        node, text_id, icon_id, chip, panel, view, strip, pill, presets, prev, next, slots, status, count, unit,
+        x: left_x, y: top_y, w: wide,
+        left: clamp_left(month_of(now) - 1i32), at_slot: 0u64, slide: ovel.cards.spring(0.0, 0.46, 0.0), scrolled: 0.0,
+        today: now, span: .None, anchor: .None, cursor: now, over: .None, reach: (0i32, DAY_MAX),
+        before: 0i32, after: DAY_MAX, off_week: 0u8, off_days: Vec.new<i32>(), spans_barred: false, closes: true,
+        open: false, linger: 0.0, chosen: false,
+        marked: (-1i32, -1i32), pop_a: ovel.cards.spring(1.0, 0.3, 0.3), pop_b: ovel.cards.spring(1.0, 0.3, 0.3),
+        glide: ovel.cards.spring(0.0, 0.34, 0.14), preset: 6u64, rove: 0u64, said_count: -1i32,
+        ink: up.text, muted: up.text_muted, faint, band: ovel.display.with_alpha(up.level(), if up.is_dark() { 50u32 } else { 34u32 }),
+        mark: up.level(), on_mark: up.ink_on(up.level()), dot_ink: up.accent_2, halo_ink: ovel.display.with_alpha(up.text, 24u32), field_ink: theme.text_muted, field_text: theme.text,
+    }
+    t.set_visible(panel, false)
+    r.fill(mut t, 0u64, r.left)
+    r.fill(mut t, 1u64, r.left + 1i32)
+    r.fill(mut t, 2u64, r.left + 2i32)
+    r.paint(mut t)
+    r.count.finish(mut t)
+    r
+}
+
+// ── What the app says and asks ───────────────────────────────────────────────
+
+/// The chosen span, its first and its last day.
+pub fn DateRange.range(r: DateRange) -> Option<((u32, u32, u32), (u32, u32, u32))> {
+    let .Some((a, b)) = r.span else { return .None }
+    .Some((date_of(a), date_of(b)))
+}
+
+/// How many days the chosen span has, both ends included; 0 for none.
+pub fn DateRange.days(r: DateRange) -> u32 {
+    let .Some((a, b)) = r.span else { return 0u32 }
+    (b - a + 1i32).to_u32()
+}
+
+/// The span as `2027-03-01/2027-03-07`, or nothing.
+pub fn DateRange.iso(r: DateRange) -> str {
+    let .Some((a, b)) = r.span else { return "" }
+    "${iso_date(a)}/${iso_date(b)}"
+}
+
+fn iso_date(n: i32) -> str {
+    let (y, m, d) = date_of(n)
+    let mm = if m < 10u32 { "0${m}" } else { "${m}" }
+    let dd = if d < 10u32 { "0${d}" } else { "${d}" }
+    "${y}-${mm}-${dd}"
+}
+
+/// True once after the user chose a span.
+pub fn DateRange.take_chosen(mut r: DateRange) -> bool {
+    let c = r.chosen
+    r.chosen = false
+    c
+}
+
+pub fn DateRange.is_open(r: DateRange) -> bool { r.open }
+
+/// Set the span from the app, in either order. Barred days are not asked.
+pub fn DateRange.set_range(mut r: DateRange, mut t: ovel.core.Tree, from: (u32, u32, u32), to: (u32, u32, u32)) {
+    let (a, b) = (day_number(from), day_number(to))
+    r.span = .Some((std.num.min(a, b), std.num.max(a, b)))
+    r.anchor = .None
+    r.cursor = std.num.max(a, b)
+    r.show(mut t, r.home(), false)
+}
+
+pub fn DateRange.clear(mut r: DateRange, mut t: ovel.core.Tree) {
+    r.span = .None
+    r.anchor = .None
+    r.paint(mut t)
+}
+
+/// No day before `date` can be chosen.
+pub fn DateRange.bar_before(mut r: DateRange, mut t: ovel.core.Tree, date: (u32, u32, u32)) {
+    r.before = day_number(date)
+    r.barred_changed(mut t)
+}
+
+/// No day after `date` can be chosen.
+pub fn DateRange.bar_after(mut r: DateRange, mut t: ovel.core.Tree, date: (u32, u32, u32)) {
+    r.after = day_number(date)
+    r.barred_changed(mut t)
+}
+
+/// Bar days of every week: bit 0 is Monday, bit 6 is Sunday.
+pub fn DateRange.bar_weekdays(mut r: DateRange, mut t: ovel.core.Tree, mask: u8) {
+    r.off_week = mask & 127u8
+    r.barred_changed(mut t)
+}
+
+/// Bar single days, as days that are taken; they are struck through. The
+/// list takes the place of the one before, and at most 4000 of it are kept.
+pub fn DateRange.bar_days(mut r: DateRange, mut t: ovel.core.Tree, dates: [(u32, u32, u32)]) {
+    let list = Vec.with_capacity<i32>(std.num.min(dates.len(), MOST_BARRED))
+    for d in dates {
+        if list.len() == MOST_BARRED { break }
+        list.push(day_number(d))
+    }
+    r.off_days = list
+    r.barred_changed(mut t)
+}
+
+fn DateRange.barred_changed(mut r: DateRange, mut t: ovel.core.Tree) {
+    r.anchor = .None
+    r.paint(mut t)
+}
+
+pub fn DateRange.is_barred(r: DateRange, date: (u32, u32, u32)) -> bool { r.barred(day_number(date)) }
+
+fn DateRange.listed(r: DateRange, n: i32) -> bool {
+    for d in r.off_days { if d == n { return true } }
+    false
+}
+
+fn DateRange.barred(r: DateRange, n: i32) -> bool {
+    n < r.before || n > r.after || ((r.off_week >> (n % 7i32).to_u8()) & 1u8) != 0u8 || r.listed(n)
+}
+
+/// No barred day lies between `a` and `b`, or they may.
+fn DateRange.free(r: DateRange, a: i32, b: i32) -> bool {
+    if r.barred(a) || r.barred(b) { return false }
+    if r.spans_barred { return true }
+    if b - a > REACH { return false }
+    let n = a
+    while n <= b {
+        if r.barred(n) { return false }
+        n = n + 1i32
+    }
+    true
+}
+
+// ── Open, close, turn ────────────────────────────────────────────────────────
+
+/// The left month that shows the span, or today, best.
+fn DateRange.home(r: DateRange) -> i32 {
+    let (a, b) = r.span ?? (r.today, r.today)
+    let m = month_of(b)
+    if month_of(a) < m { return clamp_left(m - 1i32) }
+    // The month before tells more, unless the past is barred, as for a stay.
+    if r.before >= first_day(m) { clamp_left(m) } else { clamp_left(m - 1i32) }
+}
+
+pub fn DateRange.set_open(mut r: DateRange, mut t: ovel.core.Tree, on: bool) {
+    r.linger = 0.0
+    if on == r.open { return }
+    r.open = on
+    if on {
+        r.cursor = if r.span is .Some((_, b)) { b } else { clamp_day(std.num.min(std.num.max(r.today, r.before), r.after)) }
+        r.anchor = .None
+        r.over = .None
+        r.show(mut t, r.home(), false)
+        r.glide = ovel.cards.spring(r.preset.to_f32(), 0.34, 0.14)
+        t.set_visible(r.panel, true)
+        r.put_pill(mut t)
+    } else if r.anchor is .Some(_) {
+        r.anchor = .None
+        r.paint(mut t)
+    }
+    if !on { t.set_visible(r.panel, false) }
+}
+
+/// Show `left` and the month after it, sliding there or at once.
+fn DateRange.show(mut r: DateRange, mut t: ovel.core.Tree, left: i32, slides: bool) {
+    let to_left = clamp_left(left)
+    if to_left == r.left {
+        r.paint(mut t)
+        return
+    }
+    let forward = to_left > r.left
+    r.left = to_left
+    // The strip holds three months: the two that will show and the one that
+    // leaves, on the side that it leaves by.
+    let first = if slides && forward { to_left - 1i32 } else { to_left }
+    r.at_slot = if slides && forward { 1u64 } else { 0u64 }
+    for s in 0..3u64 { r.fill(mut t, s, first + s.to_i32()) }
+    let from: f32 = if !slides { 0.0 } else if forward { 0.0 } else { PITCH }
+    let to = r.at_slot.to_f32() * PITCH
+    r.slide = ovel.cards.spring(from, 0.46, 0.0)
+    r.slide.set_target(to)
+    r.scroll_to(mut t, from)
+    r.paint(mut t)
+}
+
+fn DateRange.scroll_to(mut r: DateRange, mut t: ovel.core.Tree, at: f32) {
+    t.scroll_layer(r.strip, at - r.scrolled, 0.0)
+    r.scrolled = at
+}
+
+/// Turn by `months`, which slide.
+pub fn DateRange.turn(mut r: DateRange, mut t: ovel.core.Tree, months: i32) {
+    let to = clamp_left(r.left + std.num.min(std.num.max(months, -MONTHS_ALL), MONTHS_ALL))
+    // The keys stay in what is shown.
+    r.cursor = months_on(r.cursor, to - r.left)
+    r.over = .None
+    r.show(mut t, to, true)
+}
+
+fn clamp_month(mi: i32) -> i32 { std.num.min(std.num.max(mi, 0i32), MONTHS_ALL - 1i32) }
+
+/// The same day `months` later, or the last of that month.
+fn months_on(day: i32, months: i32) -> i32 {
+    let (y, m) = year_month(clamp_month(month_of(day) + months))
+    let (_, _, d) = date_of(day)
+    day_number((y, m, d))
+}
+
+// ── Painting ─────────────────────────────────────────────────────────────────
+
+fn DateRange.fill(mut r: DateRange, mut t: ovel.core.Tree, s: u64, mi: i32) {
+    let slot = r.slots[s]
+    if slot.month == mi { return }
+    r.slots[s] = Slot { month: mi, ..slot }
+    let (y, m) = year_month(mi)
+    t.set_text(slot.title, "${ovel.pickers.month_name(m)} ${y}")
+    let first = ovel.pickers.weekday(y, m, 1u32)
+    let dim = ovel.pickers.days_in_month(y, m)
+    for k in 0..42u32 {
+        let id = slot.days + k
+        let inside = k >= first && k < first + dim
+        t.set_visible(id, inside)
+        if inside { t.set_text(id, "${k - first + 1u32}") }
+    }
+}
+
+/// The span to draw: the chosen one, or from the anchor to where one points.
+fn DateRange.drawn(r: DateRange) -> Option<(i32, i32)> {
+    let .Some(a) = r.anchor else { return r.span }
+    let (lo, hi) = r.reach
+    let b = std.num.min(std.num.max(r.over ?? r.cursor, lo), hi)
+    .Some((std.num.min(a, b), std.num.max(a, b)))
+}
+
+fn DateRange.ready(r: DateRange, i: u64) -> (i32, i32) {
+    let now = r.today
+    let (y, _, _) = date_of(now)
+    let m = month_of(now)
+    match i {
+        0u64 => (now, now),
+        1u64 => (clamp_day(now - 6i32), now),
+        2u64 => (clamp_day(now - 29i32), now),
+        3u64 => (first_day(m), now),
+        4u64 => (first_day(clamp_month(m - 1i32)), last_day(clamp_month(m - 1i32))),
+        _ => (day_number((y, 1u32, 1u32)), now),
+    }
+}
+
+/// Write what changed: every setter leaves a node alone that has it already.
+fn DateRange.paint(mut r: DateRange, mut t: ovel.core.Tree) {
+    let span = r.drawn()
+    let (a, b) = span ?? (-1i32, -1i32)
+    if a != r.marked.0 {
+        r.pop_a.value = 0.55
+        r.pop_a.velocity = 0.0
+    }
+    if b != r.marked.1 {
+        r.pop_b.value = 0.55
+        r.pop_b.velocity = 0.0
+    }
+    r.marked = (a, b)
+    for s in 0..3u64 { r.paint_month(mut t, s, a, b) }
+    r.paint_presets(mut t)
+    r.paint_words(mut t, a, b)
+}
+
+fn DateRange.paint_month(r: DateRange, mut t: ovel.core.Tree, s: u64, a: i32, b: i32) {
+    let slot = r.slots[s]
+    let (y, m) = year_month(slot.month)
+    let first = ovel.pickers.weekday(y, m, 1u32).to_i32()
+    let dim = ovel.pickers.days_in_month(y, m).to_i32()
+    let base = first_day(slot.month)
+    let origin = slot.days.to_u64()
+    let (gx, gy) = (t.x[origin], t.y[origin])
+    let halo = -1i32
+    let dot = false
+    for k in 0..42i32 {
+        let id = slot.days + k.to_u32()
+        let inside = k >= first && k < first + dim
+        let n = base + k - first
+        let mine = inside && n == r.cursor
+        t.set_focusable(id, mine)
+        if !inside { continue }
+        let end = a >= 0i32 && (n == a || n == b)
+        let off = r.barred(n) || (r.anchor is .Some(_) && (n < r.reach.0 || n > r.reach.1))
+        let ink = if end { r.on_mark } else if off { r.faint } else { r.ink }
+        if r.listed(n) && !end {
+            t.set_inks(id, [ovel.core.Ink { at: 0u32, color: ink, style: ovel.core.STYLE_STRIKE }])
+        } else {
+            t.set_inks(id, [])
+        }
+        t.set_fg(id, ink)
+        if r.over is .Some(o) { if o == n && !off && !end { halo = k } }
+        if n == r.today {
+            dot = true
+            let _ = t.set_rect(slot.dot, gx + (k % 7i32).to_f32() * CW + 0.5 * CW - 1.0, gy + (k / 7i32).to_f32() * CH + CH - 2.5, 2.0, 2.0)
+            t.set_bg(slot.dot, if end { r.on_mark } else { r.dot_ink })
+        }
+    }
+    t.set_visible(slot.dot, dot)
+    t.set_visible(slot.halo, halo >= 0i32)
+    if halo >= 0i32 { t.move_to(slot.halo, gx + (halo % 7i32).to_f32() * CW + 0.5 * (CW - MARK), gy + (halo / 7i32).to_f32() * CH + 0.5 * (CH - MARK)) }
+
+    // One band for each week that the span crosses. It ends in the round of
+    // an end's mark, or goes to the side of the week that it comes from.
+    let last = base + dim - 1i32
+    for w in 0..6i32 {
+        let band = slot.bands + w.to_u32()
+        let wa = std.num.max(base + 7i32 * w - first, base)
+        let wb = std.num.min(base + 7i32 * w - first + 6i32, last)
+        let lo = std.num.max(a, wa)
+        let hi = std.num.min(b, wb)
+        let on = a >= 0i32 && a < b && lo <= hi && wa <= wb
+        t.set_visible(band, on)
+        if !on { continue }
+        let left = gx + ((lo - base + first) % 7i32).to_f32() * CW + (if lo == a { 0.5 * (CW - MARK) } else { 0.0 })
+        let right = gx + ((hi - base + first) % 7i32 + 1i32).to_f32() * CW - (if hi == b { 0.5 * (CW - MARK) } else { 0.0 })
+        let _ = t.set_rect(band, left, gy + w.to_f32() * CH + 0.5 * (CH - MARK), right - left, MARK)
+        t.set_bg(band, r.band)
+    }
+    for (id, n, pop) in [(slot.start, a, r.pop_a.value), (slot.end, b, r.pop_b.value)] {
+        let on = a >= 0i32 && n >= base && n <= last && !(id == slot.end && a == b)
+        t.set_visible(id, on)
+        if !on { continue }
+        let k = n - base + first
+        let d = MARK * pop
+        let _ = t.set_rect(id, gx + (k % 7i32).to_f32() * CW + 0.5 * (CW - d), gy + (k / 7i32).to_f32() * CH + 0.5 * (CH - d), d, d)
+        t.set_radius(id, 0.5 * d)
+    }
+}
+
+fn DateRange.paint_presets(mut r: DateRange, mut t: ovel.core.Tree) {
+    let chosen = 6u64
+    for i in 0..6u64 {
+        let (a, b) = r.ready(i)
+        let can = r.free(a, b)
+        if r.anchor is .None { if r.span is .Some((x, y)) { if x == a && y == b && chosen == 6u64 { chosen = i } } }
+        t.set_fg(r.presets[i], if can { r.ink } else { r.faint })
+    }
+    if chosen < 6u64 { r.rove = chosen }
+    for i in 0..6u64 { t.set_focusable(r.presets[i], i == r.rove) }
+    if chosen != r.preset {
+        // A pill that was not there appears where it belongs.
+        if r.preset == 6u64 { r.glide = ovel.cards.spring(chosen.to_f32(), 0.34, 0.14) } else if chosen < 6u64 { r.glide.set_target(chosen.to_f32()) }
+        r.preset = chosen
+        r.put_pill(mut t)
+    }
+}
+
+fn DateRange.put_pill(r: DateRange, mut t: ovel.core.Tree) {
+    t.set_visible(r.pill, r.preset < 6u64)
+    let i = r.presets[0u64].to_u64()
+    t.move_to(r.pill, t.x[i], t.y[i] + r.glide.value * PRESET_STEP)
+}
+
+fn DateRange.paint_words(mut r: DateRange, mut t: ovel.core.Tree, a: i32, b: i32) {
+    let status = if r.anchor is .Some(first) {
+        "From ${short_date(first, false)} — now the last day"
+    } else if a >= 0i32 {
+        said(a, b)
+    } else {
+        "Choose the first day"
+    }
+    t.set_text(r.status, status)
+    let n = if a >= 0i32 { b - a + 1i32 } else { 0i32 }
+    if n != r.said_count {
+        let up = n > r.said_count
+        r.said_count = n
+        r.count.set(mut t, if n > 0i32 { "${n}" } else { "" }, up)
+        t.set_visible(r.unit, n > 0i32)
+        t.set_text(r.unit, if n == 1i32 { "day" } else { "days" })
+    }
+    r.paint_field(mut t)
+}
+
+/// The field shows the chosen span and how many days it has.
+fn DateRange.paint_field(r: DateRange, mut t: ovel.core.Tree) {
+    let i = r.text_id.to_u64()
+    let (words, ink, chip) = if r.span is .Some((a, b)) { (said(a, b), r.field_text, counted(b - a + 1i32)) } else { ("Choose dates", r.field_ink, "") }
+    let chip_w = if chip.is_empty() { 0.0 } else { ovel.widgets.face_width(t, ovel.core.FONT_UI, chip) + 6.0 }
+    // A narrow field drops the count before it cuts the dates.
+    let fits = chip_w > 0.0 && ovel.widgets.face_width(t, ovel.core.FONT_UI, words) + chip_w + ovel.display.ICON_W + 12.0 <= r.w
+    let room = std.f32.max(r.w - ovel.display.ICON_W - 8.0 - (if fits { chip_w } else { 0.0 }), 1.0)
+    let _ = t.set_rect(r.text_id, t.x[i], t.y[i], room, t.h[i])
+    t.set_text(r.text_id, ovel.widgets.ellipsized(t, words, room))
+    t.set_fg(r.text_id, ink)
+    t.set_visible(r.chip, fits)
+    if fits {
+        let c = r.chip.to_u64()
+        let _ = t.set_rect(r.chip, r.x + r.w - 2.0 - chip_w, t.y[c], chip_w, t.h[c])
+        t.set_text(r.chip, chip)
+        t.set_bg(r.chip, ovel.display.with_alpha(r.mark, 34u32))
+    }
+}
+
+// ── The pointer and the keys ─────────────────────────────────────────────────
+
+/// The day that node `node` is, if it is one.
+fn DateRange.day_at(r: DateRange, node: u32) -> Option<i32> {
+    for s in r.slots {
+        if node < s.days || node >= s.days + 42u32 { continue }
+        let (y, m) = year_month(s.month)
+        let k = (node - s.days).to_i32() - ovel.pickers.weekday(y, m, 1u32).to_i32()
+        if k < 0i32 || k >= ovel.pickers.days_in_month(y, m).to_i32() { return .None }
+        return .Some(first_day(s.month) + k)
+    }
+    .None
+}
+
+/// The node of the day under the keys, which holds the focus.
+pub fn DateRange.cursor_node(r: DateRange) -> u32 {
+    let mi = month_of(r.cursor)
+    for i in 0..3u64 {
+        let s = r.slots[i]
+        if i >= r.at_slot && s.month == mi {
+            let (y, m) = year_month(mi)
+            return s.days + (r.cursor - first_day(mi) + ovel.pickers.weekday(y, m, 1u32).to_i32()).to_u32()
+        }
+    }
+    r.node
+}
+
+/// Take a day: the first of a new span, or the last of the one begun.
+fn DateRange.pick(mut r: DateRange, mut t: ovel.core.Tree, n: i32) {
+    if r.barred(n) { return }
+    r.cursor = n
+    let .Some(a) = r.anchor else {
+        r.anchor = .Some(n)
+        r.over = .None
+        r.reach = r.reach_from(n)
+        r.paint(mut t)
+        return
+    }
+    if n < r.reach.0 || n > r.reach.1 { return }
+    r.take(mut t, std.num.min(a, n), std.num.max(a, n))
+}
+
+fn DateRange.reach_from(r: DateRange, a: i32) -> (i32, i32) {
+    let (lo, hi) = (clamp_day(a - REACH), clamp_day(a + REACH))
+    if r.spans_barred { return (lo, hi) }
+    let b = a
+    while b > lo && !r.barred(b - 1i32) { b = b - 1i32 }
+    let c = a
+    while c < hi && !r.barred(c + 1i32) { c = c + 1i32 }
+    (b, c)
+}
+
+fn DateRange.take(mut r: DateRange, mut t: ovel.core.Tree, a: i32, b: i32) {
+    r.span = .Some((a, b))
+    r.anchor = .None
+    r.over = .None
+    r.chosen = true
+    r.paint(mut t)
+    if r.closes { r.linger = LINGER_S }
+}
+
+fn DateRange.choose_ready(mut r: DateRange, mut t: ovel.core.Tree, i: u64) {
+    let (a, b) = r.ready(i)
+    if !r.free(a, b) { return }
+    r.cursor = b
+    r.span = .Some((a, b))
+    r.anchor = .None
+    r.show(mut t, r.home(), true)
+    r.take(mut t, a, b)
+}
+
+/// A press that ended on `node`. A press outside closes the panel and is
+/// not used.
+pub fn DateRange.on_click(mut r: DateRange, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != NO_NODE && ovel.cards.is_in(t, node, r.node) {
+        r.set_open(mut t, !r.open)
+        return true
+    }
+    if !r.open { return false }
+    if node == NO_NODE || !ovel.cards.is_in(t, node, r.panel) {
+        r.set_open(mut t, false)
+        return false
+    }
+    r.linger = 0.0
+    if node == r.prev {
+        r.turn(mut t, -1i32)
+    } else if node == r.next {
+        r.turn(mut t, 1i32)
+    } else if r.day_at(node) is .Some(n) {
+        r.pick(mut t, n)
+    } else {
+        for i in 0..6u64 { if node == r.presets[i] { r.choose_ready(mut t, i) } }
+    }
+    true
+}
+
+/// The pointer is over `node`: a span that was begun follows it.
+pub fn DateRange.on_hover(mut r: DateRange, mut t: ovel.core.Tree, node: u32) {
+    if !r.open { return }
+    let over: Option<i32> = if node == NO_NODE { .None } else { r.day_at(node) }
+    // Between two days the span stays where it was.
+    if over is .None && r.anchor is .Some(_) { return }
+    if over == r.over { return }
+    r.over = over
+    if over is .Some(n) { if r.anchor is .Some(_) { r.cursor = std.num.min(std.num.max(n, r.reach.0), r.reach.1) } }
+    r.paint(mut t)
+}
+
+/// Move the keys to day `n`, turning the months to it.
+fn DateRange.go(mut r: DateRange, mut t: ovel.core.Tree, n: i32) {
+    let day = clamp_day(n)
+    r.cursor = if r.anchor is .Some(_) { std.num.min(std.num.max(day, r.reach.0), r.reach.1) } else { day }
+    r.over = .None
+    let m = month_of(r.cursor)
+    if m < r.left { r.show(mut t, m, true) } else if m > r.left + 1i32 { r.show(mut t, m - 1i32, true) } else { r.paint(mut t) }
+}
+
+/// On the field Space, Enter and Down open. In the panel the arrows move by
+/// a day and a week, Page Up and Page Down by a month, Home and End to the
+/// ends of a week; Space and Enter take a day; Escape gives up a span that
+/// was begun, then closes.
+pub fn DateRange.on_key(mut r: DateRange, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let takes = key == ovel.input.KEY_SPACE || key == ovel.input.KEY_ENTER
+    if st.focused == r.node {
+        if takes || key == ovel.input.KEY_DOWN {
+            r.set_open(mut t, true)
+            st.focus(r.cursor_node())
+            return true
+        }
+        if key == ovel.input.KEY_ESCAPE && r.open {
+            r.set_open(mut t, false)
+            return true
+        }
+        return false
+    }
+    if !r.open || st.focused == NO_NODE || !ovel.cards.is_in(t, st.focused, r.panel) { return false }
+    if key == ovel.input.KEY_ESCAPE {
+        if r.anchor is .Some(_) {
+            r.anchor = .None
+            r.over = .None
+            r.paint(mut t)
+        } else {
+            r.set_open(mut t, false)
+            st.focus(r.node)
+        }
+        return true
+    }
+    if st.focused == r.prev || st.focused == r.next {
+        if !takes { return false }
+        r.linger = 0.0
+        r.turn(mut t, if st.focused == r.prev { -1i32 } else { 1i32 })
+        return true
+    }
+    for i in 0..6u64 {
+        if st.focused != r.presets[i] { continue }
+        if takes {
+            r.choose_ready(mut t, i)
+            if !r.open || r.linger > 0.0 { st.focus(r.node) }
+            return true
+        }
+        if key != ovel.input.KEY_UP && key != ovel.input.KEY_DOWN { return false }
+        r.rove = (i + (if key == ovel.input.KEY_UP { 5u64 } else { 1u64 })) % 6u64
+        for k in 0..6u64 { t.set_focusable(r.presets[k], k == r.rove) }
+        st.focus(r.presets[r.rove])
+        return true
+    }
+    if r.day_at(st.focused) is .None { return false }
+    if takes {
+        r.pick(mut t, r.cursor)
+        if r.linger > 0.0 { st.focus(r.node) }
+        return true
+    }
+    if key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN {
+        r.linger = 0.0
+        let months = if key == ovel.input.KEY_PAGE_UP { -1i32 } else { 1i32 }
+        r.go(mut t, months_on(r.cursor, months))
+        st.focus(r.cursor_node())
+        return true
+    }
+    let week = r.cursor % 7i32
+    let delta = if key == ovel.input.KEY_LEFT { -1i32 } else if key == ovel.input.KEY_RIGHT { 1i32 } else if key == ovel.input.KEY_UP { -7i32 } else if key == ovel.input.KEY_DOWN { 7i32 } else if key == ovel.input.KEY_HOME { -week } else if key == ovel.input.KEY_END { 6i32 - week } else { return false }
+    r.linger = 0.0
+    r.go(mut t, r.cursor + delta)
+    st.focus(r.cursor_node())
+    true
+}
+
+// ── Motion ───────────────────────────────────────────────────────────────────
+
+/// Let `dt_s` pass. True while something is on its way.
+pub fn DateRange.tick(mut r: DateRange, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let dt = if dt_s > 0.0 { std.f32.min(dt_s, 0.1) } else { 0.0 }
+    if r.linger > 0.0 {
+        r.linger = r.linger - dt
+        if r.linger <= 0.0 { r.set_open(mut t, false) }
+    }
+    let moves = r.linger > 0.0
+    // A panel that is gone has nothing more to move.
+    if !r.open { return moves }
+    if r.slide.value != r.slide.target || r.slide.velocity != 0.0 {
+        moves = ovel.cards.step(mut r.slide, dt, 0.05) || moves
+        r.scroll_to(mut t, r.slide.value)
+    }
+    let popped = false
+    if r.pop_a.value != r.pop_a.target || r.pop_a.velocity != 0.0 {
+        moves = ovel.cards.step(mut r.pop_a, dt, 0.01) || moves
+        popped = true
+    }
+    if r.pop_b.value != r.pop_b.target || r.pop_b.velocity != 0.0 {
+        moves = ovel.cards.step(mut r.pop_b, dt, 0.01) || moves
+        popped = true
+    }
+    if popped { for s in 0..3u64 { r.paint_month(mut t, s, r.marked.0, r.marked.1) } }
+    if r.glide.value != r.glide.target || r.glide.velocity != 0.0 {
+        moves = ovel.cards.step(mut r.glide, dt, 0.005) || moves
+        r.put_pill(mut t)
+    }
+    r.count.tick(mut t, dt) || moves
+}
+
+/// End all motion at once, as for a user who wants less of it. A panel that
+/// waits to close does so.
+pub fn DateRange.finish(mut r: DateRange, mut t: ovel.core.Tree) {
+    if r.linger > 0.0 { r.set_open(mut t, false) }
+    r.slide.value = r.slide.target
+    r.slide.velocity = 0.0
+    r.scroll_to(mut t, r.slide.value)
+    r.pop_a.value = 1.0
+    r.pop_a.velocity = 0.0
+    r.pop_b.value = 1.0
+    r.pop_b.velocity = 0.0
+    for s in 0..3u64 { r.paint_month(mut t, s, r.marked.0, r.marked.1) }
+    r.glide.value = r.glide.target
+    r.glide.velocity = 0.0
+    r.put_pill(mut t)
+    r.count.finish(mut t)
+}

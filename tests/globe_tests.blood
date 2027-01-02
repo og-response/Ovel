@@ -1,0 +1,146 @@
+// The globe of dots.
+namespace ovel.globe_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x15161AFFu32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn world(mut t: ovel.core.Tree) -> ovel.globe.Globe {
+    let places = [
+        ovel.globe.Place { name: "Lisbon", lat: 38.7, lon: -9.1 },
+        ovel.globe.Place { name: "Delhi", lat: 28.6, lon: 77.2 },
+        ovel.globe.Place { name: "Fiji", lat: -18.0, lon: 178.0 },
+    ]
+    ovel.globe.globe(mut t, NO, 0u16, theme(), places, [ovel.globe.Hop { from: 0u64, to: 1u64 }], 0.0, 0.0, 180.0, 180.0, BG)
+}
+
+fn settle(mut g: ovel.globe.Globe, mut t: ovel.core.Tree) {
+    for _ in 0..400u64 { if !g.tick(mut t, 0.016) { return } }
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.5 }
+
+fn drag(node: u32, dx: f32, dy: f32) -> ovel.input.Drag {
+    ovel.input.Drag { node, button: .Left, x0: 90.0, y0: 90.0, x: 90.0 + dx, y: 90.0 + dy, dx, dy, over: NO }
+}
+
+test "globe: a frame of the turn writes few nodes, however many dots there are" {
+    let t = ovel.core.Tree.new()
+    let g = world(mut t)
+    assert g.land.len() / 3u64 > 700u64
+    let _ = written(mut t)
+    let most = 0u64
+    for _ in 0..240u64 {
+        assert g.tick(mut t, 0.016)
+        most = std.num.max(most, written(mut t))
+    }
+    // Dots, arcs and places, then a box and its words for each name.
+    assert most >= 2u64 && most <= 3u64 + 2u64 * 3u64 + 3u64
+}
+
+test "globe: it turns by itself, stops when it is not shown or motion is off" {
+    let t = ovel.core.Tree.new()
+    let g = world(mut t)
+    let (at, _) = g.facing()
+    for _ in 0..100u64 { let _ = g.tick(mut t, 0.016) }
+    assert g.facing().0 < at - 5.0
+    t.set_visible(g.node, false)
+    let _ = written(mut t)
+    assert !g.tick(mut t, 0.016) && written(mut t) == 0u64
+    t.set_visible(g.node, true)
+    g.finish(mut t)
+    let _ = written(mut t)
+    assert !g.tick(mut t, 0.016) && written(mut t) == 0u64
+    g.play()
+    assert g.tick(mut t, 0.016)
+}
+
+test "globe: a drag spins it, and a throw slows back to its own turn" {
+    let t = ovel.core.Tree.new()
+    let g = world(mut t)
+    let st = ovel.input.InputState.new()
+    st.down = true
+    let (yaw, pitch) = g.facing()
+    assert !g.on_press(t, mut st, NO) && !g.on_drag(mut t, drag(g.disc, 1.0, 1.0))
+    assert g.on_press(t, mut st, g.disc)
+    assert g.on_drag(mut t, drag(g.disc, 20.0, 10.0))
+    assert g.facing().0 < yaw - 10.0 && g.facing().1 > pitch + 5.0
+    let _ = g.tick(mut t, 0.016)
+    assert g.on_drop() && !g.on_drop()
+    assert g.speed < -20.0
+    for _ in 0..300u64 { let _ = g.tick(mut t, 0.016) }
+    assert near(g.speed, -6.0)
+    let _ = g.on_press(t, mut st, g.disc)
+    let _ = g.on_drag(mut t, drag(g.disc, 0.0, 10000.0))
+    assert g.facing().1 == 65.0
+    g.cancel()
+    assert !g.held && g.speed == 0.0
+}
+
+test "globe: the keys turn it, and Enter goes from place to place" {
+    let t = ovel.core.Tree.new()
+    let g = world(mut t)
+    let st = ovel.input.InputState.new()
+    assert !g.on_key(mut t, st, ovel.input.KEY_LEFT)
+    st.focus(g.focus_node())
+    g.finish(mut t)
+    let (yaw, pitch) = g.facing()
+    assert g.on_key(mut t, st, ovel.input.KEY_LEFT) && near(g.facing().0, yaw + 25.0)
+    assert g.on_key(mut t, st, ovel.input.KEY_RIGHT) && g.on_key(mut t, st, ovel.input.KEY_UP) && near(g.facing().1, pitch - 15.0)
+    assert g.on_key(mut t, st, ovel.input.KEY_HOME) && near(g.facing().0, yaw) && near(g.facing().1, pitch)
+    assert g.on_key(mut t, st, ovel.input.KEY_ENTER) && g.take_picked() == .Some(1u64) && near(g.facing().0, 77.2)
+    assert g.on_key(mut t, st, ovel.input.KEY_SPACE) && g.take_picked() == .Some(2u64) && near(g.facing().0, 178.0)
+    assert !g.on_key(mut t, st, ovel.input.KEY_TAB)
+    // With motion on it swings there, and quick presses add up.
+    g.play()
+    assert g.on_key(mut t, st, ovel.input.KEY_LEFT) && g.on_key(mut t, st, ovel.input.KEY_LEFT)
+    for _ in 0..120u64 { let _ = g.tick(mut t, 0.016) }
+    assert near(g.facing().0, -132.0)
+}
+
+test "globe: names behind are hidden, and a press on a name turns there" {
+    let t = ovel.core.Tree.new()
+    let g = world(mut t)
+    assert t.shown(g.pins[0].tag) && !t.shown(g.pins[2].tag)
+    assert g.on_click(mut t, g.pins[0].words) && g.take_picked() == .Some(0u64)
+    assert !g.on_click(mut t, g.disc)
+    g.show(mut t, 2u64)
+    g.show(mut t, 9u64)
+    for _ in 0..140u64 { let _ = g.tick(mut t, 0.016) }
+    assert t.shown(g.pins[2].tag) && !t.shown(g.pins[0].tag)
+}
+
+test "globe: wrong input stays harmless" {
+    let t = ovel.core.Tree.new()
+    let nan = 0.0f32 / 0.0
+    let empty = ovel.globe.globe(mut t, NO, 0u16, theme(), [], [ovel.globe.Hop { from: 0u64, to: 1u64 }], 0.0, 0.0, 1.0, 1.0, BG)
+    assert empty.hops.len() == 0u64 && empty.tick(mut t, nan)
+    let places = Vec.new<ovel.globe.Place>()
+    for i in 0..30u64 { places.push(ovel.globe.Place { name: "a very long name of a place that goes on and on ${i}", lat: nan, lon: 1.0e30 }) }
+    let hops = Vec.new<ovel.globe.Hop>()
+    for i in 0..30u64 { hops.push(ovel.globe.Hop { from: i % 4u64, to: (i + 1u64) % 4u64 }) }
+    let g = ovel.globe.globe(mut t, NO, 0u16, theme(), places, hops, 0.0, 0.0, 100.0, 100.0, BG)
+    assert g.pins.len() == ovel.globe.MOST_PLACES && g.hops.len() == ovel.globe.MOST_HOPS
+    let st = ovel.input.InputState.new()
+    st.down = true
+    let _ = g.on_press(t, mut st, g.disc)
+    let _ = g.on_drag(mut t, drag(g.disc, nan, nan))
+    let _ = g.tick(mut t, nan)
+    let _ = g.tick(mut t, 1.0e9)
+    let (yaw, pitch) = g.facing()
+    assert yaw == yaw && pitch == pitch
+    let (_, _) = t.commit_frame()
+}
+
+test "globe: two places opposite each other still get an arc" {
+    let t = ovel.core.Tree.new()
+    let g = ovel.globe.globe(mut t, NO, 0u16, theme(), [ovel.globe.Place { name: "a", lat: 0.0, lon: 0.0 }, ovel.globe.Place { name: "b", lat: 0.0, lon: 180.0 }], [ovel.globe.Hop { from: 0u64, to: 1u64 }], 0.0, 0.0, 100.0, 100.0, BG)
+    for v in g.flights { assert v == v && std.f32.abs(v) < 2.0 }
+}

@@ -1,0 +1,212 @@
+// The light of shine.blood: a beam round an edge, cards under a spotlight and a button that leans.
+namespace ovel.shine_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// How many strokes of card `i`'s edge are lit.
+fn lit(t: ovel.core.Tree, s: ovel.shine.Spotlight, i: u64) -> u64 {
+    let c = s.cards[i]
+    let n = 0u64
+    for k in c.first..c.first + c.pieces { if t.shown(s.strokes[k]) { n = n + 1u64 } }
+    n
+}
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+test "beam: it goes round the edge, writes only its strokes and its glow, and goes out" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let c = ovel.shine.beam_card(mut t, mut images, NO, 0u16, theme(), 10.0, 20.0, 120.0, 80.0)
+    let first = c.strokes[0].to_u64()
+    let _ = written(mut t)
+    assert c.tick(mut t, 0.016)
+    // Thirty-six strokes and one picture of light.
+    assert written(mut t) <= 37u64
+    // Every stroke stays on the edge, all the way round.
+    for _ in 0..300u64 {
+        assert c.tick(mut t, 0.016)
+        assert t.x[first] >= 8.0 && t.x[first] + t.w[first] <= 132.0 && t.y[first] >= 18.0 && t.y[first] + t.h[first] <= 102.0
+    }
+    c.set(false)
+    let frames = 0u64
+    while c.tick(mut t, 0.016) && frames < 200u64 { frames = frames + 1u64 }
+    assert frames < 200u64 && !t.shown(c.strokes[0]) && !t.shown(c.glow)
+    let _ = written(mut t)
+    assert !c.tick(mut t, 0.016) && written(mut t) == 0u64
+    c.set(true)
+    assert c.tick(mut t, 0.1) && t.shown(c.glow)
+}
+
+test "beam: without motion or out of sight it asks for no frame" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let c = ovel.shine.beam_card(mut t, mut images, NO, 0u16, theme(), 0.0, 0.0, 100.0, 60.0)
+    c.finish(mut t)
+    let _ = written(mut t)
+    assert !c.tick(mut t, 0.016) && written(mut t) == 0u64 && t.shown(c.strokes[0])
+    c.resume()
+    assert c.tick(mut t, 0.016)
+    t.set_visible(c.node, false)
+    assert !c.tick(mut t, 0.016)
+    c.release(mut images)
+    assert images.bytes_used() == 0u64
+}
+
+test "beam: wrong and tiny boxes do no harm" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let nan = 0.0f32 / 0.0
+    let c = ovel.shine.beam_card(mut t, mut images, NO, 0u16, theme(), nan, nan, -4.0, nan)
+    let _ = c.tick(mut t, nan)
+    let _ = c.tick(mut t, 1.0e9)
+    let d = ovel.shine.beam(mut t, mut images, NO, 0u16, theme(), 0.0, 0.0, 2.0, 2.0, 900.0, 0u32)
+    assert d.tick(mut t, 0.016)
+    for i in 0..t.len() { assert t.x[i] == t.x[i] && t.w[i] == t.w[i] && t.y[i] == t.y[i] }
+}
+
+test "spotlight: the light follows the pointer over the gaps, and only lit cards have pictures" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let s = ovel.shine.spotlight(mut t, NO, 0u16, theme(), 3u64, 6u64, 0.0, 0.0, 320.0, 180.0, 8.0)
+    assert s.cards.len() == 6u64 && s.rect(0u64) == (0.0, 0.0, 101.333336, 86.0) && s.card(9u64) == NO
+    assert !s.tick(mut t, mut images, 0.016) && images.bytes_used() == 0u64
+    let _ = written(mut t)
+    assert !s.tick(mut t, mut images, 0.016) && written(mut t) == 0u64
+    // In the gap between the first two cards both are lit, and the far one is not.
+    s.on_move(t, 105.0, 40.0)
+    for _ in 0..90u64 { let _ = s.tick(mut t, mut images, 0.016) }
+    assert lit(t, s, 0u64) > 0u64 && lit(t, s, 1u64) > 0u64 && lit(t, s, 5u64) == 0u64
+    assert t.shown(s.cards[0].wash) && !t.shown(s.cards[5].wash)
+    let _ = written(mut t)
+    assert !s.tick(mut t, mut images, 0.016) && written(mut t) == 0u64
+    let bytes = images.bytes_used()
+    // It moves on: the pictures are made anew and the old ones are gone.
+    let _ = written(mut t)
+    s.on_move(t, 110.0, 40.0)
+    assert s.tick(mut t, mut images, 0.016) && images.bytes_used() <= bytes + bytes / 4u64
+    // Strokes of edges that are near, and a picture a card: never the words or the boxes.
+    assert written(mut t) <= s.strokes.len() + 6u64
+    s.on_leave()
+    for _ in 0..120u64 { let _ = s.tick(mut t, mut images, 0.016) }
+    assert lit(t, s, 0u64) == 0u64 && !t.shown(s.cards[0].wash) && !s.tick(mut t, mut images, 0.016)
+    s.release(mut images)
+    assert images.bytes_used() == 0u64
+}
+
+test "spotlight: with keys the light goes to the card with the focus" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let s = ovel.shine.spotlight(mut t, NO, 0u16, theme(), 3u64, 5u64, 0.0, 0.0, 320.0, 180.0, 8.0)
+    let st = ovel.input.InputState.new()
+    assert !s.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    st.focus(s.card(0u64))
+    s.on_focus(mut t, st.focused)
+    s.finish(mut t, mut images)
+    assert near(s.x.value, s.rect(0u64).0 + 0.5 * s.w) && lit(t, s, 0u64) > 0u64
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == s.card(3u64)
+    assert t.can_focus(s.card(3u64)) && !t.can_focus(s.card(0u64))
+    // There is no card under the third one.
+    assert s.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && s.on_key(mut t, mut st, ovel.input.KEY_UP) && st.focused == s.card(1u64)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_END) && st.focused == s.card(4u64) && s.take_pick().is_none()
+    assert s.on_key(mut t, mut st, ovel.input.KEY_ENTER) && s.take_pick() == .Some(4u64) && s.take_pick().is_none()
+    assert !s.on_key(mut t, mut st, ovel.input.KEY_TAB)
+    assert t.bg[s.cards[4].base.to_u64()] == s.held && t.bg[s.cards[0].base.to_u64()] == s.edge
+    s.on_focus(mut t, NO)
+    s.finish(mut t, mut images)
+    assert lit(t, s, 4u64) == 0u64 && t.bg[s.cards[4].base.to_u64()] == s.edge
+    assert s.on_click(mut t, mut st, s.card(2u64)) && s.take_pick() == .Some(2u64) && st.focused == s.card(2u64) && !s.on_click(mut t, mut st, NO)
+}
+
+test "spotlight: no cards, too many and wrong places" {
+    let t = ovel.core.Tree.new()
+    let images = ovel.image.Images.new()
+    let nan = 0.0f32 / 0.0
+    let none = ovel.shine.spotlight(mut t, NO, 0u16, theme(), 0u64, 0u64, nan, 0.0, -1.0, nan, nan)
+    none.on_move(t, nan, 3.0)
+    let _ = none.tick(mut t, mut images, nan)
+    let st = ovel.input.InputState.new()
+    assert !none.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    let many = ovel.shine.spotlight(mut t, NO, 0u16, theme(), 900u64, 900u64, 0.0, 0.0, 100.0, 50.0, 4.0)
+    assert many.cards.len() == 48u64
+    many.on_move(t, nan, nan)
+    assert !many.tick(mut t, mut images, 0.016)
+}
+
+test "magnetic: it leans to a near pointer, its words further, and springs back" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.shine.magnetic_button(mut t, NO, 0u16, theme(), "Start", 100.0, 50.0, true)
+    let (body, words) = (b.body.to_u64(), b.words.to_u64())
+    let (bx, wx) = (t.x[body], t.x[words])
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    // Far away nothing happens.
+    b.on_move(t, 20.0, 20.0)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    b.on_move(t, b.x + b.w + 6.0, b.y + 0.5 * b.h)
+    let _ = written(mut t)
+    assert b.tick(mut t, 0.016)
+    // The shadow, the body and the words, and nothing else.
+    assert written(mut t) <= 3u64
+    for _ in 0..120u64 { let _ = b.tick(mut t, 0.016) }
+    let (went, said) = (t.x[body] - bx, t.x[words] - wx)
+    assert went > 3.0 && went <= 8.0 && said > went * 1.2 && near(t.y[body], b.y)
+    // What is pressed stays where it was.
+    assert t.x[b.node.to_u64()] == 100.0
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    b.on_leave()
+    let over = false
+    for _ in 0..200u64 {
+        let _ = b.tick(mut t, 0.016)
+        over = over || t.x[body] < bx - 0.1
+    }
+    assert over && near(t.x[body], bx) && near(t.x[words], wx) && !b.tick(mut t, 0.016)
+}
+
+test "magnetic: it is pressed and takes keys like a button" {
+    let t = ovel.core.Tree.new()
+    let b = ovel.shine.magnetic_button(mut t, NO, 0u16, theme(), "Start", 100.0, 50.0, false)
+    let (cx, cy) = (b.x + 0.5 * b.w, b.y + 0.5 * b.h)
+    assert t.can_focus(b.node) && !b.on_press(t, NO)
+    assert b.on_press(t, b.words)
+    for _ in 0..20u64 { let _ = b.tick(mut t, 0.016) }
+    assert t.w[b.body.to_u64()] < b.w
+    b.on_release(t, cx, cy)
+    assert b.take_press() && !b.take_press()
+    // Let go far from it: nothing was pressed.
+    assert b.on_press(t, b.body)
+    b.on_release(t, 0.0, 0.0)
+    assert !b.take_press()
+    assert b.on_press(t, b.body)
+    b.cancel()
+    b.on_release(t, cx, cy)
+    assert !b.take_press()
+    assert !b.on_key(NO, ovel.input.KEY_ENTER) && !b.on_key(b.node, ovel.input.KEY_TAB)
+    assert b.on_key(b.node, ovel.input.KEY_SPACE) && b.take_press()
+    let frames = 0u64
+    while b.tick(mut t, 0.016) && frames < 300u64 { frames = frames + 1u64 }
+    assert frames < 300u64 && near(t.w[b.body.to_u64()], b.w)
+}
+
+test "magnetic: without motion it does not lean, and hostile input is safe" {
+    let t = ovel.core.Tree.new()
+    let nan = 0.0f32 / 0.0
+    let b = ovel.shine.magnetic_button(mut t, NO, 0u16, theme(), "An extraordinarily long label that goes on and on and on and on, well past any button", nan, nan, true)
+    assert b.w <= 260.0
+    b.on_move(t, nan, nan)
+    b.on_release(t, nan, nan)
+    let _ = b.tick(mut t, nan)
+    b.finish(mut t)
+    let _ = written(mut t)
+    b.on_move(t, b.x + 1.0, b.y + 1.0)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+}

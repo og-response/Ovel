@@ -364,6 +364,74 @@ Panels in places side by side or under each other. A tab that is dragged goes am
 
 `rolling_number`, whose digits roll to the next value, `carousel`, whose slides move one scroll layer, and `hover_card`. Each has a `tick(t, dt)` that says whether it still moves; while one does, set `HeadlessHost.ticking`, so frames keep coming.
 
+### Notices
+
+`ovel.notices` has two ways to tell the user what happened: cards that arrive on
+their own, and a bell that keeps them. Neither knows the time, so each notice
+carries `when` as words.
+
+A notice has a `title`, a `body`, `when`, an `icon` of `ovel.icons` and a `tint`
+for the icon's tile (0 for the theme's accent).
+
+#### A stream of cards
+
+```blood
+let s = ovel.notices.notification_stream(mut t, NO_NODE, layer, theme, 70.0, 8.0, 180.0, 164.0)
+let _ = s.push(ovel.notices.Notice { title: "Backup finished", body: "42 files are safe.", when: "9:02", icon: ovel.icons.CHECK })
+```
+
+`push` puts a notice in line and gives its number. A burst arrives one card at a
+time. The newest is on top; the older ones move down, shrink and fade, and as
+many are seen as the height has room for, four at most. A card leaves after seven
+seconds (`set_stay`, 0 for never) or when a newer one pushes it out. While the
+pointer or the focus is on a card nothing arrives, ages or leaves.
+
+Pass it `on_hover`, `on_focus`, `on_click`, `on_key` and `tick`. A click or Enter
+opens a card (`take_opened`). Its cross, Delete and Backspace take it away, and
+the arrows go between cards. `finish` puts everything in place at once.
+Pass `on_focus` the focus that the keys moved: a card that holds it keeps the stream still.
+
+A frame of motion writes only the nodes of the cards. The letters of an older card keep their size, so none is drawn anew.
+
+#### A bell with a panel
+
+```blood
+let c = ovel.notices.notification_center(mut t, NO_NODE, layer, theme, 292.0, 8.0, 160.0, 146.0)
+let _ = c.add(mut t, ovel.notices.Item { notice: n, day: "Today", action: "Accept", other: "Decline" })
+```
+
+The bell shows how many are unread and swings when a new one comes. Its panel
+opens under it, with the right edges in line, so make it after what it covers.
+Notices are headed by their `day`; keep those of one day together. A row can have
+two buttons. Pulling it aside, its cross or Delete takes it away, and a bar at the
+foot can bring it back for five seconds, as Ctrl or Command with Z does. The panel
+keeps 24 notices: when it is full, the oldest read one gives way.
+
+Pass it `on_click` (also for a click on nothing, which shuts it), `on_press`,
+`on_drag`, `on_drop`, `cancel`, `on_hover`, `on_focus`, `on_wheel`, `on_key` and
+`tick`. `take_told` says what the user did: opened, pressed a button, dismissed,
+restored, read all, or shut the panel. Escape shuts it and puts the focus back on
+the bell.
+
+### Date range
+
+[`src/widgets/daterange.blood`](../src/widgets/daterange.blood)
+
+`date_range` is a field that opens two months side by side. A press takes the first day, the span follows the pointer, and a second press takes the last. Its ends are round marks and a soft band joins them. Ready spans stand at the side (today, the last 7 or 30 days, this month, last month, this year), and the foot says how many days there are. Turned months slide.
+
+```blood
+let r = ovel.daterange.date_range(mut tree, NO_NODE, 0u16, theme, 10.0, 20.0, 160.0, (2027u32, 3u32, 18u32))
+r.bar_after(mut tree, (2027u32, 3u32, 18u32))
+```
+
+The last argument is today: the library has no clock. Give it `on_click` with the node a press ended on, `on_hover` with the node under the pointer, `on_key` with the input state and a key, and `tick` each frame. `take_chosen` is true once after the user chose, and `range`, `days` and `iso` say what. `set_range` and `clear` set it from the app. The panel opens under the field, is `PANEL_W` by `PANEL_H` large and is drawn over what was made before it.
+
+The app can bar days: `bar_before`, `bar_after`, `bar_weekdays` and `bar_days`, whose days are struck through. A barred day is never an end of a span, and a span does not cross one unless `spans_barred` is set. The panel closes a moment after a span was chosen; set `closes` to false to keep it. A press outside it closes it too.
+
+With the keyboard Space, Enter or Down open it from the field. The arrows move by a day and a week, Page Up and Page Down by a month, Home and End to the ends of a week, Space or Enter take a day, and Escape gives up a span that was begun and then closes. Tab stops once at the ready spans, and Up and Down go through them.
+
+A month that slides writes no node: its layer is scrolled. `finish` ends all motion at once, for a user who wants less of it.
+
 ## Content
 
 ### Charts
@@ -580,6 +648,38 @@ With an icon as `mark` the code is made at level `High` and its middle is left f
 
 `encode` makes the squares alone, for a printer or a file, and `encode_from` one of at least a given version, so that codes beside each other are of one size. It takes digits, capitals or bytes, whichever is the shortest for the whole text, versions 1 to 40 and the four levels, and the mask with the least penalty. Too long a text gives `.None`.
 
+### Bento grid
+
+[`src/content/bento.blood`](../src/content/bento.blood)
+
+`ovel.bento.bento` lays cards of unlike sizes on a grid. `add` puts a card, with a title, a line and the columns and rows it takes, in the first free place, and gives a stage: a node and a rect where the app draws a small picture of its own, before it adds the next card. A card for which there is no room has no node.
+
+The cards come in one after another. A card under the pointer or the keys rises, casts a deeper shadow and shows a mark that it opens; in a dark look it also grows a little lighter. The arrows go to the card that stands that way, Home and End to the first and last, and a press, Enter or Space opens one: `take_opened` says which, and what opening means is the app's.
+
+Draw a card's picture in the stage's `layer`: each card is a layer that only slides, so its texts are not laid out again while it moves. `tick` returns false once all rest. `finish` puts every card in at once, for when motion is off, and `set_shown(false)` asks for no frames.
+
+### Terminal
+
+[`src/content/terminal.blood`](../src/content/terminal.blood)
+
+`ovel.terminal.terminal` is a window of commands and what they printed. It runs nothing. `command` types a command out, `print` adds output of a kind (plain, muted, fine, a warning or an error) line by line, `set_work` shows a spinner with a few words until it is given `""`, and all of these come out in the order they were given.
+
+With `set_accepts` a line can also be typed by hand. Enter hands it to the app through `take_entered`; the arrows bring earlier lines back; Ctrl+C clears the line, or, while something is at work, sets `take_interrupt`. The copy button and Ctrl+Shift+C put the whole text in `take_copy`, long lines whole.
+
+It keeps the last 500 lines and has nodes only for those that are seen. The wheel and Page Up scroll back; lines that come meanwhile are counted on a button that leads to the newest. A frame of the spinner writes one node. `set_still` makes everything come at once, and a window that is hidden asks for no frames.
+
+### Plots
+
+[`src/content/plots.blood`](../src/content/plots.blood)
+
+Three charts that answer the pointer and the keys. Each is made once, writes only what moves and asks for frames only while something does; `finish` puts one at rest at once, for an app that turns motion off. Give the pointer to `on_move` and clicks to `on_click`, and call `tick` while it returns true.
+
+`radar_chart` draws up to eight series over 3 to 12 axes as filled shapes that grow from the middle. The pointer near an axis shows its values in a panel; over a name of the legend, or a corner, one series stands out and its values appear under the axis names, and a press on the name keeps it. Left and Right go round the axes, Up and Down through the series, Escape lets go. `set_values` glides to new ones.
+
+`funnel_chart` shows stages from left to right with smooth sides, each with its count, and between two of them the share that goes on. The column under the pointer, or chosen with Left and Right, shows its count, its share of the first stage and how many stopped there. At most ten stages.
+
+`treemap` shows items as rectangles whose areas are their shares, as near to square as they can be (`squarify` does that part alone). Items are in groups of one color each, paler the smaller. A press on a group goes into it and "All" goes back, the tiles gliding; the arrows go from tile to tile, Enter goes in, Escape or Backspace out. A name shows only where it fits. At most 96 items and 12 groups.
+
 ## Effects
 
 ### Moving backgrounds
@@ -668,6 +768,53 @@ Make it last, so that it lies over the rest, and call `tick` at every frame whil
 [`src/effects/glance.blood`](../src/effects/glance.blood)
 
 `countdown` rolls only the digits that change, writes nothing between two seconds and says once that it ended; `day_strip` slides a pill along days of a real calendar; `pick_bars` has bars with names of which one is picked; `dot_columns` shows weeks as columns of dots, which are drawn once and only covered; `avatar_group` lays round faces over each other and counts the rest; `eyes` look at the pointer and blink.
+
+### Light with a place: beam, spotlight and magnetic button
+
+`ovel.shine` has three parts for the one place on a page that should be seen first. Their light comes
+from the theme: the accent where it shows, and on a white ground with a near-black accent the second
+color. A part at rest writes nothing and its `tick` returns false.
+
+`beam_card` is a card with a light that runs round its rounded edge; put what it holds under `node`.
+`beam` is the light alone, round a box that is there already, with its corners and what it is filled
+with. Both need the renderer's images for the soft light around the front. `set(false)` puts it out
+softly. `tick` asks for no frame while the part is hidden or scrolled away. For a user who wants no
+motion, `finish` leaves a still light on the top edge.
+
+```
+let card = ovel.shine.beam_card(mut t, mut images, page, 0u16, theme, 14.0, 14.0, 174.0, 152.0)
+// each frame
+let moving = card.tick(mut t, dt_s)
+```
+
+`spotlight` lays cards out in rows. One soft light follows the pointer over them, over the gaps too,
+and their edges catch it. Put what a card holds under `card(i)`, at `rect(i)`. Pass `on_move`,
+`on_leave`, `on_click`, `on_key` and `on_focus` through. With the keys the light goes to the card
+with the focus: Tab stops at one card, the arrows, Home and End go to another, Enter and Space pick
+it, and `take_pick` says which.
+
+```
+let cards = ovel.shine.spotlight(mut t, page, 0u16, theme, 3u64, 6u64, 12.0, 12.0, 296.0, 142.0, 8.0)
+cards.on_move(t, x, y)
+let moving = cards.tick(mut t, mut images, dt_s)
+```
+
+`magnetic_button` leans to a pointer that comes near, on a spring, its words a little further than its
+body, and springs back. It is pressed and takes Enter and Space like any button. Pass `on_move`,
+`on_leave`, `on_press`, `on_release` and `cancel` for the pointer, `on_key` for the keys, and read
+`take_press`. What can be pressed and focused stays where the button rests. `finish` stops the leaning.
+
+### Tiles and the light between them
+
+[`src/effects/beam.blood`](../src/effects/beam.blood)
+
+`beam` joins round tiles with curved hairlines, and light travels along each from the one that gives to the one that takes: `Wire.flow` says which way, both ways or not at all, and `set_flow` changes it. A tile lights its own lines under the pointer or the focus and dims the others; the rim of the taker flashes as a light comes in. The hairlines are one node of marks and the light is another, so a frame writes the light and hardly anything else. `tick` is false while the part is not shown, and `finish` leaves the light standing where it still shows its way.
+
+### A globe
+
+[`src/effects/globe.blood`](../src/effects/globe.blood)
+
+`globe` is a globe of dots that turns slowly, with rough land of its own, places named on it and arcs of light that rise between them. A drag spins it and a throw keeps its speed for a while; the arrows turn it, Home brings it back, and Enter goes from place to place, as does a press on a name. What is behind is hidden. The dots are one node of marks, made once, so a turn moves marks and builds nothing. `finish` stops the turn and draws the arcs whole.
 
 ## Windows
 
