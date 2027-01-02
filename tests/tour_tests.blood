@@ -1,0 +1,212 @@
+namespace ovel.tour_tests
+
+const NO: u32 = 4294967295u32
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.05 }
+
+fn stop(target: u32, title: str) -> ovel.tour.Stop { ovel.tour.Stop { target, title: title.clone(), text: "What it is for." } }
+
+fn button(mut t: ovel.core.Tree, x: f32, y: f32) -> u32 { t.add_node(NO, ovel.core.KIND_BUTTON, 0u16, x, y, 40.0, 20.0, 0x333333FFu32, 0xFFFFFFFFu32) }
+
+fn over(mut t: ovel.core.Tree, move stops: Vec<ovel.tour.Stop>) -> ovel.tour.Tour {
+    ovel.tour.tour(mut t, NO, 0u16, ovel.visual.Theme.graphite(), move stops, ovel.tour.words(), 0.0, 0.0, 400.0, 300.0)
+}
+
+fn settle(mut t: ovel.core.Tree, mut r: ovel.tour.Tour) { for _ in 0..80u64 { let _ = r.tick(mut t, 0.016) } }
+
+/// The light is around node `id`, three units wider on each side.
+fn lights(t: ovel.core.Tree, r: ovel.tour.Tour, id: u32) -> bool {
+    let (i, k) = (id.to_u64(), r.ring.to_u64())
+    near(t.x[k], t.x[i] - 3.0) && near(t.y[k], t.y[i] - 3.0) && near(t.w[k], t.w[i] + 6.0) && near(t.h[k], t.h[i] + 6.0)
+}
+
+/// The card and the light do not touch, and the card is in the app.
+fn stands_clear(t: ovel.core.Tree, r: ovel.tour.Tour) -> bool {
+    let (c, k) = (r.card.to_u64(), r.ring.to_u64())
+    let beside = t.x[c] >= t.x[k] + t.w[k] || t.x[c] + t.w[c] <= t.x[k] || t.y[c] >= t.y[k] + t.h[k] || t.y[c] + t.h[c] <= t.y[k]
+    beside && t.x[c] >= 0.0 && t.y[c] >= 0.0 && t.x[c] + t.w[c] <= 400.0 && t.y[c] + t.h[c] <= 300.0
+}
+
+fn three(mut t: ovel.core.Tree) -> (Vec<ovel.tour.Stop>, u32, u32, u32) {
+    let (a, b, c) = (button(mut t, 10.0, 10.0), button(mut t, 340.0, 270.0), button(mut t, 180.0, 140.0))
+    let stops = Vec.new<ovel.tour.Stop>()
+    for (id, s) in [(a, "First"), (b, "Second"), (c, "Third")] { stops.push(stop(id, s)) }
+    (stops, a, b, c)
+}
+
+test "tour: it goes from place to place with a card beside each" {
+    let t = ovel.core.Tree.new()
+    let (stops, a, b, c) = three(mut t)
+    let r = over(mut t, move stops)
+    let st = ovel.input.InputState.new()
+    assert !t.shown(r.node) && !r.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8) && !r.on_click(mut t, mut st, a)
+    st.focus(c)
+    r.start(mut t, mut st)
+    assert r.on && st.focused == r.next && r.take_stop() == .Some(0u64) && r.take_stop() is .None
+    settle(mut t, mut r)
+    assert lights(t, r, a) && stands_clear(t, r) && t.text_str(r.title) == "First" && !t.shown(r.back) && t.shown(r.skip) && t.opacity[r.card.to_u64()] == 1.0
+    let _ = written(mut t)
+    assert !r.tick(mut t, 0.016) && written(mut t) == 0u64
+    assert r.on_click(mut t, mut st, r.next) && r.at == 1u64
+    // On the way the light is between the two.
+    for _ in 0..8u64 { assert r.tick(mut t, 0.016) }
+    let x = t.x[r.ring.to_u64()]
+    assert x > 10.0 && x < 337.0
+    settle(mut t, mut r)
+    assert lights(t, r, b) && stands_clear(t, r) && t.text_str(r.title) == "Second" && t.shown(r.back)
+    assert near(t.x[r.pill.to_u64()] + 1.75, t.x[r.dots[1].to_u64()])
+    assert r.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8)
+    settle(mut t, mut r)
+    assert lights(t, r, c) && stands_clear(t, r) && t.text_str(r.next) == "Done" && !t.shown(r.skip)
+    // The arrow stops here; the button ends it.
+    assert r.on_key(mut t, mut st, ovel.input.KEY_RIGHT, 0u8) && r.on
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8) && !r.on && st.focused == c
+    assert r.take_end() == .Some(true) && r.take_end() is .None
+    // The app has its clicks at once, while the shade goes.
+    assert ovel.input.hit_test(t, 200.0, 150.0) == c
+    settle(mut t, mut r)
+    assert !t.shown(r.node) && !r.tick(mut t, 0.016)
+}
+
+test "tour: the keys go round its buttons, and the focus stays and comes back" {
+    let t = ovel.core.Tree.new()
+    let (stops, a, _, _) = three(mut t)
+    let r = over(mut t, move stops)
+    let st = ovel.input.InputState.new()
+    st.focus(a)
+    r.start(mut t, mut st)
+    let _ = r.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8)
+    assert st.focused == r.skip
+    let _ = r.on_key(mut t, mut st, ovel.input.KEY_TAB, 0u8)
+    assert st.focused == r.next
+    let _ = r.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8)
+    let _ = r.on_key(mut t, mut st, ovel.input.KEY_TAB, ovel.input.MOD_SHIFT)
+    assert st.focused == r.back && r.at == 1u64
+    // Back goes away at the first stop, and the focus goes on to what is there.
+    assert r.on_key(mut t, mut st, ovel.input.KEY_SPACE, 0u8) && r.at == 0u64 && st.focused == r.next
+    assert r.on_key(mut t, mut st, ovel.input.KEY_END, 0u8) && r.at == 2u64 && r.on_key(mut t, mut st, ovel.input.KEY_HOME, 0u8) && r.at == 0u64
+    // A press beside the card is caught, and does not take the focus.
+    let hit = st.pointer_down(t, 30.0, 20.0, .Left, 0u8, 0u32) ?? NO
+    assert ovel.cards.is_in(t, hit, r.node) && st.focused == NO
+    assert r.on_click(mut t, mut st, hit) && st.focused == r.next && r.at == 0u64
+    assert r.on_key(mut t, mut st, 120u32, 0u8) && r.on
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8) && !r.on && r.take_end() == .Some(false) && st.focused == a
+    // Again, while the shade still goes.
+    let _ = r.tick(mut t, 0.05)
+    r.start(mut t, mut st)
+    settle(mut t, mut r)
+    assert r.on && t.shown(r.node) && ovel.cards.is_in(t, ovel.input.hit_test(t, 30.0, 20.0), r.node)
+}
+
+test "tour: the light follows a place that moves, hides or is gone" {
+    let t = ovel.core.Tree.new()
+    let a = button(mut t, 10.0, 10.0)
+    let stops = Vec.new<ovel.tour.Stop>()
+    for id in [a, NO, 9999u32] { stops.push(stop(id, "Here")) }
+    let r = over(mut t, move stops)
+    let st = ovel.input.InputState.new()
+    st.focus(a)
+    r.start(mut t, mut st)
+    settle(mut t, mut r)
+    t.move_to(a, 200.0, 250.0)
+    let _ = r.tick(mut t, 0.016)
+    assert lights(t, r, a) && stands_clear(t, r)
+    // Hidden: the light closes, and the card stands in the middle.
+    t.set_visible(a, false)
+    assert r.tick(mut t, 0.016) && t.w[r.ring.to_u64()] > 0.0
+    settle(mut t, mut r)
+    let c = r.card.to_u64()
+    assert !t.shown(r.ring) && std.f32.abs(t.x[c] + 0.5 * t.w[c] - 200.0) <= 0.5 && std.f32.abs(t.y[c] + 0.5 * t.h[c] - 150.0) <= 0.5 && !r.tick(mut t, 0.016)
+    t.set_visible(a, true)
+    settle(mut t, mut r)
+    assert lights(t, r, a)
+    for _ in 0..2u64 {
+        r.forward(mut t, mut st)
+        settle(mut t, mut r)
+        assert !t.shown(r.ring) && t.opacity[c] == 1.0
+    }
+    t.set_visible(a, false)
+    r.forward(mut t, mut st)
+    // What had the focus cannot take it any more.
+    assert !r.on && st.focused == NO
+}
+
+test "tour: a place in a scrolled view is lit as far as it is seen" {
+    let t = ovel.core.Tree.new()
+    let view = t.add_node(NO, ovel.core.KIND_SCROLL, 0u16, 50.0, 50.0, 100.0, 60.0, 0u32, 0u32)
+    let l = t.add_scroll_layer(view)
+    let row = t.add_node(view, ovel.core.KIND_BOX, l, 60.0, 100.0, 80.0, 20.0, 0u32, 0u32)
+    let stops = Vec.new<ovel.tour.Stop>()
+    stops.push(stop(row, "Row"))
+    let r = over(mut t, move stops)
+    let st = ovel.input.InputState.new()
+    r.start(mut t, mut st)
+    settle(mut t, mut r)
+    let k = r.ring.to_u64()
+    assert near(t.y[k], 97.0) && near(t.h[k], 16.0)
+    t.scroll_layer(l, 0.0, 30.0)
+    let _ = r.tick(mut t, 0.016)
+    assert near(t.y[k], 67.0) && near(t.h[k], 26.0)
+    t.scroll_layer(l, 0.0, 300.0)
+    settle(mut t, mut r)
+    assert !t.shown(r.ring)
+}
+
+test "tour: no stops, many stops, long texts and a small app" {
+    let t = ovel.core.Tree.new()
+    let st = ovel.input.InputState.new()
+    let none = over(mut t, Vec.new<ovel.tour.Stop>())
+    none.start(mut t, mut st)
+    assert !none.on && !none.tick(mut t, 0.1)
+    let big = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 0.0 / 0.0, 300.0, 0u32, 0u32)
+    let all = t.add_node(NO, ovel.core.KIND_BOX, 0u16, -50.0, -50.0, 900.0, 900.0, 0u32, 0u32)
+    let text = ""
+    for _ in 0..200u64 { text.push("Длинный рассказ. ") }
+    let stops = Vec.new<ovel.tour.Stop>()
+    for i in 0..30u64 { stops.push(ovel.tour.Stop { target: if i == 0u64 { big } else { all }, title: text.clone(), text: text.clone() }) }
+    let r = over(mut t, move stops)
+    r.start(mut t, mut st)
+    settle(mut t, mut r)
+    assert !t.shown(r.ring) && r.dots.len() == 0u64 && t.text_str(r.figures) == "1 / 30"
+    r.forward(mut t, mut st)
+    settle(mut t, mut r)
+    let c = r.card.to_u64()
+    assert t.text_str(r.figures) == "2 / 30" && t.y[c] >= 0.0 && t.y[c] + t.h[c] <= 300.0 && t.h[r.ring.to_u64()] == 300.0
+    r.resize(mut t, 0.0, 0.0, 90.0, 60.0)
+    settle(mut t, mut r)
+    assert t.w[c] <= 90.0 && !r.tick(mut t, 0.0 / 0.0)
+    r.go(mut t, mut st, 99u64)
+    assert r.at == 1u64
+}
+
+test "tour: what is around the light is dark and the light is not" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let a = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 400.0, 300.0, 0xFFFFFFFFu32, 0u32)
+    let b = button(mut t, 10.0, 10.0)
+    let stops = Vec.new<ovel.tour.Stop>()
+    stops.push(stop(b, "Here"))
+    let r = over(mut t, move stops)
+    let st = ovel.input.InputState.new()
+    r.start(mut t, mut st)
+    settle(mut t, mut r)
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(800u32, 600u32, 0u32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0u32)
+    let dark = fb.pixel_at(700u32, 500u32)
+    assert a < b && (dark >> 24u32) < 0xA0u32 && (dark >> 24u32) > 0x60u32
+    // In a dark look the lit place is a little lighter than without the tour.
+    let lit = fb.pixel_at(40u32, 40u32) >> 24u32
+    assert lit > 0x33u32 && lit < 0x50u32
+    // The corner of the light is round, and no seam lies around it: the light is from 7 to 53 and from 7 to 33.
+    assert fb.pixel_at(14u32, 14u32) == dark && fb.pixel_at(13u32, 30u32) == dark && fb.pixel_at(24u32, 13u32) == dark
+    assert (fb.pixel_at(16u32, 40u32) >> 24u32) > 0xF8u32
+}

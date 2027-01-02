@@ -1,0 +1,481 @@
+// The zone for files, the boxes of a code and the signature of intake.blood.
+namespace ovel.intake_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+fn seen(t: ovel.core.Tree, id: u32) -> bool { t.shown(id) }
+
+// ------------------------------------------------------------------ files
+
+fn zone(mut t: ovel.core.Tree) -> ovel.intake.FileDrop {
+    ovel.intake.file_drop(mut t, NO, 0u16, theme(), ovel.intake.DropWords {}, ["pdf", ".PNG"], 3u64, .Some(5000000u64), 10.0, 10.0, 460.0, 130.0)
+}
+
+fn rest(mut f: ovel.intake.FileDrop, mut t: ovel.core.Tree) {
+    let n: u64 = 0u64
+    while f.tick(mut t, 0.016) {
+        n = n + 1u64
+        assert n < 200u64
+    }
+}
+
+test "files: only what is allowed is taken, and the zone says why" {
+    let t = ovel.core.Tree.new()
+    let f = zone(mut t)
+    assert t.text_str(f.limits) == "PDF, PNG, up to 5 MB each, 3 at most"
+    assert f.add(mut t, "C:\\work\\plan.exe", .Some(10u64)) == ovel.intake.Added.Kind
+    assert t.text_str(f.limits) == "plan.exe: only PDF, PNG" && t.fg[f.limits.to_u64()] == theme().danger
+    assert f.add(mut t, "pdf", .None) == ovel.intake.Added.Kind && f.add(mut t, "", .None) == ovel.intake.Added.Kind
+    assert f.add(mut t, "plan.pdf", .Some(5000001u64)) == ovel.intake.Added.Large
+    assert t.text_str(f.limits) == "plan.pdf: larger than 5 MB" && f.len() == 0u64
+    assert f.add(mut t, "/home/work/plan.PDF", .Some(5000000u64)) == ovel.intake.Added.Yes(1u64)
+    assert t.text_str(f.rows[0].name) == "plan.PDF" && t.fg[f.limits.to_u64()] == theme().text_muted
+    assert f.add(mut t, "a.png", .None) == ovel.intake.Added.Yes(2u64) && f.add(mut t, "b.png", .None) == ovel.intake.Added.Yes(3u64)
+    assert f.add(mut t, "c.png", .None) == ovel.intake.Added.Many && f.len() == 3u64
+    assert t.text_str(f.limits) == "3 files are the most"
+    // There is room again for one that left.
+    f.remove(mut t, 2u64)
+    assert f.add(mut t, "c.png", .None) == ovel.intake.Added.Yes(4u64)
+}
+
+test "files: a row shows its state, and only what changed is written" {
+    let t = ovel.core.Tree.new()
+    let f = zone(mut t)
+    let _ = f.add(mut t, "one.pdf", .Some(1200u64))
+    let _ = f.add(mut t, "two.pdf", .None)
+    rest(mut f, mut t)
+    assert t.text_str(f.rows[0].note) == "Waiting  1.2 kB" && t.text_str(f.rows[1].note) == "Waiting"
+    let _ = written(mut t)
+    assert !f.tick(mut t, 0.016) && written(mut t) == 0u64
+    f.set_share(mut t, 1u64, 0.5)
+    rest(mut f, mut t)
+    let (track, bar) = (f.rows[0].track.to_u64(), f.rows[0].bar.to_u64())
+    assert seen(t, f.rows[0].bar) && near(t.w[bar], 2.0 + 0.5 * (t.w[track] - 2.0)) && t.text_str(f.rows[0].note) == "50%  1.2 kB"
+    let _ = written(mut t)
+    f.set_share(mut t, 1u64, 0.6)
+    let _ = f.tick(mut t, 0.016)
+    assert written(mut t) <= 2u64
+    f.set_share(mut t, 1u64, 0.0f32 / 0.0)
+    f.set_share(mut t, 1u64, 7.0)
+    rest(mut f, mut t)
+    assert near(t.w[bar], t.w[track]) && t.text_str(f.rows[0].note) == "100%  1.2 kB"
+    f.set_done(mut t, 1u64)
+    assert f.state(1u64) == .Some(ovel.work.DONE) && seen(t, f.rows[0].check) && !seen(t, f.rows[0].bar) && t.text_str(f.rows[0].note) == "1.2 kB"
+    f.set_failed(mut t, 2u64, "")
+    assert t.text_str(f.rows[1].note) == "It did not go through" && seen(t, f.rows[1].retry.cell) && !seen(t, f.rows[0].retry.cell)
+    assert f.on_click(mut t, f.rows[1].retry.icon) == ovel.intake.Asked.Retry(2u64) && f.state(2u64) == .Some(ovel.work.IDLE)
+    // One that breaks off while its bar still glides keeps the reason.
+    f.set_share(mut t, 1u64, 0.2)
+    let _ = f.tick(mut t, 0.016)
+    f.set_failed(mut t, 1u64, "No room")
+    rest(mut f, mut t)
+    assert t.text_str(f.rows[0].note) == "No room"
+    // One that is not there is left alone.
+    f.set_done(mut t, 9u64)
+    f.set_share(mut t, 9u64, 1.0)
+    f.remove(mut t, 9u64)
+    assert f.state(9u64) == .None && f.len() == 2u64
+}
+
+test "files: one that leaves slides out, the others move up, and its nodes serve again" {
+    let t = ovel.core.Tree.new()
+    let f = zone(mut t)
+    for n in ["a.pdf", "b.pdf", "c.pdf"] { let _ = f.add(mut t, n, .None) }
+    rest(mut f, mut t)
+    let (first, last, nodes) = (t.y[f.rows[0].node.to_u64()], f.rows[2].node, t.len())
+    assert near(t.y[last.to_u64()], first + 2.0 * (f.row_h + 4.0))
+    assert f.on_click(mut t, f.rows[0].remove.icon) == ovel.intake.Asked.Removed(1u64) && f.len() == 2u64
+    let _ = f.tick(mut t, 0.05)
+    let o = t.opacity[f.rows[0].node.to_u64()]
+    assert o > 0.0 && o < 1.0 && t.x[f.rows[0].node.to_u64()] > 10.0
+    // A row that leaves takes no press.
+    assert f.on_click(mut t, f.rows[0].remove.icon) == ovel.intake.Asked.Nothing
+    rest(mut f, mut t)
+    assert f.rows.len() == 2u64 && near(t.y[last.to_u64()], first + f.row_h + 4.0)
+    let _ = f.add(mut t, "d.pdf", .None)
+    rest(mut f, mut t)
+    assert t.len() == nodes && f.rows.len() == 3u64 && t.text_str(f.rows[2].name) == "d.pdf"
+    assert near(t.x[f.rows[2].node.to_u64()], 10.0) && t.opacity[f.rows[2].node.to_u64()] == 1.0
+}
+
+test "files: the keys go through the list, and the focus is never lost" {
+    let t = ovel.core.Tree.new()
+    let f = zone(mut t)
+    for n in ["a.pdf", "b.pdf", "c.pdf"] { let _ = f.add(mut t, n, .None) }
+    let st = ovel.input.InputState.new()
+    assert f.on_key(mut t, mut st, ovel.input.KEY_ENTER) == ovel.intake.Asked.Nothing
+    st.focus(f.button)
+    assert f.on_key(mut t, mut st, ovel.input.KEY_SPACE) == ovel.intake.Asked.Choose && f.on_click(mut t, f.title) == ovel.intake.Asked.Choose
+    assert st.tab_focus(t, false) == f.rows[0].node
+    assert f.on_key(mut t, mut st, ovel.input.KEY_UP) == ovel.intake.Asked.Done && st.focused == f.rows[2].node && !t.can_focus(f.rows[0].node)
+    assert f.on_key(mut t, mut st, ovel.input.KEY_DELETE) == ovel.intake.Asked.Removed(3u64) && st.focused == f.rows[1].node
+    f.set_failed(mut t, 2u64, "No room")
+    assert f.on_key(mut t, mut st, ovel.input.KEY_ENTER) == ovel.intake.Asked.Retry(2u64)
+    assert f.on_key(mut t, mut st, ovel.input.KEY_HOME) == ovel.intake.Asked.Done && st.focused == f.rows[0].node
+    // The one under it takes its place, and at the end the button does.
+    assert f.on_key(mut t, mut st, ovel.input.KEY_BACKSPACE) == ovel.intake.Asked.Removed(1u64) && st.focused == f.rows[1].node && t.can_focus(st.focused)
+    assert f.on_key(mut t, mut st, ovel.input.KEY_BACKSPACE) == ovel.intake.Asked.Removed(2u64) && st.focused == f.button
+    rest(mut f, mut t)
+    assert f.rows.len() == 0u64
+}
+
+test "files: the list scrolls to the newest, by the wheel and no further" {
+    let t = ovel.core.Tree.new()
+    let f = ovel.intake.file_drop(mut t, NO, 0u16, theme(), ovel.intake.DropWords {}, [], 9000u64, .None, 0.0, 0.0, 400.0, 120.0)
+    assert f.most == ovel.intake.MOST_FILES && t.text_str(f.limits) == "Files of any kind"
+    for i in 0..20u64 { let _ = f.add(mut t, "file ${i}", .Some(std.u64.MAX)) }
+    rest(mut f, mut t)
+    let end = 20.0 * (f.row_h + 4.0) - 4.0 - f.room
+    assert near(f.scrolled, end) && near(t.layer_view(f.layer).dy, end)
+    let w = ovel.input.Wheel { layer: f.layer, view: f.view, dx: 0.0, dy: 10.0 }
+    assert !f.on_wheel(mut t, w) && f.on_wheel(mut t, ovel.input.Wheel { dy: -9000.0, ..w }) && f.scrolled == 0.0
+    assert !f.on_wheel(mut t, ovel.input.Wheel { dy: 0.0f32 / 0.0, ..w }) && !f.on_wheel(mut t, ovel.input.Wheel { layer: 0u16, ..w })
+}
+
+test "files: the zone lights up while files are over it, and rests after" {
+    let t = ovel.core.Tree.new()
+    let f = zone(mut t)
+    let _ = written(mut t)
+    f.set_over(mut t, true)
+    for _ in 0..30u64 { assert f.tick(mut t, 0.016) }
+    assert t.text_str(f.title) == "Let go to add them" && t.bg[f.tile.to_u64()] == theme().level()
+    f.set_over(mut t, false)
+    rest(mut f, mut t)
+    assert t.text_str(f.title) == "Drop files here" && t.bg[f.zone.to_u64()] == theme().surface
+    let _ = written(mut t)
+    assert !f.tick(mut t, 0.016) && written(mut t) == 0u64
+    // The dashes stay on the line.
+    let list = t.marks_of(f.dashes)
+    for k in 0..t.marks[list].list.len() {
+        let m = t.mark_at(list, k)
+        assert m.a >= 10.0 && m.a <= 470.0 && m.b >= 10.0 && m.b <= 56.0
+    }
+}
+
+test "files: a long name keeps its end and is cut nowhere inside a letter" {
+    let t = ovel.core.Tree.new()
+    let s = ovel.intake.short_name(t, "a walk along the river in spring 12.jpg", 120.0)
+    assert ovel.widgets.text_width(t, s) <= 120.0 && s.starts_with("a walk") && s.ends_with("12.jpg") && s.contains("\u{2026}")
+    assert ovel.intake.short_name(t, "short.jpg", 120.0) == "short.jpg" && ovel.intake.short_name(t, "a\nb.jpg", 120.0) == "a b.jpg"
+    let long = ""
+    for _ in 0..400u64 { long.push("длинное ") }
+    long.push("имя.png")
+    for w in [0.0f32, 10.0, 31.0, 80.0, 200.0] {
+        let cut = ovel.intake.short_name(t, long, w)
+        assert ovel.widgets.text_width(t, cut) <= w || cut.is_empty()
+        assert !cut.contains("\u{FFFD}")
+        if w >= 80.0 { assert cut.ends_with(".png") }
+    }
+}
+
+// ------------------------------------------------------------------ a code
+
+fn code(mut t: ovel.core.Tree, kind: ovel.intake.CodeKind) -> ovel.intake.CodeBoxes {
+    let c = ovel.intake.code_boxes(mut t, NO, 0u16, theme(), kind, 10.0, 10.0)
+    c.show_focus(mut t, c.node)
+    c
+}
+
+fn settle(mut c: ovel.intake.CodeBoxes, mut t: ovel.core.Tree) {
+    let n: u64 = 0u64
+    while c.tick(mut t, 0.016) {
+        n = n + 1u64
+        assert n < 120u64
+    }
+}
+
+test "code: typing goes on, Backspace goes back, and it is full once" {
+    let t = ovel.core.Tree.new()
+    let c = code(mut t, ovel.intake.CodeKind { count: 4u64 })
+    settle(mut c, mut t)
+    let _ = written(mut t)
+    assert !c.on_text(mut t, NO, "1") && c.on_text(mut t, c.node, "1") && c.at == 1u64
+    let _ = c.tick(mut t, 0.016)
+    // The box that was typed in, the three edges of the ring and the caret.
+    assert written(mut t) <= 7u64
+    for s in ["x", "2", "-", "3"] { let _ = c.on_text(mut t, c.node, s) }
+    assert c.code() == "123" && !c.take_full()
+    let _ = c.on_text(mut t, c.node, "4")
+    assert c.take_full() && !c.take_full() && c.is_whole()
+    assert c.on_key(mut t, c.node, ovel.input.KEY_BACKSPACE, 0u8) == ovel.controls.KeyReply.Done && c.code() == "123" && c.at == 3u64
+    let _ = c.on_key(mut t, c.node, ovel.input.KEY_BACKSPACE, 0u8)
+    assert c.code() == "12" && c.at == 2u64
+    // No further than the first empty box.
+    for _ in 0..4u64 { let _ = c.on_key(mut t, c.node, ovel.input.KEY_RIGHT, 0u8) }
+    assert c.at == 2u64
+    let _ = c.on_key(mut t, c.node, ovel.input.KEY_HOME, 0u8)
+    let _ = c.on_text(mut t, c.node, "9")
+    assert c.code() == "92" && c.on_click(mut t, c.boxes[3].cell) && c.at == 2u64 && !c.on_click(mut t, NO)
+    let _ = c.on_key(mut t, c.node, ovel.input.KEY_BACKSPACE, ovel.input.MOD_CTRL)
+    assert c.code() == "" && c.at == 0u64
+    settle(mut c, mut t)
+    let _ = written(mut t)
+    assert !c.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "code: a whole code is pasted over what is there, whatever is between" {
+    let t = ovel.core.Tree.new()
+    let c = code(mut t, ovel.intake.CodeKind { halves: true })
+    let _ = c.on_text(mut t, c.node, "99")
+    let _ = c.on_text(mut t, c.node, "Code: 12 34-56.")
+    assert c.code() == "123456" && c.take_full()
+    // The same one again is asked about again.
+    let _ = c.on_text(mut t, c.node, "123 456")
+    assert c.take_full()
+    // The wide digits of an input method, and text that is no code.
+    let _ = c.on_text(mut t, c.node, "\u{FF17}\u{FF18}\u{FF19}\u{FF10}\u{FF11}\u{FF12}")
+    assert c.code() == "789012"
+    let _ = c.on_text(mut t, c.node, "かな")
+    let _ = c.on_text(mut t, c.node, "")
+    assert c.code() == "789012" && c.at == 6u64
+    let l = code(mut t, ovel.intake.CodeKind { letters: true, count: 8u64 })
+    let _ = l.on_text(mut t, l.node, "ab3-Ж-zZ 9\u{FF21}q")
+    assert l.code() == "AB3ZZ9AQ" && l.take_full()
+    assert l.on_key(mut t, l.node, 118u32, ovel.input.MOD_CTRL) == ovel.controls.KeyReply.Paste
+    assert l.on_key(mut t, l.node, 99u32, ovel.input.MOD_META) == ovel.controls.KeyReply.Copy("AB3ZZ9AQ")
+    assert l.on_key(mut t, NO, ovel.input.KEY_LEFT, 0u8) == ovel.controls.KeyReply.Ignored
+    l.set_hidden(mut t, true)
+    assert l.on_key(mut t, l.node, 99u32, ovel.input.MOD_CTRL) == ovel.controls.KeyReply.Ignored
+}
+
+test "code: a wrong one shakes, turns and gives way to a new one; a right one stays" {
+    let t = ovel.core.Tree.new()
+    let c = code(mut t, ovel.intake.CodeKind { count: 4u64 })
+    let _ = c.on_text(mut t, c.node, "1234")
+    settle(mut c, mut t)
+    let x = t.x[c.boxes[0].cell.to_u64()]
+    c.set_wrong(mut t)
+    let most: f32 = 0.0
+    for _ in 0..60u64 {
+        let _ = c.tick(mut t, 0.016)
+        most = std.f32.max(most, std.f32.abs(t.x[c.boxes[0].cell.to_u64()] - x))
+    }
+    assert most > 1.5 && t.x[c.boxes[0].cell.to_u64()] == x && !c.tick(mut t, 0.016)
+    assert t.fg[c.boxes[2].figure.to_u64()] == theme().danger && c.code() == "1234"
+    let _ = c.on_text(mut t, c.node, "7")
+    assert c.code() == "7" && c.at == 1u64
+    settle(mut c, mut t)
+    assert t.fg[c.boxes[0].figure.to_u64()] == theme().text
+    let _ = c.on_text(mut t, c.node, "4321")
+    c.set_right(mut t)
+    settle(mut c, mut t)
+    assert t.fg[c.boxes[3].figure.to_u64()] == theme().ok && !seen(t, c.ring[0]) && t.y[c.boxes[0].cell.to_u64()] == 10.0
+    let _ = c.on_text(mut t, c.node, "5")
+    let _ = c.on_key(mut t, c.node, ovel.input.KEY_BACKSPACE, 0u8)
+    assert c.code() == "4321"
+    c.clear(mut t)
+    assert c.code() == "" && c.at == 0u64 && seen(t, c.ring[0]) && seen(t, c.caret)
+    c.show_focus(mut t, NO)
+    assert !seen(t, c.ring[0]) && !seen(t, c.caret)
+}
+
+test "code: the ring is one band, half a unit away from its box" {
+    let t = ovel.core.Tree.new()
+    let c = code(mut t, ovel.intake.CodeKind {})
+    settle(mut c, mut t)
+    let box = c.boxes[0].cell.to_u64()
+    for k in 1..c.ring.len() {
+        // Each edge is half a unit wide and reaches over the next.
+        let (a, b) = (c.ring[k - 1u64].to_u64(), c.ring[k].to_u64())
+        assert t.x[b] - t.x[a] <= 0.25 && t.y[b] - t.y[a] <= 0.25
+    }
+    let inner = c.ring[c.ring.len() - 1u64].to_u64()
+    assert t.x[inner] + 0.5 <= t.x[box] - 0.5 && t.y[inner] + 0.5 <= t.y[box] - 0.5
+}
+
+test "code: hidden characters are dots" {
+    let t = ovel.core.Tree.new()
+    let c = code(mut t, ovel.intake.CodeKind { hidden: true })
+    let _ = c.on_text(mut t, c.node, "12")
+    settle(mut c, mut t)
+    let b = c.boxes[1]
+    assert t.fg[b.figure.to_u64()] == 0u32 && t.bg[b.dot.to_u64()] == theme().text && t.bg[c.boxes[2].dot.to_u64()] & 255u32 == 0u32
+    c.set_hidden(mut t, false)
+    assert t.fg[b.figure.to_u64()] == theme().text && t.bg[b.dot.to_u64()] == 0u32
+    assert near(ovel.intake.code_width(ovel.intake.CodeKind { count: 4u64 }), c.boxes[3].x + 19.0 - 10.0)
+}
+
+// ------------------------------------------------------------------ a signature
+
+fn field(mut t: ovel.core.Tree) -> ovel.intake.Signature {
+    ovel.intake.signature(mut t, NO, 0u16, theme(), "Sign here", 20.0, 10.0, 200.0, 80.0)
+}
+
+/// One stroke of `n` points from (`x`, `y`), `step` units and a wave at a time.
+fn wave(mut s: ovel.intake.Signature, mut t: ovel.core.Tree, x: f32, y: f32, step: f32, n: u64) {
+    assert s.on_press(mut t, s.node, x, y)
+    for i in 1..n {
+        s.on_drag(mut t, x + step * i.to_f32(), y + 2.6 * step * (0.4 * i.to_f32()).sin())
+        let _ = s.tick(mut t, 0.01)
+    }
+    s.on_drop(mut t)
+}
+
+/// Marks that draw something, and whether all of them lie in the field.
+fn drawn(t: ovel.core.Tree, s: ovel.intake.Signature) -> (u64, bool) {
+    let (n, fits) = (0u64, true)
+    for id in s.sheets {
+        for m in t.marks[t.marks_of(id)].list {
+            if m.color == 0u32 { continue }
+            n = n + 1u64
+            fits = fits && m.a >= 20.0 && m.b >= 10.0 && m.a <= 220.0 && m.b <= 90.0
+            if m.size > 0.0 { fits = fits && m.c >= 20.0 && m.d >= 10.0 && m.c <= 220.0 && m.d <= 90.0 }
+        }
+    }
+    (n, fits)
+}
+
+test "signature: a long stroke is a few nodes, and each point writes one of them" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    let nodes = t.len()
+    assert s.is_empty() && s.on_press(mut t, s.node, 40.0, 50.0) && !s.is_empty()
+    for _ in 0..40u64 { let _ = s.tick(mut t, 0.01) }
+    let _ = written(mut t)
+    for i in 1..300u64 {
+        s.on_drag(mut t, 120.0 + 70.0 * (0.05 * i.to_f32()).cos(), 50.0 + 30.0 * (0.11 * i.to_f32()).sin())
+        assert s.tick(mut t, 0.01)
+        assert written(mut t) <= 3u64
+    }
+    s.on_drop(mut t)
+    assert !s.tick(mut t, 0.01) && t.len() - nodes <= 5u64
+    let (n, fits) = drawn(t, s)
+    assert n == s.lines && fits
+}
+
+test "signature: a slow line is thicker than a fast one" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    wave(mut s, mut t, 40.0, 50.0, 1.2, 40u64)
+    wave(mut s, mut t, 40.0, 50.0, 9.0, 18u64)
+    let (slow, fast) = (s.points[30].w, s.points[s.points.len() - 3u64].w)
+    assert slow > fast + 0.4 && fast >= 0.69 && slow <= 1.91
+    for i in 1..s.points.len() { assert s.points[i].w > 0.0 }
+}
+
+test "signature: outside the field the pen is up, and undo takes the whole press" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    wave(mut s, mut t, 40.0, 50.0, 3.0, 20u64)
+    let (first, _) = drawn(t, s)
+    assert s.on_press(mut t, s.node, 100.0, 50.0)
+    // Out at the top, along, and in again; then over the field in one step.
+    for (x, y) in [(100.0f32, -40.0f32), (140.0, -40.0), (140.0, 50.0), (140.0, 400.0), (-500.0, 20.0), (900.0, 60.0)] { s.on_drag(mut t, x, y) }
+    s.on_drag(mut t, 0.0f32 / 0.0, 20.0)
+    s.on_drop(mut t)
+    let (n, fits) = drawn(t, s)
+    assert fits && n > first && s.to_strokes().len() == 4u64
+    for p in s.points { assert p.x >= 2.0 && p.y >= 2.0 && p.x <= 198.0 && p.y <= 78.0 }
+    assert s.on_click(mut t, s.undo.icon) && s.to_strokes().len() == 1u64
+    let (left, _) = drawn(t, s)
+    assert left == first && s.take_back(mut t) && s.is_empty() && !s.take_back(mut t)
+    let (none, _) = drawn(t, s)
+    assert none == 0u64
+    // A press at the very edge belongs to itself.
+    wave(mut s, mut t, 40.0, 50.0, 3.0, 9u64)
+    assert s.on_press(mut t, s.node, 20.5, 50.0)
+    s.on_drag(mut t, 60.0, 50.0)
+    s.on_drop(mut t)
+    assert s.take_back(mut t) && s.to_strokes().len() == 1u64
+}
+
+test "signature: clear fades, and a new stroke does not wait for it" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    wave(mut s, mut t, 40.0, 50.0, 3.0, 20u64)
+    while s.tick(mut t, 0.016) {}
+    assert t.fg[s.hint.to_u64()] & 255u32 == 0u32
+    assert s.on_click(mut t, s.wipe.cell) && s.is_empty()
+    let _ = s.tick(mut t, 0.05)
+    assert t.opacity[s.ink.to_u64()] < 1.0
+    assert s.on_press(mut t, s.node, 50.0, 50.0) && t.opacity[s.ink.to_u64()] == 1.0
+    s.on_drop(mut t)
+    let (dot, _) = drawn(t, s)
+    assert dot == 1u64
+    s.clear(mut t)
+    while s.tick(mut t, 0.016) {}
+    let (none, _) = drawn(t, s)
+    assert none == 0u64 && t.opacity[s.ink.to_u64()] == 1.0 && t.fg[s.hint.to_u64()] == theme().text_muted
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    // Not on its buttons, and not beside it.
+    assert !s.on_press(mut t, s.undo.icon, 200.0, 20.0) && !s.on_press(mut t, NO, 50.0, 50.0) && !s.on_press(mut t, s.node, 0.0f32 / 0.0, 50.0)
+}
+
+test "signature: the keys draw too" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    assert !s.on_key(mut t, NO, ovel.input.KEY_SPACE, 0u8)
+    assert s.on_key(mut t, s.node, ovel.input.KEY_RIGHT, ovel.input.MOD_SHIFT) && s.is_empty() && seen(t, s.mark)
+    assert s.on_key(mut t, s.node, ovel.input.KEY_SPACE, 0u8)
+    for _ in 0..200u64 { let _ = s.on_key(mut t, s.node, ovel.input.KEY_UP, 0u8) }
+    let (_, fits) = drawn(t, s)
+    assert fits && s.points.len() > 10u64
+    assert s.on_key(mut t, s.node, ovel.input.KEY_SPACE, 0u8) && !s.down
+    assert s.on_key(mut t, s.node, 122u32, ovel.input.MOD_CTRL) && s.is_empty() && !s.on_key(mut t, s.node, ovel.input.KEY_ENTER, 0u8)
+    let _ = s.on_key(mut t, s.node, ovel.input.KEY_SPACE, 0u8)
+    s.show_focus(mut t, s.undo.cell)
+    assert !s.down && !seen(t, s.mark) && s.on_key(mut t, s.undo.cell, ovel.input.KEY_ENTER, 0u8) && s.is_empty()
+}
+
+test "signature: what is kept is drawn again as it was, and a wrong one is harmless" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    wave(mut s, mut t, 40.0, 40.0, 2.0, 60u64)
+    wave(mut s, mut t, 60.0, 60.0, 4.0, 20u64)
+    let kept = s.to_strokes()
+    let again = field(mut t)
+    again.show(mut t, kept)
+    assert again.to_strokes() == kept && again.lines == s.lines
+    for k in 0..s.lines {
+        let (a, b) = (t.mark_at(t.marks_of(s.sheets[0]), k), t.mark_at(t.marks_of(again.sheets[0]), k))
+        assert near(a.a, b.a) && near(a.d, b.d) && near(a.size, b.size)
+    }
+    let none: f32 = 0.0f32 / 0.0
+    let bad = [[ovel.intake.InkPoint { x: none, y: 1.0, w: 1.0 }].to_vec(), Vec.new<ovel.intake.InkPoint>(), [ovel.intake.InkPoint { x: 1.0e30, y: -5.0, w: none }, ovel.intake.InkPoint { x: 5.0, y: 5.0, w: 900.0 }].to_vec()]
+    again.show(mut t, bad)
+    let (n, fits) = drawn(t, again)
+    assert n > 0u64 && fits && again.to_strokes().len() == 1u64
+}
+
+test "signature: a field that is full stays within its nodes" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    assert s.on_press(mut t, s.node, 100.0, 50.0)
+    for i in 0..9000u64 { s.on_drag(mut t, 100.0 + (if i % 2u64 == 0u64 { 60.0 } else { -60.0 }), 20.0 + (i % 61u64).to_f32()) }
+    assert s.is_full() && s.sheets.len() <= 32u64
+    s.on_drop(mut t)
+    assert s.take_back(mut t) && !s.is_full()
+}
+
+test "signature: as a picture it fills the size that is asked for, on nothing" {
+    let t = ovel.core.Tree.new()
+    let s = field(mut t)
+    let none = s.to_picture(t, 8u32, 8u32, 0x102030FFu32)
+    for p in none.pixels { assert p == 0u32 }
+    wave(mut s, mut t, 40.0, 50.0, 3.0, 40u64)
+    let p = s.to_picture(t, 240u32, 90u32, 0x102030FFu32)
+    let (left, right, full) = (240u64, 0u64, 0u64)
+    for i in 0..p.pixels.len() {
+        let c = p.pixels[i]
+        if c == 0u32 { continue }
+        assert c >> 8u32 == 0x102030u32
+        if c & 255u32 == 255u32 { full = full + 1u64 }
+        left = std.num.min(left, i % 240u64)
+        right = std.num.max(right, i % 240u64)
+    }
+    assert left <= 3u64 && right >= 236u64 && full > 150u64
+    let tiny = s.to_picture(t, 1u32, 1u32, 0x102030FFu32)
+    assert tiny.pixels.len() == 1u64
+}

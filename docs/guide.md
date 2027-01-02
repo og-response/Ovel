@@ -23,7 +23,7 @@ Flat Structure-of-Arrays arena (**46 bytes/node**); all text lives in one byte a
 
 A root has parent `NO_NODE` and every other parent already exists, so parents always come before their children.
 
-Nodes are painted in the order they were added, and `paint_after` puts those that a view adds later under what already lies over it, such as a menu; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
+Nodes are painted in the order they were added, and `paint_after` puts those that a view adds later under what already lies over it, such as a menu, while `restack` brings old ones in another order, such as a card to the front; dirty-only patch queue, no-op write elision, and O(1) layer-cached scrolling (0 child nodes re-encoded).
 
 ### Layout
 
@@ -270,6 +270,28 @@ Each is a small struct of node ids and state; it reads its geometry back from th
 
 `time_field` fills hour, minute and second (or AM and PM) from digits, steps a part with the arrows, takes a pasted `9:30 pm`, and stays between its limits; `shortcut_field` waits for the keys and shows them as caps; `multi_select` finds options as one types, shows the chosen ones as tags that glide to their places, and grows with them.
 
+### A span with two thumbs
+
+[`src/widgets/ranges.blood`](../src/widgets/ranges.blood)
+
+`range_slider` picks a span, as the least and the most one would pay. Its `Scale` holds the ends, a `step` (0 for every value), the distance `apart` that the thumbs keep, and how values are written: `places`, `before` and `after`. The values stand over the thumbs and make room for each other. With `counts`, how many things lie in each equal part of the scale, small bars stand behind it, and those inside the span are lit.
+
+`on_press` takes the thumb under the pointer, or brings the nearer one, and gives it the focus; then `drag_to` and `drop`. Each thumb is a stop for Tab: the arrows go by a step, Page Up and Page Down by ten, Home and End as far as it goes. The thumbs never cross. Where both are in one place, the way of the drag says which one moves. Read `from` and `to`, and call `tick` while it returns true.
+
+### What a person hands over
+
+[`src/widgets/intake.blood`](../src/widgets/intake.blood)
+
+Files, a code from a message, and a signature. The three parts only show and ask: the app opens the dialog, reads the files, checks the code and keeps the ink.
+
+`file_drop` is a dashed zone with a button, and under it the list of files, which scrolls. `add` takes a name or a path and a size, and says what became of it: `Added.Yes` with the file's number, or `Kind`, `Large` or `Many`, and then the zone says why in words (`DropWords` has all of them, for another language). `set_share`, `set_done`, `set_failed` and `remove` say how a file goes on. A name that is too long loses its middle, so that its ending stays. `on_click` and `on_key` answer with what the app has to do: `Asked.Choose` opens the dialog, `Retry` starts a file again, `Removed` stops it. Up, Down, Home and End go through the list, Delete removes, Enter tries again.
+
+A window host tells of a file only when it is dropped or chosen: `Event.File(path)`, one for each, and not where the pointer is. So `add` is all that an app needs there. A host that also knows when files are held over the window calls `set_over`; the zone then lights up and its dashes go round. A web page knows that, for one. The size is not in the event: the app asks the system for it, or passes `.None`.
+
+`code_boxes` has 4 to 8 boxes that are one field for Tab, the keys and a paste. `CodeKind` says how many there are, whether letters count, whether there is a gap in the middle and whether dots hide them. A pasted text may have spaces, dashes or words round the digits; with a whole code in it, it takes the place of all that was there. Where letters count, words round the code count too. `take_full` is true once each time the last box was filled; then `set_wrong` shakes it, and the next character begins anew, or `set_right` turns it good and ends the typing. Send it `Text` and `ImeCommit`, and leave `ImeMarked` out. It has a ring of its own (`show_focus`), so leave the focus ring of the page away from it.
+
+`signature` draws smooth lines with the pointer, thin where it is fast. Give it the pointer with `capture(s.node, 0.0)` when `on_press` is true, then call `on_drag`, `on_drop` and, each frame, `tick`: the speed comes from the time that it is told. Where the pointer leaves the field the line ends at its edge, and it goes on where the pointer comes back; `take_back` takes both parts, as they are one press. A node holds 256 lines, a point changes only the last few, and after about 8100 lines the field is full (`is_full`). `to_strokes` gives the points to keep and `show` draws them again; `to_picture` draws the ink alone, as large as it fits in a wanted size, for `Images.add` or a file. With the keyboard the arrows move a pen, further with Shift, Space puts it down and lifts it, Backspace takes a stroke back and Delete all.
+
 ### Pickers
 
 [`src/widgets/pickers.blood`](../src/widgets/pickers.blood)
@@ -350,6 +372,20 @@ Panels in places side by side or under each other. A tab that is dragged goes am
 
 `chart` draws series of bars, lines and areas over one axis that ends at round numbers, with a legend, and shows the values of a place under the pointer or by the arrow keys; `ring_chart` cuts a ring into shares with a list beside it. New values write only what looks different and allocate nothing.
 
+### Candles
+
+[`src/content/candles.blood`](../src/content/candles.blood)
+
+`candles` shows a price over time: a `Candle` for each span with its `time` (seconds since 1970, in the time of the place whose clock to show), `open`, `high`, `low`, `close` and `volume`. Bars of the volume stand under them, round prices at the right and round times below, and a line with a tag at the last price. `means` are numbers of candles, such as 9 and 21, whose mean close is a line; four at most.
+
+A candle that rose is hollow and one that fell is full, so they differ without their colors too. Where they get too narrow to be hollow, one that rose is paler.
+
+`put` adds a newer candle, or takes the place of the last one when the time is the same, as while it still changes; an older one is refused. A chart that shows the newest goes along, and one where somebody looks at the past stays. `set` shows other candles. A price that is not a number is a gap.
+
+Give it the pointer with `on_move`: the candle under it has lines through it, and its values stand over the plot. `on_press`, `drag_to` and `drop` move through time, and `on_wheel` makes candles wider or narrower about the one under the pointer; sideways it goes through time, and it returns false where it can go no further, so that the page scrolls. By key: Left and Right from candle to candle, Home and End, Page Up and Page Down through time, Up and Down or + and - for the width, Escape to hide the lines. Call `tick` while it returns true.
+
+What is in sight is drawn and no more, as marks of four nodes, so ten thousand candles cost what a hundred do. A change of the last one writes that candle and a few words.
+
 ### Dashboard
 
 [`src/content/dashboard.blood`](../src/content/dashboard.blood)
@@ -371,6 +407,79 @@ The parts of an app about money, or about anything one has a limit of, all in `o
 - [`glyphs.blood`](../src/ledger/glyphs.blood): 27 filled glyphs as shapes, sharp at any size.
 
 What moves has a `tick` that says whether it still does, and a resting part writes nothing.
+
+### A sheet of cells and a table of plans
+
+[`src/content/grid.blood`](../src/content/grid.blood)
+
+`sheet` is a grid of cells that one writes in. The letters and numbers stay while the cells scroll both ways, and so do the first rows and columns when `SheetSpec` freezes them. Only the cells in view have nodes: ten thousand rows by a hundred columns take fewer than two hundred in a sheet of 200 x 120. A scroll inside a row writes only the thumb, and one by a row writes that row.
+
+A drag, Shift and the arrows choose a range, a letter or a number chooses its whole column or row, and the corner chooses all. A letter typed, Enter, F2 or a double click writes in the cell. Enter goes on below, Tab to the right, and Escape leaves the cell as it was. Delete empties what is chosen, and `undo` and `redo` go back and forth over two hundred steps. The edge of a letter drags its column wider, a double click there fits it, and Alt with Left and Right does it by the keys. The bar above shows the name of the cell and what it holds. `take_changed` tells the app once which cells the user changed.
+
+`copy_text`, `cut_text` and `paste` take and give text with tabs between the cells, so the app keeps the clipboard. `chosen_text` gives what a copy would take without taking it, for an app that is asked beforehand. Inside the sheet a copied formula moves its cells along; a `$` holds one still. `set` and `load` are for the app and are not undone.
+
+A formula begins with `=` and has `+ - * / ( )`, names of cells, ranges, and `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT`. What depends on a cell is worked out again when it changes. What cannot be worked out shows a short mark: `#ERR` for a formula that is not one, `#LOOP` for a circle, `#REF` for a cell that is not there, `#DIV` for a division by nothing, `#TEXT` for a word where a number belongs and `#NUM` for a number too big. A sum leaves words out, and a formula that only names a cell with text gives that text. A number may have commas between its thousands, as in `1,000`, and stays as it was typed. Numbers stand at the right and text at the left; a number too wide for its column loses decimals, and then shows `###`, never a part of itself.
+
+```
+let s = ovel.grid.sheet(mut t, parent, 0u16, theme, .{ rows: 10000u64, cols: 100u64, frozen_rows: 1u64 }, x, y, w, h)
+s.load(mut t, 0u64, 0u64, "Item\tCount\nLamp\t12\nShelf\t4\nAll\t=SUM(B2:B3)")
+```
+
+Call `on_press` after the pointer went down, `on_drag` and `on_release` after it, `on_key` and `on_text` for the keys, and `show_focus` when the focus moved: what was being written is kept then.
+
+`price_table` puts up to four plans side by side: the name, a note, the price, what is in it and what is not, and a button. One may stand out, with a badge, the main button and a taller frame around lines that stay level with the others. Over them is a switch for prices by the month or by the year, and the figures roll from one to the other, up when the other is more. At rest the figures have their own widths and kerning; only while they roll do they move apart to equal places. The app writes the prices, so their currency is its own. `on_click` and `on_key` say `.Period` when the switch moved and `.Plan(i)` when a plan was chosen. Lines that do not fit are counted in the last one.
+
+### What happens when
+
+[`src/content/agenda.blood`](../src/content/agenda.blood)
+
+`week_schedule` shows one to seven days side by side with their hours, which scroll. Events at the same time share the width of the day. Where a share would be narrower than a word they lie in a cascade, each over the one before and a strip to the right; the one under the pointer (`on_hover`) or with the focus (`on_focus`) is in front, as wide as the day, with its title and its time. A drag over empty room marks a new event, a drag of an event carries it to another time or day, and one of its lower edge stretches it, all in steps of 15 minutes; near the upper or the lower edge the hours come along. `take_change` says what the user did: `Add` is a question, whose place stays marked until `add` or `refuse`; a `Move` stands there already, and `set` puts it back; `Open` and `Remove` leave all else to the app. Give it the pointer as a slider gets it: `on_press`, then `InputState.capture` with `DRAG_START`, `drag_to`, `drop`, and `cancel` on Escape. With the keys, Tab stops at a place in the hours, which the arrows move, Shift with Up and Down stretches and Enter asks an event for, and at one event: the arrows go to the others, Alt with an arrow moves it, Shift with Up and Down stretches it, Enter opens it and Delete asks to remove it. `set_now` puts the line where it is now. An event lies within one day.
+
+`heatmap` is a square for each day and a column for each week, of a year or of as many weeks as there are values; where not all have room, the latest do. It has five levels: none, and a quarter each of the value that nineteen in twenty of the days with any stay under, so that one day far above the rest does not make all others pale. The squares are marks of one node, so a year costs about twenty nodes, and `set_values` writes only the squares that get another level, week by week. The day under the pointer (`on_move`), or the one the arrows go to, tells its date and value.
+
+`event_feed` is a line of what happened, the newest first, with a dot or an icon for each entry and a name over each day. `add` lets one glide in at the top while the others make room; of more than `keep` the oldest leaves, and its nodes are used again. An entry with `more` to say opens at a press or with Enter. The feed is as tall as its entries (`height`), so put it in a layer that scrolls when there are many.
+
+None of them reads a clock: the app says what now is, and gives the words for the times of a feed and the names of the days. The times of a week are written with 24 hours.
+
+### A board of cards and a chart of tasks
+
+[`src/content/board.blood`](../src/content/board.blood)
+
+`board` has columns with a title and a count, and cards with a title over two lines at most, a tag in a color and a face with initials. A card that is dragged is lifted out of its column: it stands a little larger and turned over the board with a shadow, the others glide apart where it will land, and it settles there. A column that holds more than fits scrolls, a board with more columns than fit scrolls sideways, and both scroll by themselves while a card is held near an edge. The arrows go from card to card, Space lifts one, the arrows carry it, Space puts it down and Escape puts it back. `take_move` says which card went from which column to which place. `add`, `remove` and `move_card` do the same by call, also while a card is held; `finish` after the first ones puts them there at once. Each column has papers that are used again, so a card has another node after it went to another column: ask `node_of`.
+
+`gantt` has a row for each task, with its name at the left and a bar from its first day to its last, of which a part is done. The head has the months and the days, the weekends are shaded, today has a line, and a link goes from the end of one bar to the start of another. A bar is dragged by its middle to other days and by an end to more or fewer of them, always whole ones, with the dates beside it; Left and Right do that too, with Shift for the end and Alt for the start. `take_change` says which task has which days now. `zoom` sets how many days are side by side and keeps the one in the middle there; where the days are narrow the head numbers only the Mondays, and then only the months, without the weekends. A drag of the ground, the wheel, Page Up and Page Down scroll it. Scrolling moves layers and writes only the labels of the days that come into view.
+
+```blood
+let b = ovel.board.board(mut t, page, layer, theme, ["To do", "Doing", "Done"], x, y, w, h)
+let card = b.add(mut t, 0u64, 0u64, ovel.board.Note { title: "Order paper", tag: "Office", color: 0x4C8DFFFFu32 })
+b.finish(mut t)
+
+// A press, what follows it, and a key:
+let _ = b.on_press(mut t, mut st, hit)
+b.on_drag(mut t, drag)
+b.on_drop(mut t, mut st, drag)
+b.on_key(mut t, mut st, key)
+while b.take_move() is .Some(m) { save(m.card, m.to, m.index) }
+```
+
+### Cards and links on a plane
+
+[`src/content/nodes.blood`](../src/content/nodes.blood)
+
+`node_editor` is a plane with a faint dotted ground. A card on it has an icon, a title, a line of state (waiting, running, done, failed), inputs at the left and outputs at the right. Each of these has a name and a kind, and the kind has a colour. Links are smooth curves whose ends stay with the cards, and a light goes along each link into a card that runs.
+
+A card is dragged, and all that are chosen go with it. What is pressed or chosen comes over the other cards and stays there. A card, a line or a frame that is held near the edge moves the view on, so call `tick` during a drag too. A drag from an output to an input links them; an input takes one link, so a new one replaces the old. A wrong kind and a link that would close a circle turn the line to the warning colour, a few words say why, and let go, it returns. A drag from an input takes its link out. A drag on the ground moves the view, the wheel zooms around the pointer, and with Shift a frame chooses several. The corners have buttons for the zoom, one that shows all, and a small map to press on.
+
+The editor is one stop for Tab. The arrows go from card to card, with Shift they move it, and with Ctrl they choose more. Enter starts a link: up and down pick the output, left and right the input, Enter makes or cuts it and Escape leaves it. Delete removes, Ctrl+A chooses all, `+` and `-` zoom, and `0` shows all.
+
+`next_change` tells one by one what the person did: `Moved`, `Linked`, `Unlinked`, `Refused`, `Removed`, `Chosen`. What the app does itself is not told. A kind goes into the same kind; `set_rule` allows another pair or refuses one. `place`, `source` and `count` read the plan back.
+
+    let plan = ovel.nodes.node_editor(mut t, root, 0u16, theme, kinds, x, y, w, h)
+    let read = plan.add(mut t, ovel.icons.UPLOAD, 0u32, "Read orders", [], [ovel.nodes.Plug { name: "rows", kind: 0u64 }], 0.0, 0.0)
+    plan.set_state(mut t, read, ovel.nodes.RUNNING, "1 204 rows")
+    plan.fit(mut t, false)
+
+To move a card writes that card, its links and the map. To move the view writes no card. A zoom lays out again what is in view or near it, at each frame of its way; the rest is hidden until it comes near, so show a card with `reveal` before something else points at its node. It holds 400 cards and 800 links. The number of a removed card is given to a later one, so drop it at `Removed`. The frame in which a card comes up draws the whole window anew.
 
 ### Chat
 
@@ -402,6 +511,24 @@ It reads what replies use: `#` headings, `-`, `*`, `+` and numbered items, `>`, 
 
 Incremental streaming Markdown (`O(delta)` append, `block_text` for display, fenced code blocks that open and close even when a fence arrives split across chunks), `O(1)` `virtual_window`, and zero-alloc `fuzzy_score` for command palettes.
 
+### Formatted text
+
+[`src/content/rich.blood`](../src/content/rich.blood)
+
+`rich_editor` is for text that is written, not for code: paragraphs, two sizes of heading, plain, numbered and check lists, quotes, code blocks and lines between them, with bold, italic, underlined, struck through, inline code and links inside. It reads and writes Markdown, with `<u>` for underlined text; what Markdown cannot hold, which is empty paragraphs and quotes and the spaces around a block, is left out, and a table stays as it was written, in a code block. At the start of a line `# `, `## `, `- `, `1. `, `[] `, `> `, three backticks or `---` make a block what they stand for, and one undo gives the letters back.
+
+The tools on top are lit where the caret stands, and a small bar with the formats comes up over what is selected. A narrow editor shows the tools it has room for; all of them have keys too, which `on_key` lists. For a link the bar asks for the address; one that is pressed with Ctrl is for the app to open, and `take_opened` tells which. `on_key` answers with a `KeyReply`, as `text_input` does, and the clipboard's text goes to `on_paste`: what was copied here comes back with its formats. `take_changed` says when it is time to save.
+
+Give it each press with the input state, after `st.pointer_down`, and `on_drag`, `on_drop`, `on_click`, `on_hover`, `on_wheel`, `show_focus` and `tick` what follows:
+
+```
+let notes = ovel.rich.rich_editor(mut t, NO_NODE, 0u16, theme, "Write something", markdown, x, y, 300.0, 200.0)
+let _ = notes.on_press(mut t, mut st, px, py)
+if notes.on_text(mut t, st.focused, typed) && notes.take_changed() { save(notes.markdown()) }
+```
+
+An edit lays out the blocks it touches and moves those below, and only the rows in view have nodes. The text with its caret and history is a `RichText`, `notes.doc`, which works without a tree; after calling it, call `refresh`.
+
 ### Code editor
 
 [`src/content/editor.blood`](../src/content/editor.blood)
@@ -419,6 +546,39 @@ What changed between two texts, in one column or side by side. Of two lines that
 [`src/content/code.blood`](../src/content/code.blood)
 
 What both stand on: a text with its lines, selection and history, and the colors for strings, comments, numbers and words of Blood, Rust, Python, SQL, Lua, shell and the languages that look like C. After an edit only the lines whose colors can change are read again.
+
+### Looking at pictures
+
+[`src/content/viewer.blood`](../src/content/viewer.blood)
+
+`image_viewer` shows one picture large over the dimmed page, with a count, a caption and the others in a strip. Add it after the page, give it the nodes of the page that show the pictures with `set_homes`, and call `open(mut t, mut st, i)`: the picture grows out of its node, and when it closes it goes back into the node of the picture that shows by then. One whose node cannot be seen fades. When it was opened from one of those nodes, the focus goes to the node of the last picture too, and else back to where it was. The wheel, a double click, and plus, minus and 0 zoom; the wheel and the double click keep the point under the pointer in place. A near picture is dragged within its bounds, a whole one is swiped to the next. The arrows turn, or move a near picture, Page Up and Page Down always turn, and Escape closes. While it is open, send it all keys and clicks, and send Tab to `on_tab`, so that the focus stays in it. When `on_press` is true, give `stage` the pointer with `capture(v.stage, ovel.input.DRAG_START)`. The strip has nodes only for the thumbnails that can be seen, so a thousand pictures cost no more than twenty. A `Photo` may come before its pixels: its size is enough until `set_image`. Give large pictures a small `thumb` too, as the strip does not make one.
+
+`crop_tool` lays a frame over a picture, for the part to keep. It has eight handles and moves as a whole, shows lines of thirds while it is held, keeps 1:1, 4:5 or 16:9 if asked, and turns the picture a quarter at a time. The arrows move the frame or the handle with the focus, with Shift ten times as far. `rect()` is the part in the picture's own pixels, as it was before any turn, with the number of turns to the right; `cut_pixels` takes that and returns the pixels of the part, turned as they were shown, ready for `images.add` or a file. The tool changes no image itself.
+
+`video_controls` are the controls of a video and not a player. **Ovel has no video decoder and plays no sound.** The app decodes, puts each frame into an image and gives it with `set_frame`, and tells the controls the time, what is loaded and whether it plays. They tell the app what the user asked for: take it with `next_ask()` after each event until it is empty.
+
+```blood
+while video.next_ask() is .Some(ask) {
+    match ask {
+        .Play(on) => decoder.play(on)
+        .Seek(second) => decoder.seek(second)
+        .FullScreen(on) => full = on
+        .Volume(_) | .Mute(_) | .Speed(_) | .Subtitles(_) => sound.take(ask)
+    }
+}
+```
+
+Full screen is asked for too: the app makes the window so and gives the controls their new rect with `set_rect`. The words of the subtitles are the app's to draw; the button only says whether they are wanted. Chapters are cuts in the time line, and a bubble over it names the time and the chapter under the pointer. While the video plays, the bar hides after 2.6 seconds without movement and comes back with the pointer or a key; `is_awake` says so, for an app that hides the pointer with it. A hidden bar is not written to, and a shown one only when its line moves by a pixel. Space plays, Left and Right go five seconds, Up and Down change the volume, Page Up and Page Down go by chapters, and M, C and F are for the sound, the subtitles and the full screen. The controls need 200 x 60 units, and about 130 in height for the list of speeds to stay over the video.
+
+### QR codes
+
+[`src/content/qr.blood`](../src/content/qr.blood)
+
+`qr` draws the code of a text or of bytes on a plate `side` units wide: dark on light in every look, with the quiet zone that a camera needs, and squares of whole pixels. `show` changes the text and returns false when it is too long for any code. A code is two nodes whatever its size: the plate, and the squares as marks.
+
+With an icon as `mark` the code is made at level `High` and its middle is left free for it. The hole is only as large as leaves half of what the code can mend for dirt and glare.
+
+`encode` makes the squares alone, for a printer or a file, and `encode_from` one of at least a given version, so that codes beside each other are of one size. It takes digits, capitals or bytes, whichever is the shortest for the whole text, versions 1 to 40 and the four levels, and the mask with the least penalty. Too long a text gives `.None`.
 
 ## Effects
 
@@ -475,6 +635,21 @@ Things that go by. `wheel_picker` is a drum with options that a drag, a throw, t
 [`src/effects/pointer.blood`](../src/effects/pointer.blood)
 
 `trail`, `ring`, which goes round the button, tab or field the pointer is on, and `sparks` for a click. They are paint: `Tree.set_paint_only` lets the pointer through to what is below.
+
+### A tour of an app
+
+[`src/effects/tour.blood`](../src/effects/tour.blood)
+
+`tour` takes someone new from place to place. All of the app dims but for one node, and a card beside it has a title, a text, the count as dots (figures from nine on), Back, Next and Skip. At the next stop the light glides there and takes the size of the new place. The card goes below, to the right, to the left or above, where there is room; over a place that fills the app it stands at the foot.
+
+A `Stop` is a node, a title and a text. `NO_NODE` puts the card in the middle, as for a greeting. The light follows a node that moves or scrolls, and shows as much of it as can be seen. When it is hidden or gone the light closes and the card waits in the middle; it opens again when the node is back.
+
+While `on` is true the tour takes every key and click. Arrows go on and back, Home and End to the first and last stop, Enter presses, Tab goes round the buttons, Escape ends it. The focus stays in the card and then returns to where it was. `take_stop` says once which stop it came to, for an app that has to open a page first; `take_end` says once that it is over, and whether all was seen.
+
+    let walk = ovel.tour.tour(mut t, ovel.core.NO_NODE, 0u16, theme, stops, ovel.tour.words(), 0.0, 0.0, w, h)
+    walk.start(mut t, mut st)
+
+Make it last, so that it lies over the rest, and call `tick` at every frame while it is on, not only while it returns true: that is how it sees that a place moved. Nothing is written when nothing did.
 
 ### Around a sound
 

@@ -306,3 +306,41 @@ test "order: rows that go under a popup write little, and one added on top of al
     let last = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 5.0, 5.0, PINK, 0u32)
     assert dl.sync(t) == 1u64 && t.painted(t.len() - 1u64) == last.to_u64() && dl.full_encodes == full
 }
+
+test "order: a pile in another order is painted and hit so, and the same order writes nothing" {
+    let t = ovel.core.Tree.new()
+    let under = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 0.0, 0.0, 60.0, 60.0, BLACK, 0u32)
+    let pile = Vec.new<u32>()
+    for i in 0..3u64 { pile.push(t.add_node(NO, ovel.core.KIND_BOX, 0u16, 10.0 * i.to_f32(), 0.0, 30.0, 30.0, PINK, 0u32)) }
+    let over = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 50.0, 0.0, 10.0, 10.0, BLACK, 0u32)
+    t.restack(pile)
+    assert t.order.len() == 0u64
+    std.test.assert_eq("last on top", ovel.input.hit_test(t, 25.0, 5.0), pile[2u64])
+    t.restack([pile[2u64], pile[0u64], pile[1u64]])
+    std.test.assert_eq("first over it", ovel.input.hit_test(t, 21.0, 5.0), pile[1u64])
+    std.test.assert_eq("under both", ovel.input.hit_test(t, 35.0, 5.0), pile[1u64])
+    // What lies under and over the pile stays there.
+    assert t.place_of(under) == 0u64 && t.place_of(over) == 4u64
+    for k in 0..t.len() { assert t.place_of(t.painted(k).to_u32()) == k }
+    let gen = t.order_gen
+    t.restack([pile[2u64], pile[0u64], pile[1u64]])
+    std.test.assert_eq("nothing written", t.order_gen, gen)
+}
+
+test "order: marks that fade over a posed node keep each its own color" {
+    let t = ovel.core.Tree.new()
+    let card = t.add_node(NO, ovel.core.KIND_BOX, 0u16, 20.0, 20.0, 40.0, 30.0, PINK, 0u32)
+    let marks = t.add_marks(NO, 0u16, 4u64, 10.0, 10.0, 80.0, 60.0)
+    let list = t.marks_of(marks)
+    let _ = t.put_mark(list, 0u64, ovel.core.box_mark(10.0, 10.0, 20.0, 20.0, 0.0, 0xFF2020FFu32))
+    let _ = t.put_mark(list, 1u64, ovel.core.box_mark(40.0, 10.0, 20.0, 20.0, 0.0, 0x2020FFFFu32))
+    t.end_marks(marks, list)
+    t.set_pose(card, ovel.depth.Pose { turn_z: 20.0 })
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(120u32, 90u32, BLACK)
+    step(mut t, mut dl, mut fb)
+    for at in [0.5f32, 0.2, 1.0] {
+        t.set_opacity(marks, at)
+        step(mut t, mut dl, mut fb)
+    }
+}

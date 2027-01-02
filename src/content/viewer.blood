@@ -1,0 +1,1836 @@
+/// Ovel Viewer — to look at pictures and to work on them: one picture large
+/// over the dimmed page, a frame that cuts a part out of a picture, and the
+/// controls of a video. Ovel shows the pixels that it is given and has no
+/// decoder: the app brings each picture, and each frame of a video.
+namespace ovel.viewer
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// Not a number becomes 0.
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * clamp01(k) + 0.5).to_u32()) }
+
+fn between(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+/// `v` from `low` to `high`. Where rounding left less than no room it is `low`.
+fn held_in(v: f32, low: f32, high: f32) -> f32 { std.f32.max(std.f32.min(v, high), low) }
+
+fn is_press(key: u32) -> bool { key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE }
+
+/// `theme` for what lies on pictures: its darkest color for the ground and
+/// its lightest for the ink, in light looks too. A picture shows its own
+/// colors best on a dark ground.
+fn night(theme: ovel.visual.Theme) -> ovel.visual.Theme {
+    let (ground, ink) = if theme.is_dark() { (theme.bg, theme.text) } else { (theme.text, theme.bg) }
+    let (a, b) = (ovel.visual.lightness(theme.level()), ovel.visual.lightness(ground))
+    // An accent that is as dark as the ground could not be seen on it.
+    let clear = std.num.max(a, b) - std.num.min(a, b) > 500u32
+    ovel.visual.Theme {
+        bg: ground, surface: mix(ground, ink, 0.07), surface_alt: mix(ground, ink, 0.24), border: faded(ink, 0.16)
+        text: ink, text_muted: mix(ground, ink, 0.68)
+        accent: if clear { theme.level() } else { ink }, on_accent: if clear { theme.ink_on(theme.level()) } else { ground }
+        shadow: 0u32, action: 0u32, on_action: 0u32, thumb: 0u32, fill: 0u32, soft: 0u32, raised: 0u32, deep_shadow: 0u32, bare: false
+        ..theme
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct Area {
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+}
+
+fn Area.to(a: Area, b: Area, k: f32) -> Area { Area { x: between(a.x, b.x, k), y: between(a.y, b.y, k), w: between(a.w, b.w, k), h: between(a.h, b.h, k) } }
+
+fn Area.mid(a: Area) -> (f32, f32) { (a.x + 0.5 * a.w, a.y + 0.5 * a.h) }
+
+fn put(mut t: ovel.core.Tree, id: u32, a: Area) { let _ = t.set_rect(id, a.x, a.y, a.w, a.h) }
+
+/// Write `s` into a label, as wide as it then is, and say how wide.
+fn write(mut t: ovel.core.Tree, id: u32, s: str) -> f32 {
+    let i = id.to_u64()
+    let w = ovel.widgets.face_width(t, t.font_of(i), s)
+    t.set_text(id, s)
+    let _ = t.set_rect(id, t.x[i], t.y[i], w, t.h[i])
+    w
+}
+
+/// A square button with no fill, and the node for what is drawn on it.
+fn tool(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, side: f32, sign: f32, fill: u32) -> (u32, u32) {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, side, side, fill, theme.text)
+    t.set_radius(node, 100.0)
+    t.set_focusable(node, true)
+    let icon = t.add_node(node, ovel.core.KIND_PATH, layer, 0.5 * (side - sign), 0.5 * (side - sign), sign, sign, 0u32, theme.text)
+    t.set_paint_only(icon, true)
+    (node, icon)
+}
+
+/// Move a tool, and the sign that stays in its middle.
+fn put_tool(mut t: ovel.core.Tree, id: (u32, u32), x: f32, y: f32) {
+    let (a, b) = (id.0.to_u64(), id.1.to_u64())
+    t.move_to(id.0, x, y)
+    t.move_to(id.1, x + 0.5 * (t.w[a] - t.w[b]), y + 0.5 * (t.h[a] - t.h[b]))
+}
+
+// ------------------------------------------------------------------ image viewer
+
+const FLY_S: f32 = 0.34
+const SLIDE_S: f32 = 0.32
+const ZOOM_S: f32 = 0.24
+/// The bar over the picture, the strip under it, and what stays free beside it.
+const TOP: f32 = 22.0
+const FOOT: f32 = 29.0
+const SIDE: f32 = 4.0
+const THUMB: f32 = 18.0
+const PITCH: f32 = 21.0
+/// Between two pictures that slide.
+const APART: f32 = 12.0
+/// The part of the width that a swipe has to go for the next one to come.
+const ENOUGH: f32 = 0.15
+/// How near a double click comes, and how far a key moves a near picture.
+const CLOSER: f32 = 2.5
+const NUDGE: f32 = 24.0
+
+/// A picture for the viewer. `w` and `h` are its size in pixels: it may be
+/// given before its pixels are there, with `ovel.image.NO_IMAGE`.
+pub struct Photo {
+    image: u32
+    w: u32
+    h: u32
+    caption: str = ""
+    /// A small copy for the strip: a large picture is coarse at that size.
+    thumb: u32 = ovel.image.NO_IMAGE
+}
+
+@derive(Copy)
+struct Cell {
+    node: u32
+    pic: u32
+    item: u64
+}
+
+/// Where a picture is: how near, as the logarithm of its zoom, and how far
+/// its middle is from that of the stage.
+@derive(Copy)
+struct Stand {
+    size: f32 = 1.0
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// One picture large over the dimmed page, and the others in a strip.
+pub struct ImageViewer {
+    /// All of it. It is hidden while the viewer is closed.
+    node: u32
+    /// The window onto the picture: it takes the focus.
+    stage: u32
+    open: bool
+    now: u64
+    photos: Vec<Photo>
+    /// The nodes on the page that the pictures come out of.
+    homes: Vec<u32>
+    /// The one that shows, and the one that it takes the place of.
+    pics: [u32; 2]
+    wait: u32
+    all: u32
+    count: u32
+    caption: u32
+    close_tool: (u32, u32)
+    back: (u32, u32)
+    next: (u32, u32)
+    strip: u32
+    strip_layer: u16
+    mark: u32
+    cells: Vec<Cell>
+    touch: ovel.motion.Touch
+    look: ovel.visual.Theme
+    whole: Area
+    /// 0 in its place on the page, 1 on the stage.
+    fly: ovel.motion.Glide
+    home: Area
+    home_round: f32
+    has_home: bool
+    /// The node on the page that is hidden, as its picture is out.
+    hole: u32
+    hole_was: f32
+    near: ovel.motion.Glide
+    across: ovel.motion.Glide
+    along: ovel.motion.Glide
+    /// What the zoom keeps in place: a point from the middle of the stage,
+    /// and the part of the picture that is there.
+    pin: (f32, f32, f32, f32)
+    /// How far the picture is beside its place, which one is next to it, on
+    /// which side and how far off.
+    slide: ovel.motion.Glide
+    other: u64
+    way: f32
+    far: f32
+    left: Stand
+    press: (f32, f32)
+    grab: (f32, f32)
+    chosen: ovel.motion.Glide
+    roll: ovel.motion.Glide
+    rolled: f32
+    was_focused: u32
+}
+
+/// A viewer for `photos` over the rect at (`x`, `y`), most often all of the
+/// window. It is closed at first: `open` shows it. Add it after the page.
+pub fn image_viewer(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, photos: [Photo], x: f32, y: f32, w: f32, h: f32) -> ImageViewer {
+    let look = night(theme)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, 0u32)
+    let stage = t.add_node(node, ovel.core.KIND_SCROLL, layer, x, y, w, h, 0u32, 0u32)
+    t.set_radius(stage, theme.radius)
+    t.set_focusable(stage, true)
+    let inner = t.add_scroll_layer(stage)
+    let pics = [NO_NODE, NO_NODE]
+    for k in 0..2u64 {
+        pics[k] = t.add_node(stage, ovel.core.KIND_IMAGE, inner, x, y, 0.0, 0.0, 0u32, 0xFFFFFFFFu32)
+        t.set_fit(pics[k], ovel.image.FIT_COVER)
+    }
+    let wait = ovel.display.smooth_icon(mut t, stage, inner, ovel.icons.IMAGE, x, y, 20.0, look.text_muted)
+    t.set_paint_only(wait, true)
+    let all = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, 0u32)
+    t.set_paint_only(all, true)
+    t.set_group(all, true)
+    let count = ovel.widgets.label_in(mut t, all, layer, look, ovel.core.FONT_STRONG, "", x, y).node_id
+    let caption = ovel.widgets.label(mut t, all, layer, look, "", x, y).node_id
+    t.set_fg(caption, look.text_muted)
+    let close_tool = tool(mut t, all, layer, look, 16.0, 9.0, 0u32)
+    ovel.display.set_smooth_icon(mut t, close_tool.1, ovel.icons.CLOSE)
+    let back = tool(mut t, all, layer, look, 20.0, 10.0, faded(look.surface, 0.72))
+    ovel.display.set_smooth_icon(mut t, back.1, ovel.icons.CHEVRON_LEFT)
+    let next = tool(mut t, all, layer, look, 20.0, 10.0, faded(look.surface, 0.72))
+    ovel.display.set_smooth_icon(mut t, next.1, ovel.icons.CHEVRON_RIGHT)
+    let strip = t.add_node(all, ovel.core.KIND_SCROLL, layer, x, y, w, THUMB + 4.0, 0u32, 0u32)
+    let strip_layer = t.add_scroll_layer(strip)
+    let mark = t.add_node(strip, ovel.core.KIND_BOX, strip_layer, x, y, THUMB + 3.0, THUMB + 3.0, look.text, 0u32)
+    t.set_radius(mark, 4.5)
+    let touch = ovel.motion.touch(look)
+    for id in [close_tool.0, back.0, next.0] { touch.add(t, id) }
+    let v = ImageViewer {
+        node, stage, open: false, now: 0u64, photos: photos.to_vec(), homes: Vec.new<u32>(), pics, wait, all, count, caption, close_tool, back, next
+        strip, strip_layer, mark, cells: Vec.new<Cell>(), touch, look
+        whole: Area { x, y, w, h }, fly: ovel.motion.glide(0.0, FLY_S), home: Area { x, y, w, h }, home_round: 0.0, has_home: false, hole: NO_NODE, hole_was: 1.0
+        near: ovel.motion.glide(0.0, ZOOM_S), across: ovel.motion.glide(0.0, ZOOM_S), along: ovel.motion.glide(0.0, ZOOM_S), pin: (0.0, 0.0, 0.0, 0.0)
+        slide: ovel.motion.glide(0.0, SLIDE_S), other: photos.len(), way: 1.0, far: 0.0, left: Stand {}, press: (0.0, 0.0), grab: (0.0, 0.0)
+        chosen: ovel.motion.glide(0.0, SLIDE_S), roll: ovel.motion.glide(0.0, SLIDE_S), rolled: 0.0, was_focused: NO_NODE
+    }
+    v.set_rect(mut t, x, y, w, h)
+    t.set_visible(node, false)
+    v
+}
+
+/// The nodes on the page that show the pictures, one for each, `NO_NODE` for
+/// one that is not there: a picture comes out of its node and goes back into
+/// it. A node that cannot be seen at the time is passed over.
+pub fn ImageViewer.set_homes(mut v: ImageViewer, nodes: [u32]) { v.homes = nodes.to_vec() }
+
+/// Give picture `i` other pixels, as when they were loaded.
+pub fn ImageViewer.set_image(mut v: ImageViewer, mut t: ovel.core.Tree, i: u64, image: u32, thumb: u32, w: u32, h: u32) {
+    if i >= v.photos.len() { return }
+    v.photos[i] = Photo { image, thumb, w, h, ..v.photos[i].clone() }
+    for c in v.cells { if c.item == i { t.set_image(c.pic, v.thumb_of(i)) } }
+    v.show_images(mut t)
+    v.paint(mut t)
+}
+
+/// Be over another rect, as when the window changed its size.
+pub fn ImageViewer.set_rect(mut v: ImageViewer, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    let least = TOP + FOOT + 20.0
+    v.whole = Area { x, y, w: if w > least { w } else { least }, h: if h > least { h } else { least } }
+    let a = v.whole
+    put(mut t, v.node, a)
+    put(mut t, v.all, a)
+    let line = ovel.widgets.text_height(t, 1u64)
+    t.move_to(v.count, x + 8.0, y + 0.5 * (TOP - line))
+    put_tool(mut t, v.close_tool, x + a.w - 21.0, y + 3.0)
+    let (_, my) = v.room().mid()
+    put_tool(mut t, v.back, x + 8.0, my - 10.0)
+    put_tool(mut t, v.next, x + a.w - 28.0, my - 10.0)
+    v.build_strip(mut t)
+    v.near.jump(0.0)
+    v.slide.jump(0.0)
+    v.stand_in_bounds()
+    if v.photos.len() > 0u64 { v.tell(mut t) }
+    v.roll.jump(v.roll.goal)
+    v.paint(mut t)
+}
+
+/// The place for the picture.
+fn ImageViewer.room(v: ImageViewer) -> Area {
+    let a = v.whole
+    Area { x: a.x + SIDE, y: a.y + TOP, w: a.w - 2.0 * SIDE, h: a.h - TOP - (if v.photos.len() > 1u64 { FOOT } else { SIDE }) }
+}
+
+/// As many thumbnails as can be seen, and one more at each end: they show
+/// other pictures as the strip rolls, so thousands take no more nodes.
+fn ImageViewer.build_strip(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    let (n, a) = (v.photos.len(), v.whole)
+    t.set_visible(v.strip, n > 1u64)
+    for id in [v.back.0, v.next.0] { t.set_visible(id, n > 1u64) }
+    if n < 2u64 { return }
+    let wide = std.f32.min(n.to_f32() * PITCH - PITCH + THUMB + 4.0, a.w - 16.0)
+    let _ = t.set_rect(v.strip, a.x + 0.5 * (a.w - wide), a.y + a.h - THUMB - 8.0, wide, THUMB + 4.0)
+    let want = std.num.min((wide / PITCH).to_u64() + 3u64, n)
+    let from = t.len().to_u32()
+    while v.cells.len() < want {
+        let node = t.add_node(v.strip, ovel.core.KIND_BOX, v.strip_layer, 0.0, 0.0, THUMB, THUMB, v.look.bg, 0u32)
+        let pic = t.add_node(node, ovel.core.KIND_IMAGE, v.strip_layer, 0.0, 0.0, THUMB, THUMB, 0u32, 0xFFFFFFFFu32)
+        for id in [node, pic] { t.set_radius(id, 3.0) }
+        t.set_fit(pic, ovel.image.FIT_COVER)
+        t.set_paint_only(pic, true)
+        v.cells.push(Cell { node, pic, item: n })
+    }
+    // Those that a wider window adds go under what lies over the viewer.
+    t.paint_after(from, v.mark)
+    for k in 0..v.cells.len() {
+        v.cells[k] = Cell { item: n, ..v.cells[k] }
+        t.set_focusable(v.cells[k].node, k == v.now % v.cells.len())
+    }
+}
+
+fn ImageViewer.thumb_of(v: ImageViewer, i: u64) -> u32 { if v.photos[i].thumb != ovel.image.NO_IMAGE { v.photos[i].thumb } else { v.photos[i].image } }
+
+/// Picture `i` whole on the stage, as large as it fits.
+fn ImageViewer.fitted(v: ImageViewer, i: u64) -> (f32, f32) {
+    let (w, h) = (std.num.max(v.photos[i].w, 1u32).to_f32(), std.num.max(v.photos[i].h, 1u32).to_f32())
+    let r = v.room()
+    let k = std.f32.min(r.w / w, r.h / h)
+    (std.f32.max(w * k, 1.0), std.f32.max(h * k, 1.0))
+}
+
+pub fn ImageViewer.zoom(v: ImageViewer) -> f32 { v.near.goal.exp() }
+
+fn ImageViewer.is_near(v: ImageViewer) -> bool { v.near.goal > 0.001 }
+
+/// The largest zoom: a pixel of the picture is then two of the screen, and
+/// a small picture is four times as large.
+fn ImageViewer.nearest(v: ImageViewer, t: ovel.core.Tree) -> f32 { held_in(2.0 * v.photos[v.now].w.to_f32() / (v.fitted(v.now).0 * t.zoom), 4.0, 32.0) }
+
+/// A picture larger than the stage leaves no gap at its sides.
+fn ImageViewer.stand_in_bounds(mut v: ImageViewer) {
+    if v.photos.len() == 0u64 { return }
+    let ((w, h), r, z) = (v.fitted(v.now), v.room(), v.near.at.exp())
+    let (mx, my) = (std.f32.max(0.5 * (w * z - r.w), 0.0), std.f32.max(0.5 * (h * z - r.h), 0.0))
+    v.across.jump(held_in(v.across.at, -mx, mx))
+    v.along.jump(held_in(v.along.at, -my, my))
+}
+
+/// Zoom to `zoom`, 1 for the whole picture, around the point (`px`, `py`) of
+/// the screen: what is there stays there.
+pub fn ImageViewer.zoom_to(mut v: ImageViewer, t: ovel.core.Tree, zoom: f32, px: f32, py: f32) {
+    if !v.open || zoom != zoom { return }
+    let ((w, h), z, view) = (v.fitted(v.now), v.near.at.exp(), t.layer_view(t.layer_ids[v.node.to_u64()]))
+    let (mx, my) = v.room().mid()
+    let (x, y) = (px + view.dx - mx, py + view.dy - my)
+    v.pin = (x, y, (x - v.across.at) / (w * z), (y - v.along.at) / (h * z))
+    v.near.go(held_in(zoom, 1.0, v.nearest(t)).ln())
+}
+
+/// Zoom around the middle of the stage.
+fn ImageViewer.zoom_by(mut v: ImageViewer, t: ovel.core.Tree, k: f32) {
+    let ((mx, my), view) = (v.room().mid(), t.layer_view(t.layer_ids[v.node.to_u64()]))
+    v.zoom_to(t, v.zoom() * k, mx - view.dx, my - view.dy)
+}
+
+/// Where node `id` is for the viewer, and how round; `.None` when it is not seen.
+fn ImageViewer.find_home(v: ImageViewer, t: ovel.core.Tree, i: u64) -> Option<(u32, Area, f32)> {
+    if i >= v.homes.len() || v.homes[i].to_u64() >= t.len() || !t.shown(v.homes[i]) { return .None }
+    let id = v.homes[i]
+    let k = id.to_u64()
+    let (l, own) = (t.layer_view(t.layer_ids[k]), t.layer_view(t.layer_ids[v.node.to_u64()]))
+    let (x, y, w, h) = (t.x[k] - l.dx, t.y[k] - l.dy, t.w[k], t.h[k])
+    if w <= 0.0 || h <= 0.0 || x >= l.x1 || x + w <= l.x0 || y >= l.y1 || y + h <= l.y0 { return .None }
+    let a = Area { x: x + own.dx, y: y + own.dy, w, h }
+    if t.fit_of(id) == ovel.image.FIT_CONTAIN {
+        // The picture itself, without the free parts beside it.
+        let (pw, ph) = (std.num.max(v.photos[i].w, 1u32).to_f32(), std.num.max(v.photos[i].h, 1u32).to_f32())
+        let s = std.f32.min(w / pw, h / ph)
+        a = Area { x: a.x + 0.5 * (w - s * pw), y: a.y + 0.5 * (h - s * ph), w: s * pw, h: s * ph }
+    }
+    .Some((id, a, std.f32.max(t.radius[k], 0.0)))
+}
+
+/// The picture is out of its node on the page, so that one is hidden.
+fn ImageViewer.leave_home(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    let id = NO_NODE
+    v.has_home = false
+    if v.find_home(t, v.now) is .Some((node, a, round)) {
+        id = node
+        v.home = a
+        v.home_round = round
+        v.has_home = true
+    }
+    if id == v.hole { return }
+    v.fill_hole(mut t)
+    if id == NO_NODE { return }
+    v.hole = id
+    v.hole_was = t.opacity[id.to_u64()]
+    t.set_opacity(id, 0.0)
+}
+
+fn ImageViewer.fill_hole(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    if v.hole != NO_NODE { t.set_opacity(v.hole, v.hole_was) }
+    v.hole = NO_NODE
+}
+
+/// Show picture `i`: it grows out of its node on the page. The viewer takes
+/// the focus, and gives it back when it closes.
+pub fn ImageViewer.open(mut v: ImageViewer, mut t: ovel.core.Tree, mut st: ovel.input.InputState, i: u64) {
+    if i >= v.photos.len() || v.open { return }
+    v.open = true
+    v.was_focused = st.focused
+    v.fill_hole(mut t)
+    v.settle()
+    if v.cells.len() > 0u64 {
+        t.set_focusable(v.cells[v.now % v.cells.len()].node, false)
+        t.set_focusable(v.cells[i % v.cells.len()].node, true)
+    }
+    v.now = i
+    v.tell(mut t)
+    v.chosen.jump(i.to_f32())
+    v.roll.jump(v.roll.goal)
+    v.leave_home(mut t)
+    v.fly.go(1.0)
+    t.set_visible(v.node, true)
+    st.focus(v.stage)
+    v.paint(mut t)
+}
+
+/// The picture goes back into its node on the page.
+pub fn ImageViewer.close(mut v: ImageViewer, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if !v.open { return }
+    v.open = false
+    v.slide.jump(0.0)
+    v.other = v.photos.len()
+    v.leave_home(mut t)
+    v.fly.go(0.0)
+    // From one picture of the page to another, the focus went along.
+    let from_home = false
+    for id in v.homes { from_home = from_home || (id == v.was_focused && id != NO_NODE) }
+    st.focus(if from_home && v.has_home && t.can_focus(v.hole) { v.hole } else { v.was_focused })
+    v.paint(mut t)
+}
+
+/// Whole, in its place, with none beside it.
+fn ImageViewer.settle(mut v: ImageViewer) {
+    for g in [0u8, 1, 2, 3] {
+        if g == 0u8 { v.near.jump(0.0) } else if g == 1u8 { v.across.jump(0.0) } else if g == 2u8 { v.along.jump(0.0) } else { v.slide.jump(0.0) }
+    }
+    v.other = v.photos.len()
+}
+
+/// Turn to picture `i`; one past the end changes nothing.
+pub fn ImageViewer.go_to(mut v: ImageViewer, mut t: ovel.core.Tree, i: u64) {
+    if i >= v.photos.len() || i == v.now { return }
+    let side: f32 = if i > v.now { 1.0 } else { -1.0 }
+    let (r, z) = (v.room(), v.near.at.exp())
+    // A near picture has to go further to be out of sight.
+    v.left = Stand { size: z, x: v.across.at, y: v.along.at }
+    v.far = std.f32.max(r.w, 0.5 * (r.w + v.fitted(v.now).0 * z) + side * v.across.at) + APART
+    let from = v.slide.at + side * v.far
+    v.pics = [v.pics[1], v.pics[0]]
+    let was = v.now
+    v.now = i
+    v.settle()
+    v.other = was
+    v.way = -side
+    v.slide.jump(from)
+    v.slide.go(0.0)
+    if v.cells.len() > 0u64 {
+        t.set_focusable(v.cells[was % v.cells.len()].node, false)
+        t.set_focusable(v.cells[i % v.cells.len()].node, true)
+    }
+    v.chosen.go(i.to_f32())
+    v.tell(mut t)
+    if v.open { v.leave_home(mut t) }
+    v.paint(mut t)
+}
+
+/// What says which picture it is: the count, the caption, the arrows and
+/// where the strip rolls to.
+fn ImageViewer.tell(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    let (n, a) = (v.photos.len(), v.whole)
+    let count = write(mut t, v.count, "${v.now + 1u64} / ${n}")
+    let free = std.f32.max(a.w - 2.0 * std.f32.max(count + 14.0, 28.0), 0.0)
+    let s = ovel.widgets.ellipsized(t, v.photos[v.now].caption, free)
+    let w = write(mut t, v.caption, s)
+    t.move_to(v.caption, a.x + 0.5 * (a.w - w), a.y + 0.5 * (TOP - ovel.widgets.text_height(t, 1u64)))
+    t.set_fg(v.back.1, faded(v.look.text, if v.now == 0u64 { 0.35 } else { 1.0 }))
+    t.set_fg(v.next.1, faded(v.look.text, if v.now + 1u64 == n { 0.35 } else { 1.0 }))
+    v.roll_to((v.now.to_f32() + 0.5) * PITCH - 0.5 * t.w[v.strip.to_u64()])
+    v.show_images(mut t)
+}
+
+fn ImageViewer.roll_to(mut v: ImageViewer, to: f32) {
+    let most = v.photos.len().to_f32() * PITCH - PITCH + THUMB + 4.0 - std.f32.min(v.whole.w - 16.0, v.photos.len().to_f32() * PITCH - PITCH + THUMB + 4.0)
+    v.roll.go(held_in(to, 0.0, most))
+}
+
+fn ImageViewer.show_images(v: ImageViewer, mut t: ovel.core.Tree) {
+    let n = v.photos.len()
+    if v.now < n { t.set_image(v.pics[0], v.photos[v.now].image) }
+    if v.other < n { t.set_image(v.pics[1], v.photos[v.other].image) }
+    t.set_visible(v.wait, v.now < n && v.photos[v.now].image == ovel.image.NO_IMAGE)
+}
+
+/// Put all of it where it is now.
+fn ImageViewer.paint(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    let (n, p, r) = (v.photos.len(), v.fly.at, v.room())
+    if n == 0u64 { return }
+    let ((mx, my), (w, h), z) = (r.mid(), v.fitted(v.now), v.near.at.exp())
+    let goal = Area { x: mx + v.across.at + v.slide.at - 0.5 * w * z, y: my + v.along.at - 0.5 * h * z, w: w * z, h: h * z }
+    let round = v.look.radius
+    if p >= 1.0 || !v.has_home {
+        // Without a place on the page it fades, and comes a little nearer.
+        let k = 0.5 * (1.0 - p) * 0.08
+        put(mut t, v.pics[0], Area { x: goal.x + k * goal.w, y: goal.y + k * goal.h, w: goal.w * (1.0 - 2.0 * k), h: goal.h * (1.0 - 2.0 * k) })
+        t.set_opacity(v.pics[0], p)
+    } else {
+        put(mut t, v.pics[0], v.home.to(goal, p))
+        t.set_opacity(v.pics[0], 1.0)
+        round = between(v.home_round, round, p)
+    }
+    t.set_radius(v.pics[0], round)
+    t.set_visible(v.pics[0], true)
+    // The window onto the picture closes in as fast as the picture comes,
+    // so that it never cuts it on its way.
+    put(mut t, v.stage, v.whole.to(r, p))
+    let beside = v.other < n && v.slide.at != 0.0 && p >= 1.0
+    t.set_visible(v.pics[1], beside)
+    if beside {
+        let (ow, oh) = v.fitted(v.other)
+        let (sw, sh) = (ow * v.left.size, oh * v.left.size)
+        put(mut t, v.pics[1], Area { x: mx + v.left.x + v.slide.at + v.way * v.far - 0.5 * sw, y: my + v.left.y - 0.5 * sh, w: sw, h: sh })
+        t.set_opacity(v.pics[1], 1.0)
+        t.set_radius(v.pics[1], v.look.radius)
+    }
+    t.move_to(v.wait, mx - 10.0, my - 10.0)
+    t.set_bg(v.node, faded(v.look.bg, 0.96 * p))
+    t.set_opacity(v.all, clamp01(2.0 * p - 1.0))
+    v.paint_strip(mut t)
+}
+
+fn ImageViewer.paint_strip(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    let (n, many) = (v.photos.len(), v.cells.len())
+    if n < 2u64 { return }
+    if v.roll.at != v.rolled { t.scroll_layer(v.strip_layer, v.roll.at - v.rolled, 0.0) }
+    v.rolled = v.roll.at
+    let s = v.strip.to_u64()
+    let (x, y) = (t.x[s] + 2.0, t.y[s] + 2.0)
+    let first = (std.f32.max(v.roll.at - 2.0, 0.0) / PITCH).to_u64()
+    for i in first..std.num.min(first + many, n) {
+        let c = v.cells[i % many]
+        if c.item != i {
+            v.cells[i % many] = Cell { item: i, ..c }
+            for id in [c.node, c.pic] { t.move_to(id, x + i.to_f32() * PITCH, y) }
+            t.set_image(c.pic, v.thumb_of(i))
+        }
+        // It fades into its own ground, so that the mark does not show through.
+        t.set_opacity(c.pic, 0.5 + 0.5 * clamp01(1.0 - std.f32.abs(i.to_f32() - v.chosen.at)))
+    }
+    t.move_to(v.mark, x - 1.5 + v.chosen.at * PITCH, y - 1.5)
+}
+
+/// Move on by `dt_s`. False once all of it rests.
+pub fn ImageViewer.tick(mut v: ImageViewer, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let tints = v.touch.tick(mut t, dt_s)
+    if v.fly.rests() && v.near.rests() && v.across.rests() && v.along.rests() && v.slide.rests() && v.chosen.rests() && v.roll.rests() { return tints }
+    let moves = v.fly.step(dt_s)
+    if v.near.rests() {
+        for g in [v.across.step(dt_s), v.along.step(dt_s)] { moves = moves || g }
+    } else {
+        moves = v.near.step(dt_s) || moves
+        let ((w, h), z, (x, y, a, b)) = (v.fitted(v.now), v.near.at.exp(), v.pin)
+        v.across.jump(x - a * w * z)
+        v.along.jump(y - b * h * z)
+        v.stand_in_bounds()
+    }
+    for g in [v.slide.step(dt_s), v.chosen.step(dt_s), v.roll.step(dt_s)] { moves = moves || g }
+    v.paint(mut t)
+    if !v.open && v.fly.rests() {
+        v.fill_hole(mut t)
+        t.set_visible(v.node, false)
+        v.settle()
+    }
+    moves || tints
+}
+
+/// The pointer is over `node`.
+pub fn ImageViewer.on_hover(mut v: ImageViewer, t: ovel.core.Tree, node: u32) { v.touch.on_hover(t, node) }
+
+/// A press at (`px`, `py`) of the screen. True when it takes hold of the
+/// picture: give `stage` the pointer then, from `ovel.input.DRAG_START` on,
+/// and send what follows to `drag_to` and `drop`. The second press of a
+/// double click zooms in there, or back out.
+pub fn ImageViewer.on_press(mut v: ImageViewer, t: ovel.core.Tree, node: u32, px: f32, py: f32, clicks: u32) -> bool {
+    if !v.open || !ovel.cards.is_in(t, node, v.stage) { return false }
+    v.press = (px, py)
+    v.grab = if v.is_near() { (v.across.at, v.along.at) } else { (v.slide.at, 0.0) }
+    if clicks == 2u32 && node != v.stage { v.zoom_to(t, if v.is_near() { 1.0 } else { CLOSER }, px, py) }
+    true
+}
+
+/// The picture follows the pointer: a near one within its bounds, a whole
+/// one to the side, where the next one is.
+pub fn ImageViewer.drag_to(mut v: ImageViewer, mut t: ovel.core.Tree, px: f32, py: f32) {
+    if !v.open || px != px || py != py { return }
+    let (dx, dy) = (px - v.press.0, py - v.press.1)
+    if v.is_near() {
+        v.near.jump(v.near.goal)
+        v.across.jump(v.grab.0 + dx)
+        v.along.jump(v.grab.1 + dy)
+        v.stand_in_bounds()
+    } else {
+        let (n, x) = (v.photos.len(), v.grab.0 + dx)
+        let has = if x < 0.0 { v.now + 1u64 < n } else { v.now > 0u64 }
+        v.way = if x < 0.0 { 1.0 } else { -1.0 }
+        v.far = v.room().w + APART
+        v.left = Stand {}
+        v.other = if !has { n } else if x < 0.0 { v.now + 1u64 } else { v.now - 1u64 }
+        // At the ends it gives a little and holds.
+        v.slide.jump(if has { held_in(x, -v.far, v.far) } else { x / 4.0 })
+        v.show_images(mut t)
+    }
+    v.paint(mut t)
+}
+
+/// The pointer let go: a picture that went far enough makes room for the next.
+pub fn ImageViewer.drop(mut v: ImageViewer, mut t: ovel.core.Tree) {
+    if v.is_near() || v.slide.goal == 0.0 { return }
+    let gone = v.slide.at
+    if v.other < v.photos.len() && std.f32.abs(gone) > ENOUGH * v.room().w { v.go_to(mut t, v.other) } else { v.slide.go(0.0) }
+}
+
+/// The wheel turned by `dy` at (`px`, `py`): towards the user is further
+/// away, and over the strip it rolls. An open viewer takes every turn.
+pub fn ImageViewer.on_wheel(mut v: ImageViewer, t: ovel.core.Tree, px: f32, py: f32, dx: f32, dy: f32) -> bool {
+    if !v.open { return false }
+    if ovel.cards.is_in(t, ovel.input.hit_test(t, px, py), v.strip) {
+        v.roll_to(v.roll.goal + 2.0 * (dx + dy))
+    } else if dy == dy {
+        v.zoom_to(t, v.zoom() * (-0.018 * held_in(dy, -60.0, 60.0)).exp(), px, py)
+    }
+    true
+}
+
+/// An open viewer takes every click: one beside the picture closes it.
+pub fn ImageViewer.on_click(mut v: ImageViewer, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    if !v.open { return ovel.cards.is_in(t, node, v.node) }
+    if node == v.close_tool.0 || node == v.node || node == v.stage {
+        v.close(mut t, mut st)
+    } else if node == v.back.0 {
+        v.step(mut t, false)
+    } else if node == v.next.0 {
+        v.step(mut t, true)
+    } else {
+        for c in v.cells.clone() { if c.node == node { v.go_to(mut t, c.item) } }
+    }
+    true
+}
+
+fn ImageViewer.step(mut v: ImageViewer, mut t: ovel.core.Tree, on: bool) {
+    if on { v.go_to(mut t, v.now + 1u64) } else if v.now > 0u64 { v.go_to(mut t, v.now - 1u64) }
+}
+
+/// Escape closes. The arrows turn the pages, or move a near picture while it
+/// has the focus; Page Up and Page Down always turn, Home and End go to the
+/// ends. Plus, minus and 0 zoom, and so does Enter on the picture.
+pub fn ImageViewer.on_key(mut v: ImageViewer, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if !v.open { return false }
+    let on_strip = ovel.cards.is_in(t, st.focused, v.strip)
+    let back = key == ovel.input.KEY_LEFT || key == ovel.input.KEY_UP
+    let on = key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_DOWN
+    if key == ovel.input.KEY_ESCAPE {
+        v.close(mut t, mut st)
+        return true
+    } else if is_press(key) {
+        if st.focused == v.stage { v.zoom_by(t, if v.is_near() { 0.001 } else { CLOSER }) } else if !on_strip { return v.on_click(mut t, mut st, st.focused) }
+    } else if key == 43u32 || key == 61u32 {
+        v.zoom_by(t, 1.4)
+    } else if key == 45u32 {
+        v.zoom_by(t, 1.0 / 1.4)
+    } else if key == 48u32 {
+        v.zoom_by(t, 0.001)
+    } else if (back || on) && v.is_near() && st.focused == v.stage {
+        v.near.jump(v.near.goal)
+        v.nudge(key)
+    } else if back || key == ovel.input.KEY_PAGE_UP {
+        v.step(mut t, false)
+    } else if on || key == ovel.input.KEY_PAGE_DOWN {
+        v.step(mut t, true)
+    } else if key == ovel.input.KEY_HOME {
+        v.go_to(mut t, 0u64)
+    } else if key == ovel.input.KEY_END {
+        v.go_to(mut t, v.photos.len() - 1u64)
+    } else {
+        return false
+    }
+    if on_strip { st.focus(v.cells[v.now % v.cells.len()].node) }
+    true
+}
+
+/// An arrow looks further that way: the picture goes the other way.
+fn ImageViewer.nudge(mut v: ImageViewer, key: u32) {
+    let (gx, gy) = (v.across.goal, v.along.goal)
+    if key == ovel.input.KEY_LEFT { gx = gx + NUDGE } else if key == ovel.input.KEY_RIGHT { gx = gx - NUDGE } else if key == ovel.input.KEY_UP { gy = gy + NUDGE } else { gy = gy - NUDGE }
+    let ((w, h), r, z) = (v.fitted(v.now), v.room(), v.near.at.exp())
+    let (mx, my) = (std.f32.max(0.5 * (w * z - r.w), 0.0), std.f32.max(0.5 * (h * z - r.h), 0.0))
+    v.across.go(held_in(gx, -mx, mx))
+    v.along.go(held_in(gy, -my, my))
+}
+
+/// Tab while the viewer is open: the focus stays in it, and does not go to
+/// the page below. False when it is closed.
+pub fn ImageViewer.on_tab(v: ImageViewer, t: ovel.core.Tree, mut st: ovel.input.InputState, back: bool) -> bool {
+    if !v.open { return false }
+    for _ in 0..t.len() { if ovel.cards.is_in(t, st.tab_focus(t, back), v.node) { return true } }
+    true
+}
+
+// ------------------------------------------------------------------ crop tool
+
+/// The proportions that a frame can keep, in the order of their tabs.
+pub const FREE: u64 = 0u64
+pub const SQUARE: u64 = 1u64
+pub const PORTRAIT: u64 = 2u64
+pub const WIDE: u64 = 3u64
+const RATIOS: [f32; 4] = [0.0, 1.0, 0.8, 1.7777778]
+
+/// The handles: the sides, and after them the corners, which lie over them.
+const GRIPS: [(f32, f32); 8] = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+const ALL_OF_IT: u64 = 8u64
+const NOTHING: u64 = 9u64
+/// How far around an edge a handle is hit, and how thick it is drawn.
+const REACH: f32 = 6.0
+const THICK: f32 = 1.5
+const LEAST: f32 = 18.0
+const BAR: f32 = 22.0
+const EDGE: f32 = 7.0
+const MARKS: u64 = 24u64
+
+/// A part of a picture, in the picture's own pixels, and how many quarters
+/// of a turn to the right it is shown with.
+@derive(Copy, Eq, Show)
+pub struct CropRect {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+    turns: u32 = 0u32
+}
+
+/// A picture with a frame over it, for the part to keep.
+pub struct CropTool {
+    node: u32
+    pic: u32
+    marks: u32
+    /// The frame: it takes the focus, and moves as a whole.
+    frame: u32
+    grips: Vec<u32>
+    tabs: ovel.controls.Tabs
+    left: (u32, u32)
+    right: (u32, u32)
+    size: u32
+    touch: ovel.motion.Touch
+    look: ovel.visual.Theme
+    aspect: u64
+    turns: u32
+    /// The picture's own size, and its place on the screen.
+    w: f32
+    h: f32
+    stage: Area
+    /// The frame in pixels of the turned picture: where it is going, where
+    /// it came from, and how far it is on its way.
+    goal: Area
+    from: Area
+    way: ovel.motion.Glide
+    /// Units to a pixel once it has turned, and degrees.
+    scale: f32
+    angle: ovel.motion.Glide
+    held: ovel.motion.Glide
+    grip: u64
+    grab: (f32, f32)
+    before: Area
+}
+
+/// A crop tool for `image`, `iw` x `ih` pixels, in a box `w` x `h`. Under the
+/// picture are tabs for the proportions, of which the first is called `free`,
+/// two buttons that turn it, and the size of the part.
+pub fn crop_tool(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, image: u32, iw: u32, ih: u32, free: str, x: f32, y: f32, w: f32, h: f32) -> CropTool requires w > 40.0 && h > 60.0 {
+    let look = night(theme)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, 0u32)
+    let plate = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h - BAR, look.surface, 0u32)
+    t.set_radius(plate, std.f32.min(theme.card_corner(2.0 * theme.radius), 0.25 * h))
+    let stage = Area { x: x + EDGE, y: y + EDGE, w: w - 2.0 * EDGE, h: h - BAR - 2.0 * EDGE }
+    let (pw, ph) = (std.num.max(iw, 1u32).to_f32(), std.num.max(ih, 1u32).to_f32())
+    let s = std.f32.min(stage.w / pw, stage.h / ph)
+    let (mx, my) = stage.mid()
+    let pic = t.add_node(node, ovel.core.KIND_IMAGE, layer, mx - 0.5 * pw * s, my - 0.5 * ph * s, pw * s, ph * s, 0u32, 0xFFFFFFFFu32)
+    t.set_image(pic, image)
+    let marks = t.add_marks(node, layer, MARKS, x, y, w, h - BAR)
+    let frame = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, 0u32, 0u32)
+    t.set_focusable(frame, true)
+    let all = Area { x: 0.0, y: 0.0, w: pw, h: ph }
+    let low = y + h - BAR + 3.0
+    let tabs = ovel.controls.tabs(mut t, node, layer, theme, [free.clone(), "1:1", "4:5", "16:9"], x, low + 2.0, FREE)
+    tabs.animate()
+    for id in tabs.tabs { t.set_radius(id, std.f32.min(theme.radius, 4.0)) }
+    let left = tool(mut t, node, layer, theme, 18.0, 11.0, 0u32)
+    let right = tool(mut t, node, layer, theme, 18.0, 11.0, 0u32)
+    let end = tabs.tabs[3].to_u64()
+    put_tool(mut t, left, t.x[end] + t.w[end] + 6.0, low)
+    put_tool(mut t, right, t.x[end] + t.w[end] + 26.0, low)
+    t.set_path(left.1, turn_sign(11.0, true))
+    t.set_path(right.1, turn_sign(11.0, false))
+    let size = ovel.widgets.label(mut t, node, layer, theme, "", x, low + 0.5 * (19.0 - ovel.widgets.text_height(t, 1u64))).node_id
+    t.set_fg(size, theme.text_muted)
+    let touch = ovel.motion.touch(theme)
+    tabs.add_touch(t, mut touch)
+    for id in [left.0, right.0] { touch.add(t, id) }
+    let c = CropTool {
+        node, pic, marks, frame, grips: Vec.with_capacity<u32>(8u64), tabs, left, right, size, touch, look, aspect: FREE, turns: 0u32, w: pw, h: ph, stage
+        goal: all, from: all, way: ovel.motion.glide(1.0, 0.26), scale: s, angle: ovel.motion.glide(0.0, 0.36), held: ovel.motion.glide(0.0, 0.16)
+        grip: NOTHING, grab: (0.0, 0.0), before: all
+    }
+    for _ in 0..8u64 {
+        let g = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, 0.0, 0.0, 0u32, 0u32)
+        t.set_radius(g, 2.0)
+        t.set_focusable(g, true)
+        c.grips.push(g)
+    }
+    c.paint(mut t)
+    c
+}
+
+/// An arrow that goes three quarters of the way round.
+fn turn_sign(size: f32, mirrored: bool) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    let k = size / 16.0
+    // Short strokes, so that the left one can be the right one mirrored.
+    let (flip, at) = (if mirrored { -1.0f32 } else { 1.0 }, 8.0 * k)
+    let last = (0.0f32, 0.0f32)
+    for i in 0..=18u64 {
+        let (x, y) = ovel.path.on_circle(0.0, 0.0, 5.4 * k, 0.34 + 0.86 * i.to_f32() / 18.0)
+        if i > 0u64 { p.stroke(at + flip * last.0, at + last.1, at + flip * x, at + y, 1.4 * k, 0.25 * k) }
+        last = (x, y)
+    }
+    // Its head is a corner just outside the end of the round.
+    let (x, y) = (last.0 + 1.1 * k, last.1)
+    for (dx, dy) in [(0.0f32, -4.4f32), (-4.4, 0.0)] { p.stroke(at + flip * x, at + y, at + flip * (x + dx * k), at + y + dy * k, 1.4 * k, 0.7 * k) }
+    p
+}
+
+/// The size of the picture as it is turned.
+fn CropTool.turned(c: CropTool) -> (f32, f32) { if c.turns % 2u32 == 1u32 { (c.h, c.w) } else { (c.w, c.h) } }
+
+/// The part that is chosen. It is the one that the frame is on its way to.
+pub fn CropTool.rect(c: CropTool) -> CropRect {
+    let ((tw, th), a) = (c.turned(), c.goal)
+    let (w, h) = (held_in(a.w.round(), 1.0, tw), held_in(a.h.round(), 1.0, th))
+    let (x, y) = (held_in(a.x.round(), 0.0, tw - w), held_in(a.y.round(), 0.0, th - h))
+    // Turn it back, a quarter at a time.
+    let (a, high) = (Area { x, y, w, h }, if c.turns % 2u32 == 1u32 { c.h } else { c.w })
+    for _ in 0u32..c.turns {
+        a = Area { x: a.y, y: high - a.x - a.w, w: a.h, h: a.w }
+        high = if high == c.w { c.h } else { c.w }
+    }
+    CropRect { x: a.x.to_u32(), y: a.y.to_u32(), w: a.w.to_u32(), h: a.h.to_u32(), turns: c.turns }
+}
+
+/// The pixels of a part, turned as it says.
+pub struct Cut {
+    w: u32
+    h: u32
+    pixels: Vec<u32>
+}
+
+/// Cut `r` out of a picture of `w` x `h` `pixels`, as for a new image. What
+/// of it lies outside the picture is left out; with nothing left it is 0 x 0.
+pub fn cut_pixels(w: u32, h: u32, pixels: [u32], r: CropRect) -> Cut {
+    let (x, y) = (std.num.min(r.x, w), std.num.min(r.y, h))
+    let (cw, ch) = (std.num.min(r.w, w - x).to_u64(), std.num.min(r.h, h - y).to_u64())
+    let out = Vec.new<u32>()
+    if cw == 0u64 || ch == 0u64 || pixels.len() != w.to_u64() * h.to_u64() { return Cut { w: 0u32, h: 0u32, pixels: out } }
+    let turns = r.turns % 4u32
+    let (ow, oh) = if turns % 2u32 == 1u32 { (ch, cw) } else { (cw, ch) }
+    out.reserve(ow * oh)
+    let (left, top, wide) = (x.to_u64(), y.to_u64(), w.to_u64())
+    for j in 0..oh {
+        for i in 0..ow {
+            let (a, b) = if turns == 0u32 { (i, j) } else if turns == 1u32 { (j, ch - 1u64 - i) } else if turns == 2u32 { (cw - 1u64 - i, ch - 1u64 - j) } else { (cw - 1u64 - j, i) }
+            out.push(pixels[(top + b) * wide + left + a])
+        }
+    }
+    Cut { w: ow.to_u32(), h: oh.to_u32(), pixels: out }
+}
+
+/// Keep the proportions `aspect`, such as `SQUARE`: the frame becomes as
+/// large as it can be with them, about where it was.
+pub fn CropTool.set_aspect(mut c: CropTool, mut t: ovel.core.Tree, aspect: u64) {
+    if aspect > WIDE { return }
+    c.aspect = aspect
+    c.tabs.select(mut t, aspect)
+    if aspect != FREE { c.go(c.largest(c.goal)) }
+    c.paint(mut t)
+}
+
+/// The largest frame of the kept proportions with its middle near that of `a`.
+fn CropTool.largest(c: CropTool, a: Area) -> Area {
+    let ((tw, th), (mx, my), k) = (c.turned(), a.mid(), RATIOS[c.aspect])
+    let w = std.f32.min(tw, th * k)
+    let h = w / k
+    Area { x: held_in(mx - 0.5 * w, 0.0, tw - w), y: held_in(my - 0.5 * h, 0.0, th - h), w, h }
+}
+
+/// The frame sets out for `a`.
+fn CropTool.go(mut c: CropTool, a: Area) {
+    c.from = c.from.to(c.goal, c.way.at)
+    c.goal = a
+    c.way.jump(0.0)
+    c.way.go(1.0)
+}
+
+/// The frame is at `a` at once, as under the pointer.
+fn CropTool.be_at(mut c: CropTool, a: Area) {
+    c.goal = a
+    c.from = a
+    c.way.jump(1.0)
+}
+
+/// Turn the picture a quarter, to the right or to the left. The frame stays
+/// on what it was on, unless its proportions forbid it.
+pub fn CropTool.turn(mut c: CropTool, mut t: ovel.core.Tree, right: bool) {
+    let ((tw, th), a) = (c.turned(), c.goal)
+    let b = if right { Area { x: th - a.y - a.h, y: a.x, w: a.h, h: a.w } } else { Area { x: a.y, y: tw - a.x - a.w, w: a.h, h: a.w } }
+    c.turns = (c.turns + (if right { 1u32 } else { 3u32 })) % 4u32
+    c.be_at(if c.aspect == FREE { b } else { c.largest(b) })
+    c.scale = std.f32.min(c.stage.w / th, c.stage.h / tw)
+    c.angle.go(c.angle.goal + (if right { 90.0 } else { -90.0 }))
+    c.paint(mut t)
+}
+
+/// The frame where it is now, in units on the screen.
+fn CropTool.shown(c: CropTool) -> Area {
+    let (a, s, (tw, th), (mx, my)) = (c.from.to(c.goal, c.way.at), c.scale, c.turned(), c.stage.mid())
+    Area { x: mx + (a.x - 0.5 * tw) * s, y: my + (a.y - 0.5 * th) * s, w: a.w * s, h: a.h * s }
+}
+
+fn CropTool.paint(mut c: CropTool, mut t: ovel.core.Tree) {
+    if c.angle.at != 0.0 || t.pose_of(c.pic) is .Some(_) {
+        // On its way it is as large as the stage has room for it, so that no
+        // corner of it leaves the stage.
+        let turn = c.angle.at / 360.0 * ovel.path.TURN
+        let (a, b) = (std.f32.abs(turn.cos()), std.f32.abs(turn.sin()))
+        let scale = std.f32.min(c.stage.w / (c.w * a + c.h * b), c.stage.h / (c.w * b + c.h * a))
+        t.set_pose(c.pic, ovel.depth.Pose { turn_z: c.angle.at, scale: scale * c.w / t.w[c.pic.to_u64()] })
+    }
+    // The frame waits until the picture has turned.
+    let seen = if c.angle.rests() { 1.0 } else { clamp01(4.0 * c.angle.time / c.angle.secs - 3.0) }
+    let (a, s, (tw, th), (mx, my)) = (c.shown(), c.scale, c.turned(), c.stage.mid())
+    let (l, u, r, d) = (a.x, a.y, a.x + a.w, a.y + a.h)
+    let whole = Area { x: mx - 0.5 * tw * s, y: my - 0.5 * th * s, w: tw * s, h: th * s }
+    let (dim, ink) = (faded(c.look.bg, 0.66 * seen), faded(c.look.text, seen))
+    let list = t.marks_of(c.marks)
+    let n: u64 = 0u64
+    let draw = [
+        (whole.x, whole.y, whole.w, u - whole.y, dim), (whole.x, d, whole.w, whole.y + whole.h - d, dim)
+        (whole.x, u, l - whole.x, a.h, dim), (r, u, whole.x + whole.w - r, a.h, dim)
+    ]
+    let changed = false
+    for (x, y, w, h, color) in draw {
+        changed = put_box(mut t, list, n, x, y, w, h, color) || changed
+        n = n + 1u64
+    }
+    let thirds = faded(ink, 0.5 * c.held.at)
+    for k in [1.0f32, 2.0] {
+        changed = put_box(mut t, list, n, l + a.w * k / 3.0 - 0.25, u, 0.5, a.h, thirds) || changed
+        changed = put_box(mut t, list, n + 1u64, l, u + a.h * k / 3.0 - 0.25, a.w, 0.5, thirds) || changed
+        n = n + 2u64
+    }
+    let thin = faded(ink, 0.75)
+    for (x, y, w, h) in [(l, u - 0.5, a.w, 0.5f32), (l, d, a.w, 0.5), (l - 0.5, u, 0.5, a.h), (r, u, 0.5, a.h)] {
+        changed = put_box(mut t, list, n, x, y, w, h, thin) || changed
+        n = n + 1u64
+    }
+    let (arm_x, arm_y) = (std.f32.min(8.0, 0.34 * a.w), std.f32.min(8.0, 0.34 * a.h))
+    for i in 0..8u64 {
+        let (gx, gy) = GRIPS[i]
+        let (x, y) = (l + 0.5 * (gx + 1.0) * a.w, u + 0.5 * (gy + 1.0) * a.h)
+        let (ox, oy) = (if gx < 0.0 { x - THICK } else { x }, if gy < 0.0 { y - THICK } else { y })
+        if gx == 0.0 {
+            changed = put_box(mut t, list, n, x - 0.5 * arm_x, oy, arm_x, THICK, if a.w > 30.0 { ink } else { 0u32 }) || changed
+            n = n + 1u64
+        } else if gy == 0.0 {
+            changed = put_box(mut t, list, n, ox, y - 0.5 * arm_y, THICK, arm_y, if a.h > 30.0 { ink } else { 0u32 }) || changed
+            n = n + 1u64
+        } else {
+            changed = put_box(mut t, list, n, if gx < 0.0 { ox } else { x + THICK - arm_x }, oy, arm_x, THICK, ink) || changed
+            changed = put_box(mut t, list, n + 1u64, ox, if gy < 0.0 { oy } else { y + THICK - arm_y }, THICK, arm_y, ink) || changed
+            n = n + 2u64
+        }
+        // A side is hit all along, and its corners over it.
+        let (hw, hh) = (if gx == 0.0 { a.w } else { 2.0 * REACH }, if gy == 0.0 { a.h } else { 2.0 * REACH })
+        put(mut t, c.grips[i], Area { x: x - 0.5 * hw, y: y - 0.5 * hh, w: hw, h: hh })
+    }
+    if changed { t.end_marks(c.marks, list) }
+    put(mut t, c.frame, a)
+    let (p, q) = (c.node.to_u64(), c.right.0.to_u64())
+    let (cw, ch) = (std.f32.max(c.goal.w.round(), 1.0).to_u32(), std.f32.max(c.goal.h.round(), 1.0).to_u32())
+    let wide = write(mut t, c.size, "${cw} x ${ch}")
+    let x = t.x[p] + t.w[p] - wide
+    t.move_to(c.size, x, t.y[c.size.to_u64()])
+    t.set_visible(c.size, x > t.x[q] + t.w[q] + 2.0)
+}
+
+/// Put mark `k` if it differs, and say whether it did.
+fn put_box(mut t: ovel.core.Tree, list: u64, k: u64, x: f32, y: f32, w: f32, h: f32, color: u32) -> bool {
+    let m = if w > 0.0 && h > 0.0 && (color & 255u32) != 0u32 { ovel.core.box_mark(x, y, w, h, 0.0, color) } else { ovel.core.NO_MARK }
+    if t.mark_at(list, k) == m { return false }
+    t.put_mark(list, k, m)
+    true
+}
+
+pub fn CropTool.tick(mut c: CropTool, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let tints = c.touch.tick(mut t, dt_s)
+    let slides = c.tabs.tick(mut t, dt_s)
+    if c.way.rests() && c.angle.rests() && c.held.rests() { return tints || slides }
+    let moves = false
+    for m in [c.way.step(dt_s), c.angle.step(dt_s), c.held.step(dt_s)] { moves = moves || m }
+    // Once round is where it began.
+    if c.angle.rests() { c.angle.jump(c.turns.to_f32() * 90.0) }
+    c.paint(mut t)
+    moves || tints || slides
+}
+
+pub fn CropTool.on_hover(mut c: CropTool, t: ovel.core.Tree, node: u32) { c.touch.on_hover(t, node) }
+
+/// The pixel of the turned picture that is at (`px`, `py`) on the screen.
+fn CropTool.pixel_at(c: CropTool, t: ovel.core.Tree, px: f32, py: f32) -> (f32, f32) {
+    let (v, (tw, th), (mx, my), s) = (t.layer_view(t.layer_ids[c.node.to_u64()]), c.turned(), c.stage.mid(), c.scale)
+    ((px + v.dx - mx) / s + 0.5 * tw, (py + v.dy - my) / s + 0.5 * th)
+}
+
+/// Where handle `i` is, in pixels of the turned picture; the top left corner for the frame.
+fn CropTool.place_of(c: CropTool, i: u64) -> (f32, f32) {
+    let (gx, gy) = if i < 8u64 { GRIPS[i] } else { (-1.0f32, -1.0f32) }
+    (c.goal.x + 0.5 * (gx + 1.0) * c.goal.w, c.goal.y + 0.5 * (gy + 1.0) * c.goal.h)
+}
+
+fn CropTool.grip_of(c: CropTool, node: u32) -> u64 {
+    if node == c.frame { return ALL_OF_IT }
+    for i in 0..8u64 { if c.grips[i] == node { return i } }
+    NOTHING
+}
+
+/// A press at (`px`, `py`) of the screen. True when it takes hold of the
+/// frame or a handle: give the pointer to `node` then, and send what follows
+/// to `drag_to` and `drop`.
+pub fn CropTool.on_press(mut c: CropTool, t: ovel.core.Tree, node: u32, px: f32, py: f32) -> bool {
+    let i = c.grip_of(node)
+    if i == NOTHING || !c.angle.rests() { return false }
+    let a = c.goal
+    c.be_at(a)
+    c.grip = i
+    c.before = a
+    let ((x, y), (hx, hy)) = (c.pixel_at(t, px, py), c.place_of(i))
+    c.grab = (hx - x, hy - y)
+    c.held.go(1.0)
+    true
+}
+
+pub fn CropTool.drag_to(mut c: CropTool, mut t: ovel.core.Tree, px: f32, py: f32) {
+    if c.grip == NOTHING || px != px || py != py { return }
+    let (x, y) = c.pixel_at(t, px, py)
+    c.pull(c.grip, x + c.grab.0, y + c.grab.1)
+    c.paint(mut t)
+}
+
+/// The pointer let go.
+pub fn CropTool.drop(mut c: CropTool) {
+    c.grip = NOTHING
+    c.held.go(0.0)
+}
+
+/// The drag ends and does not count, as with Escape: the frame goes back.
+pub fn CropTool.cancel(mut c: CropTool) {
+    if c.grip == NOTHING { return }
+    c.go(c.before)
+    c.drop()
+}
+
+/// Bring handle `i`, or the whole frame, to (`x`, `y`) in pixels of the
+/// turned picture, as far as the picture and the proportions let it.
+fn CropTool.pull(mut c: CropTool, i: u64, x: f32, y: f32) {
+    let ((tw, th), a) = (c.turned(), c.goal)
+    if i == ALL_OF_IT {
+        c.be_at(Area { x: held_in(x, 0.0, tw - a.w), y: held_in(y, 0.0, th - a.h), ..a })
+        return
+    }
+    let ((gx, gy), k) = (GRIPS[i], RATIOS[c.aspect])
+    // What is across from the handle stays: an edge, or the middle.
+    let ax = if gx < 0.0 { a.x + a.w } else if gx > 0.0 { a.x } else { a.x + 0.5 * a.w }
+    let ay = if gy < 0.0 { a.y + a.h } else if gy > 0.0 { a.y } else { a.y + 0.5 * a.h }
+    let most_w = if gx < 0.0 { ax } else if gx > 0.0 { tw - ax } else { 2.0 * std.f32.min(ax, tw - ax) }
+    let most_h = if gy < 0.0 { ay } else if gy > 0.0 { th - ay } else { 2.0 * std.f32.min(ay, th - ay) }
+    let least = std.f32.max(LEAST / c.scale, 1.0)
+    let (w, h) = (if gx == 0.0 { a.w } else { (x - ax) * gx }, if gy == 0.0 { a.h } else { (y - ay) * gy })
+    if k == 0.0 {
+        if gx != 0.0 { w = std.f32.min(std.f32.max(w, least), most_w) }
+        if gy != 0.0 { h = std.f32.min(std.f32.max(h, least), most_h) }
+    } else {
+        let want = if gy == 0.0 { w } else if gx == 0.0 { h * k } else { std.f32.max(w, h * k) }
+        w = std.f32.min(std.f32.max(want, least * std.f32.max(k, 1.0)), std.f32.min(most_w, most_h * k))
+        h = w / k
+    }
+    c.be_at(Area { x: if gx < 0.0 { ax - w } else if gx > 0.0 { ax } else { ax - 0.5 * w }, y: if gy < 0.0 { ay - h } else if gy > 0.0 { ay } else { ay - 0.5 * h }, w, h })
+}
+
+pub fn CropTool.on_click(mut c: CropTool, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node == c.left.0 || node == c.right.0 {
+        c.turn(mut t, node == c.right.0)
+        return true
+    }
+    if c.tabs.on_click(mut t, node) {
+        c.set_aspect(mut t, c.tabs.selected)
+        return true
+    }
+    c.grip_of(node) != NOTHING
+}
+
+/// The arrows move the frame or the handle that has the focus by one unit
+/// of the screen, with Shift by ten; the tabs and the buttons have theirs.
+pub fn CropTool.on_key(mut c: CropTool, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    if is_press(key) && (st.focused == c.left.0 || st.focused == c.right.0) { return c.on_click(mut t, st.focused) }
+    if c.tabs.on_key(mut t, mut st, key) {
+        c.set_aspect(mut t, c.tabs.selected)
+        return true
+    }
+    let i = c.grip_of(st.focused)
+    if i == NOTHING || !c.angle.rests() { return false }
+    let far = std.f32.max((if (mods & ovel.input.MOD_SHIFT) != 0u8 { 10.0 } else { 1.0 }) / c.scale, 1.0)
+    let (dx, dy) = if key == ovel.input.KEY_LEFT { (-far, 0.0f32) } else if key == ovel.input.KEY_RIGHT { (far, 0.0f32) } else if key == ovel.input.KEY_UP { (0.0f32, -far) } else if key == ovel.input.KEY_DOWN { (0.0f32, far) } else { return false }
+    let (x, y) = c.place_of(i)
+    // With fixed proportions the larger way counts, so a corner that goes in
+    // along one side has to go in along the other too.
+    let k = RATIOS[c.aspect]
+    if i >= 4u64 && i < 8u64 && k > 0.0 {
+        let (gx, gy) = GRIPS[i]
+        let grow = if dx != 0.0 { dx * gx } else { dy * gy * k }
+        c.pull(i, x + gx * grow, y + gy * grow / k)
+    } else {
+        c.pull(i, x + dx, y + dy)
+    }
+    c.paint(mut t)
+    true
+}
+
+// ------------------------------------------------------------------ video controls
+
+/// Seconds without the pointer until the bar hides, and how far keys go.
+const REST_S: f32 = 2.6
+const SKIP_S: f32 = 5.0
+const PLATE_H: f32 = 37.0
+const AROUND: f32 = 7.0
+const LINE_H: f32 = 11.0
+const RAIL: f32 = 3.0
+const KNOB: f32 = 7.0
+const VOLUME_W: f32 = 36.0
+const ROW_H: f32 = 13.0
+/// Under a hundred hours, so that every time has room.
+const LONGEST: f32 = 359999.0
+
+pub const SPEEDS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+const SPEED_NAMES: [str; 6] = ["0.5x", "0.75x", "1x", "1.25x", "1.5x", "2x"]
+
+/// A chapter of a video: when it begins, in seconds, and its name.
+pub struct Chapter {
+    at: f32
+    name: str
+}
+
+/// What the user asked for. The controls show it at once; the app does it.
+@derive(Copy, Eq, Show)
+pub enum VideoAsk {
+    Play(bool)
+    /// To this second.
+    Seek(f32)
+    /// From 0 to 1.
+    Volume(f32)
+    Mute(bool)
+    Speed(f32)
+    Subtitles(bool)
+    FullScreen(bool)
+}
+
+fn kind_of(a: VideoAsk) -> u32 {
+    match a {
+        .Play(_) => 0u32
+        .Seek(_) => 1u32
+        .Volume(_) => 2u32
+        .Mute(_) => 3u32
+        .Speed(_) => 4u32
+        .Subtitles(_) => 5u32
+        .FullScreen(_) => 6u32
+    }
+}
+
+/// The controls of a video, over the frame that the app shows. They decode
+/// nothing and keep no time: see `video_controls`.
+pub struct VideoControls {
+    /// All of it: it takes the focus, and a click on it plays and pauses.
+    node: u32
+    frame: u32
+    bar: u32
+    line: u32
+    rail: u32
+    loaded: u32
+    played: u32
+    ticks: u32
+    knob: u32
+    play: ovel.player.PlayButton
+    sound: (u32, u32)
+    volume: ovel.controls.Slider
+    now: u32
+    total: u32
+    chapter: u32
+    speed: u32
+    words: (u32, u32)
+    full: (u32, u32)
+    bubble: u32
+    menu: u32
+    rows: Vec<u32>
+    touch: ovel.motion.Touch
+    look: ovel.visual.Theme
+    chapters: Vec<Chapter>
+    asks: Vec<VideoAsk>
+    length: f32
+    time: f32
+    ready: f32
+    loud: f32
+    muted: bool
+    pace: u64
+    has_words: bool
+    words_on: bool
+    is_full: bool
+    menu_open: bool
+    /// What the pointer drags: 0 nothing, 1 the time, 2 the volume.
+    drags: u8
+    /// The pointer is over the bar; where it is on the time line, if there.
+    over_bar: bool
+    shown: ovel.motion.Glide
+    swell: ovel.motion.Glide
+    idle: f32
+    /// The second and the chapter that are written out.
+    told: u64
+    told_chapter: u64
+    sign: u8
+    room: f32
+}
+
+/// Controls for a video of `length` seconds over the rect at (`x`, `y`).
+/// Ovel has no video decoder. The app decodes, gives each frame as an image
+/// with `set_frame` and the time with `set_time`, and does what `next_ask`
+/// says. With `subtitles` there is a button for them; the app shows the words.
+pub fn video_controls(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, length: f32, chapters: [Chapter], subtitles: bool, x: f32, y: f32, w: f32, h: f32) -> VideoControls {
+    let look = night(theme)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, look.bg, 0u32)
+    t.set_focusable(node, true)
+    let frame = t.add_node(node, ovel.core.KIND_IMAGE, layer, x, y, w, h, 0u32, 0xFFFFFFFFu32)
+    t.set_fit(frame, ovel.image.FIT_CONTAIN)
+    t.set_paint_only(frame, true)
+    let bar = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, PLATE_H, faded(look.bg, 0.8), 0u32)
+    t.set_radius(bar, std.f32.min(theme.card_corner(8.0), 10.0))
+    t.set_edge(bar, look.border)
+    t.set_group(bar, true)
+    let line = t.add_node(bar, ovel.core.KIND_BOX, layer, x, y, w, LINE_H, 0u32, 0u32)
+    t.set_radius(line, 2.0)
+    t.set_focusable(line, true)
+    let parts = [NO_NODE, NO_NODE, NO_NODE]
+    for k in 0..3u64 {
+        parts[k] = t.add_node(line, ovel.core.KIND_BOX, layer, x, y, 0.0, RAIL, [look.surface_alt, mix(look.bg, look.text, 0.46), look.accent][k], 0u32)
+        t.set_radius(parts[k], 100.0)
+        t.set_paint_only(parts[k], true)
+    }
+    let list = clean_chapters(chapters)
+    let ticks = t.add_marks(line, layer, list.len(), x, y, w, LINE_H)
+    let knob = t.add_node(line, ovel.core.KIND_BOX, layer, x, y, KNOB, KNOB, look.text, 0u32)
+    t.set_radius(knob, 100.0)
+    t.set_paint_only(knob, true)
+    let play = ovel.player.play_button(mut t, bar, layer, look, x, y, 18.0, false)
+    let sound = tool(mut t, bar, layer, look, 16.0, 11.0, 0u32)
+    let volume = ovel.controls.slider(mut t, bar, layer, look, x, y, VOLUME_W, 1.0)
+    let now = ovel.widgets.label(mut t, bar, layer, look, "", x, y).node_id
+    let total = ovel.widgets.label(mut t, bar, layer, look, "", x, y).node_id
+    let chapter = ovel.widgets.label(mut t, bar, layer, look, "", x, y).node_id
+    for id in [total, chapter] { t.set_fg(id, look.text_muted) }
+    let speed = t.add_node(bar, ovel.core.KIND_BUTTON, layer, x, y, ovel.widgets.text_width(t, "1.25x") + 4.0, 16.0, 0u32, look.text)
+    t.set_radius(speed, 100.0)
+    t.set_text(speed, "1x")
+    let words = tool(mut t, bar, layer, look, 16.0, 11.0, 0u32)
+    t.set_path(words.1, words_sign(11.0))
+    t.set_visible(words.0, subtitles)
+    let full = tool(mut t, bar, layer, look, 16.0, 11.0, 0u32)
+    t.set_path(full.1, full_sign(11.0, false))
+    let high = ovel.widgets.text_height(t, 1u64)
+    let bubble = t.add_node(node, ovel.core.KIND_BUTTON, layer, x, y, 0.0, high, look.text, look.bg)
+    t.set_radius(bubble, std.f32.min(theme.radius, 4.0))
+    t.set_paint_only(bubble, true)
+    t.set_focusable(bubble, false)
+    t.set_visible(bubble, false)
+    let menu = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, 34.0, SPEEDS.len().to_f32() * ROW_H + 6.0, mix(look.bg, look.text, 0.1), 0u32)
+    t.set_radius(menu, std.f32.min(theme.radius, 6.0) + 2.0)
+    t.set_edge(menu, look.border)
+    t.set_visible(menu, false)
+    let touch = ovel.motion.touch(look)
+    for id in [sound.0, speed, words.0, full.0] { touch.add(t, id) }
+    let rows = Vec.with_capacity<u32>(SPEEDS.len())
+    for i in 0..SPEEDS.len() {
+        let row = t.add_node(menu, ovel.core.KIND_BUTTON, layer, x, y, 28.0, ROW_H, 0u32, look.text_muted)
+        t.set_radius(row, std.f32.min(theme.radius, 6.0))
+        t.set_text(row, SPEED_NAMES[i])
+        touch.add(t, row)
+        rows.push(row)
+    }
+    let v = VideoControls {
+        node, frame, bar, line, rail: parts[0], loaded: parts[1], played: parts[2], ticks, knob, play, sound, volume, now, total, chapter, speed, words, full, bubble, menu, rows, touch, look
+        chapters: list, asks: Vec.new<VideoAsk>(), length: seconds(length), time: 0.0, ready: 0.0, loud: 1.0, muted: false, pace: 2u64
+        has_words: subtitles, words_on: false, is_full: false, menu_open: false, drags: 0u8, over_bar: false
+        shown: ovel.motion.glide(1.0, 0.22), swell: ovel.motion.glide(0.0, 0.14), idle: 0.0, told: 0u64, told_chapter: 0u64, sign: 9u8, room: 0.0
+    }
+    v.paint_rows(mut t)
+    v.show_sound(mut t)
+    v.set_rect(mut t, x, y, w, h)
+    v
+}
+
+/// A time that can be shown: not a number and less than nothing are 0.
+fn seconds(s: f32) -> f32 { if s > 0.0 { std.f32.min(s, LONGEST) } else { 0.0 } }
+
+/// The chapters in the order of their times, without those that have none.
+fn clean_chapters(list: [Chapter]) -> Vec<Chapter> {
+    let out = Vec.new<Chapter>()
+    for c in list {
+        if !(c.at >= 0.0) || c.at > LONGEST { continue }
+        let k = out.len()
+        while k > 0u64 && out[k - 1u64].at > c.at { k = k - 1u64 }
+        out.insert(k, c.clone()) ?? ()
+    }
+    out
+}
+
+/// A time as `4:07` or `1:04:07`.
+pub fn clock(s: f32) -> str {
+    let n = seconds(s).to_u64()
+    let (h, m, s) = (n / 3600u64, n / 60u64 % 60u64, n % 60u64)
+    let low = "${s / 10u64}${s % 10u64}"
+    if h == 0u64 { "${m}:${low}" } else { "${h}:${m / 10u64}${m % 10u64}:${low}" }
+}
+
+/// A loudspeaker: crossed out, or with one wave or two.
+fn sound_sign(size: f32, level: u8) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    let k = size / 16.0
+    p.comes_back()
+    for (x, y) in [(1.5f32, 10.3f32), (4.2, 10.3), (8.0, 13.5), (8.0, 2.5), (4.2, 5.7), (1.5, 5.7)] { p.point(x * k, y * k) }
+    p.close()
+    if level == 0u8 {
+        ovel.icons.lines(mut p, k, [(10.4, 6.0), (14.4, 10.0)])
+        ovel.icons.lines(mut p, k, [(14.4, 6.0), (10.4, 10.0)])
+    }
+    for i in 0u8..level {
+        let r = 3.0 + 2.9 * i.to_f32()
+        p.sector(8.3 * k, 8.0 * k, (r - 0.7) * k, (r + 0.7) * k, 0.12, 0.38)
+    }
+    p
+}
+
+/// A screen with two lines of words on it.
+fn words_sign(size: f32) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    let k = size / 16.0
+    p.comes_back()
+    ovel.icons.lines(mut p, k, [(2.0, 3.2), (14.0, 3.2)])
+    ovel.icons.lines(mut p, k, [(14.0, 4.6), (14.0, 11.4)])
+    ovel.icons.lines(mut p, k, [(14.0, 12.8), (2.0, 12.8)])
+    ovel.icons.lines(mut p, k, [(2.0, 11.4), (2.0, 4.6)])
+    for (a, b, y) in [(4.8f32, 6.6f32, 7.2f32), (9.0, 11.2, 7.2), (4.8, 8.6, 9.9), (11.0, 11.2, 9.9)] { ovel.icons.lines(mut p, k, [(a, y), (b, y)]) }
+    p
+}
+
+/// Four corners that point out, or in to leave the full screen.
+fn full_sign(size: f32, leave: bool) -> ovel.path.Path {
+    let p = ovel.path.Path.new()
+    let k = size / 16.0
+    p.comes_back()
+    for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        // The corner is at the outer end of both strokes, or at the inner one.
+        let (corner, end) = if leave { (2.2f32, 6.0f32) } else { (6.0f32, 2.4f32) }
+        let (cx, cy, ex, ey) = (8.0 + sx * corner, 8.0 + sy * corner, 8.0 + sx * end, 8.0 + sy * end)
+        p.stroke(cx * k, cy * k, ex * k, cy * k, 1.4 * k, 0.7 * k)
+        p.stroke(cx * k, cy * k, cx * k, ey * k, 1.4 * k, 0.7 * k)
+    }
+    p
+}
+
+/// Be over another rect, as in the full screen that the app made.
+pub fn VideoControls.set_rect(mut v: VideoControls, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    let (w, h) = (if w > 200.0 { w } else { 200.0 }, if h > 60.0 { h } else { 60.0 })
+    for id in [v.node, v.frame] { let _ = t.set_rect(id, x, y, w, h) }
+    let (bx, by, bw) = (x + AROUND, y + h - AROUND - PLATE_H, w - 2.0 * AROUND)
+    let _ = t.set_rect(v.bar, bx, by, bw, PLATE_H)
+    let (lx, lw) = (bx + 9.0, bw - 18.0)
+    let _ = t.set_rect(v.line, lx, by + 3.0, lw, LINE_H)
+    let _ = t.set_rect(v.rail, lx, by + 3.0 + 0.5 * (LINE_H - RAIL), lw, RAIL)
+    let _ = t.set_rect(v.ticks, lx, by + 3.0, lw, LINE_H)
+    let high = ovel.widgets.text_height(t, 1u64)
+    let row = by + 24.5
+    let (dx, dy) = (lx - 2.0 - t.x[v.play.node.to_u64()], row - 9.0 - t.y[v.play.node.to_u64()])
+    for id in [v.play.node, v.play.sign] { t.move_to(id, t.x[id.to_u64()] + dx, t.y[id.to_u64()] + dy) }
+    let pen = lx + 20.0
+    put_tool(mut t, v.sound, pen, row - 8.0)
+    pen = pen + 18.0
+    let wide = bw > 240.0
+    t.set_visible(v.volume.area, wide)
+    if wide {
+        t.move_to(v.volume.area, pen, row - 5.0)
+        v.volume.set(mut t, v.volume.value)
+        pen = pen + VOLUME_W + 5.0
+    }
+    for id in [v.now, v.total, v.chapter] { t.move_to(id, pen, row - 0.5 * high) }
+    let end = lx + lw + 2.0
+    put_tool(mut t, v.full, end - 16.0, row - 8.0)
+    end = end - 17.0
+    if v.has_words {
+        put_tool(mut t, v.words, end - 16.0, row - 8.0)
+        end = end - 17.0
+    }
+    let s = v.speed.to_u64()
+    end = end - t.w[s]
+    t.move_to(v.speed, end, row - 8.0)
+    v.room = end
+    let m = v.menu.to_u64()
+    let (mx, my) = (end + 0.5 * (t.w[s] - t.w[m]), by - 3.0 - t.h[m])
+    t.move_to(v.menu, mx, my)
+    for i in 0..v.rows.len() { t.move_to(v.rows[i], mx + 3.0, my + 3.0 + i.to_f32() * ROW_H) }
+    v.place_ticks(mut t)
+    v.show_total(mut t)
+}
+
+/// How long the video is, once the app knows.
+pub fn VideoControls.set_length(mut v: VideoControls, mut t: ovel.core.Tree, length: f32) {
+    v.length = seconds(length)
+    v.time = std.f32.min(v.time, v.length)
+    v.place_ticks(mut t)
+    v.show_total(mut t)
+}
+
+/// A cut in the time line where each chapter begins. One that would touch
+/// the cut before it is left out.
+fn VideoControls.place_ticks(v: VideoControls, mut t: ovel.core.Tree) {
+    let (k, list) = (v.line.to_u64(), t.marks_of(v.ticks))
+    let last = t.x[k]
+    for i in 0..v.chapters.len() {
+        let x = on_pixel(t, t.x[k] + t.w[k] * (if v.length > 0.0 { v.chapters[i].at / v.length } else { 0.0 }))
+        let fits = x > last + 3.0 && x < t.x[k] + t.w[k] - 3.0
+        t.put_mark(list, i, if fits { ovel.core.box_mark(x, t.y[k] + 0.5 * (LINE_H - RAIL) - 0.5, 1.0, RAIL + 1.0, 0.0, v.look.bg) } else { ovel.core.NO_MARK })
+        if fits { last = x }
+    }
+    t.end_marks(v.ticks, list)
+}
+
+fn on_pixel(t: ovel.core.Tree, x: f32) -> f32 { (x * t.zoom).round() / t.zoom }
+
+/// The length, beside room for a time as long as it, so that it stays where it is.
+fn VideoControls.show_total(mut v: VideoControls, mut t: ovel.core.Tree) {
+    let s = clock(v.length)
+    let wide = std.f32.max(ovel.widgets.text_width(t, s), ovel.widgets.text_width(t, if v.length < 600.0 { "0:00" } else { "00:00" }))
+    let w = write(mut t, v.total, "/ ${s}")
+    let (i, x) = (v.total.to_u64(), t.x[v.now.to_u64()] + wide - 1.0)
+    t.move_to(v.total, x, t.y[i])
+    t.move_to(v.chapter, x + w + 3.0, t.y[i])
+    t.set_visible(v.total, x + w < v.room)
+    v.follow(mut t, true)
+}
+
+/// Show `image` of `DrawList.images` as the frame: the app draws the video.
+pub fn VideoControls.set_frame(v: VideoControls, mut t: ovel.core.Tree, image: u32) { t.set_image(v.frame, image) }
+
+/// The video is at second `s`. Call it as the video plays: it writes only
+/// when the line moves by a pixel, and nothing while the bar is hidden. While
+/// the user drags the time, theirs is shown.
+pub fn VideoControls.set_time(mut v: VideoControls, mut t: ovel.core.Tree, s: f32) {
+    if v.drags == 1u8 { return }
+    v.time = std.f32.min(seconds(s), v.length)
+    v.follow(mut t, false)
+}
+
+/// The video is there up to second `s`.
+pub fn VideoControls.set_loaded(mut v: VideoControls, mut t: ovel.core.Tree, s: f32) {
+    v.ready = std.f32.min(seconds(s), v.length)
+    v.follow(mut t, false)
+}
+
+/// The chapter at second `s`; their number when it is before the first.
+fn VideoControls.chapter_at(v: VideoControls, s: f32) -> u64 {
+    let k = v.chapters.len()
+    while k > 0u64 && v.chapters[k - 1u64].at > s { k = k - 1u64 }
+    if k == 0u64 { v.chapters.len() } else { k - 1u64 }
+}
+
+/// The time line, and the words when `all` or when they changed.
+fn VideoControls.follow(mut v: VideoControls, mut t: ovel.core.Tree, all: bool) {
+    if v.shown.at <= 0.0 && !all { return }
+    let k = v.line.to_u64()
+    let (x, y, w) = (t.x[k], t.y[k], t.w[k])
+    let share = if v.length > 0.0 { v.time / v.length } else { 0.0 }
+    let (at, to) = (on_pixel(t, x + w * share), on_pixel(t, x + w * (if v.length > 0.0 { v.ready / v.length } else { 0.0 })))
+    let top = y + 0.5 * (LINE_H - RAIL)
+    let _ = t.set_rect(v.played, x, top, at - x, RAIL)
+    let _ = t.set_rect(v.loaded, x, top, to - x, RAIL)
+    let r = 0.5 * KNOB * (1.0 + 0.25 * v.swell.at)
+    let _ = t.set_rect(v.knob, held_in(at - r, x - 1.0, x + w + 1.0 - 2.0 * r), y + 0.5 * LINE_H - r, 2.0 * r, 2.0 * r)
+    let second = v.time.to_u64()
+    if all || second != v.told {
+        v.told = second
+        let _ = write(mut t, v.now, clock(v.time))
+    }
+    let c = v.chapter_at(v.time)
+    if all || c != v.told_chapter {
+        v.told_chapter = c
+        let free = v.room - t.x[v.chapter.to_u64()] - 4.0
+        let s = if c < v.chapters.len() && free > 24.0 { ovel.widgets.ellipsized(t, v.chapters[c].name, free) } else { "" }
+        let _ = write(mut t, v.chapter, s)
+    }
+}
+
+/// What the user asked for since the last time, one thing at a time. Of two
+/// wishes of a kind the last one counts, as while the time is dragged.
+pub fn VideoControls.next_ask(mut v: VideoControls) -> Option<VideoAsk> {
+    if v.asks.len() == 0u64 { return .None }
+    let a = v.asks[0]
+    let _ = v.asks.remove(0u64) ?? a
+    .Some(a)
+}
+
+fn VideoControls.ask(mut v: VideoControls, a: VideoAsk) {
+    for i in 0..v.asks.len() {
+        if kind_of(v.asks[i]) == kind_of(a) {
+            v.asks[i] = a
+            return
+        }
+    }
+    v.asks.push(a)
+}
+
+/// Show that it plays or not, as when it came to its end. The bar stays
+/// while it does not play.
+pub fn VideoControls.set_playing(mut v: VideoControls, mut t: ovel.core.Tree, on: bool) {
+    if on == v.play.on { return }
+    v.play.set(on)
+    v.wake(mut t)
+}
+
+pub fn VideoControls.is_playing(v: VideoControls) -> bool { v.play.on }
+
+/// Show a volume from 0 to 1, and whether the sound is off.
+pub fn VideoControls.set_volume(mut v: VideoControls, mut t: ovel.core.Tree, volume: f32, muted: bool) {
+    v.loud = clamp01(volume)
+    v.muted = muted
+    v.show_sound(mut t)
+}
+
+fn VideoControls.show_sound(mut v: VideoControls, mut t: ovel.core.Tree) {
+    let shown = if v.muted { 0.0 } else { v.loud }
+    v.volume.set(mut t, shown)
+    let sign: u8 = if shown <= 0.0 { 0u8 } else if shown < 0.5 { 1u8 } else { 2u8 }
+    if sign != v.sign { t.set_path(v.sound.1, sound_sign(11.0, sign)) }
+    v.sign = sign
+}
+
+/// Show speed `i` of `SPEEDS`; one past the end changes nothing.
+pub fn VideoControls.set_speed(mut v: VideoControls, mut t: ovel.core.Tree, i: u64) {
+    if i >= SPEEDS.len() { return }
+    v.pace = i
+    t.set_text(v.speed, SPEED_NAMES[i])
+    v.paint_rows(mut t)
+}
+
+fn VideoControls.paint_rows(v: VideoControls, mut t: ovel.core.Tree) {
+    for i in 0..v.rows.len() {
+        t.set_fg(v.rows[i], if i == v.pace { v.look.text } else { v.look.text_muted })
+        t.set_face(v.rows[i], if i == v.pace { ovel.core.FONT_STRONG } else { ovel.core.FONT_UI })
+        t.set_focusable(v.rows[i], i == v.pace)
+    }
+}
+
+pub fn VideoControls.set_subtitles(mut v: VideoControls, mut t: ovel.core.Tree, on: bool) {
+    v.words_on = on && v.has_words
+    t.set_bg(v.words.0, if v.words_on { v.look.accent } else { 0u32 })
+    t.set_fg(v.words.1, if v.words_on { v.look.accent_ink() } else { v.look.text })
+}
+
+/// Show that the video fills the screen or not. The app makes the window so,
+/// and gives the controls their new rect.
+pub fn VideoControls.set_full(mut v: VideoControls, mut t: ovel.core.Tree, on: bool) {
+    if on == v.is_full { return }
+    v.is_full = on
+    t.set_path(v.full.1, full_sign(11.0, on))
+}
+
+fn VideoControls.toggle_play(mut v: VideoControls) {
+    v.play.set(!v.play.on)
+    v.ask(.Play(v.play.on))
+}
+
+fn VideoControls.toggle_mute(mut v: VideoControls, mut t: ovel.core.Tree) {
+    // A sound that is turned all the way down comes back half loud.
+    if v.loud <= 0.0 {
+        v.turn_to(mut t, 0.5)
+        return
+    }
+    v.set_volume(mut t, v.loud, !v.muted)
+    v.ask(.Mute(v.muted))
+}
+
+/// The user set the volume: a sound that was off is on again.
+fn VideoControls.turn_to(mut v: VideoControls, mut t: ovel.core.Tree, volume: f32) {
+    if v.muted { v.ask(.Mute(false)) }
+    v.set_volume(mut t, volume, false)
+    v.ask(.Volume(v.loud))
+}
+
+fn VideoControls.toggle_words(mut v: VideoControls, mut t: ovel.core.Tree) {
+    if !v.has_words { return }
+    v.set_subtitles(mut t, !v.words_on)
+    v.ask(.Subtitles(v.words_on))
+}
+
+fn VideoControls.toggle_full(mut v: VideoControls, mut t: ovel.core.Tree) {
+    v.set_full(mut t, !v.is_full)
+    v.ask(.FullScreen(v.is_full))
+}
+
+fn VideoControls.seek(mut v: VideoControls, mut t: ovel.core.Tree, s: f32) {
+    v.time = std.f32.min(seconds(s), v.length)
+    v.ask(.Seek(v.time))
+    v.follow(mut t, false)
+}
+
+/// To the beginning of the next chapter, or of this one; a second time, or
+/// soon after it began, to the one before.
+fn VideoControls.skip_chapter(mut v: VideoControls, mut t: ovel.core.Tree, on: bool) {
+    let n = v.chapters.len()
+    let c = v.chapter_at(if on { v.time } else { v.time - 2.0 })
+    let to = if on { if c == n { 0u64 } else { c + 1u64 } } else { c }
+    if to < n { v.seek(mut t, v.chapters[to].at) } else if !on { v.seek(mut t, 0.0) }
+}
+
+fn VideoControls.open_menu(mut v: VideoControls, mut t: ovel.core.Tree, on: bool) {
+    v.menu_open = on
+    t.set_visible(v.menu, on)
+    if on { t.set_visible(v.bubble, false) }
+}
+
+/// The bar comes back, or stays for a while longer.
+fn VideoControls.wake(mut v: VideoControls, mut t: ovel.core.Tree) {
+    v.idle = 0.0
+    if v.shown.goal == 1.0 { return }
+    v.shown.go(1.0)
+    t.set_visible(v.bar, true)
+    v.follow(mut t, true)
+}
+
+/// Whether the bar is there or comes: the app may hide the pointer with it.
+pub fn VideoControls.is_awake(v: VideoControls) -> bool { v.shown.goal == 1.0 }
+
+/// The pointer is at (`px`, `py`) of the screen, over `node`: the bar comes,
+/// and over the time line a bubble says which time is there.
+pub fn VideoControls.on_move(mut v: VideoControls, mut t: ovel.core.Tree, node: u32, px: f32, py: f32) {
+    v.touch.on_hover(t, node)
+    if !ovel.cards.is_in(t, node, v.node) {
+        v.on_leave(mut t)
+        return
+    }
+    v.wake(mut t)
+    v.over_bar = ovel.cards.is_in(t, node, v.bar) || ovel.cards.is_in(t, node, v.menu)
+    v.point_at(mut t, px, ovel.cards.is_in(t, node, v.line) && !v.menu_open)
+}
+
+/// The pointer left the video.
+pub fn VideoControls.on_leave(mut v: VideoControls, mut t: ovel.core.Tree) {
+    v.touch.on_hover(t, NO_NODE)
+    v.over_bar = false
+    v.point_at(mut t, 0.0, false)
+}
+
+/// Where `px` of the screen is on the time line, from 0 to 1.
+fn VideoControls.share_at(v: VideoControls, t: ovel.core.Tree, px: f32) -> f32 {
+    let k = v.line.to_u64()
+    clamp01((px + t.layer_view(t.layer_ids[k]).dx - t.x[k]) / t.w[k])
+}
+
+fn VideoControls.point_at(mut v: VideoControls, mut t: ovel.core.Tree, px: f32, on: bool) {
+    v.swell.go(if on || v.drags == 1u8 { 1.0 } else { 0.0 })
+    t.set_visible(v.bubble, on && v.length > 0.0)
+    if !on || v.length <= 0.0 { return }
+    let (k, n) = (v.line.to_u64(), v.node.to_u64())
+    let share = v.share_at(t, px)
+    let c = v.chapter_at(share * v.length)
+    let time = clock(share * v.length)
+    let s = if c < v.chapters.len() { ovel.widgets.ellipsized(t, "${time}  ${v.chapters[c].name}", 0.6 * t.w[n]) } else { time }
+    let w = ovel.widgets.text_width(t, s) + 5.0
+    let high = ovel.widgets.text_height(t, 1u64) + 1.0
+    t.set_text(v.bubble, s)
+    let x = held_in(t.x[k] + share * t.w[k] - 0.5 * w, t.x[n] + AROUND, t.x[n] + t.w[n] - AROUND - w)
+    let _ = t.set_rect(v.bubble, x, t.y[v.bar.to_u64()] - high - 3.0, w, high)
+}
+
+/// A press at `px` of the screen. True on the time line and on the volume:
+/// give `node` the pointer then, with no distance, and send what follows to
+/// `drag_to` and `drop`.
+pub fn VideoControls.on_press(mut v: VideoControls, mut t: ovel.core.Tree, node: u32, px: f32) -> bool {
+    v.drags = if ovel.cards.is_in(t, node, v.line) { 1u8 } else if v.volume.owns(node) { 2u8 } else { 0u8 }
+    v.touch.on_press(t, node)
+    if v.drags == 0u8 { return false }
+    v.drag_to(mut t, px)
+    true
+}
+
+pub fn VideoControls.drag_to(mut v: VideoControls, mut t: ovel.core.Tree, px: f32) {
+    if v.drags == 0u8 || px != px { return }
+    v.wake(mut t)
+    if v.drags == 1u8 {
+        v.seek(mut t, v.share_at(t, px) * v.length)
+        v.point_at(mut t, px, true)
+    } else {
+        v.volume.drag_to(mut t, px)
+        v.turn_to(mut t, v.volume.value)
+    }
+}
+
+/// The pointer let go.
+pub fn VideoControls.drop(mut v: VideoControls, mut t: ovel.core.Tree) {
+    v.drags = 0u8
+    v.touch.on_release()
+    v.point_at(mut t, 0.0, false)
+}
+
+/// A click: a button does its work, and the picture plays and pauses. While
+/// the menu is open, one beside it only closes it.
+pub fn VideoControls.on_click(mut v: VideoControls, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    v.touch.on_release()
+    if !ovel.cards.is_in(t, node, v.node) { return false }
+    v.wake(mut t)
+    if v.menu_open {
+        for i in 0..v.rows.len() {
+            if v.rows[i] == node {
+                v.set_speed(mut t, i)
+                v.ask(.Speed(SPEEDS[i]))
+            }
+        }
+        if node == v.menu { return true }
+        v.open_menu(mut t, false)
+        if ovel.cards.is_in(t, st.focused, v.menu) { st.focus(v.speed) }
+        return true
+    }
+    if node == v.node || node == v.play.node || node == v.play.sign {
+        v.toggle_play()
+    } else if node == v.sound.0 {
+        v.toggle_mute(mut t)
+    } else if node == v.speed {
+        v.open_menu(mut t, true)
+    } else if node == v.words.0 {
+        v.toggle_words(mut t)
+    } else if node == v.full.0 {
+        v.toggle_full(mut t)
+    }
+    true
+}
+
+/// Keys for all of it while anything in it has the focus: Space plays and
+/// pauses, Left and Right go five seconds, Up and Down change the volume,
+/// Page Up and Page Down go by chapters, Home and End to the ends; M, C and F
+/// are for the sound, the subtitles and the full screen. On a button Enter
+/// and Space press it, and on the volume all arrows change it.
+pub fn VideoControls.on_key(mut v: VideoControls, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    if !ovel.cards.is_in(t, st.focused, v.node) { return false }
+    if v.menu_open { return v.on_menu_key(mut t, mut st, key) }
+    let (back, on) = (key == ovel.input.KEY_LEFT, key == ovel.input.KEY_RIGHT)
+    let letter = key | 32u32
+    if is_press(key) {
+        if st.focused == v.line { v.toggle_play() } else { let _ = v.on_click(mut t, mut st, if st.focused == v.volume.area { v.sound.0 } else { st.focused }) }
+        // The menu takes the focus to the speed that is chosen.
+        if v.menu_open { st.focus(v.rows[v.pace]) }
+    } else if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN || ((back || on) && st.focused == v.volume.area) {
+        let now = if v.muted { 0.0 } else { v.loud }
+        v.turn_to(mut t, now + (if key == ovel.input.KEY_UP || on { 0.05 } else { -0.05 }))
+    } else if back || on {
+        v.seek(mut t, v.time + (if on { SKIP_S } else { -SKIP_S }))
+    } else if key == ovel.input.KEY_HOME {
+        v.seek(mut t, 0.0)
+    } else if key == ovel.input.KEY_END {
+        v.seek(mut t, v.length)
+    } else if key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN {
+        v.skip_chapter(mut t, key == ovel.input.KEY_PAGE_DOWN)
+    } else if letter == 109u32 {
+        v.toggle_mute(mut t)
+    } else if letter == 99u32 && v.has_words {
+        v.toggle_words(mut t)
+    } else if letter == 102u32 {
+        v.toggle_full(mut t)
+    } else {
+        return false
+    }
+    v.wake(mut t)
+    true
+}
+
+/// In the menu the arrows go from speed to speed, Enter takes the one with
+/// the focus and Escape leaves it as it was.
+fn VideoControls.on_menu_key(mut v: VideoControls, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let n = v.rows.len()
+    let i: u64 = 0u64
+    while i < n && v.rows[i] != st.focused { i = i + 1u64 }
+    if key == ovel.input.KEY_ESCAPE {
+        v.open_menu(mut t, false)
+        st.focus(v.speed)
+    } else if is_press(key) {
+        let _ = v.on_click(mut t, mut st, if i < n { v.rows[i] } else { v.speed })
+    } else if ovel.glance.next_of(n, if i < n { i } else { v.pace }, key) is .Some(to) {
+        st.focus(v.rows[to])
+    } else {
+        return false
+    }
+    true
+}
+
+/// Let `dt_s` pass. True while something moves, and while the bar waits to
+/// hide: that takes frames and writes nothing. Then it is false until
+/// something happens; the app's own frames of the video go on.
+pub fn VideoControls.tick(mut v: VideoControls, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = v.play.tick(mut t, dt_s)
+    moves = v.touch.tick(mut t, dt_s) || moves
+    if !v.swell.rests() {
+        moves = v.swell.step(dt_s) || moves
+        v.follow(mut t, false)
+    }
+    if v.play.on && v.shown.goal == 1.0 && v.drags == 0u8 && !v.menu_open && !v.over_bar {
+        v.idle = v.idle + dt_s
+        if v.idle >= REST_S { v.shown.go(0.0) }
+        moves = true
+    }
+    if !v.shown.rests() {
+        moves = v.shown.step(dt_s) || moves
+        t.set_opacity(v.bar, v.shown.at)
+        // What is hidden is not hit, and is no stop for Tab.
+        if v.shown.at <= 0.0 { t.set_visible(v.bar, false) }
+    }
+    moves
+}

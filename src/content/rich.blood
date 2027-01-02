@@ -1,0 +1,3266 @@
+/// Ovel Rich — an editor of formatted text: paragraphs, headings, lists,
+/// quotes and code, with bold, links and the like inside a line. The text is
+/// a list of blocks. An edit touches one or a few of them, and only those are
+/// laid out again; only the blocks in view have nodes.
+namespace ovel.rich
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+const MONO: u64 = ovel.core.FONT_MONO
+
+// ------------------------------------------------------------------ blocks
+
+pub const PARAGRAPH: u8 = 0u8
+pub const HEADING: u8 = 1u8
+pub const BULLET: u8 = 2u8
+pub const NUMBER: u8 = 3u8
+pub const CHECK: u8 = 4u8
+pub const QUOTE: u8 = 5u8
+pub const CODE_BLOCK: u8 = 6u8
+pub const DIVIDER: u8 = 7u8
+
+/// Bits of `Span.style`. The first four are the `STYLE_` bits of an ink.
+pub const BOLD: u8 = ovel.core.STYLE_BOLD
+pub const ITALIC: u8 = ovel.core.STYLE_ITALIC
+pub const UNDERLINE: u8 = ovel.core.STYLE_UNDERLINE
+pub const STRIKE: u8 = ovel.core.STYLE_STRIKE
+pub const CODE: u8 = 16u8
+
+/// How deep a list goes, counted from 0.
+pub const DEEPEST: u8 = 6u8
+
+/// Bytes `[lo, hi)` of a block have `style`, and lead to the address `link`
+/// of `RichText.words`, 0 for none. The spans of a block are in order, do not
+/// touch one another when they say the same, and none is empty or says nothing:
+/// so two blocks that look the same are the same.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    lo: u32
+    hi: u32
+    style: u8
+    link: u32
+}
+
+/// One block. Its text has no line breaks, but for code. `level` is how deep
+/// an item is, and the size of a heading: 1 is large, and 2 to 6 are small.
+@derive(Eq, Show)
+pub struct Block {
+    kind: u8
+    level: u8
+    ticked: bool
+    /// What a numbered item counts to; worked out from the items before it.
+    num: u32
+    /// The language of code, in `RichText.words`.
+    lang: u32
+    text: Vec<u8>
+    spans: Vec<Span>
+}
+
+/// A place in the text: before byte `at` of block `block`.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    block: u64
+    at: u64
+}
+
+fn is_before(a: Spot, b: Spot) -> bool { a.block < b.block || (a.block == b.block && a.at < b.at) }
+
+fn new_block(kind: u8, level: u8) -> Block {
+    Block { kind, level, ticked: false, num: 0u32, lang: 0u32, text: Vec.new<u8>(), spans: Vec.new<Span>() }
+}
+
+pub fn is_list(kind: u8) -> bool { kind == BULLET || kind == NUMBER || kind == CHECK }
+
+/// Text of its own, which the text of another block can join.
+fn is_prose(kind: u8) -> bool { kind != CODE_BLOCK && kind != DIVIDER }
+
+/// Add `p` unless it says nothing; it joins the last one when both say the same.
+fn push_span(mut out: Vec<Span>, p: Span) {
+    if p.lo >= p.hi || (p.style == 0u8 && p.link == 0u32) { return }
+    let n = out.len()
+    if n > 0u64 && out[n - 1u64].hi == p.lo && out[n - 1u64].style == p.style && out[n - 1u64].link == p.link {
+        out[n - 1u64] = Span { hi: p.hi, ..out[n - 1u64] }
+    } else {
+        out.push(p)
+    }
+}
+
+/// Write `s` into the text at `at`, in `style` and with `link`.
+fn Block.put(mut b: Block, at: u64, s: [u8], style: u8, link: u32) {
+    let n = s.len()
+    if n == 0u64 { return }
+    let tail = b.text.len() - at
+    b.text.reserve(n)
+    for _ in 0..n { b.text.push(0u8) }
+    b.text.copy_within(at + n, at, tail)
+    for i in 0..n { b.text[at + i] = s[i] }
+    if b.kind == CODE_BLOCK { return }
+    let (from, by) = (at.to_u32(), n.to_u32())
+    let new = Span { lo: from, hi: from + by, style, link }
+    let out = Vec.with_capacity<Span>(b.spans.len() + 2u64)
+    let placed = false
+    for p in b.spans {
+        if p.hi <= from {
+            push_span(mut out, p)
+            continue
+        }
+        if !placed {
+            if p.lo < from { push_span(mut out, Span { hi: from, ..p }) }
+            push_span(mut out, new)
+            placed = true
+        }
+        push_span(mut out, Span { lo: std.num.max(p.lo, from) + by, hi: p.hi + by, ..p })
+    }
+    if !placed { push_span(mut out, new) }
+    b.spans = out
+}
+
+/// Take bytes `[lo, hi)` out.
+fn Block.cut(mut b: Block, lo: u64, hi: u64) {
+    if lo >= hi { return }
+    b.text.copy_within(lo, hi, b.text.len() - hi)
+    b.text.truncate(b.text.len() - (hi - lo))
+    if b.spans.len() == 0u64 { return }
+    let (from, to) = (lo.to_u32(), hi.to_u32())
+    let out = Vec.with_capacity<Span>(b.spans.len())
+    for p in b.spans { push_span(mut out, Span { lo: after_cut(p.lo, from, to), hi: after_cut(p.hi, from, to), ..p }) }
+    b.spans = out
+}
+
+fn after_cut(v: u32, lo: u32, hi: u32) -> u32 { if v <= lo { v } else if v >= hi { v - (hi - lo) } else { lo } }
+
+/// A block like this one with bytes `[lo, hi)` of its text.
+fn Block.part(b: Block, lo: u64, hi: u64) -> Block {
+    let out = Block { kind: b.kind, level: b.level, ticked: b.ticked, num: b.num, lang: b.lang, text: b.text.slice(lo, hi), spans: Vec.new<Span>() }
+    let (from, to) = (lo.to_u32(), hi.to_u32())
+    for p in b.spans {
+        let (a, z) = (std.num.max(p.lo, from), std.num.min(p.hi, to))
+        if a < z { push_span(mut out.spans, Span { lo: a - from, hi: z - from, ..p }) }
+    }
+    out
+}
+
+/// Put the text of `more` at the end.
+fn Block.add(mut b: Block, more: Block) {
+    let n = b.text.len().to_u32()
+    for c in more.text { b.text.push(c) }
+    if b.kind == CODE_BLOCK { return }
+    for p in more.spans { push_span(mut b.spans, Span { lo: p.lo + n, hi: p.hi + n, ..p }) }
+}
+
+/// Give bytes `[lo, hi)` the styles `on` and take `off` from them; `link`
+/// takes the place of theirs when there is one here.
+fn Block.restyle(mut b: Block, lo: u64, hi: u64, on: u8, off: u8, link: Option<u32>) {
+    if b.kind == CODE_BLOCK || lo >= hi { return }
+    let (from, to) = (lo.to_u32(), hi.to_u32())
+    let out = Vec.with_capacity<Span>(b.spans.len() + 2u64)
+    let at = 0u32
+    let n = b.text.len().to_u32()
+    // What has no style is a part like the others.
+    for k in 0..=b.spans.len() {
+        let last = k == b.spans.len()
+        let p = if last { Span { lo: n, hi: n, style: 0u8, link: 0u32 } } else { b.spans[k] }
+        for q in [Span { lo: at, hi: p.lo, style: 0u8, link: 0u32 }, p] {
+            push_span(mut out, Span { hi: std.num.min(q.hi, from), ..q })
+            let of = match link { .Some(l) => l, .None => q.link }
+            push_span(mut out, Span { lo: std.num.max(q.lo, from), hi: std.num.min(q.hi, to), style: (q.style | on) & (255u8 ^ off), link: of })
+            push_span(mut out, Span { lo: std.num.max(q.lo, to), ..q })
+        }
+        at = p.hi
+    }
+    b.spans = out
+}
+
+/// The styles that all of bytes `[lo, hi)` have.
+fn Block.common(b: Block, lo: u64, hi: u64) -> u8 {
+    let (at, to, all) = (lo.to_u32(), hi.to_u32(), 255u8)
+    for p in b.spans {
+        if p.hi <= at || p.lo >= to { continue }
+        if p.lo > at { return 0u8 }
+        all = all & p.style
+        at = p.hi
+    }
+    if at < to { 0u8 } else { all }
+}
+
+/// The span that byte `at` is in, and where what it is in ends: a span, or
+/// the room between two.
+fn Block.span_at(b: Block, at: u64) -> (Span, u64) {
+    let p = at.to_u32()
+    let (lo, hi) = (0u64, b.spans.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if b.spans[mid].hi <= p { lo = mid + 1u64 } else { hi = mid }
+    }
+    let none = Span { lo: p, hi: p, style: 0u8, link: 0u32 }
+    if lo == b.spans.len() { return (none, b.text.len()) }
+    let s = b.spans[lo]
+    if s.lo > p { (none, s.lo.to_u64()) } else { (s, s.hi.to_u64()) }
+}
+
+/// What is typed at `at` looks like the letter before it; a link ends with its last letter.
+fn Block.style_before(b: Block, at: u64) -> (u8, u32) {
+    if at == 0u64 { return (0u8, 0u32) }
+    let (s, end) = b.span_at(at - 1u64)
+    (s.style, if at < end { s.link } else { 0u32 })
+}
+
+/// Bytes of memory that a block takes in the history, near enough.
+fn Block.size(b: Block) -> u64 { 96u64 + b.text.len() + 16u64 * b.spans.len() }
+
+fn size_of(all: [Block]) -> u64 {
+    let n = 0u64
+    for b in all { n = n + b.size() }
+    n
+}
+
+// ------------------------------------------------------------------ the text and its history
+
+/// What a step is, so that typed letters join to one.
+const TYPED: u8 = 0u8
+const DELETED: u8 = 1u8
+const OTHER: u8 = 2u8
+
+/// The history keeps this many steps and bytes at most; the oldest go first.
+const MAX_STEPS: u64 = 400u64
+const MAX_HELD: u64 = 8388608u64
+
+const ALL: u64 = 18446744073709551615u64
+
+/// A step: the `now` blocks from `at` on stand where the `held` ones were.
+/// Taking it back changes the two, and so does making it again. So what
+/// undo brings back is what was there, whatever the step did.
+struct Step {
+    at: u64
+    now: u64
+    held: Vec<Block>
+    size: u64
+    cursor: Spot
+    anchor: Spot
+    to_cursor: Spot
+    to_anchor: Spot
+}
+
+/// Formatted text with a caret, a selection and a history, without a look.
+/// `RichEditor` shows one. There is always a block.
+pub struct RichText {
+    blocks: Vec<Block>
+    /// The addresses of links and the languages of code; the first is "".
+    words: Vec<str>
+    cursor: Spot
+    anchor: Spot
+    /// The style of what is typed next, when it is not that of the letter before.
+    typing: Option<u8>
+    steps: Vec<Step>
+    /// Steps that are done: undo goes back from here.
+    done: u64
+    /// Bytes that the steps hold.
+    held: u64
+    joins: u8
+    /// What an input method has not finished: `mark_len` bytes from `mark_at`
+    /// on. They are in the text and not in the history.
+    mark_at: Spot
+    mark_len: u64
+    /// Blocks before the first and after the last that changed since `take_changed`.
+    head: u64
+    tail: u64
+    changes: u64
+}
+
+/// The text of `markdown`, with the caret at its start.
+pub fn rich_text(markdown: str) -> RichText {
+    let start = Spot { block: 0u64, at: 0u64 }
+    let d = RichText {
+        blocks: Vec.new<Block>()
+        words: Vec.new<str>()
+        cursor: start
+        anchor: start
+        typing: .None
+        steps: Vec.new<Step>()
+        done: 0u64
+        held: 0u64
+        joins: OTHER
+        mark_at: start
+        mark_len: 0u64
+        head: 0u64
+        tail: 0u64
+        changes: 0u64
+    }
+    d.set_markdown(markdown)
+    d
+}
+
+/// Another text, with the caret at its start and nothing to undo.
+pub fn RichText.set_markdown(mut d: RichText, markdown: str) {
+    d.words.clear()
+    d.words.push("")
+    d.blocks = read_markdown(markdown, mut d.words)
+    if d.blocks.len() == 0u64 { d.blocks.push(new_block(PARAGRAPH, 0u8)) }
+    d.steps.clear()
+    d.done = 0u64
+    d.held = 0u64
+    d.joins = OTHER
+    d.typing = .None
+    d.mark_len = 0u64
+    d.cursor = Spot { block: 0u64, at: 0u64 }
+    d.anchor = d.cursor
+    d.head = 0u64
+    d.tail = 0u64
+    d.changes = d.changes + 1u64
+    let n = d.blocks.len()
+    d.renumber(0u64, n)
+}
+
+/// The whole text as Markdown, without what an input method has not finished.
+pub fn RichText.markdown(d: RichText) -> str {
+    if d.mark_len == 0u64 { return write_markdown(d.blocks, d.words) }
+    let all = d.blocks.clone()
+    all[d.mark_at.block].cut(d.mark_at.at, d.mark_at.at + d.mark_len)
+    write_markdown(all, d.words)
+}
+
+/// The number of `s` in the list of words, which it joins if it is new.
+fn word_id(mut words: Vec<str>, s: str) -> u32 {
+    for i in 0..words.len() { if words[i] == s { return i.to_u32() } }
+    words.push(s.clone())
+    (words.len() - 1u64).to_u32()
+}
+
+/// The two ends of the selection, in the order of the text.
+pub fn RichText.selection(d: RichText) -> (Spot, Spot) {
+    if is_before(d.cursor, d.anchor) { (d.cursor, d.anchor) } else { (d.anchor, d.cursor) }
+}
+
+fn RichText.end_of(d: RichText, block: u64) -> Spot { Spot { block, at: d.blocks[block].text.len() } }
+
+/// The blocks that changed since the last call: how many before them and how
+/// many after them are as they were. `.None` when none did.
+fn RichText.take_changed(mut d: RichText) -> Option<(u64, u64)> {
+    let (head, tail) = (d.head, d.tail)
+    d.head = ALL
+    d.tail = ALL
+    if head == ALL { .None } else { .Some((head, tail)) }
+}
+
+/// The `n` blocks from `at` on are new or changed.
+fn RichText.touch(mut d: RichText, at: u64, n: u64) {
+    d.head = std.num.min(d.head, at)
+    d.tail = std.num.min(d.tail, d.blocks.len() - at - n)
+    d.changes = d.changes + 1u64
+}
+
+/// Put `new` where the `n` blocks from `at` on are, and return those.
+fn RichText.swap_in(mut d: RichText, at: u64, n: u64, move new: Vec<Block>) -> Vec<Block> {
+    let after = Vec.with_capacity<Block>(d.blocks.len() - at - n)
+    while d.blocks.len() > at + n {
+        let .Some(b) = d.blocks.try_pop() else { break }
+        after.push(b)
+    }
+    let out = Vec.with_capacity<Block>(n)
+    while d.blocks.len() > at {
+        let .Some(b) = d.blocks.try_pop() else { break }
+        out.push(b)
+    }
+    out.reverse()
+    for b in move new { d.blocks.push(b) }
+    while after.len() > 0u64 {
+        let .Some(b) = after.try_pop() else { break }
+        d.blocks.push(b)
+    }
+    out
+}
+
+/// An edit of the `n` blocks from `at` on begins. They are kept as they are
+/// now, unless the edit goes on with the last step.
+fn RichText.begin(mut d: RichText, kind: u8, at: u64, n: u64) {
+    let k = d.done
+    if kind != OTHER && d.joins == kind && k > 0u64 && k == d.steps.len() && d.steps[k - 1u64].at == at && d.steps[k - 1u64].now == n { return }
+    // A new step drops those that were undone.
+    for i in k..d.steps.len() { d.held = d.held - d.steps[i].size }
+    d.steps.truncate(k)
+    let held = d.blocks.slice(at, at + n)
+    let size = size_of(held)
+    d.held = d.held + size
+    d.steps.push(Step { at, now: n, held, size, cursor: d.cursor, anchor: d.anchor, to_cursor: d.cursor, to_anchor: d.anchor })
+    let old = 0u64
+    let many = d.steps.len()
+    while old + 1u64 < many && (many - old > MAX_STEPS || d.held > MAX_HELD) {
+        d.held = d.held - d.steps[old].size
+        old = old + 1u64
+    }
+    if old > 0u64 { d.steps.drop_front(old) }
+    d.done = d.steps.len()
+}
+
+/// The edit is done: `now` blocks stand there, and the selection is this.
+/// `counts` is for an edit that can change the numbers of items.
+fn RichText.finish(mut d: RichText, now: u64, anchor: Spot, cursor: Spot, joins: u8, counts: bool) {
+    let k = d.done - 1u64
+    d.cursor = cursor
+    d.anchor = anchor
+    d.steps[k].now = now
+    d.steps[k].to_cursor = cursor
+    d.steps[k].to_anchor = anchor
+    d.joins = joins
+    d.typing = .None
+    let at = d.steps[k].at
+    d.touch(at, now)
+    if counts { d.renumber(at, at + now) }
+}
+
+/// Change what is there for what step `k` holds.
+fn RichText.turn(mut d: RichText, k: u64) {
+    let held = std.mem.take(mut d.steps[k].held)
+    let (at, was, n) = (d.steps[k].at, d.steps[k].now, held.len())
+    let out = d.swap_in(at, was, move held)
+    let size = size_of(out)
+    d.held = d.held + size - d.steps[k].size
+    d.steps[k].size = size
+    d.steps[k].held = out
+    d.steps[k].now = n
+    d.joins = OTHER
+    d.typing = .None
+    d.touch(at, n)
+    d.renumber(at, at + n)
+}
+
+/// Take the last step back. False when there is none.
+pub fn RichText.undo(mut d: RichText) -> bool {
+    d.clear_marked()
+    if d.done == 0u64 { return false }
+    d.done = d.done - 1u64
+    let k = d.done
+    d.turn(k)
+    d.cursor = d.steps[k].cursor
+    d.anchor = d.steps[k].anchor
+    true
+}
+
+/// Make the last undone step again.
+pub fn RichText.redo(mut d: RichText) -> bool {
+    d.clear_marked()
+    if d.done == d.steps.len() { return false }
+    let k = d.done
+    d.done = k + 1u64
+    d.turn(k)
+    d.cursor = d.steps[k].to_cursor
+    d.anchor = d.steps[k].to_anchor
+    true
+}
+
+/// Count the items of the lists that blocks `[from, to)` are in or lie
+/// before. A number goes on past items that are deeper, and begins again
+/// after any other block.
+fn RichText.renumber(mut d: RichText, from: u64, to: u64) {
+    let i = from
+    while i > 0u64 && is_list(d.blocks[i - 1u64].kind) { i = i - 1u64 }
+    let counts = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    while i < d.blocks.len() {
+        let (kind, level) = (d.blocks[i].kind, d.blocks[i].level.to_u64())
+        if !is_list(kind) {
+            if i >= to { return }
+            for k in 0..counts.len() { counts[k] = 0u32 }
+            d.blocks[i].num = 0u32
+            i = i + 1u64
+            continue
+        }
+        counts[level] = if kind == NUMBER { counts[level] + 1u32 } else { 0u32 }
+        for k in level + 1u64..counts.len() { counts[k] = 0u32 }
+        d.blocks[i].num = counts[level]
+        i = i + 1u64
+    }
+}
+
+// ------------------------------------------------------------------ the caret
+
+/// The nearest place in the text, never inside of a character.
+fn RichText.fit(d: RichText, p: Spot) -> Spot {
+    if p.block >= d.blocks.len() { return d.end_of(d.blocks.len() - 1u64) }
+    let b = d.blocks[p.block].text
+    let at = std.num.min(p.at, b.len())
+    while at > 0u64 && at < b.len() && !ovel.text.starts_char(b[at]) { at = at - 1u64 }
+    Spot { block: p.block, at }
+}
+
+/// Put the caret at `p`; with `extend` the other end of the selection stays.
+pub fn RichText.go(mut d: RichText, p: Spot, extend: bool) {
+    let to = p
+    // `p` counts what an input method has not finished, which goes away.
+    if d.mark_len > 0u64 && p.block == d.mark_at.block && p.at > d.mark_at.at { to = Spot { at: std.num.max(p.at, d.mark_at.at + d.mark_len) - d.mark_len, ..p } }
+    d.clear_marked()
+    d.cursor = d.fit(to)
+    if !extend { d.anchor = d.cursor }
+    d.joins = OTHER
+    d.typing = .None
+}
+
+/// One character, or with `word` one word, back from `p`; from the start of
+/// a block to the end of the one before.
+fn RichText.back_from(d: RichText, p: Spot, word: bool) -> Spot {
+    if p.at == 0u64 { return if p.block == 0u64 { p } else { d.end_of(p.block - 1u64) } }
+    let b = d.blocks[p.block].text
+    Spot { at: if word { ovel.text.word_before(b, p.at) } else { ovel.text.prev_char(b, p.at) }, ..p }
+}
+
+fn RichText.on_from(d: RichText, p: Spot, word: bool) -> Spot {
+    let b = d.blocks[p.block].text
+    if p.at >= b.len() { return if p.block + 1u64 == d.blocks.len() { p } else { Spot { block: p.block + 1u64, at: 0u64 } } }
+    Spot { at: if word { ovel.text.word_after(b, p.at) } else { ovel.text.next_char(b, p.at) }, ..p }
+}
+
+pub fn RichText.select_all(mut d: RichText) {
+    d.go(Spot { block: 0u64, at: 0u64 }, false)
+    d.go(Spot { block: ALL, at: 0u64 }, true)
+}
+
+/// The style and the link of what is typed next.
+fn RichText.style_now(d: RichText) -> (u8, u32) {
+    let (a, b) = d.selection()
+    // Over a selection, those of its first letter.
+    let (style, link) = d.blocks[a.block].style_before(if a == b { a.at } else { std.num.min(a.at + 1u64, d.blocks[a.block].text.len()) })
+    if d.typing is .Some(s) { return (s, link) }
+    (style, link)
+}
+
+/// The styles of all that is selected, or of what is typed next.
+pub fn RichText.style_here(d: RichText) -> u8 {
+    let (a, b) = d.selection()
+    if a == b { return d.style_now().0 }
+    let (all, any) = (255u8, false)
+    for i in a.block..=b.block {
+        let (lo, hi) = d.within(i)
+        if lo == hi || !is_prose(d.blocks[i].kind) { continue }
+        all = all & d.blocks[i].common(lo, hi)
+        any = true
+    }
+    if any { all } else { 0u8 }
+}
+
+/// The selected bytes of block `i`, which the selection reaches.
+fn RichText.within(d: RichText, i: u64) -> (u64, u64) {
+    let (a, b) = d.selection()
+    (if i == a.block { a.at } else { 0u64 }, if i == b.block { b.at } else { d.blocks[i].text.len() })
+}
+
+/// The first and the last block that a change of blocks is for. A selection
+/// that ends at the start of a block does not mean that one.
+fn RichText.chosen(d: RichText) -> (u64, u64) {
+    let (a, b) = d.selection()
+    (a.block, if b.at == 0u64 && b.block > a.block && d.blocks[b.block].kind != DIVIDER { b.block - 1u64 } else { b.block })
+}
+
+/// The kind of all the blocks that the selection is in, and the level of the
+/// first; `.None` when they differ.
+pub fn RichText.kind_here(d: RichText) -> Option<(u8, u8)> {
+    let (from, to) = d.chosen()
+    let first = d.blocks[from].kind
+    for i in from..=to { if d.blocks[i].kind != first { return .None } }
+    .Some((first, d.blocks[from].level))
+}
+
+// ------------------------------------------------------------------ edits
+
+/// `s` without what a text cannot hold: `\r\n` and `\r` are line breaks,
+/// other control characters go away, and a tab is a space but in code.
+fn cleaned(s: [u8], code: bool) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == 13u8 {
+            if i + 1u64 == s.len() || s[i + 1u64] != 10u8 { out.push(10u8) }
+        } else if c == 9u8 {
+            out.push(if code { c } else { 32u8 })
+        } else if c == 10u8 || (c >= 32u8 && c != 127u8) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Take what is from `a` to `b` out of blocks that `begin` has kept. Returns
+/// where the caret is then, and how many blocks are left of those.
+fn RichText.take_out(mut d: RichText, a: Spot, b: Spot) -> (Spot, u64) {
+    if a.block == b.block {
+        d.blocks[a.block].cut(a.at, b.at)
+        return (a, 1u64)
+    }
+    let n = d.blocks[b.block].text.len()
+    let last = d.blocks[b.block].part(b.at, n)
+    let first = d.blocks[a.block].part(0u64, a.at)
+    let new = Vec.with_capacity<Block>(2u64)
+    if first.kind == DIVIDER {
+        new.push(if last.kind == DIVIDER { new_block(PARAGRAPH, 0u8) } else { last })
+    } else if last.kind == CODE_BLOCK && first.kind != CODE_BLOCK && last.text.len() > 0u64 {
+        // Code does not join a line of text: it stays on its own.
+        if first.text.len() > 0u64 { new.push(first) }
+        new.push(last)
+    } else {
+        first.add(last)
+        new.push(first)
+    }
+    let left = new.len()
+    let _ = d.swap_in(a.block, b.block - a.block + 1u64, move new)
+    (a, left)
+}
+
+/// A caret on a line between two blocks writes under it.
+fn RichText.off_divider(mut d: RichText) {
+    let i = d.cursor.block
+    if d.cursor != d.anchor || d.blocks[i].kind != DIVIDER { return }
+    d.begin(OTHER, i, 1u64)
+    d.blocks.insert(i + 1u64, new_block(PARAGRAPH, 0u8)) ?? ()
+    let p = Spot { block: i + 1u64, at: 0u64 }
+    d.finish(2u64, p, p, OTHER, true)
+}
+
+/// Put `s`, which has no line break unless it goes into code, in the place of
+/// the selection, as what is typed or as a step of its own.
+fn RichText.write(mut d: RichText, kind: u8, s: [u8]) {
+    d.off_divider()
+    let (style, link) = d.style_now()
+    let (a, b) = d.selection()
+    if a == b && s.len() == 0u64 { return }
+    if a == b { d.begin(kind, a.block, 1u64) } else { d.begin(OTHER, a.block, b.block - a.block + 1u64) }
+    let (p, left) = if a == b { (a, 1u64) } else { d.take_out(a, b) }
+    // Nothing can be written on a divider that is left.
+    d.blocks[p.block].put(p.at, s, style, link)
+    let end = Spot { at: p.at + s.len(), ..p }
+    d.finish(left, end, end, kind, a.block != b.block)
+}
+
+/// Type `s` over the selection. Letters join to words in the history. A
+/// short form at the start of a paragraph, such as `# ` or `- `, makes it what
+/// it stands for, as a step of its own.
+pub fn RichText.type_text(mut d: RichText, s: str) {
+    d.clear_marked()
+    let (a, _) = d.selection()
+    let new = cleaned(s, d.blocks[a.block].kind == CODE_BLOCK)
+    if new.len() == 0u64 { return }
+    if new.contains(10u8) {
+        d.insert_plain(s)
+        return
+    }
+    // A letter after a space begins a word, and a step.
+    let keep = d.typing
+    if d.cursor.at > 0u64 && d.blocks[d.cursor.block].text[std.num.min(d.cursor.at, d.blocks[d.cursor.block].text.len()) - 1u64] == 32u8 && new[0] != 32u8 { d.joins = OTHER }
+    d.typing = keep
+    d.write(TYPED, new)
+    d.shape()
+}
+
+/// So that bytes can be held against words.
+fn same(a: [u8], b: [u8]) -> bool { a == b }
+
+/// What `head`, typed at the start of a block of `kind`, stands for: the
+/// kind, the level and whether it is ticked.
+fn short_form(head: [u8], kind: u8) -> Option<(u8, u8, bool)> {
+    if kind == PARAGRAPH || kind == BULLET {
+        if same(head, "[] ") || same(head, "[ ] ") { return .Some((CHECK, 0u8, false)) }
+        if same(head, "[x] ") { return .Some((CHECK, 0u8, true)) }
+    }
+    if kind != PARAGRAPH { return .None }
+    if same(head, "# ") { return .Some((HEADING, 1u8, false)) }
+    if same(head, "## ") { return .Some((HEADING, 2u8, false)) }
+    if same(head, "- ") || same(head, "* ") || same(head, "+ ") { return .Some((BULLET, 0u8, false)) }
+    if same(head, "1. ") || same(head, "1) ") { return .Some((NUMBER, 0u8, false)) }
+    if same(head, "> ") { return .Some((QUOTE, 0u8, false)) }
+    if same(head, "```") { return .Some((CODE_BLOCK, 0u8, false)) }
+    if same(head, "---") { return .Some((DIVIDER, 0u8, false)) }
+    .None
+}
+
+fn RichText.shape(mut d: RichText) {
+    let (i, at) = (d.cursor.block, d.cursor.at)
+    if at > 4u64 || at < 2u64 { return }
+    let level = d.blocks[i].level
+    let .Some((kind, size, ticked)) = short_form(d.blocks[i].text[0u64..at], d.blocks[i].kind) else { return }
+    // Three dashes before a word are dashes.
+    if kind == DIVIDER && d.blocks[i].text.len() > at { return }
+    d.begin(OTHER, i, 1u64)
+    d.blocks[i].cut(0u64, at)
+    d.blocks[i].kind = kind
+    d.blocks[i].level = if kind == HEADING { size } else { level }
+    d.blocks[i].ticked = ticked
+    if kind == CODE_BLOCK { d.blocks[i].spans.clear() }
+    let p = Spot { block: i, at: 0u64 }
+    if kind == DIVIDER {
+        d.blocks.insert(i + 1u64, new_block(PARAGRAPH, 0u8)) ?? ()
+        p = Spot { block: i + 1u64, at: 0u64 }
+    }
+    d.finish(if kind == DIVIDER { 2u64 } else { 1u64 }, p, p, OTHER, true)
+}
+
+/// Text from elsewhere in the place of the selection, as one step: each line
+/// of it is a block like the one with the caret. Blank lines are left out.
+pub fn RichText.insert_plain(mut d: RichText, s: str) {
+    d.clear_marked()
+    d.off_divider()
+    let (a, _) = d.selection()
+    let kind = d.blocks[a.block].kind
+    let new = cleaned(s, kind == CODE_BLOCK)
+    if kind == CODE_BLOCK || !new.contains(10u8) {
+        d.joins = OTHER
+        d.write(OTHER, new)
+        return
+    }
+    let all = Vec.new<Block>()
+    let lo = 0u64
+    while lo <= new.len() {
+        let hi = lo
+        while hi < new.len() && new[hi] != 10u8 { hi = hi + 1u64 }
+        let b = new_block(if kind == HEADING || kind == DIVIDER { PARAGRAPH } else { kind }, d.blocks[a.block].level)
+        if !is_list(b.kind) { b.level = 0u8 }
+        b.put(0u64, new[lo..hi], 0u8, 0u32)
+        if hi > lo { all.push(b) }
+        lo = hi + 1u64
+    }
+    if all.len() > 0u64 { d.insert_blocks(move all) }
+}
+
+/// Formatted text in the place of the selection, as one step.
+pub fn RichText.insert_markdown(mut d: RichText, markdown: str) {
+    let all = read_markdown(markdown, mut d.words)
+    if all.len() > 0u64 { d.insert_blocks(move all) }
+}
+
+fn RichText.insert_blocks(mut d: RichText, move new: Vec<Block>) requires new.len() > 0u64 {
+    d.clear_marked()
+    d.off_divider()
+    let (a, b) = d.selection()
+    if d.blocks[a.block].kind == CODE_BLOCK {
+        let s = plain_text(new)
+        d.write(OTHER, s)
+        return
+    }
+    d.begin(OTHER, a.block, b.block - a.block + 1u64)
+    let (p, left) = d.take_out(a, b)
+    let i = p.block
+    let n = d.blocks[i].text.len()
+    let (head, tail) = (d.blocks[i].part(0u64, p.at), d.blocks[i].part(p.at, n))
+    let out = Vec.with_capacity<Block>(new.len() + 2u64)
+    // A piece of a line goes into the line, whatever that one is.
+    let inside = new.len() == 1u64 && is_prose(new[0].kind) && is_prose(head.kind) && (new[0].kind == PARAGRAPH || n > 0u64)
+    if inside || p.at > 0u64 { out.push(head) }
+    for f in move new {
+        let k = out.len()
+        if k == 1u64 && (inside || p.at > 0u64) && is_prose(f.kind) && is_prose(out[0].kind) && out[0].text.len() == p.at { out[0].add(f) } else { out.push(f) }
+    }
+    let last = out.len() - 1u64
+    let end = Spot { block: i + last, at: out[last].text.len() }
+    if tail.text.len() > 0u64 {
+        if is_prose(out[last].kind) && is_prose(tail.kind) { out[last].add(tail) } else { out.push(tail) }
+    } else if out[last].kind == DIVIDER {
+        out.push(new_block(PARAGRAPH, 0u8))
+        end = Spot { block: end.block + 1u64, at: 0u64 }
+    }
+    let many = left - 1u64 + out.len()
+    let _ = d.swap_in(i, 1u64, move out)
+    d.finish(many, end, end, OTHER, true)
+}
+
+/// Delete the selection; nothing when there is none.
+pub fn RichText.delete_selection(mut d: RichText) {
+    d.clear_marked()
+    if d.cursor != d.anchor { d.write(OTHER, "") }
+}
+
+/// Delete the selection, or what is between the caret and `p`.
+fn RichText.delete_to(mut d: RichText, p: Spot) {
+    if d.cursor == d.anchor { d.anchor = d.fit(p) }
+    d.delete_selection()
+}
+
+/// Replace the two blocks from `i` on with the one that is not at `gone`.
+fn RichText.drop_one(mut d: RichText, i: u64, gone: u64, p: Spot) {
+    d.begin(OTHER, i, 2u64)
+    let _ = d.blocks.try_remove(gone)
+    d.finish(1u64, p, p, OTHER, true)
+}
+
+/// Blocks `i` and the next one become one, with the caret where they met.
+fn RichText.join(mut d: RichText, i: u64) {
+    d.begin(OTHER, i, 2u64)
+    let p = d.end_of(i)
+    let next = d.blocks[i + 1u64].clone()
+    d.blocks[i].add(next)
+    let _ = d.blocks.try_remove(i + 1u64)
+    d.finish(1u64, p, p, OTHER, true)
+}
+
+/// Delete the selection or the character before the caret. At its start an
+/// item, a heading or a quote becomes a paragraph, and a paragraph joins
+/// the block before it.
+pub fn RichText.backspace(mut d: RichText) {
+    d.clear_marked()
+    if d.cursor != d.anchor {
+        d.delete_selection()
+        return
+    }
+    let (i, at) = (d.cursor.block, d.cursor.at)
+    if at > 0u64 {
+        d.begin(DELETED, i, 1u64)
+        let lo = ovel.text.prev_char(d.blocks[i].text, at)
+        d.blocks[i].cut(lo, at)
+        let p = Spot { block: i, at: lo }
+        d.finish(1u64, p, p, DELETED, false)
+        return
+    }
+    if d.blocks[i].kind != PARAGRAPH {
+        d.set_kind(PARAGRAPH, 0u8)
+        return
+    }
+    if i == 0u64 { return }
+    let before = d.blocks[i - 1u64].kind
+    if before == DIVIDER {
+        d.drop_one(i - 1u64, i - 1u64, Spot { block: i - 1u64, at: 0u64 })
+    } else if before != CODE_BLOCK {
+        d.join(i - 1u64)
+    } else if d.blocks[i].text.len() == 0u64 {
+        let p = d.end_of(i - 1u64)
+        d.drop_one(i - 1u64, i, p)
+    } else {
+        let p = d.end_of(i - 1u64)
+        d.go(p, false)
+    }
+}
+
+/// Delete the selection or the character after the caret. At the end of a
+/// block the next one joins it.
+pub fn RichText.delete_forward(mut d: RichText) {
+    d.clear_marked()
+    if d.cursor != d.anchor {
+        d.delete_selection()
+        return
+    }
+    let p = d.cursor
+    let i = p.block
+    if p.at < d.blocks[i].text.len() {
+        d.begin(DELETED, i, 1u64)
+        let hi = ovel.text.next_char(d.blocks[i].text, p.at)
+        d.blocks[i].cut(p.at, hi)
+        d.finish(1u64, p, p, DELETED, false)
+        return
+    }
+    if d.blocks[i].kind == DIVIDER {
+        d.set_kind(PARAGRAPH, 0u8)
+        return
+    }
+    if i + 1u64 == d.blocks.len() { return }
+    let (here, next) = (d.blocks[i].kind, d.blocks[i + 1u64].kind)
+    if next == DIVIDER || (here == CODE_BLOCK && d.blocks[i + 1u64].text.len() == 0u64) {
+        d.drop_one(i, i + 1u64, p)
+    } else if is_prose(here) && is_prose(next) {
+        d.join(i)
+    } else if d.blocks[i].text.len() == 0u64 {
+        d.drop_one(i, i, Spot { block: i, at: 0u64 })
+    } else {
+        d.go(Spot { block: i + 1u64, at: 0u64 }, false)
+    }
+}
+
+/// Enter: the block splits at the caret. An empty item moves out a level, and
+/// then, as an empty quote does, becomes a paragraph. Code takes a line
+/// break, and a second one at its end leaves it.
+pub fn RichText.new_line(mut d: RichText) {
+    d.clear_marked()
+    let (a, b) = d.selection()
+    let i = a.block
+    let kind = d.blocks[i].kind
+    if kind == CODE_BLOCK {
+        let n = d.blocks[i].text.len()
+        if a == b && a.at == n && n > 0u64 && d.blocks[i].text[n - 1u64] == 10u8 {
+            d.begin(OTHER, i, 1u64)
+            d.blocks[i].cut(n - 1u64, n)
+            d.blocks.insert(i + 1u64, new_block(PARAGRAPH, 0u8)) ?? ()
+            let p = Spot { block: i + 1u64, at: 0u64 }
+            d.finish(2u64, p, p, OTHER, true)
+            return
+        }
+        // The new line goes in as far as this one.
+        let s = Vec.new<u8>()
+        s.push(10u8)
+        let lo = ovel.text.line_at(d.blocks[i].text, a.at).0
+        while lo < a.at && (d.blocks[i].text[lo] == 32u8 || d.blocks[i].text[lo] == 9u8) {
+            s.push(d.blocks[i].text[lo])
+            lo = lo + 1u64
+        }
+        d.joins = OTHER
+        d.write(OTHER, s)
+        return
+    }
+    if a == b && kind == DIVIDER {
+        d.off_divider()
+        return
+    }
+    if a == b && d.blocks[i].text.len() == 0u64 && (is_list(kind) || kind == QUOTE) {
+        if d.blocks[i].level > 0u8 { let _ = d.indent(false) } else { d.set_kind(PARAGRAPH, 0u8) }
+        return
+    }
+    d.begin(OTHER, i, b.block - i + 1u64)
+    let (p, left) = if a == b { (a, 1u64) } else { d.take_out(a, b) }
+    // Code that the selection ended in is there on its own now.
+    if d.blocks[i].kind == CODE_BLOCK {
+        d.finish(left, p, p, OTHER, true)
+        return
+    }
+    let n = d.blocks[i].text.len()
+    let next = d.blocks[i].part(p.at, n)
+    next.ticked = false
+    // After a heading comes text, and before one too.
+    if kind == HEADING && p.at == n { next = new_block(PARAGRAPH, 0u8) }
+    if p.at == 0u64 {
+        next.ticked = d.blocks[i].ticked
+        d.blocks[i].ticked = false
+        if kind == HEADING && n > 0u64 {
+            d.blocks[i].kind = PARAGRAPH
+            d.blocks[i].level = 0u8
+        }
+    }
+    d.blocks[i].cut(p.at, n)
+    d.blocks.insert(i + 1u64, next) ?? ()
+    let end = Spot { block: i + 1u64, at: 0u64 }
+    d.finish(left + 1u64, end, end, OTHER, true)
+}
+
+/// Make the blocks of the selection `kind`, with `level` for a heading. Code
+/// takes them all into one block, and its lines become blocks again.
+pub fn RichText.set_kind(mut d: RichText, kind: u8, level: u8) requires kind < DIVIDER {
+    d.clear_marked()
+    let (from, to) = d.chosen()
+    let many = to - from + 1u64
+    d.begin(OTHER, from, many)
+    let (cursor, anchor) = (d.cursor, d.anchor)
+    let (new_cursor, new_anchor) = (cursor, anchor)
+    let size = if kind == HEADING { std.num.clamp(level, 1u8, 6u8) } else { 0u8 }
+    let new = Vec.with_capacity<Block>(many)
+    for i in from..=to {
+        let b = d.blocks[i].clone()
+        if b.kind == CODE_BLOCK && kind != CODE_BLOCK {
+            let lo = 0u64
+            while lo <= b.text.len() {
+                let hi = ovel.text.line_at(b.text, lo).1
+                let line = new_block(kind, size)
+                line.put(0u64, cleaned(b.text[lo..hi], false), 0u8, 0u32)
+                let at = from + new.len()
+                if cursor.block == i && cursor.at >= lo && cursor.at <= hi { new_cursor = Spot { block: at, at: cursor.at - lo } }
+                if anchor.block == i && anchor.at >= lo && anchor.at <= hi { new_anchor = Spot { block: at, at: anchor.at - lo } }
+                new.push(line)
+                lo = hi + 1u64
+            }
+            continue
+        }
+        // Among others a divider stays what it is.
+        if kind != CODE_BLOCK && !(b.kind == DIVIDER && many > 1u64) {
+            b.level = if is_list(kind) && is_list(b.kind) { b.level } else { size }
+            b.ticked = b.ticked && kind == CHECK
+            b.kind = kind
+        }
+        if kind == CODE_BLOCK && new.len() == 0u64 {
+            let lang = b.lang
+            new.push(new_block(CODE_BLOCK, 0u8))
+            new[0].lang = lang
+        } else if kind == CODE_BLOCK {
+            new[0].text.push(10u8)
+        }
+        let (at, more) = if kind == CODE_BLOCK { (from, new[0].text.len()) } else { (from + new.len(), 0u64) }
+        if cursor.block == i { new_cursor = Spot { block: at, at: more + cursor.at } }
+        if anchor.block == i { new_anchor = Spot { block: at, at: more + anchor.at } }
+        if kind == CODE_BLOCK { new[0].add(b) } else { new.push(b) }
+    }
+    // An end of the selection in the block after these.
+    let now = new.len()
+    if cursor.block > to { new_cursor = Spot { block: cursor.block + now - many, ..cursor } }
+    if anchor.block > to { new_anchor = Spot { block: anchor.block + now - many, ..anchor } }
+    let _ = d.swap_in(from, many, move new)
+    d.finish(now, new_anchor, new_cursor, OTHER, true)
+}
+
+/// A line under the block with the caret, and a place to write under it.
+pub fn RichText.insert_divider(mut d: RichText) {
+    d.clear_marked()
+    let p = d.cursor
+    d.anchor = p
+    let empty = d.blocks[p.block].kind == PARAGRAPH && d.blocks[p.block].text.len() == 0u64
+    d.begin(OTHER, p.block, 1u64)
+    let at = if empty { p.block } else { p.block + 1u64 }
+    d.blocks.insert(at, new_block(DIVIDER, 0u8)) ?? ()
+    if !empty { d.blocks.insert(at + 1u64, new_block(PARAGRAPH, 0u8)) ?? () }
+    let end = Spot { block: at + 1u64, at: 0u64 }
+    d.finish(if empty { 2u64 } else { 3u64 }, end, end, OTHER, true)
+}
+
+/// Move the items of the selection in a level, or out. An item goes in no
+/// deeper than one level under the one before it. False when none is an item.
+pub fn RichText.indent(mut d: RichText, deeper: bool) -> bool {
+    d.clear_marked()
+    let (from, to) = d.chosen()
+    let (any, moves) = (false, false)
+    for i in from..=to {
+        if !is_list(d.blocks[i].kind) { continue }
+        any = true
+        if d.can_move(i, deeper) { moves = true }
+    }
+    if !moves { return any }
+    d.begin(OTHER, from, to - from + 1u64)
+    for i in from..=to {
+        if !is_list(d.blocks[i].kind) || !d.can_move(i, deeper) { continue }
+        d.blocks[i].level = if deeper { d.blocks[i].level + 1u8 } else { d.blocks[i].level - 1u8 }
+    }
+    let (a, c) = (d.anchor, d.cursor)
+    d.finish(to - from + 1u64, a, c, OTHER, true)
+    true
+}
+
+fn RichText.can_move(d: RichText, i: u64, deeper: bool) -> bool {
+    if !deeper { return d.blocks[i].level > 0u8 }
+    i > 0u64 && is_list(d.blocks[i - 1u64].kind) && d.blocks[i - 1u64].level >= d.blocks[i].level && d.blocks[i].level < DEEPEST
+}
+
+/// Move the touched lines of the code block with the selection four spaces in, or out.
+fn RichText.shift_code(mut d: RichText, deeper: bool) {
+    d.clear_marked()
+    let (a, b) = d.selection()
+    let i = a.block
+    if d.blocks[i].kind != CODE_BLOCK || b.block != i { return }
+    if deeper && a == b {
+        d.joins = OTHER
+        d.write(OTHER, "    ")
+        return
+    }
+    d.begin(OTHER, i, 1u64)
+    let (anchor, cursor) = (d.anchor.at, d.cursor.at)
+    let (lo, end) = (ovel.text.line_at(d.blocks[i].text, a.at).0, b.at)
+    while true {
+        let n = 0u64
+        if deeper {
+            d.blocks[i].put(lo, "    ", 0u8, 0u32)
+            if anchor >= lo { anchor = anchor + 4u64 }
+            if cursor >= lo { cursor = cursor + 4u64 }
+            end = end + 4u64
+        } else {
+            while n < 4u64 && lo + n < d.blocks[i].text.len() && d.blocks[i].text[lo + n] == 32u8 { n = n + 1u64 }
+            if n == 0u64 && lo < d.blocks[i].text.len() && d.blocks[i].text[lo] == 9u8 { n = 1u64 }
+            d.blocks[i].cut(lo, lo + n)
+            anchor = after_cut(anchor.to_u32(), lo.to_u32(), (lo + n).to_u32()).to_u64()
+            cursor = after_cut(cursor.to_u32(), lo.to_u32(), (lo + n).to_u32()).to_u64()
+            end = after_cut(end.to_u32(), lo.to_u32(), (lo + n).to_u32()).to_u64()
+        }
+        let next = ovel.text.line_at(d.blocks[i].text, lo).1 + 1u64
+        if next > d.blocks[i].text.len() || next > end { break }
+        lo = next
+    }
+    d.finish(1u64, Spot { block: i, at: anchor }, Spot { block: i, at: cursor }, OTHER, false)
+}
+
+/// Tick the box of block `i`, or empty it.
+pub fn RichText.tick_box(mut d: RichText, i: u64) {
+    if i >= d.blocks.len() || d.blocks[i].kind != CHECK { return }
+    d.clear_marked()
+    d.begin(OTHER, i, 1u64)
+    d.blocks[i].ticked = !d.blocks[i].ticked
+    let (a, c) = (d.anchor, d.cursor)
+    d.finish(1u64, a, c, OTHER, false)
+}
+
+/// Say which language the code at the caret is in, as after a code fence.
+pub fn RichText.set_lang(mut d: RichText, lang: str) {
+    d.clear_marked()
+    let i = d.cursor.block
+    if d.blocks[i].kind != CODE_BLOCK { return }
+    d.begin(OTHER, i, 1u64)
+    let id = word_id(mut d.words, lang_name(lang))
+    d.blocks[i].lang = id
+    let (a, c) = (d.anchor, d.cursor)
+    d.finish(1u64, a, c, OTHER, false)
+}
+
+/// Give the selection `style`, or take it when all of it has it already.
+/// Without a selection it is for what is typed next. Code blocks have none.
+pub fn RichText.toggle(mut d: RichText, style: u8) {
+    d.clear_marked()
+    let (a, b) = d.selection()
+    if a == b {
+        if !is_prose(d.blocks[a.block].kind) { return }
+        d.typing = .Some(d.style_now().0 ^ style)
+        d.joins = OTHER
+        return
+    }
+    let off = (d.style_here() & style) == style
+    d.restyle(if off { 0u8 } else { style }, if off { style } else { 0u8 }, .None)
+}
+
+fn RichText.restyle(mut d: RichText, on: u8, off: u8, link: Option<u32>) {
+    let (a, b) = d.selection()
+    d.begin(OTHER, a.block, b.block - a.block + 1u64)
+    for i in a.block..=b.block {
+        let (lo, hi) = d.within(i)
+        d.blocks[i].restyle(lo, hi, on, off, link)
+    }
+    let (from, to) = (d.anchor, d.cursor)
+    d.finish(b.block - a.block + 1u64, from, to, OTHER, false)
+}
+
+/// The address that the letter at `p` or before it leads to; "" for none.
+pub fn RichText.link_at(d: RichText, p: Spot) -> str {
+    let (lo, _) = d.link_range(p)
+    if p.block >= d.blocks.len() { return "" }
+    d.words[d.blocks[p.block].span_at(lo).0.link.to_u64()].clone()
+}
+
+/// The bytes around `p` that lead to one address; nothing where no link is.
+fn RichText.link_range(d: RichText, p: Spot) -> (u64, u64) {
+    if p.block >= d.blocks.len() { return (p.at, p.at) }
+    let b = d.blocks[p.block]
+    let link = b.span_at(p.at).0.link
+    if link == 0u32 && p.at > 0u64 { link = b.span_at(p.at - 1u64).0.link }
+    if link == 0u32 { return (p.at, p.at) }
+    let (lo, hi) = (p.at.to_u32(), p.at.to_u32())
+    for s in b.spans { if s.link == link && s.lo <= hi && s.hi >= lo {
+        lo = std.num.min(lo, s.lo)
+        hi = std.num.max(hi, s.hi)
+    } }
+    for k in 0..b.spans.len() {
+        let s = b.spans[b.spans.len() - 1u64 - k]
+        if s.link == link && s.hi == lo { lo = s.lo }
+    }
+    (lo.to_u64(), hi.to_u64())
+}
+
+/// Let the selection lead to `address`, or nowhere with "". Without a
+/// selection it is for the link that the caret is in; where none is, the
+/// address itself is written.
+pub fn RichText.set_link(mut d: RichText, address: str) {
+    d.clear_marked()
+    let to = clean_address(address)
+    let id = word_id(mut d.words, to)
+    let was = (d.anchor, d.cursor)
+    if d.cursor == d.anchor {
+        let p = d.cursor
+        let (lo, hi) = d.link_range(p)
+        if lo == hi {
+            if to.len() == 0u64 || !is_prose(d.blocks[p.block].kind) { return }
+            d.joins = OTHER
+            d.write(OTHER, to)
+            d.anchor = p
+            let end = d.cursor
+            let k = d.done - 1u64
+            let at = d.steps[k].at
+            d.blocks[p.block].restyle(p.at, end.at, 0u8, 0u8, .Some(id))
+            d.anchor = end
+            d.touch(at, 1u64)
+            return
+        }
+        d.anchor = Spot { at: lo, ..p }
+        d.cursor = Spot { at: hi, ..p }
+    }
+    d.restyle(0u8, 0u8, .Some(id))
+    // The caret of someone who changed an address stays where it was.
+    d.anchor = was.0
+    d.cursor = was.1
+    let k = d.done - 1u64
+    d.steps[k].cursor = was.1
+    d.steps[k].anchor = was.0
+    d.steps[k].to_cursor = was.1
+    d.steps[k].to_anchor = was.0
+}
+
+/// What is selected, as blocks. A part of a line is a paragraph.
+fn RichText.selected_blocks(d: RichText) -> Vec<Block> {
+    let (a, b) = d.selection()
+    let out = Vec.with_capacity<Block>(b.block - a.block + 1u64)
+    if a == b || d.mark_len > 0u64 { return out }
+    for i in a.block..=b.block {
+        let (lo, hi) = d.within(i)
+        let part = d.blocks[i].part(lo, hi)
+        let whole = lo == 0u64 && (hi == d.blocks[i].text.len() || a.block != b.block)
+        if !whole && is_prose(part.kind) {
+            part.kind = PARAGRAPH
+            part.level = 0u8
+            part.ticked = false
+        }
+        part.num = d.blocks[i].num
+        out.push(part)
+    }
+    out
+}
+
+/// What is selected as plain text: items have their marks when there are more blocks than one.
+pub fn RichText.selected_text(d: RichText) -> str { std.text.from_utf8_lossy(plain_text(d.selected_blocks())) }
+
+/// What is selected as Markdown.
+pub fn RichText.selected_markdown(d: RichText) -> str { write_markdown(d.selected_blocks(), d.words) }
+
+fn plain_text(all: [Block]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..all.len() {
+        if i > 0u64 { out.push(10u8) }
+        if all.len() > 1u64 && is_list(all[i].kind) {
+            for _ in 0..all[i].level { out.push_str("  ") }
+            if all[i].kind == NUMBER { out.push_str("${all[i].num}. ") } else if all[i].kind == BULLET { out.push_str("- ") } else { out.push_str(if all[i].ticked { "[x] " } else { "[ ] " }) }
+        }
+        if all[i].kind == DIVIDER { out.push_str("---") }
+        for c in all[i].text { out.push(c) }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ what an input method has not finished
+
+/// Take out what an input method has not finished.
+pub fn RichText.clear_marked(mut d: RichText) {
+    if d.mark_len == 0u64 { return }
+    let p = d.mark_at
+    d.blocks[p.block].cut(p.at, p.at + d.mark_len)
+    d.mark_len = 0u64
+    d.cursor = p
+    d.anchor = p
+    d.touch(p.block, 1u64)
+}
+
+/// Show `s`, which an input method has not finished, in place of what this
+/// showed before; a selection that it starts on is deleted, as a step.
+/// `[lo, hi)` is what the input method selects in it.
+pub fn RichText.set_marked(mut d: RichText, s: str, lo: u64, hi: u64) {
+    d.clear_marked()
+    let new = Vec.with_capacity<u8>(s.len())
+    let bytes: [u8] = s
+    // As many bytes as came in, so that `lo` and `hi` fit.
+    for c in bytes { new.push(if c < 32u8 || c == 127u8 { 32u8 } else { c }) }
+    if new.len() == 0u64 { return }
+    let keep = d.typing
+    d.off_divider()
+    if d.cursor != d.anchor { d.write(OTHER, "") }
+    d.joins = OTHER
+    d.typing = keep
+    let p = d.cursor
+    let (style, link) = d.style_now()
+    d.blocks[p.block].put(p.at, new, style, link)
+    d.mark_at = p
+    d.mark_len = new.len()
+    d.anchor = d.fit(Spot { at: p.at + std.num.min(std.num.min(lo, hi), new.len()), ..p })
+    d.cursor = d.fit(Spot { at: p.at + std.num.min(hi, new.len()), ..p })
+    d.touch(p.block, 1u64)
+}
+
+// ------------------------------------------------------------------ Markdown, written
+
+/// An address as Markdown can hold it: no spaces, and brackets by their numbers.
+fn clean_address(s: str) -> str {
+    let out = Vec.with_capacity<u8>(s.len())
+    let b: [u8] = s
+    for c in b {
+        if c == 40u8 { out.push_str("%28") } else if c == 41u8 { out.push_str("%29") } else if c == 60u8 { out.push_str("%3C") } else if c == 62u8 { out.push_str("%3E") } else if c == 92u8 { out.push_str("%5C") } else if c > 32u8 && c != 127u8 { out.push(c) } else if c == 32u8 && out.len() > 0u64 { out.push_str("%20") }
+    }
+    while out.len() >= 3u64 && same(out[out.len() - 3u64..out.len()], "%20") { out.truncate(out.len() - 3u64) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The first word of what stands after a code fence.
+fn lang_name(s: [u8]) -> str {
+    let lo = 0u64
+    while lo < s.len() && s[lo] <= 32u8 { lo = lo + 1u64 }
+    let hi = lo
+    while hi < s.len() && s[hi] > 32u8 && s[hi] != 96u8 && s[hi] != 127u8 { hi = hi + 1u64 }
+    std.text.from_utf8_lossy(s[lo..hi])
+}
+
+/// `all` as Markdown. Paragraphs and quotes without a letter are left out, as
+/// Markdown has none, and so are the spaces around a block. Underlined text is between
+/// `<u>` and `</u>`.
+pub fn write_markdown(all: [Block], words: [str]) -> str {
+    let out = Vec.new<u8>()
+    // The items that the next one may be in: their level, how far their text
+    // stands from the left, and what they count to. The levels that nothing
+    // stands on are left out, as an item cannot be in none.
+    let open = Vec.new<(u8, u64, u32)>()
+    let before = DIVIDER
+    for b in all {
+        let blank = true
+        for c in b.text { if c != 32u8 { blank = false } }
+        if (b.kind == PARAGRAPH || b.kind == QUOTE) && blank { continue }
+        if out.len() > 0u64 { out.push_str(if is_list(before) && is_list(b.kind) { "\n" } else if before == QUOTE && b.kind == QUOTE { "\n>\n" } else { "\n\n" }) }
+        before = b.kind
+        if !is_list(b.kind) { open.clear() }
+        if b.kind == DIVIDER {
+            out.push_str("---")
+            continue
+        }
+        if b.kind == CODE_BLOCK {
+            write_code(b, words, mut out)
+            continue
+        }
+        let start = out.len()
+        if b.kind == HEADING {
+            for _ in 0..b.level { out.push(35u8) }
+        } else if b.kind == QUOTE {
+            out.push(62u8)
+        } else if is_list(b.kind) {
+            let num = 0u32
+            while open.len() > 0u64 && open[open.len() - 1u64].0 >= b.level {
+                num = open[open.len() - 1u64].2
+                open.truncate(open.len() - 1u64)
+            }
+            if open.len() > 0u64 { for _ in 0..open[open.len() - 1u64].1 { out.push(32u8) } }
+            num = if b.kind == NUMBER { num + 1u32 } else { 0u32 }
+            if b.kind == NUMBER { out.push_str("${num}.") } else { out.push(45u8) }
+            open.push((b.level, out.len() - start + 1u64, num))
+            if b.kind == CHECK { out.push_str(if b.ticked { " [x]" } else { " [ ]" }) }
+        }
+        if blank { continue }
+        if out.len() > start { out.push(32u8) }
+        write_line(b, words, mut out)
+    }
+    if out.len() > 0u64 { out.push(10u8) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The longest run of backticks in `s`.
+fn ticks_in(s: [u8]) -> u64 {
+    let (most, n) = (0u64, 0u64)
+    for c in s {
+        n = if c == 96u8 { n + 1u64 } else { 0u64 }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+fn write_code(b: Block, words: [str], mut out: Vec<u8>) {
+    let n = std.num.max(ticks_in(b.text) + 1u64, 3u64)
+    for _ in 0..n { out.push(96u8) }
+    out.push_str(words[b.lang.to_u64()])
+    out.push(10u8)
+    for c in b.text { out.push(c) }
+    if b.text.len() > 0u64 { out.push(10u8) }
+    for _ in 0..n { out.push(96u8) }
+}
+
+/// A link among the marks that are open.
+const LINK: u8 = 32u8
+
+fn mark_of(style: u8) -> str {
+    if style == STRIKE { "~~" } else if style == BOLD { "**" } else { "*" }
+}
+
+/// The text of one block with its marks, without the spaces around it.
+fn write_line(b: Block, words: [str], mut out: Vec<u8>) {
+    let (lo, hi) = (0u64, b.text.len())
+    while lo < hi && b.text[lo] == 32u8 { lo = lo + 1u64 }
+    while hi > lo && b.text[hi - 1u64] == 32u8 { hi = hi - 1u64 }
+    // What each byte has, as some of it has to change.
+    let styles = Vec.filled<u8>(hi, 0u8)
+    let links = Vec.filled<u32>(hi, 0u32)
+    for s in b.spans { for i in s.lo.to_u64()..std.num.min(s.hi.to_u64(), hi) {
+        styles[i] = s.style
+        links[i] = s.link
+    } }
+    // `**` does not open before a space nor close after one: the spaces at
+    // the end of a part lose what cannot be seen on them.
+    let i = lo
+    while i < hi {
+        let z = i
+        while z < hi && b.text[z] == 32u8 { z = z + 1u64 }
+        if z > i {
+            let even = true
+            for k in i..=z { even = even && styles[k] == styles[i - 1u64] && links[k] == links[i - 1u64] }
+            if !even { for k in i..z { styles[k] = styles[k] & (UNDERLINE | CODE) } }
+        }
+        i = z + 1u64
+    }
+    let open = Vec.new<u8>()
+    let link = 0u32
+    let first = out.len()
+    i = lo
+    while i <= hi {
+        let (want, to) = if i < hi { (styles[i] | (if links[i] != 0u32 { LINK } else { 0u8 }), links[i]) } else { (0u8, 0u32) }
+        // Close what ends here, and what was opened after it.
+        let keep = 0u64
+        while keep < open.len() && (open[keep] & want) != 0u8 && (open[keep] != LINK || to == link) { keep = keep + 1u64 }
+        while open.len() > keep {
+            let m = open[open.len() - 1u64]
+            open.truncate(open.len() - 1u64)
+            if m == LINK {
+                out.push_str("](")
+                out.push_str(words[link.to_u64()])
+                out.push(41u8)
+            } else if m == UNDERLINE { out.push_str("</u>") } else { out.push_str(mark_of(m)) }
+        }
+        if i == hi { break }
+        for m in [LINK, UNDERLINE, STRIKE, BOLD, ITALIC] {
+            if (want & m) == 0u8 || open.contains(m) { continue }
+            open.push(m)
+            if m == LINK { link = to }
+            out.push_str(if m == LINK { "[" } else if m == UNDERLINE { "<u>" } else { mark_of(m) })
+        }
+        let end = i + 1u64
+        while end < hi && styles[end] == styles[i] && links[end] == links[i] { end = end + 1u64 }
+        if (want & CODE) != 0u8 {
+            write_ticked(b.text[i..end], mut out)
+        } else {
+            for k in i..end { write_letter(b, k, k > i && k + 1u64 < end, out.len() == first, mut out) }
+        }
+        i = end
+    }
+}
+
+fn write_ticked(s: [u8], mut out: Vec<u8>) {
+    let n = ticks_in(s) + 1u64
+    let blank = true
+    for c in s { if c != 32u8 { blank = false } }
+    let (a, z) = (s[0], s[s.len() - 1u64])
+    let room = a == 96u8 || z == 96u8 || (a == 32u8 && z == 32u8 && !blank)
+    for _ in 0..n { out.push(96u8) }
+    if room { out.push(32u8) }
+    for c in s { out.push(c) }
+    if room { out.push(32u8) }
+    for _ in 0..n { out.push(96u8) }
+}
+
+fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// Byte `k` of the text, with a `\` where it would be read as a mark.
+/// `inner` says that its neighbors are next to it in what is written too.
+fn write_letter(b: Block, k: u64, inner: bool, first: bool, mut out: Vec<u8>) {
+    let c = b.text[k]
+    let before = if k > 0u64 { b.text[k - 1u64] } else { 32u8 }
+    let after = if k + 1u64 < b.text.len() { b.text[k + 1u64] } else { 32u8 }
+    let special = if c == 92u8 || c == 96u8 || c == 42u8 || c == 91u8 || c == 93u8 || c == 126u8 || c == 60u8 {
+        true
+    } else if c == 95u8 {
+        // Inside of a word it is only a letter.
+        !(inner && ovel.markdown.is_word(before) && ovel.markdown.is_word(after))
+    } else if c == 38u8 {
+        ovel.markdown.is_word(after) || after == 35u8
+    } else if c == 35u8 {
+        first || (b.kind == HEADING && before == 32u8)
+    } else if c == 62u8 || c == 45u8 || c == 43u8 || c == 61u8 || c == 124u8 {
+        first
+    } else if c == 46u8 || c == 41u8 {
+        counts_to(b.text, k)
+    } else {
+        false
+    }
+    if special { out.push(92u8) }
+    out.push(c)
+}
+
+/// There are only digits before byte `k`, and some: it would be a number of a list.
+fn counts_to(s: [u8], k: u64) -> bool {
+    let i = k
+    while i > 0u64 && is_digit(s[i - 1u64]) { i = i - 1u64 }
+    if i == k { return false }
+    while i > 0u64 && s[i - 1u64] == 32u8 { i = i - 1u64 }
+    i == 0u64
+}
+
+// ------------------------------------------------------------------ Markdown, read
+
+/// The blocks of a Markdown text; its links and languages join `words`. What
+/// has no block here stays as it is written: a table becomes code.
+pub fn read_markdown(src: [u8], mut words: Vec<str>) -> Vec<Block> {
+    let out = Vec.new<Block>()
+    if words.len() == 0u64 { words.push("") }
+    // The block that the next line may belong to, and what it has so far.
+    let (open, kind, level, ticked) = (false, PARAGRAPH, 0u8, false)
+    let line = Vec.new<u8>()
+    let cols = Vec.new<u64>()
+    let at = 0u64
+    while at < src.len() {
+        let end = ovel.markdown.line_end(src, at)
+        let next = std.num.min(end + 1u64, src.len())
+        let e = if end > at && src[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let (s, ind) = ovel.markdown.first_char(src, at, e)
+        let from = at
+        at = next
+        if s == e {
+            if open { close_block(kind, level, ticked, line, mut words, mut out) }
+            open = false
+            continue
+        }
+        let (c, many) = ovel.markdown.fence_of(src, s, e)
+        let fenced = many >= 3u64 && (c != 96u8 || ticks_in(src[s + many..e]) == 0u64)
+        let size = ovel.markdown.heading_level(src, s, e)
+        let item: Option<(u64, u32)> = ovel.markdown.item_marker(src, s, e)
+        // A number in the middle of a paragraph begins no list, but for 1.
+        if item is .Some((_, num)) && num > 1u32 && open && kind == PARAGRAPH { item = .None }
+        let under = open && kind == PARAGRAPH && is_row_of(src[s..e], 45u8)
+        let table = ovel.markdown.has_pipe(src, s, e) && next < src.len() && ovel.markdown.is_separator(src, next, ovel.markdown.line_end(src, next))
+        if open && kind == PARAGRAPH && (under || is_row_of(src[s..e], 61u8)) {
+            close_block(HEADING, if under { 2u8 } else { 1u8 }, false, line, mut words, mut out)
+            open = false
+            continue
+        }
+        let rule = ovel.markdown.is_rule(src, s, e)
+        let quote = src[s] == 62u8
+        let own = fenced || size > 0u8 || rule || table || (item is .Some(_))
+        if quote {
+            while s < e && (src[s] == 62u8 || src[s] == 32u8) { s = s + 1u64 }
+            if open && (kind != QUOTE || s == e) {
+                close_block(kind, level, ticked, line, mut words, mut out)
+                open = false
+            }
+            if s == e { continue }
+        } else if own && open {
+            close_block(kind, level, ticked, line, mut words, mut out)
+            open = false
+        }
+        if !quote && fenced {
+            let b = new_block(CODE_BLOCK, 0u8)
+            b.lang = word_id(mut words, lang_name(src[s + many..e]))
+            at = read_code(src, next, c, many, ind, mut b.text)
+            out.push(b)
+        } else if !quote && size > 0u8 {
+            line.clear()
+            let z = e
+            while z > s && src[z - 1u64] == 32u8 { z = z - 1u64 }
+            let h = z
+            while h > s && src[h - 1u64] == 35u8 { h = h - 1u64 }
+            if h > s && h < z && src[h - 1u64] == 32u8 { z = h }
+            for i in s + size.to_u64()..z { line.push(src[i]) }
+            close_block(HEADING, size, false, line, mut words, mut out)
+        } else if !quote && rule {
+            out.push(new_block(DIVIDER, 0u8))
+        } else if !quote && table {
+            let b = new_block(CODE_BLOCK, 0u8)
+            let (a, z) = (from, from)
+            while a < src.len() && ovel.markdown.has_pipe(src, a, ovel.markdown.line_end(src, a)) {
+                z = ovel.markdown.line_end(src, a)
+                a = std.num.min(z + 1u64, src.len())
+            }
+            b.text = cleaned(src[from..z], true)
+            out.push(b)
+            at = a
+        } else if !quote && item is .Some((text, num)) {
+            while cols.len() > 0u64 && ind < cols[cols.len() - 1u64] { cols.truncate(cols.len() - 1u64) }
+            level = std.num.min(cols.len(), DEEPEST.to_u64()).to_u8()
+            cols.push(ind + std.num.max(text - s, 2u64))
+            kind = if num == 0u32 { BULLET } else { NUMBER }
+            ticked = false
+            s = text
+            while s < e && src[s] == 32u8 { s = s + 1u64 }
+            let box = num == 0u32 && s + 3u64 <= e && src[s] == 91u8 && src[s + 2u64] == 93u8 && (s + 3u64 == e || src[s + 3u64] == 32u8)
+            if box && (src[s + 1u64] == 32u8 || src[s + 1u64] == 120u8 || src[s + 1u64] == 88u8) {
+                kind = CHECK
+                ticked = src[s + 1u64] != 32u8
+                s = s + 3u64
+            }
+            line.clear()
+            for i in s..e { line.push(src[i]) }
+            open = true
+        } else {
+            if !open {
+                line.clear()
+                kind = if quote { QUOTE } else { PARAGRAPH }
+                level = 0u8
+                ticked = false
+                open = true
+                if ind == 0u64 { cols.clear() }
+            } else {
+                while line.len() > 0u64 && line[line.len() - 1u64] == 32u8 { line.truncate(line.len() - 1u64) }
+                line.push(32u8)
+            }
+            for i in s..e { line.push(src[i]) }
+        }
+    }
+    if open { close_block(kind, level, ticked, line, mut words, mut out) }
+    out
+}
+
+/// Nothing but `c`, as the line under a heading is.
+fn is_row_of(s: [u8], c: u8) -> bool {
+    let n = s.len()
+    while n > 0u64 && s[n - 1u64] == 32u8 { n = n - 1u64 }
+    for i in 0..n { if s[i] != c { return false } }
+    n > 0u64
+}
+
+/// The lines of code from `at` up to its fence, without the `ind` spaces that
+/// the fence stood in. Returns where what comes after begins.
+fn read_code(src: [u8], at: u64, c: u8, many: u64, ind: u64, mut out: Vec<u8>) -> u64 {
+    let (i, lines) = (at, 0u64)
+    while i < src.len() {
+        let end = ovel.markdown.line_end(src, i)
+        let next = std.num.min(end + 1u64, src.len())
+        let (s, room) = ovel.markdown.first_char(src, i, end)
+        if room < ind + 4u64 && ovel.markdown.closes(src, s, end, c, many) { return next }
+        let k = 0u64
+        while k < ind && i < end && src[i] == 32u8 {
+            i = i + 1u64
+            k = k + 1u64
+        }
+        if lines > 0u64 { out.push(10u8) }
+        for b in cleaned(src[i..if end > i && src[end - 1u64] == 13u8 { end - 1u64 } else { end }], true) { out.push(b) }
+        lines = lines + 1u64
+        i = next
+    }
+    src.len()
+}
+
+fn close_block(kind: u8, level: u8, ticked: bool, line: Vec<u8>, mut words: Vec<str>, mut out: Vec<Block>) {
+    let b = new_block(kind, level)
+    b.ticked = ticked
+    let (lo, hi) = (0u64, line.len())
+    let src = cleaned(line, false)
+    hi = src.len()
+    while lo < hi && src[lo] == 32u8 { lo = lo + 1u64 }
+    while hi > lo && src[hi - 1u64] == 32u8 && !(hi - lo >= 2u64 && src[hi - 2u64] == 92u8) { hi = hi - 1u64 }
+    read_line(src[lo..hi], mut words, mut b)
+    out.push(b)
+}
+
+/// A part of a line: bytes `[lo, hi)` of it that are shown, or a mark that
+/// turns `style` on and off and is those bytes when it has no other half.
+@derive(Copy)
+struct Token {
+    lo: u64
+    hi: u64
+    style: u8
+    is_mark: bool
+    code: bool
+    link: u32
+}
+
+/// The text of a line of Markdown and its spans, into the empty block `b`.
+fn read_line(src: [u8], mut words: Vec<str>, mut b: Block) {
+    let all = Vec.new<Token>()
+    let hi = src.len()
+    // The mark that waits for its other half, for each bit of a style.
+    let waits = [ALL, ALL, ALL, ALL]
+    let (link, label_end, url_end) = (0u32, ALL, 0u64)
+    let i = 0u64
+    while i < hi {
+        let c = src[i]
+        let text = Token { lo: i, hi: i + 1u64, style: 0u8, is_mark: false, code: false, link }
+        if i >= label_end {
+            label_end = ALL
+            link = 0u32
+            i = url_end + 1u64
+            continue
+        }
+        if c == 92u8 && i + 1u64 < hi && ovel.markdown.is_punct(src[i + 1u64]) {
+            all.push(Token { lo: i + 1u64, hi: i + 2u64, ..text })
+            i = i + 2u64
+        } else if c == 96u8 {
+            let (run, end) = ovel.markdown.code_end(src, i, hi)
+            if end == hi {
+                all.push(Token { hi: i + run, ..text })
+                i = i + run
+                continue
+            }
+            let (a, z) = (i + run, end)
+            let blank = true
+            for k in a..z { if src[k] != 32u8 { blank = false } }
+            if !blank && z > a + 1u64 && src[a] == 32u8 && src[z - 1u64] == 32u8 {
+                a = a + 1u64
+                z = z - 1u64
+            }
+            all.push(Token { lo: a, hi: z, code: true, ..text })
+            i = end + run
+        } else if c == 42u8 || c == 95u8 || c == 126u8 {
+            let n = 0u64
+            while i + n < hi && src[i + n] == c { n = n + 1u64 }
+            let (before, after) = (if i > 0u64 { src[i - 1u64] } else { 32u8 }, if i + n < hi { src[i + n] } else { 32u8 })
+            let (opens, closes) = (after != 32u8 && (c != 95u8 || !ovel.markdown.is_word(before)), before != 32u8 && (c != 95u8 || !ovel.markdown.is_word(after)))
+            let end = i + n
+            while i < end {
+                let wide = if end - i >= 2u64 { 2u64 } else { 1u64 }
+                let style = if c == 126u8 { STRIKE } else if wide == 2u64 { BOLD } else { ITALIC }
+                let slot = if style == BOLD { 0u64 } else if style == ITALIC { 1u64 } else { 2u64 }
+                let part = Token { lo: i, hi: i + wide, style, is_mark: true, code: false, link }
+                let whole = c != 126u8 || wide == 2u64
+                if whole && waits[slot] != ALL && closes {
+                    waits[slot] = ALL
+                    all.push(part)
+                } else if whole && waits[slot] == ALL && opens {
+                    waits[slot] = all.len()
+                    all.push(part)
+                } else {
+                    all.push(Token { is_mark: false, style: 0u8, ..part })
+                }
+                i = i + wide
+            }
+        } else if c == 60u8 && i + 3u64 <= hi && same(src[i..i + 3u64], "<u>") && waits[3] == ALL {
+            waits[3] = all.len()
+            all.push(Token { hi: i + 3u64, style: UNDERLINE, is_mark: true, ..text })
+            i = i + 3u64
+        } else if c == 60u8 && i + 4u64 <= hi && same(src[i..i + 4u64], "</u>") && waits[3] != ALL {
+            waits[3] = ALL
+            all.push(Token { hi: i + 4u64, style: UNDERLINE, is_mark: true, ..text })
+            i = i + 4u64
+        } else if c == 60u8 && link == 0u32 && bare_link(src, i) > 0u64 {
+            let end = bare_link(src, i)
+            let id = word_id(mut words, clean_address(std.text.from_utf8_lossy(src[i + 1u64..end])))
+            all.push(Token { lo: i + 1u64, hi: end, link: id, ..text })
+            i = end + 1u64
+        } else if c == 91u8 && link == 0u32 {
+            if ovel.markdown.link_ends(src, i, hi) is .Some((mid, end)) {
+                let id = word_id(mut words, clean_address(address_in(src[mid + 2u64..end])))
+                if mid == i + 1u64 {
+                    // A link without a text shows its address.
+                    all.push(Token { lo: mid + 2u64, hi: end, link: id, ..text })
+                    i = end + 1u64
+                } else {
+                    link = id
+                    label_end = mid
+                    url_end = end
+                    i = i + 1u64
+                }
+            } else {
+                all.push(text)
+                i = i + 1u64
+            }
+        } else {
+            let (shown, n) = if c == 38u8 { named_sign(src[i..hi]) } else { (0u8, 0u64) }
+            if n > 0u64 {
+                // The sign is the last byte of its own name for none of them, so it is written here.
+                all.push(Token { lo: i, hi: i, style: shown, is_mark: false, code: false, link })
+                i = i + n
+            } else {
+                while text.hi < hi && !is_mark_sign(src[text.hi]) && text.hi < label_end { text = Token { hi: text.hi + 1u64, ..text } }
+                all.push(text)
+                i = text.hi
+            }
+        }
+    }
+    // A mark without its other half is a letter like any other.
+    for w in waits { if w != ALL { all[w] = Token { is_mark: false, style: 0u8, ..all[w] } } }
+    let on = 0u8
+    for k in all {
+        if k.is_mark {
+            on = on ^ k.style
+            continue
+        }
+        let n = b.text.len()
+        let style = on | (if k.code { CODE } else { 0u8 })
+        if k.lo == k.hi { b.text.push(k.style) } else { for i in k.lo..k.hi { b.text.push(src[i]) } }
+        push_span(mut b.spans, Span { lo: n.to_u32(), hi: b.text.len().to_u32(), style, link: k.link })
+    }
+}
+
+fn is_mark_sign(c: u8) -> bool { c == 92u8 || c == 96u8 || c == 42u8 || c == 95u8 || c == 126u8 || c == 60u8 || c == 91u8 || c == 38u8 }
+
+/// The sign that a name such as `&amp;` at the start of `s` stands for, and
+/// how long the name is.
+fn named_sign(s: [u8]) -> (u8, u64) {
+    for (name, sign) in [("&amp;", 38u8), ("&lt;", 60u8), ("&gt;", 62u8), ("&quot;", 34u8), ("&#39;", 39u8)] {
+        let n = name.len()
+        if s.len() >= n && same(s[0u64..n], name) { return (sign, n) }
+    }
+    (0u8, 0u64)
+}
+
+/// Where the `>` of an address between `<` and `>` is; 0 when `i` begins none.
+fn bare_link(src: [u8], i: u64) -> u64 {
+    let (k, scheme) = (i + 1u64, false)
+    while k < src.len() && src[k] != 62u8 {
+        if src[k] <= 32u8 || src[k] == 60u8 { return 0u64 }
+        if src[k] == 58u8 && k > i + 2u64 { scheme = true }
+        k = k + 1u64
+    }
+    if k < src.len() && scheme { k } else { 0u64 }
+}
+
+/// The address between the brackets of a link, without its title.
+fn address_in(s: [u8]) -> str {
+    let (lo, hi) = (0u64, s.len())
+    while lo < hi && s[lo] == 32u8 { lo = lo + 1u64 }
+    if lo < hi && s[lo] == 60u8 {
+        lo = lo + 1u64
+        let z = lo
+        while z < hi && s[z] != 62u8 { z = z + 1u64 }
+        return std.text.from_utf8_lossy(s[lo..z])
+    }
+    let z = lo
+    while z < hi && s[z] != 32u8 { z = z + 1u64 }
+    std.text.from_utf8_lossy(s[lo..z])
+}
+
+// ------------------------------------------------------------------ how it is laid out
+
+/// The sizes of a large and a small heading, as shares of the text's.
+const LARGE: f32 = 1.6
+const SMALL: f32 = 1.25
+
+/// Inline code is a little smaller, as its letters are wide.
+const CODE_SIZE: f32 = 0.94
+
+/// Room around the text, in units, and above a line of it beside its own.
+const SIDE: f32 = 12.0
+const ENDS: f32 = 9.0
+const LEADING: f32 = 3.0
+
+/// How far an item stands in for each level, and a quote.
+const STEP: f32 = 15.0
+const QUOTED: f32 = 9.0
+const CODE_PAD: f32 = 7.0
+const RULE_H: f32 = 9.0
+const BOX: f32 = 8.0
+
+/// Spaces that a tab is as wide as.
+const TAB: f32 = 4.0
+
+/// Rows in view keep this far from the top and the bottom when the caret moves.
+const MARGIN: f32 = 4.0
+
+/// A tab among the faces of pieces: it has room and no letters.
+const GAP: u64 = 999u64
+
+/// A row of a block: bytes `[lo, hi)`, and where the next one begins. They
+/// differ where a line break is.
+@derive(Copy, Eq, Show)
+struct Row {
+    lo: u64
+    hi: u64
+    next: u64
+}
+
+/// A part of a row in one font, `x` and `w` in pixels from the row's start.
+@derive(Copy)
+struct Piece {
+    lo: u64
+    hi: u64
+    x: f32
+    w: f32
+    face: u64
+    size: f32
+}
+
+/// Bytes of code in the color of their kind.
+@derive(Copy)
+struct Tint {
+    lo: u32
+    hi: u32
+    color: u32
+}
+
+/// Where a block is in the content, and its rows.
+struct Laid {
+    top: f32
+    h: f32
+    /// From the block's top to its first row, the height of a row, and from its top to the letters' feet.
+    pad: f32
+    pitch: f32
+    base: f32
+    rows: Vec<Row>
+    tints: Vec<Tint>
+}
+
+/// The nodes of one row in view; `row` is `ALL` for what is behind a whole block.
+struct Shown {
+    block: u64
+    row: u64
+    y: f32
+    stale: bool
+    texts: Vec<u32>
+    /// What stands before the row, or is behind the block: a pool and its node.
+    extras: Vec<(u64, u32)>
+    chosen: u32
+}
+
+/// Nodes of one use. They are painted together, so that what is chosen is
+/// behind the letters and the letters are behind the caret.
+struct Pool {
+    free: Vec<u32>
+    last: u32
+}
+
+const FILLS: u64 = 0u64
+const CHOSEN: u64 = 1u64
+const TEXTS: u64 = 2u64
+const TICKS: u64 = 3u64
+
+/// A button of the two bars.
+@derive(Copy)
+struct Tool {
+    node: u32
+    sign: u32
+    act: u8
+    above: bool
+    on: bool
+    /// From the left end of its bar.
+    x: f32
+}
+
+const A_BOLD: u8 = 1u8
+const A_ITALIC: u8 = 2u8
+const A_UNDERLINE: u8 = 3u8
+const A_STRIKE: u8 = 4u8
+const A_CODE: u8 = 5u8
+const A_LINK: u8 = 6u8
+const A_LARGE: u8 = 7u8
+const A_SMALL: u8 = 8u8
+const A_BULLET: u8 = 9u8
+const A_NUMBER: u8 = 10u8
+const A_CHECK: u8 = 11u8
+const A_QUOTE: u8 = 12u8
+const A_BLOCK: u8 = 13u8
+const A_DIVIDER: u8 = 14u8
+const A_UNDO: u8 = 15u8
+const A_REDO: u8 = 16u8
+const A_APPLY: u8 = 17u8
+const A_UNLINK: u8 = 18u8
+
+const TOOL: f32 = 14.0
+const TOOL_H: f32 = 16.0
+const BAR_H: f32 = 20.0
+const FLOAT_W: f32 = 94.0
+const LINK_W: f32 = 168.0
+
+/// A selection that is dragged past an edge moves the text on this often.
+const DRAG_S: f32 = 0.04
+
+const ON_NONE: u8 = 0u8
+const ON_TEXT: u8 = 1u8
+const ON_FIELD: u8 = 2u8
+
+/// An editor of formatted text: a toolbar, the text, and a small bar over
+/// what is selected. `doc` has the text; what changes it there is shown by
+/// the next `refresh`.
+pub struct RichEditor {
+    /// The box of it all.
+    node: u32
+    /// The text; it takes the focus.
+    view: u32
+    layer: u16
+    bar: u32
+    bar_edge: u32
+    doc: RichText
+    theme: ovel.visual.Theme
+    laid: Vec<Laid>
+    shown: Vec<Shown>
+    pools: Vec<Pool>
+    tools: Vec<Tool>
+    seams: Vec<(u32, f32)>
+    touch: ovel.motion.Touch
+    hint: u32
+    mark: u32
+    caret: u32
+    /// The bar over the selection, its shadow, and the field for an address.
+    float: u32
+    float_shadow: u32
+    field: ovel.controls.TextInput
+    linking: bool
+    way: ovel.motion.Glide
+    focused: bool
+    /// The focus is in the text, on a tool or in the field.
+    inside: bool
+    leaves: bool
+    fonts_gen: u64
+    wide: f32
+    /// Blocks that were laid out so far, for tests.
+    lays: u64
+    goal: f32
+    unit: u32
+    unit_from: Spot
+    unit_to: Spot
+    drags: u8
+    held: Option<(f32, f32)>
+    held_s: f32
+    copied: str
+    copied_markdown: str
+    told: u64
+    opened: Option<str>
+    pieces: Vec<Piece>
+    inks: Vec<ovel.core.Ink>
+}
+
+fn tint(color: u32, alpha: u32) -> u32 { (color & 0xFFFFFF00u32) | alpha }
+
+fn snap(t: ovel.core.Tree, v: f32) -> f32 { (v * t.zoom).round() / t.zoom }
+
+/// An editor `w` x `h` units large. `hint` is what an empty one says.
+pub fn rich_editor(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, hint: str, markdown: str, x: f32, y: f32, w: f32, h: f32) -> RichEditor {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, theme.surface, theme.edge())
+    t.set_radius(node, theme.card_corner(theme.radius))
+    t.set_edge(node, theme.edge())
+    let bar = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, ovel.bars.TOOLBAR_H, 0u32, theme.text)
+    let bar_edge = t.add_node(bar, ovel.core.KIND_BOX, layer, x, y, w, 0.5, theme.border, theme.text)
+    let view = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(view, true)
+    let inner = t.add_scroll_layer(view)
+    let pools = Vec.with_capacity<Pool>(4u64)
+    for _ in 0u64..4u64 { pools.push(Pool { free: Vec.new<u32>(), last: NO_NODE }) }
+    let said = t.add_node(view, ovel.core.KIND_TEXT, inner, x, y, 0.0, 0.0, 0u32, theme.text_muted)
+    t.set_text(said, hint)
+    pools[FILLS].last = said
+    for k in 0u64..4u64 {
+        // The first nodes of each use are there in the order that they are painted in.
+        let n = [6u64, 24u64, 48u64, 8u64][k]
+        for _ in 0..n { add_to(mut t, mut pools[k], k, view, inner, theme) }
+        if k < 3u64 { pools[k + 1u64].last = pools[k].last }
+    }
+    let mark = t.add_node(view, ovel.core.KIND_BOX, inner, x, y, 0.0, 1.0, theme.text_muted, theme.text)
+    let caret = t.add_node(view, ovel.core.KIND_BOX, inner, x, y, 1.0, 0.0, theme.accent, theme.text)
+    let up = theme.lifted()
+    let float_shadow = ovel.widgets.shadow(mut t, node, layer, up, x, y, FLOAT_W, BAR_H)
+    let float = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, FLOAT_W, BAR_H, up.surface, up.text)
+    t.set_radius(float, theme.radius + 1.0)
+    t.set_edge(float, up.edge())
+    let field = ovel.controls.text_input(mut t, float, layer, up, "Address", x, y, LINK_W - 2.0 * TOOL - 12.0)
+    for id in [said, mark, caret, float, field.box_id] { t.set_visible(id, false) }
+    if float_shadow != NO_NODE { t.set_visible(float_shadow, false) }
+    let none = Spot { block: 0u64, at: 0u64 }
+    let e = RichEditor {
+        node, view, layer: inner, bar, bar_edge
+        doc: rich_text(markdown)
+        theme
+        laid: Vec.new<Laid>()
+        shown: Vec.new<Shown>()
+        pools
+        tools: Vec.new<Tool>()
+        seams: Vec.new<(u32, f32)>()
+        touch: ovel.motion.touch(theme)
+        hint: said
+        mark, caret, float, float_shadow, field
+        linking: false
+        way: ovel.motion.glide(0.0, 0.14)
+        focused: false
+        inside: false
+        leaves: false
+        fonts_gen: t.fonts_gen
+        wide: 0.0
+        lays: 0u64
+        goal: 0.0
+        unit: 1u32
+        unit_from: none
+        unit_to: none
+        drags: ON_NONE
+        held: .None
+        held_s: 0.0
+        copied: ""
+        copied_markdown: ""
+        told: 0u64
+        opened: .None
+        pieces: Vec.new<Piece>()
+        inks: Vec.new<ovel.core.Ink>()
+    }
+    e.told = e.doc.changes
+    e.add_tools(mut t, layer)
+    e.resize(mut t, x, y, w, h)
+    e
+}
+
+fn add_to(mut t: ovel.core.Tree, mut p: Pool, k: u64, view: u32, layer: u16, theme: ovel.visual.Theme) {
+    let kind = if k == TEXTS { ovel.core.KIND_TEXT } else if k == TICKS { ovel.core.KIND_PATH } else { ovel.core.KIND_BOX }
+    let id = t.add_node(view, kind, layer, 0.0, 0.0, 0.0, 0.0, if k == CHOSEN { tint(theme.accent, 0x60u32) } else { 0u32 }, theme.text)
+    t.set_visible(id, false)
+    p.free.push(id)
+    p.last = id
+}
+
+/// A node for use `k`. When all are in use more are added, painted where the others are.
+fn RichEditor.take(mut e: RichEditor, mut t: ovel.core.Tree, k: u64) -> u32 {
+    if e.pools[k].free.len() == 0u64 {
+        let (from, after) = (t.len().to_u32(), e.pools[k].last)
+        for _ in 0u64..16u64 { add_to(mut t, mut e.pools[k], k, e.view, e.layer, e.theme) }
+        t.paint_after(from, after)
+    }
+    let id = e.pools[k].free.try_pop() ?? NO_NODE
+    t.set_visible(id, true)
+    id
+}
+
+fn RichEditor.give(mut e: RichEditor, mut t: ovel.core.Tree, k: u64, id: u32) {
+    t.set_visible(id, false)
+    e.pools[k].free.push(id)
+}
+
+// ------------------------------------------------------------------ rows
+
+/// The font and the size of letters of `style` in block `b`, and whether the
+/// font has to be made bold, as there is no bold one.
+fn face_of(t: ovel.core.Tree, b: Block, style: u8) -> (u64, f32, bool) {
+    if b.kind == CODE_BLOCK { return (MONO, CODE_SIZE, false) }
+    let size: f32 = if b.kind != HEADING { 1.0 } else if b.level < 2u8 { LARGE } else { SMALL }
+    if (style & CODE) != 0u8 { return (MONO, size * CODE_SIZE, (style & BOLD) != 0u8) }
+    if b.kind != HEADING && (style & BOLD) == 0u8 { return (ovel.core.FONT_UI, size, false) }
+    let strong = t.face(ovel.core.FONT_STRONG)
+    (strong, size, strong == ovel.core.FONT_UI)
+}
+
+/// How far the text of a block stands from the left and the right side.
+fn sides(b: Block) -> (f32, f32) {
+    if is_list(b.kind) { return (STEP * (b.level.to_f32() + 1.0), 0.0) }
+    if b.kind == QUOTE { return (QUOTED, 0.0) }
+    if b.kind == CODE_BLOCK { return (CODE_PAD, CODE_PAD) }
+    (0.0, 0.0)
+}
+
+/// The room between two blocks.
+fn gap_of(a: Block, b: Block) -> f32 {
+    if is_list(a.kind) && is_list(b.kind) { return 1.0 }
+    if a.kind == QUOTE && b.kind == QUOTE { return 2.0 }
+    if b.kind == HEADING { return 9.0 }
+    if a.kind == HEADING { return 3.0 }
+    6.0
+}
+
+/// Letters that a line can break after without a space.
+fn is_wide(c: u32) -> bool { c >= 0x2E80u32 && c < 0xA4D0u32 }
+
+/// The room beside inline code, in pixels: where its font begins, and ends.
+fn beside(t: ovel.core.Tree, b: Block, was: u64, now: u64) -> f32 { if b.kind != CODE_BLOCK && (was == MONO) != (now == MONO) { (2.0 * t.zoom).round() } else { 0.0 } }
+
+/// How many pixels a tab at `pen` takes.
+fn tab_px(t: ovel.core.Tree, pen: f32, size: f32) -> f32 {
+    let stop = TAB * t.fonts[MONO].advance_px(32u32) * t.fonts[MONO].size_for(size)
+    ((pen / stop + 0.01).floor() + 1.0) * stop - pen
+}
+
+/// Break the text of `b` into rows `wide` pixels wide.
+fn rows_of(t: ovel.core.Tree, b: Block, wide: f32) -> Vec<Row> {
+    let out = Vec.new<Row>()
+    let n = b.text.len()
+    let (i, lo, cut) = (0u64, 0u64, 0u64)
+    let (pen, prev) = (0.0f32, 0u32)
+    // Up to where the letters have this font.
+    let (until, face, size) = (0u64, GAP, 1.0f32)
+    while i < n {
+        if i >= until {
+            let (s, end) = b.span_at(i)
+            let (f, k, _) = face_of(t, b, s.style)
+            if f != face || k != size {
+                pen = pen.round() + beside(t, b, face, f)
+                prev = 0u32
+            }
+            until = end
+            face = f
+            size = k
+        }
+        let c = ovel.text.decode_at(b.text, i)
+        let next = ovel.text.next_char(b.text, i)
+        if c == 10u32 {
+            out.push(Row { lo, hi: i, next })
+            lo = next
+            cut = next
+            i = next
+            pen = 0.0
+            prev = 0u32
+            continue
+        }
+        let w = if c == 9u32 { tab_px(t, pen, size) } else { (t.fonts[face].kern_px(prev, c) + t.fonts[face].advance_px(c)) * t.fonts[face].size_for(size) }
+        if pen + w > wide && c != 32u32 && i > lo {
+            // A word goes to the next row whole, unless it fills one alone.
+            let at = if cut > lo { cut } else { i }
+            out.push(Row { lo, hi: at, next: at })
+            lo = at
+            cut = at
+            i = at
+            until = at
+            face = GAP
+            pen = 0.0
+            prev = 0u32
+            continue
+        }
+        pen = pen + w
+        prev = if c == 9u32 { 0u32 } else { c }
+        i = next
+        if c == 32u32 || is_wide(c) { cut = next }
+    }
+    out.push(Row { lo, hi: n, next: n })
+    out
+}
+
+/// The parts of a row, each in one font.
+fn pieces_of(t: ovel.core.Tree, b: Block, r: Row, mut out: Vec<Piece>) {
+    out.clear()
+    let (i, pen, was) = (r.lo, 0.0f32, GAP)
+    while i < r.hi {
+        let (face, size, _) = face_of(t, b, b.span_at(i).0.style)
+        if b.text[i] == 9u8 {
+            let w = tab_px(t, pen, size)
+            out.push(Piece { lo: i, hi: i + 1u64, x: pen, w, face: GAP, size })
+            pen = pen + w
+            i = i + 1u64
+            continue
+        }
+        let end = i
+        while end < r.hi && b.text[end] != 9u8 {
+            let (s, to) = b.span_at(end)
+            let (f, k, _) = face_of(t, b, s.style)
+            if f != face || k != size { break }
+            let z = std.num.min(to, r.hi)
+            if b.kind == CODE_BLOCK { while end < z && b.text[end] != 9u8 { end = end + 1u64 } } else { end = z }
+        }
+        pen = pen.round() + beside(t, b, was, face)
+        was = face
+        let w = t.fonts[face].x_at(b.text, i, end) * t.zoom * t.fonts[face].size_for(size)
+        out.push(Piece { lo: i, hi: end, x: pen, w, face, size })
+        pen = pen + w
+        i = end
+    }
+}
+
+/// Lay out block `i`.
+fn RichEditor.lay(mut e: RichEditor, t: ovel.core.Tree, i: u64) -> Laid {
+    e.lays = e.lays + 1u64
+    let kind = e.doc.blocks[i].kind
+    if kind == DIVIDER {
+        let h = snap(t, RULE_H)
+        return Laid { top: 0.0, h, pad: 0.0, pitch: h, base: 0.0, rows: [Row { lo: 0u64, hi: 0u64, next: 0u64 }], tints: Vec.new<Tint>() }
+    }
+    let (face, size, _) = face_of(t, e.doc.blocks[i], 0u8)
+    let (ascent, _, line) = t.fonts[face].metrics_at(size)
+    let lead = (LEADING * t.zoom).round()
+    let (left, right) = sides(e.doc.blocks[i])
+    let wide = std.f32.max(t.w[e.view.to_u64()] - 2.0 * SIDE - left - right, 20.0) * t.zoom
+    let rows = rows_of(t, e.doc.blocks[i], wide)
+    let tints = Vec.new<Tint>()
+    if kind == CODE_BLOCK && e.doc.blocks[i].lang != 0u32 {
+        let words = ovel.code.syntax(e.doc.words[e.doc.blocks[i].lang.to_u64()])
+        let colors = ovel.code.colors_on(e.theme)
+        let (lo, open) = (0u64, 0u8)
+        while lo <= e.doc.blocks[i].text.len() {
+            let hi = ovel.text.line_at(e.doc.blocks[i].text, lo).1
+            let parts = Vec.new<ovel.code.Part>()
+            open = words.line(e.doc.blocks[i].text[lo..hi], open, mut parts)
+            for p in parts { if colors.of(p.kind) != 0u32 { tints.push(Tint { lo: lo.to_u32() + p.from, hi: lo.to_u32() + p.to, color: colors.of(p.kind) }) } }
+            lo = hi + 1u64
+        }
+    }
+    let pitch = (line + lead) / t.zoom
+    let pad = if kind == CODE_BLOCK { snap(t, CODE_PAD - 1.0) } else { 0.0 }
+    Laid { top: 0.0, h: rows.len().to_f32() * pitch + 2.0 * pad, pad, pitch, base: (0.5 * lead).floor() + ascent, rows, tints }
+}
+
+/// Lay out the blocks that changed, and move those below them.
+fn RichEditor.follow(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let w = t.w[e.view.to_u64()]
+    if e.fonts_gen != t.fonts_gen || e.wide != w {
+        e.fonts_gen = t.fonts_gen
+        e.wide = w
+        e.doc.head = 0u64
+        e.doc.tail = 0u64
+    }
+    let .Some((head, tail)) = e.doc.take_changed() else { return }
+    let (had, n) = (e.laid.len(), e.doc.blocks.len())
+    let after = Vec.with_capacity<Laid>(tail)
+    let keep = std.num.min(tail, had)
+    while after.len() < keep {
+        let .Some(l) = e.laid.try_pop() else { break }
+        after.push(l)
+    }
+    e.laid.truncate(head)
+    for i in e.laid.len()..n - after.len() {
+        let l = e.lay(t, i)
+        e.laid.push(l)
+    }
+    while after.len() > 0u64 {
+        let .Some(l) = after.try_pop() else { break }
+        e.laid.push(l)
+    }
+    for i in head..n {
+        let y = snap(t, ENDS)
+        if i > 0u64 { y = e.laid[i - 1u64].top + e.laid[i - 1u64].h + snap(t, gap_of(e.doc.blocks[i - 1u64], e.doc.blocks[i])) }
+        e.laid[i].top = y
+    }
+    // Rows go on with their block; those of a changed one are written again,
+    // and so are its neighbors, whose bars may meet it.
+    let (old_end, end) = (had - keep, n - keep)
+    for k in 0..e.shown.len() {
+        let b = e.shown[k].block
+        if b >= old_end {
+            e.shown[k].block = b - old_end + end
+        } else if b >= head && b >= end {
+            e.shown[k].block = ALL
+        }
+        if b + 1u64 >= head && b <= old_end { e.shown[k].stale = true }
+    }
+}
+
+/// The block that is at `y` of the content, or the nearest.
+fn RichEditor.block_at(e: RichEditor, y: f32) -> u64 {
+    let (lo, hi) = (0u64, e.laid.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if e.laid[mid].top + e.laid[mid].h <= y { lo = mid + 1u64 } else { hi = mid }
+    }
+    std.num.min(lo, e.laid.len() - 1u64)
+}
+
+/// The row that place `p` is in: between two rows it is in the second.
+fn RichEditor.row_of(e: RichEditor, p: Spot) -> u64 {
+    let (lo, hi) = (0u64, e.laid[p.block].rows.len())
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if e.laid[p.block].rows[mid].lo <= p.at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn RichEditor.row_top(e: RichEditor, i: u64, r: u64) -> f32 { e.laid[i].top + e.laid[i].pad + r.to_f32() * e.laid[i].pitch }
+
+/// How far byte `at` of row `r` is from the left side of the content, in units.
+fn RichEditor.x_in(mut e: RichEditor, t: ovel.core.Tree, i: u64, r: u64, at: u64) -> f32 {
+    let row = e.laid[i].rows[r]
+    pieces_of(t, e.doc.blocks[i], row, mut e.pieces)
+    let x = 0.0f32
+    for p in e.pieces {
+        if at < p.lo { break }
+        x = if at >= p.hi { p.x + p.w } else if p.face == GAP { p.x } else { p.x + t.fonts[p.face].x_at(e.doc.blocks[i].text, p.lo, at) * t.zoom * t.fonts[p.face].size_for(p.size) }
+    }
+    SIDE + sides(e.doc.blocks[i]).0 + x / t.zoom
+}
+
+/// The byte of row `r` that is nearest to `x`.
+fn RichEditor.at_x(mut e: RichEditor, t: ovel.core.Tree, i: u64, r: u64, x: f32) -> u64 {
+    let row = e.laid[i].rows[r]
+    pieces_of(t, e.doc.blocks[i], row, mut e.pieces)
+    let px = (x - SIDE - sides(e.doc.blocks[i]).0) * t.zoom
+    let at = row.hi
+    for p in e.pieces {
+        if px >= p.x + p.w { continue }
+        at = if p.face == GAP { if px < p.x + 0.5 * p.w { p.lo } else { p.hi } } else { t.fonts[p.face].pos_at(e.doc.blocks[i].text, p.lo, p.hi, (px - p.x) / (t.zoom * t.fonts[p.face].size_for(p.size))) }
+        break
+    }
+    last_in(e.doc.blocks[i].text, row, e.laid[i].rows.len() == r + 1u64, at)
+}
+
+/// A row that goes on in the next one ends before its last letter, as the
+/// place after that is the start of the next.
+fn last_in(b: [u8], r: Row, last: bool, at: u64) -> u64 { if !last && r.next == r.hi && at >= r.hi { ovel.text.prev_char(b, r.hi) } else { at } }
+
+/// The place nearest to (`x`, `y`) of the content.
+fn RichEditor.spot_at(mut e: RichEditor, t: ovel.core.Tree, x: f32, y: f32) -> Spot {
+    let i = e.block_at(y)
+    let n = e.laid[i].rows.len()
+    let r = std.num.min((std.f32.max(y - e.laid[i].top - e.laid[i].pad, 0.0) / e.laid[i].pitch).to_u64(), n - 1u64)
+    Spot { block: i, at: e.at_x(t, i, r, x) }
+}
+
+// ------------------------------------------------------------------ what is drawn
+
+/// The text, or the caret or the selection in it, changed: show it. With
+/// `reveal` it scrolls until the caret is in view.
+pub fn RichEditor.refresh(mut e: RichEditor, mut t: ovel.core.Tree, reveal: bool) {
+    e.follow(mut t)
+    let p = e.doc.cursor
+    let r = e.row_of(p)
+    let y = t.layers[e.layer.to_u64()].scroll_y
+    if reveal {
+        let h = t.h[e.view.to_u64()]
+        let (top, pitch) = (e.row_top(p.block, r), e.laid[p.block].pitch)
+        // The first and the last row show what is around the text too.
+        let (over, under) = (if p.block == 0u64 && r == 0u64 { ENDS } else { MARGIN }, if p.block + 1u64 == e.laid.len() { ENDS + e.laid[p.block].pad } else { MARGIN })
+        y = std.f32.max(std.f32.min(y, top - over), std.f32.min(top + pitch + under - h, top))
+    }
+    e.scroll_to(mut t, y)
+}
+
+fn RichEditor.scroll_to(mut e: RichEditor, mut t: ovel.core.Tree, y: f32) {
+    let last = e.laid.len() - 1u64
+    let most = std.f32.max(e.laid[last].top + e.laid[last].h + ENDS - t.h[e.view.to_u64()], 0.0)
+    let was = t.layers[e.layer.to_u64()].scroll_y
+    let to = snap(t, std.f32.clamp(if y == y { y } else { was }, 0.0, most))
+    if to != was { t.scroll_layer(e.layer, 0.0, to - was) }
+    e.show_rows(mut t)
+    e.show_chosen(mut t)
+    e.show_caret(mut t)
+    e.light(mut t)
+    e.place_float(mut t)
+}
+
+/// Give nodes to the rows in view, and take them from those that are not.
+fn RichEditor.show_rows(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let top = t.layers[e.layer.to_u64()].scroll_y
+    let end = top + t.h[e.view.to_u64()]
+    let want = Vec.with_capacity<(u64, u64)>(e.shown.len() + 8u64)
+    let i = e.block_at(top)
+    while i < e.laid.len() && e.laid[i].top < end {
+        let kind = e.doc.blocks[i].kind
+        if kind == CODE_BLOCK || kind == QUOTE { want.push((i, ALL)) }
+        let inner = e.laid[i].top + e.laid[i].pad
+        let r = (std.f32.max(top - inner, 0.0) / e.laid[i].pitch).to_u64()
+        while r < e.laid[i].rows.len() && inner + r.to_f32() * e.laid[i].pitch < end {
+            want.push((i, r))
+            r = r + 1u64
+        }
+        i = i + 1u64
+    }
+    let old = std.mem.take(mut e.shown)
+    // First those that go, so that those that come have their nodes.
+    let stay = Vec.with_capacity<Shown>(want.len())
+    for s in move old {
+        if want.contains((s.block, s.row)) {
+            stay.push(s)
+            continue
+        }
+        for id in s.texts { e.give(mut t, TEXTS, id) }
+        for x in s.extras { e.give(mut t, x.0, x.1) }
+        if s.chosen != NO_NODE { e.give(mut t, CHOSEN, s.chosen) }
+    }
+    let now = Vec.with_capacity<Shown>(want.len())
+    for w in want {
+        let s = Shown { block: w.0, row: w.1, y: 0.0, stale: true, texts: Vec.new<u32>(), extras: Vec.new<(u64, u32)>(), chosen: NO_NODE }
+        for k in 0..stay.len() { if stay[k].block == w.0 && stay[k].row == w.1 {
+            std.mem.swap(mut s, mut stay[k])
+            break
+        } }
+        let y = if w.1 == ALL { e.laid[w.0].top } else { e.row_top(w.0, w.1) }
+        if s.stale || s.y != y {
+            s.y = y
+            s.stale = false
+            if s.row == ALL { e.bind_back(mut t, mut s) } else { e.bind_row(mut t, mut s) }
+        }
+        now.push(s)
+    }
+    e.shown = now
+    let empty = e.doc.blocks.len() == 1u64 && e.doc.blocks[0].kind == PARAGRAPH && e.doc.blocks[0].text.len() == 0u64
+    t.set_visible(e.hint, empty)
+    if empty { e.set_piece(mut t, e.hint, ovel.core.FONT_UI, 1.0, 0u64, SIDE, snap(t, ENDS), t.w[e.view.to_u64()] - 2.0 * SIDE) }
+}
+
+/// Put text node `id` so that its letters stand in the row at `y`, from `x` on.
+fn RichEditor.set_piece(e: RichEditor, mut t: ovel.core.Tree, id: u32, face: u64, size: f32, block: u64, x: f32, y: f32, w: f32) {
+    let pad = t.fonts[face].pad
+    let (ascent, _, _) = t.fonts[face].metrics_at(size)
+    let up = (e.laid[block].base - ascent - t.fonts[face].pad_px.round()) / t.zoom
+    let v = e.view.to_u64()
+    let h = t.fonts[face].box_h_at(1u64, size) + 1.0
+    let _ = t.set_rect(id, t.x[v] + x - pad, t.y[v] + y + up, w + 2.0 * pad + t.fonts[face].advance(32u32), h)
+}
+
+/// The extra node `k` of a row, for use `pool`.
+fn RichEditor.extra(mut e: RichEditor, mut t: ovel.core.Tree, mut s: Shown, k: u64, pool: u64) -> u32 {
+    if k < s.extras.len() && s.extras[k].0 == pool { return s.extras[k].1 }
+    while s.extras.len() > k {
+        let .Some(x) = s.extras.try_pop() else { break }
+        e.give(mut t, x.0, x.1)
+    }
+    let id = e.take(mut t, pool)
+    s.extras.push((pool, id))
+    id
+}
+
+fn RichEditor.drop_extras(mut e: RichEditor, mut t: ovel.core.Tree, mut s: Shown, keep: u64) {
+    while s.extras.len() > keep {
+        let .Some(x) = s.extras.try_pop() else { break }
+        e.give(mut t, x.0, x.1)
+    }
+}
+
+/// What is behind a block: the ground of code, the bar beside a quote.
+fn RichEditor.bind_back(mut e: RichEditor, mut t: ovel.core.Tree, mut s: Shown) {
+    let i = s.block
+    let v = e.view.to_u64()
+    let id = e.extra(mut t, mut s, 0u64, FILLS)
+    let (x, y, h) = (t.x[v] + SIDE, t.y[v] + e.laid[i].top, e.laid[i].h)
+    t.set_edge(id, 0u32)
+    if e.doc.blocks[i].kind == CODE_BLOCK {
+        let _ = t.set_rect(id, x, y, std.f32.max(t.w[v] - 2.0 * SIDE, 0.0), h)
+        t.set_bg(id, tint(e.theme.text, 0x0Du32))
+        t.set_radius(id, std.f32.min(e.theme.radius, 6.0))
+        return
+    }
+    // The bars of quotes that follow one another are one.
+    let up = if i > 0u64 && e.doc.blocks[i - 1u64].kind == QUOTE { y - t.y[v] - e.laid[i - 1u64].top - e.laid[i - 1u64].h } else { 0.0 }
+    let _ = t.set_rect(id, x, y - up, 2.0, h + up)
+    t.set_bg(id, tint(e.theme.accent, 0xB0u32))
+    t.set_radius(id, 0.0)
+}
+
+/// Write the letters of a row, and what stands before it.
+fn RichEditor.bind_row(mut e: RichEditor, mut t: ovel.core.Tree, mut s: Shown) {
+    let (i, r, y) = (s.block, s.row, s.y)
+    let v = e.view.to_u64()
+    let kind = e.doc.blocks[i].kind
+    let left = SIDE + sides(e.doc.blocks[i]).0
+    let row = e.laid[i].rows[r]
+    let pieces = std.mem.take(mut e.pieces)
+    pieces_of(t, e.doc.blocks[i], row, mut pieces)
+    let used = 0u64
+    let quiet = kind == QUOTE || e.doc.blocks[i].ticked
+    for p in pieces {
+        if p.face == GAP { continue }
+        if used == s.texts.len() { s.texts.push(e.take(mut t, TEXTS)) }
+        let id = s.texts[used]
+        used = used + 1u64
+        // Only one of the two: each of them sets the other back.
+        if p.face == MONO { t.set_mono(id, true) } else {
+            t.set_mono(id, false)
+            t.set_face(id, p.face)
+        }
+        t.set_text_size(id, p.size)
+        t.set_text_bytes(id, e.doc.blocks[i].text[p.lo..p.hi])
+        e.ink(t, i, p)
+        t.set_inks(id, e.inks)
+        t.set_fg(id, if quiet { e.theme.text_muted } else { e.theme.text })
+        e.set_piece(mut t, id, p.face, p.size, i, left + p.x / t.zoom, y, p.w / t.zoom)
+    }
+    e.pieces = pieces
+    // The number of an item is the last text of its first row.
+    if kind == NUMBER && r == 0u64 {
+        if used == s.texts.len() { s.texts.push(e.take(mut t, TEXTS)) }
+        let id = s.texts[used]
+        used = used + 1u64
+        t.set_mono(id, false)
+        t.set_face(id, ovel.core.FONT_UI)
+        t.set_text_size(id, 1.0)
+        t.set_text(id, "${e.doc.blocks[i].num}.")
+        t.set_inks(id, [])
+        t.set_fg(id, e.theme.text_muted)
+        let w = t.fonts[ovel.core.FONT_UI].box_w(t.text(id)) - 2.0 * t.fonts[ovel.core.FONT_UI].pad
+        e.set_piece(mut t, id, ovel.core.FONT_UI, 1.0, i, left - 4.0 - w, y, w)
+    }
+    while s.texts.len() > used {
+        let .Some(id) = s.texts.try_pop() else { break }
+        e.give(mut t, TEXTS, id)
+    }
+    if kind == DIVIDER {
+        let id = e.extra(mut t, mut s, 0u64, FILLS)
+        let _ = t.set_rect(id, t.x[v] + SIDE, t.y[v] + y + snap(t, 0.5 * RULE_H - 0.5), std.f32.max(t.w[v] - 2.0 * SIDE, 0.0), 1.0)
+        t.set_edge(id, 0u32)
+        t.set_radius(id, 0.0)
+        e.drop_extras(mut t, mut s, 1u64)
+        return
+    }
+    if (kind != BULLET && kind != CHECK) || r > 0u64 {
+        e.drop_extras(mut t, mut s, 0u64)
+        return
+    }
+    // The middle of small letters, which a dot and a box stand at.
+    let middle = y + e.laid[i].base / t.zoom - 0.27 * t.fonts[ovel.core.FONT_UI].line_h
+    let id = e.extra(mut t, mut s, 0u64, FILLS)
+    if kind == BULLET {
+        let hollow = e.doc.blocks[i].level % 2u8 == 1u8
+        let _ = t.set_rect(id, t.x[v] + left - 9.0, t.y[v] + snap(t, middle - 1.75), 3.5, 3.5)
+        t.set_radius(id, 1.75)
+        t.set_bg(id, if hollow { 0u32 } else { e.theme.text_muted })
+        t.set_edge(id, if hollow { e.theme.text_muted } else { 0u32 })
+        e.drop_extras(mut t, mut s, 1u64)
+        return
+    }
+    let ticked = e.doc.blocks[i].ticked
+    let (bx, by) = (t.x[v] + left - BOX - 4.0, t.y[v] + snap(t, middle - 0.5 * BOX))
+    let _ = t.set_rect(id, bx, by, BOX, BOX)
+    t.set_radius(id, std.f32.min(e.theme.radius, 2.0))
+    t.set_bg(id, if ticked { e.theme.level() } else { 0u32 })
+    t.set_edge(id, if ticked { 0u32 } else { tint(e.theme.text_muted, 0xB0u32) })
+    if ticked {
+        let tick = e.extra(mut t, mut s, 1u64, TICKS)
+        let _ = t.set_rect(tick, bx, by, BOX, BOX)
+        t.set_fg(tick, e.theme.ink_on(e.theme.level()))
+        let p = ovel.path.Path.new()
+        p.svg("M6.5 12.5L10.5 16.5L17.5 8.5", 24.0, 24.0, BOX, BOX, 2.8)
+        t.set_path(tick, p)
+    }
+    e.drop_extras(mut t, mut s, if ticked { 2u64 } else { 1u64 })
+}
+
+/// The inks of piece `p`, in `e.inks`.
+fn RichEditor.ink(mut e: RichEditor, t: ovel.core.Tree, i: u64, p: Piece) {
+    e.inks.clear()
+    if e.doc.blocks[i].kind == CODE_BLOCK {
+        for k in e.laid[i].tints {
+            let (lo, hi) = (std.num.max(k.lo.to_u64(), p.lo), std.num.min(k.hi.to_u64(), p.hi))
+            if lo >= hi { continue }
+            e.put_ink(ovel.core.Ink { at: (lo - p.lo).to_u32(), color: k.color })
+            e.put_ink(ovel.core.Ink { at: (hi - p.lo).to_u32(), color: 0u32 })
+        }
+        return
+    }
+    let at = p.lo
+    while at < p.hi {
+        let (s, end) = e.doc.blocks[i].span_at(at)
+        let (_, _, thick) = face_of(t, e.doc.blocks[i], s.style)
+        let style = (s.style & (ITALIC | UNDERLINE | STRIKE)) | (if thick { BOLD } else { 0u8 }) | (if s.link != 0u32 { UNDERLINE } else { 0u8 })
+        e.put_ink(ovel.core.Ink { at: (at - p.lo).to_u32(), color: if s.link != 0u32 { e.theme.accent } else { 0u32 }, bg: if (s.style & CODE) != 0u8 { tint(e.theme.text, 0x17u32) } else { 0u32 }, style })
+        at = end
+    }
+    // Letters that are like all others need none.
+    if e.inks.len() == 1u64 && e.inks[0] == (ovel.core.Ink { at: 0u32, color: 0u32 }) { e.inks.clear() }
+}
+
+fn RichEditor.put_ink(mut e: RichEditor, k: ovel.core.Ink) {
+    let n = e.inks.len()
+    if n > 0u64 && e.inks[n - 1u64].at == k.at { e.inks[n - 1u64] = k } else { e.inks.push(k) }
+}
+
+/// Mark what is selected in the rows in view.
+fn RichEditor.show_chosen(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let (a, b) = e.doc.selection()
+    let v = e.view.to_u64()
+    for k in 0..e.shown.len() {
+        let (i, r, had) = (e.shown[k].block, e.shown[k].row, e.shown[k].chosen)
+        if r == ALL { continue }
+        let row = e.laid[i].rows[r]
+        let from = if i > a.block { row.lo } else if i == a.block { std.num.max(a.at, row.lo) } else { ALL }
+        let last = r + 1u64 == e.laid[i].rows.len()
+        let ends = i == b.block && (b.at < row.next || (last && b.at <= row.hi))
+        let to = if i < b.block { row.hi } else if i == b.block { std.num.min(b.at, row.hi) } else { 0u64 }
+        // An empty row is selected when the selection goes on past it.
+        let on = a != b && from != ALL && from <= row.hi && i <= b.block && (from < to || (from == to && !ends && to == row.hi && (i < b.block || b.at >= row.next))) && !(from == row.hi && row.next == row.hi && !last)
+        if e.doc.blocks[i].kind == DIVIDER {
+            let here = e.focused && e.doc.cursor.block == i
+            t.set_bg(e.shown[k].extras[0].1, if here { e.theme.accent } else if e.theme.bare { tint(e.theme.text, 0x28u32) } else { e.theme.border })
+        }
+        if !on {
+            if had != NO_NODE { e.give(mut t, CHOSEN, had) }
+            e.shown[k].chosen = NO_NODE
+            continue
+        }
+        let id = if had == NO_NODE { e.take(mut t, CHOSEN) } else { had }
+        e.shown[k].chosen = id
+        let (x0, x1) = (e.x_in(t, i, r, from), e.x_in(t, i, r, to))
+        if !ends && to == row.hi { x1 = x1 + 3.0 }
+        let _ = t.set_rect(id, t.x[v] + x0, t.y[v] + e.shown[k].y, x1 - x0, e.laid[i].pitch)
+    }
+}
+
+/// The caret, and the line under what an input method has not finished.
+fn RichEditor.show_caret(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let p = e.doc.cursor
+    let v = e.view.to_u64()
+    let r = e.row_of(p)
+    let x = e.x_in(t, p.block, r, p.at)
+    let (y, pitch) = (e.row_top(p.block, r), e.laid[p.block].pitch)
+    let _ = t.set_rect(e.caret, t.x[v] + snap(t, x - 0.5), t.y[v] + y + 1.0, 1.0, pitch - 2.0)
+    t.set_visible(e.caret, e.focused && e.doc.blocks[p.block].kind != DIVIDER)
+    let n = e.doc.mark_len
+    t.set_visible(e.mark, n > 0u64)
+    if n == 0u64 { return }
+    // Of one that is broken between rows, the part in the row of the caret.
+    let m = e.doc.mark_at
+    let row = e.laid[m.block].rows[r]
+    let (x0, x1) = (e.x_in(t, m.block, r, std.num.max(m.at, row.lo)), e.x_in(t, m.block, r, std.num.min(m.at + n, row.hi)))
+    let _ = t.set_rect(e.mark, t.x[v] + x0, t.y[v] + y + pitch - 1.5, std.f32.max(x1 - x0, 0.0), 1.0)
+}
+
+// ------------------------------------------------------------------ the bars
+
+/// The lines of a tool's sign, in a square of 24.
+fn sign_of(act: u8) -> str {
+    if act == A_CODE { return "M8.5 7L3.5 12L8.5 17M15.5 7L20.5 12L15.5 17" }
+    if act == A_BULLET { return "M10 6.5H21M10 12H21M10 17.5H21M4 6.5H5M4 12H5M4 17.5H5" }
+    if act == A_NUMBER { return "M11 7H21M11 17H21M3.5 5.5L5.5 4.5V10M3.5 15.2C4.2 13.6 6.9 13.8 6.7 15.6C6.6 16.8 4.6 18 3.5 19.6H7" }
+    if act == A_CHECK { return "M12 7H21M12 17H21M3 7L5 9L8.5 5M3 17L5 19L8.5 15" }
+    if act == A_QUOTE { return "M4.5 5V19M10 7H21M10 12H21M10 17H16" }
+    if act == A_BLOCK { return "M3 4.5H21V19.5H3ZM10 9L7 12L10 15M14 9L17 12L14 15" }
+    if act == A_DIVIDER { return "M3 12H21M7 6H17M7 18H17" }
+    if act == A_UNDO { return "M8.5 5L4 9.5L8.5 14M4 9.5H14.5C22 9.5 22 19 14.5 19H10" }
+    if act == A_REDO { return "M15.5 5L20 9.5L15.5 14M20 9.5H9.5C2 9.5 2 19 9.5 19H14" }
+    if act == A_APPLY { return "M5 12.5L10 17.5L19.5 7" }
+    if act == A_UNLINK { return "M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5" }
+    ""
+}
+
+fn RichEditor.add_tool(mut e: RichEditor, mut t: ovel.core.Tree, layer: u16, act: u8, above: bool, x: f32) {
+    let theme = if above { e.theme.lifted() } else { e.theme }
+    let node = t.add_node(if above { e.float } else { e.bar }, ovel.core.KIND_BOX, layer, 0.0, 0.0, TOOL, TOOL_H, 0u32, theme.text)
+    t.set_radius(node, std.f32.min(theme.radius, 0.5 * TOOL))
+    let words = if act == A_BOLD { "B" } else if act == A_ITALIC { "I" } else if act == A_UNDERLINE { "U" } else if act == A_STRIKE { "S" } else if act == A_LARGE { "H1" } else if act == A_SMALL { "H2" } else { "" }
+    let sign = NO_NODE
+    if words != "" {
+        let strong = act == A_BOLD || act == A_LARGE || act == A_SMALL
+        sign = ovel.widgets.label_in(mut t, node, layer, theme, if strong { ovel.core.FONT_STRONG } else { ovel.core.FONT_UI }, words, 0.0, 0.0).node_id
+        let style = if act == A_ITALIC { ITALIC } else if act == A_UNDERLINE { UNDERLINE } else if act == A_STRIKE { STRIKE } else { 0u8 }
+        if style != 0u8 { t.set_inks(sign, [ovel.core.Ink { at: 0u32, color: 0u32, style }]) }
+    } else if act == A_LINK {
+        sign = ovel.display.smooth_icon(mut t, node, layer, ovel.icons.LINK, 0.0, 0.0, 9.0, theme.text_muted)
+    } else {
+        sign = t.add_node(node, ovel.core.KIND_PATH, layer, 0.0, 0.0, 10.0, 10.0, 0u32, theme.text_muted)
+        let p = ovel.path.Path.new()
+        p.svg(sign_of(act), 24.0, 24.0, 10.0, 10.0, 2.0)
+        t.set_path(sign, p)
+    }
+    t.set_fg(sign, theme.text_muted)
+    e.touch.add(t, node)
+    e.tools.push(Tool { node, sign, act, above, on: false, x })
+}
+
+fn RichEditor.add_tools(mut e: RichEditor, mut t: ovel.core.Tree, layer: u16) {
+    let x = 6.0f32
+    for group in [[A_BOLD, A_ITALIC, A_UNDERLINE, A_STRIKE, A_CODE, A_LINK], [A_LARGE, A_SMALL, 0u8, 0u8, 0u8, 0u8], [A_BULLET, A_NUMBER, A_CHECK, 0u8, 0u8, 0u8], [A_QUOTE, A_BLOCK, A_DIVIDER, 0u8, 0u8, 0u8], [A_UNDO, A_REDO, 0u8, 0u8, 0u8, 0u8]] {
+        if e.tools.len() > 0u64 {
+            let line = t.add_node(e.bar, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.5, 10.0, tint(e.theme.text_muted, 0x60u32), e.theme.text)
+            e.seams.push((line, x + 3.0))
+            x = x + 7.0
+        }
+        for act in group {
+            if act == 0u8 { continue }
+            e.add_tool(mut t, layer, act, false, x)
+            x = x + TOOL + 1.0
+        }
+    }
+    x = 2.5
+    for act in [A_BOLD, A_ITALIC, A_UNDERLINE, A_STRIKE, A_CODE, A_LINK] {
+        e.add_tool(mut t, layer, act, true, x)
+        x = x + TOOL + 1.0
+    }
+    e.add_tool(mut t, layer, A_APPLY, true, LINK_W - 2.0 * TOOL - 4.0)
+    e.add_tool(mut t, layer, A_UNLINK, true, LINK_W - TOOL - 3.0)
+    e.rove(mut t, e.tools[0].node)
+}
+
+/// Of the toolbar Tab stops at one tool, and the arrows go on from there.
+fn RichEditor.rove(mut e: RichEditor, mut t: ovel.core.Tree, node: u32) { for k in e.tools { t.set_focusable(k.node, k.node == node && !k.above) } }
+
+/// Put a tool, and its sign in its middle.
+fn put_tool(mut t: ovel.core.Tree, k: Tool, x: f32, y: f32) {
+    let _ = t.set_rect(k.node, x, y, TOOL, TOOL_H)
+    let s = k.sign.to_u64()
+    t.move_to(k.sign, x + snap(t, 0.5 * (TOOL - t.w[s])), y + snap(t, 0.5 * (TOOL_H - t.h[s])))
+}
+
+/// Give the editor another place and size.
+pub fn RichEditor.resize(mut e: RichEditor, mut t: ovel.core.Tree, x: f32, y: f32, w: f32, h: f32) {
+    if x != x || y != y { return }
+    let bar_h = ovel.bars.TOOLBAR_H
+    let (ww, hh) = (std.f32.max(w, 2.0 * SIDE + 20.0), std.f32.max(h, bar_h + 20.0))
+    let _ = t.set_rect(e.node, x, y, ww, hh)
+    let _ = t.set_rect(e.bar, x, y, ww, bar_h)
+    let _ = t.set_rect(e.bar_edge, x, y + bar_h - 0.5, ww, 0.5)
+    for k in e.tools {
+        if k.above { continue }
+        // Those that have no room are still there as keys.
+        t.set_visible(k.node, k.x + TOOL + 4.0 <= ww)
+        put_tool(mut t, k, x + k.x, y + 0.5 * (bar_h - TOOL_H))
+    }
+    for s in e.seams {
+        t.set_visible(s.0, s.1 + 4.0 + TOOL + 4.0 <= ww)
+        let _ = t.set_rect(s.0, x + s.1, y + 0.5 * (bar_h - 10.0), 0.5, 10.0)
+    }
+    let _ = t.set_rect(e.view, x, y + bar_h, ww, hh - bar_h)
+    for k in 0..e.shown.len() { e.shown[k].stale = true }
+    e.refresh(mut t, false)
+}
+
+/// Light the tools whose formats the caret or the selection has.
+fn RichEditor.light(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let style = e.doc.style_here()
+    let (kind, level) = e.doc.kind_here() ?? (255u8, 0u8)
+    let linked = e.doc.link_range(e.doc.cursor)
+    for i in 0..e.tools.len() {
+        let k = e.tools[i]
+        let a = k.act
+        let on = if !e.inside { false } else if a == A_BOLD { (style & BOLD) != 0u8 } else if a == A_ITALIC { (style & ITALIC) != 0u8 } else if a == A_UNDERLINE { (style & UNDERLINE) != 0u8 } else if a == A_STRIKE { (style & STRIKE) != 0u8 } else if a == A_CODE { (style & CODE) != 0u8 } else if a == A_LINK { linked.0 < linked.1 } else if a == A_LARGE { kind == HEADING && level < 2u8 } else if a == A_SMALL { kind == HEADING && level > 1u8 } else if a == A_BULLET { kind == BULLET } else if a == A_NUMBER { kind == NUMBER } else if a == A_CHECK { kind == CHECK } else if a == A_QUOTE { kind == QUOTE } else if a == A_BLOCK { kind == CODE_BLOCK } else { false }
+        let idle = (a == A_UNDO && e.doc.done == 0u64) || (a == A_REDO && e.doc.done == e.doc.steps.len())
+        let theme = if k.above { e.theme.lifted() } else { e.theme }
+        t.set_fg(k.sign, if on { theme.text } else if idle { tint(theme.text_muted, 0x66u32) } else { theme.text_muted })
+        if on == k.on { continue }
+        t.set_bg(k.node, if on { tint(theme.text, 0x24u32) } else { 0u32 })
+        e.tools[i] = Tool { on, ..k }
+    }
+}
+
+/// Put the small bar over the selection, or let it go.
+fn RichEditor.place_float(mut e: RichEditor, mut t: ovel.core.Tree) {
+    let (a, b) = e.doc.selection()
+    let v = e.view.to_u64()
+    let top = t.layers[e.layer.to_u64()].scroll_y
+    let (ra, rb) = (e.row_of(a), e.row_of(b))
+    let first = e.row_top(a.block, ra)
+    let last = e.row_top(b.block, rb) + e.laid[b.block].pitch
+    let in_view = last > top && first < top + t.h[v]
+    let want = e.linking || (a != b && e.focused && e.drags == ON_NONE && in_view && e.doc.blocks[a.block].kind != CODE_BLOCK && e.doc.mark_len == 0u64)
+    e.way.go(if want { 1.0 } else { 0.0 })
+    if !want { return }
+    let w = if e.linking { LINK_W } else { FLOAT_W }
+    // In the middle of the first row that is selected, where there is room.
+    let (x0, x1) = (e.x_in(t, a.block, ra, a.at), if a.block == b.block && ra == rb { e.x_in(t, b.block, rb, b.at) } else { e.x_in(t, a.block, ra, e.laid[a.block].rows[ra].hi) })
+    let x = snap(t, std.f32.max(std.f32.min(0.5 * (x0 + x1 - w), t.w[v] - w - 4.0), 4.0))
+    let over = first - top - BAR_H - 3.0
+    let y = if over >= 2.0 - ovel.bars.TOOLBAR_H && (over >= 2.0 || a.block == b.block && last - top + BAR_H + 5.0 > t.h[v]) { over } else { std.f32.min(last - top + 3.0, t.h[v] - BAR_H - 2.0) }
+    let (px, py) = (t.x[v] + x, t.y[v] + snap(t, y))
+    let _ = t.set_rect(e.float, px, py, w, BAR_H)
+    ovel.widgets.place_shadow(mut t, e.float_shadow, px, py, w, BAR_H)
+    for k in e.tools {
+        if !k.above { continue }
+        let for_link = k.act == A_APPLY || k.act == A_UNLINK
+        t.set_visible(k.node, for_link == e.linking)
+        put_tool(mut t, k, px + k.x, py + 0.5 * (BAR_H - TOOL_H))
+    }
+    t.set_visible(e.field.box_id, e.linking)
+    if e.linking { e.field.place(mut t, px + 3.0, py + 0.5 * (BAR_H - t.h[e.field.box_id.to_u64()]), LINK_W - 2.0 * TOOL - 10.0) }
+    if e.linking { e.field.reflow(mut t) }
+}
+
+/// Ask for the address that the selection, or the link at the caret, leads to.
+fn RichEditor.ask_link(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState) {
+    if !is_prose(e.doc.blocks[e.doc.cursor.block].kind) { return }
+    e.linking = true
+    e.field.set_content(mut t, e.doc.link_at(e.doc.selection().0))
+    if e.doc.cursor != e.doc.anchor && e.field.ed.text.len() == 0u64 { e.field.set_content(mut t, e.doc.link_at(e.doc.cursor)) }
+    e.field.ed.select_all()
+    st.focus(e.field.box_id)
+    e.refresh(mut t, true)
+    e.show_focus(mut t, st.focused)
+}
+
+fn RichEditor.end_link(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, to: Option<str>) {
+    e.linking = false
+    if to is .Some(s) { e.doc.set_link(s) }
+    st.focus(e.view)
+    e.show_focus(mut t, st.focused)
+    e.after(mut t)
+}
+
+fn RichEditor.do_act(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, a: u8) {
+    let here = e.doc.kind_here() ?? (255u8, 0u8)
+    if a == A_LINK {
+        e.ask_link(mut t, mut st)
+        return
+    }
+    if a == A_APPLY || a == A_UNLINK {
+        let s = if a == A_APPLY { e.field.content() } else { "" }
+        e.end_link(mut t, mut st, .Some(s))
+        return
+    }
+    if a <= A_CODE { e.doc.toggle([0u8, BOLD, ITALIC, UNDERLINE, STRIKE, CODE][a.to_u64()]) } else if a == A_UNDO { let _ = e.doc.undo() } else if a == A_REDO { let _ = e.doc.redo() } else if a == A_DIVIDER { e.doc.insert_divider() } else if a == A_LARGE || a == A_SMALL {
+        let level = if a == A_LARGE { 1u8 } else { 2u8 }
+        e.turn_to(here, HEADING, level)
+    } else {
+        e.turn_to(here, if a == A_BULLET { BULLET } else if a == A_NUMBER { NUMBER } else if a == A_CHECK { CHECK } else if a == A_QUOTE { QUOTE } else { CODE_BLOCK }, 0u8)
+    }
+    e.after(mut t)
+}
+
+/// A kind that all the selection has already is taken from it.
+fn RichEditor.turn_to(mut e: RichEditor, here: (u8, u8), kind: u8, level: u8) {
+    let same = here.0 == kind && (kind != HEADING || (here.1 > 1u8) == (level > 1u8))
+    e.doc.set_kind(if same { PARAGRAPH } else { kind }, if same { 0u8 } else { level })
+}
+
+// ------------------------------------------------------------------ what the app asks and says
+
+/// The whole text as Markdown.
+pub fn RichEditor.markdown(e: RichEditor) -> str { e.doc.markdown() }
+
+/// Another text, with the caret at its start and nothing to undo.
+pub fn RichEditor.set_markdown(mut e: RichEditor, mut t: ovel.core.Tree, markdown: str) {
+    e.doc.set_markdown(markdown)
+    e.told = e.doc.changes
+    e.refresh(mut t, true)
+}
+
+/// Formatted text in the place of the selection, as one step.
+pub fn RichEditor.insert_markdown(mut e: RichEditor, mut t: ovel.core.Tree, markdown: str) {
+    e.doc.insert_markdown(markdown)
+    e.after(mut t)
+}
+
+/// Whether the text changed since the last call, so that it is time to save it.
+pub fn RichEditor.take_changed(mut e: RichEditor) -> bool {
+    let is_new = e.told != e.doc.changes && e.doc.mark_len == 0u64
+    if is_new { e.told = e.doc.changes }
+    is_new
+}
+
+/// The address of a link that was pressed with Ctrl, for the app to open.
+pub fn RichEditor.take_opened(mut e: RichEditor) -> Option<str> { std.mem.take(mut e.opened) }
+
+pub fn RichEditor.undo(mut e: RichEditor, mut t: ovel.core.Tree) -> bool {
+    let did = e.doc.undo()
+    e.after(mut t)
+    did
+}
+
+pub fn RichEditor.redo(mut e: RichEditor, mut t: ovel.core.Tree) -> bool {
+    let did = e.doc.redo()
+    e.after(mut t)
+    did
+}
+
+/// The text changed, or the caret moved sideways.
+fn RichEditor.after(mut e: RichEditor, mut t: ovel.core.Tree) {
+    e.refresh(mut t, true)
+    let p = e.doc.cursor
+    let r = e.row_of(p)
+    e.goal = e.x_in(t, p.block, r, p.at)
+}
+
+/// Tell it where the focus is, after each event that may move it.
+pub fn RichEditor.show_focus(mut e: RichEditor, mut t: ovel.core.Tree, focused: u32) {
+    e.field.show_focus(mut t, focused)
+    let on = focused == e.view
+    let left = e.linking && focused != e.field.box_id
+    let inside = focused != NO_NODE && ovel.cards.is_in(t, focused, e.node)
+    if on == e.focused && !left && inside == e.inside { return }
+    e.inside = inside
+    if left { e.linking = false }
+    if on != e.focused { e.leaves = false }
+    e.focused = on
+    // Unfinished text goes with the focus: the host ends the composition too.
+    e.doc.clear_marked()
+    e.refresh(mut t, false)
+}
+
+/// The caret on the screen, for the host's input method, or `.None` without the focus.
+pub fn RichEditor.caret_at(e: RichEditor, t: ovel.core.Tree) -> Option<(f32, f32, f32)> {
+    if e.linking { return e.field.caret_at(t) }
+    if !e.focused { return .None }
+    let o = t.layer_view(e.layer)
+    let c = e.caret.to_u64()
+    .Some((std.f32.clamp(t.x[c] - o.dx, o.x0, o.x1), std.f32.clamp(t.y[c] - o.dy, o.y0, std.f32.max(o.y1 - t.h[c], o.y0)), t.h[c]))
+}
+
+// ------------------------------------------------------------------ input
+
+/// Typed text.
+pub fn RichEditor.on_text(mut e: RichEditor, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if e.linking && e.field.on_text(mut t, focused, s) { return true }
+    if focused != e.view { return false }
+    e.leaves = false
+    e.doc.type_text(s)
+    e.after(mut t)
+    true
+}
+
+/// The clipboard's text, after `.Paste`. What was copied here last comes back
+/// with its formats; other text comes as it is, a block for each line.
+pub fn RichEditor.on_paste(mut e: RichEditor, mut t: ovel.core.Tree, focused: u32, s: str) -> bool {
+    if e.linking && e.field.on_text(mut t, focused, s) { return true }
+    if focused != e.view { return false }
+    if s == e.copied && !e.copied_markdown.is_empty() {
+        let m = e.copied_markdown.clone()
+        e.doc.insert_markdown(m)
+    } else {
+        e.doc.insert_plain(s)
+    }
+    e.after(mut t)
+    true
+}
+
+/// What an input method has not finished: see `TextInput.set_marked`.
+pub fn RichEditor.set_marked(mut e: RichEditor, mut t: ovel.core.Tree, focused: u32, s: str, lo: u64, hi: u64) -> bool {
+    if e.linking && e.field.set_marked(mut t, focused, s, lo, hi) { return true }
+    if focused != e.view { return false }
+    e.doc.set_marked(s, lo, hi)
+    e.after(mut t)
+    true
+}
+
+/// A named key, or a letter with Ctrl or Cmd:
+///
+/// - the keys of a text area; Tab and Shift+Tab move items in and out, and
+///   the lines of code; Escape drops the selection, and then Tab leaves;
+/// - Ctrl+B, I, U, E and Ctrl+Shift+X for bold, italic, underlined, code and
+///   struck through, Ctrl+K for a link;
+/// - Ctrl+Shift+1 and 2 for headings, 3 for a quote, 4 for a code block, 5
+///   for a line between blocks, 7, 8 and 9 for a numbered, a plain and
+///   a check list, 0 for a paragraph; Ctrl+Enter ticks a box;
+/// - on the toolbar the arrows, Home and End, Enter and Space.
+pub fn RichEditor.on_key(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> ovel.controls.KeyReply {
+    if e.linking && st.focused == e.field.box_id {
+        if key == ovel.input.KEY_ENTER {
+            let s = e.field.content()
+            e.end_link(mut t, mut st, .Some(s))
+            return .Done
+        }
+        if key == ovel.input.KEY_ESCAPE {
+            e.end_link(mut t, mut st, .None)
+            return .Done
+        }
+        let f = st.focused
+        return e.field.on_key(mut t, f, key, mods)
+    }
+    if st.focused != e.view { return if e.tool_key(mut t, mut st, key) { .Done } else { .Ignored } }
+    let shift = (mods & ovel.input.MOD_SHIFT) != 0u8
+    let alt = (mods & ovel.input.MOD_ALT) != 0u8
+    let cmd = (mods & ovel.input.MOD_META) != 0u8
+    let ctrl = (mods & ovel.input.MOD_CTRL) != 0u8
+    let left = e.leaves
+    e.leaves = false
+    if key == ovel.input.KEY_ESCAPE {
+        if e.doc.cursor == e.doc.anchor { e.leaves = true }
+        let p = e.doc.cursor
+        e.doc.go(p, false)
+        e.refresh(mut t, false)
+        return .Done
+    }
+    if key == ovel.input.KEY_TAB {
+        if left || ctrl || alt || cmd { return .Ignored }
+        if e.doc.blocks[e.doc.cursor.block].kind == CODE_BLOCK && e.doc.cursor.block == e.doc.anchor.block { e.doc.shift_code(!shift) } else if !e.doc.indent(!shift) { return .Ignored }
+        e.after(mut t)
+        return .Done
+    }
+    let r = e.shortcut(mut t, mut st, key, shift, ctrl || cmd, alt)
+    if r.took() { return r }
+    let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
+    let page = key == ovel.input.KEY_PAGE_UP || key == ovel.input.KEY_PAGE_DOWN
+    let p = e.doc.cursor
+    let end = Spot { block: ALL, at: ALL }
+    let start = Spot { block: 0u64, at: 0u64 }
+    if up || page || key == ovel.input.KEY_DOWN {
+        if ctrl || alt || (page && cmd) { return .Ignored }
+        if cmd {
+            e.doc.go(if up { start } else { end }, shift)
+            e.after(mut t)
+            return .Done
+        }
+        e.move_rows(mut t, up, page, shift)
+        return .Done
+    }
+    let word = (ctrl || alt) && !(ctrl && alt) && !cmd
+    let (lo, hi) = e.doc.selection()
+    let row = e.laid[p.block].rows[e.row_of(p)]
+    let row_end = Spot { at: last_in(e.doc.blocks[p.block].text, row, row.next >= e.doc.blocks[p.block].text.len() && row.hi == e.doc.blocks[p.block].text.len(), row.hi), ..p }
+    if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT {
+        if ctrl && alt { return .Ignored }
+        let back = key == ovel.input.KEY_LEFT
+        let q = if cmd { if back { Spot { at: row.lo, ..p } } else { row_end } } else if lo != hi && !shift && !word { if back { lo } else { hi } } else if back { e.doc.back_from(p, word) } else { e.doc.on_from(p, word) }
+        e.doc.go(q, shift)
+    } else if key == ovel.input.KEY_HOME {
+        e.doc.go(if ctrl || cmd { start } else { Spot { at: row.lo, ..p } }, shift)
+    } else if key == ovel.input.KEY_END {
+        e.doc.go(if ctrl || cmd { end } else { row_end }, shift)
+    } else if key == ovel.input.KEY_BACKSPACE || key == ovel.input.KEY_DELETE {
+        let back = key == ovel.input.KEY_BACKSPACE
+        // At the ends of a block a word is no more than the key alone takes.
+        let inside = if back { p.at > 0u64 } else { p.at < e.doc.blocks[p.block].text.len() }
+        if (word || cmd) && lo == hi && inside {
+            let q = if cmd { if back { Spot { at: if row.lo < p.at { row.lo } else { 0u64 }, ..p } } else { Spot { at: row.hi, ..p } } } else if back { e.doc.back_from(p, true) } else { e.doc.on_from(p, true) }
+            e.doc.delete_to(q)
+        } else if back {
+            e.doc.backspace()
+        } else {
+            e.doc.delete_forward()
+        }
+    } else if key == ovel.input.KEY_ENTER && !ctrl && !cmd {
+        e.doc.new_line()
+    } else {
+        return .Ignored
+    }
+    e.after(mut t)
+    .Done
+}
+
+/// Up, Down and the page keys: to the row above or below, as near to `goal` as it goes.
+fn RichEditor.move_rows(mut e: RichEditor, mut t: ovel.core.Tree, up: bool, page: bool, extend: bool) {
+    let p = e.doc.cursor
+    let r = e.row_of(p)
+    let (i, n) = (p.block, e.laid.len())
+    let goal = e.goal
+    let to = p
+    if page {
+        let by = std.f32.max(t.h[e.view.to_u64()] - 2.0 * e.laid[i].pitch, e.laid[i].pitch)
+        let y = e.row_top(i, r) + 0.5 * e.laid[i].pitch + (if up { -by } else { by })
+        to = e.spot_at(t, goal, y)
+    } else if up && (r > 0u64 || i > 0u64) {
+        let (b, q) = if r > 0u64 { (i, r - 1u64) } else { (i - 1u64, e.laid[i - 1u64].rows.len() - 1u64) }
+        to = Spot { block: b, at: e.at_x(t, b, q, goal) }
+    } else if !up && (r + 1u64 < e.laid[i].rows.len() || i + 1u64 < n) {
+        let (b, q) = if r + 1u64 < e.laid[i].rows.len() { (i, r + 1u64) } else { (i + 1u64, 0u64) }
+        to = Spot { block: b, at: e.at_x(t, b, q, goal) }
+    }
+    // Past the first or the last row it goes to the end of the text.
+    if to == p { to = if up && i == 0u64 && r == 0u64 { Spot { block: 0u64, at: 0u64 } } else if !up && i + 1u64 == n && r + 1u64 == e.laid[i].rows.len() { Spot { block: ALL, at: 0u64 } } else { p } }
+    e.doc.go(to, extend)
+    e.refresh(mut t, true)
+}
+
+fn RichEditor.shortcut(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, shift: bool, ctrl: bool, alt: bool) -> ovel.controls.KeyReply {
+    // Ctrl with Alt is AltGr on many keyboards, and types a letter.
+    if alt { return .Ignored }
+    let k = if key >= 65u32 && key <= 90u32 { key + 32u32 } else { key }
+    let copy = ctrl && ((k == 99u32 && !shift) || (k == ovel.input.KEY_INSERT && !shift))
+    let cut = (ctrl && k == 120u32 && !shift) || (shift && !ctrl && k == ovel.input.KEY_DELETE)
+    if copy || cut {
+        if e.doc.mark_len > 0u64 || e.doc.cursor == e.doc.anchor { return .Done }
+        let s = e.doc.selected_text()
+        e.copied = s.clone()
+        e.copied_markdown = e.doc.selected_markdown()
+        if copy { return .Copy(s) }
+        e.doc.delete_selection()
+        e.after(mut t)
+        return .Cut(s)
+    }
+    if (ctrl && k == 118u32) || (shift && !ctrl && k == ovel.input.KEY_INSERT) { return .Paste }
+    if !ctrl { return .Ignored }
+    if k == ovel.input.KEY_ENTER {
+        let i = e.doc.cursor.block
+        if e.doc.blocks[i].kind != CHECK { return .Ignored }
+        e.doc.tick_box(i)
+        e.after(mut t)
+        return .Done
+    }
+    if k == 97u32 {
+        e.doc.select_all()
+        e.refresh(mut t, false)
+        return .Done
+    }
+    let act = if k == 98u32 { A_BOLD } else if k == 105u32 { A_ITALIC } else if k == 117u32 { A_UNDERLINE } else if k == 101u32 { A_CODE } else if k == 120u32 && shift { A_STRIKE } else if k == 107u32 { A_LINK } else if k == 121u32 || (k == 122u32 && shift) { A_REDO } else if k == 122u32 { A_UNDO } else if !shift { 0u8 } else if k == 49u32 { A_LARGE } else if k == 50u32 { A_SMALL } else if k == 51u32 { A_QUOTE } else if k == 52u32 { A_BLOCK } else if k == 53u32 { A_DIVIDER } else if k == 55u32 { A_NUMBER } else if k == 56u32 { A_BULLET } else if k == 57u32 { A_CHECK } else { 0u8 }
+    if act == 0u8 {
+        if !(shift && k == 48u32) { return .Ignored }
+        e.doc.set_kind(PARAGRAPH, 0u8)
+        e.after(mut t)
+        return .Done
+    }
+    e.do_act(mut t, mut st, act)
+    .Done
+}
+
+fn RichEditor.tool_key(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let at = ALL
+    for i in 0..e.tools.len() { if e.tools[i].node == st.focused && !e.tools[i].above { at = i } }
+    if at == ALL { return false }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        let a = e.tools[at].act
+        e.do_act(mut t, mut st, a)
+        return true
+    }
+    if key == ovel.input.KEY_ESCAPE || key == ovel.input.KEY_DOWN {
+        st.focus(e.view)
+        e.show_focus(mut t, st.focused)
+        return true
+    }
+    let count = 0u64
+    for k in e.tools { if !k.above && t.shown(k.node) { count = count + 1u64 } }
+    if count == 0u64 { return false }
+    let to = if key == ovel.input.KEY_LEFT { (at + count - 1u64) % count } else if key == ovel.input.KEY_RIGHT { (at + 1u64) % count } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { count - 1u64 } else { return false }
+    e.rove(mut t, e.tools[to].node)
+    st.focus(e.tools[to].node)
+    true
+}
+
+/// The left button went down at screen point (`px`, `py`), on something of the
+/// editor: call it after `st.pointer_down`. In the text it puts the caret,
+/// or takes the word, and then the block; with Shift it selects up to there,
+/// with Ctrl it opens a link, and on a box it ticks that. It takes the
+/// pointer, so that a drag selects: give `on_drag` and `on_drop` what comes.
+pub fn RichEditor.on_press(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, px: f32, py: f32) -> bool {
+    let node = st.pressed
+    if node == NO_NODE || !ovel.cards.is_in(t, node, e.node) { return false }
+    let shift = (st.mods & ovel.input.MOD_SHIFT) != 0u8
+    e.touch.on_press(t, node)
+    if e.linking && ovel.cards.is_in(t, node, e.float) {
+        st.focus(e.field.box_id)
+        e.field.show_focus(mut t, e.field.box_id)
+        if ovel.cards.is_in(t, node, e.field.box_id) {
+            let (f, n) = (st.focused, st.clicks)
+            let _ = e.field.on_press(mut t, f, px, py, n, shift)
+            st.capture(e.field.box_id, 0.0)
+            e.drags = ON_FIELD
+        }
+        return true
+    }
+    // A press on a bar leaves the caret where it is, and the keys with the text.
+    st.focus(e.view)
+    e.show_focus(mut t, st.focused)
+    if !ovel.cards.is_in(t, node, e.view) { return true }
+    e.leaves = false
+    let was = e.doc.mark_len
+    e.doc.clear_marked()
+    if was > 0u64 { e.refresh(mut t, false) }
+    let (x, y) = e.to_content(t, px, py)
+    let i = e.block_at(y)
+    let from = SIDE + sides(e.doc.blocks[i]).0
+    if e.doc.blocks[i].kind == CHECK && x < from - 1.0 && x > from - BOX - 7.0 && y >= e.laid[i].top && y < e.laid[i].top + e.laid[i].pitch {
+        e.doc.tick_box(i)
+        e.refresh(mut t, false)
+        return true
+    }
+    let p = e.spot_at(t, x, y)
+    if (st.mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 {
+        let to = e.doc.link_at(p)
+        if !to.is_empty() {
+            e.opened = .Some(to)
+            return true
+        }
+    }
+    e.unit = if shift { 1u32 } else { std.num.min(std.num.max(st.clicks, 1u32), 3u32) }
+    let (lo, hi) = if shift { (e.doc.anchor, e.doc.anchor) } else { e.unit_at(p) }
+    e.unit_from = lo
+    e.unit_to = hi
+    st.capture(e.view, 0.0)
+    e.drags = ON_TEXT
+    e.take_to(p)
+    e.after(mut t)
+    true
+}
+
+/// A screen point, in the content.
+fn RichEditor.to_content(e: RichEditor, t: ovel.core.Tree, px: f32, py: f32) -> (f32, f32) {
+    let (o, v) = (t.layer_view(e.layer), e.view.to_u64())
+    (px + o.dx - t.x[v], py + o.dy - t.y[v])
+}
+
+/// What a press at `p` takes: the place, the word or the block.
+fn RichEditor.unit_at(e: RichEditor, p: Spot) -> (Spot, Spot) {
+    if e.unit == 1u32 { return (p, p) }
+    let (lo, hi) = if e.unit == 2u32 { ovel.text.word_at(e.doc.blocks[p.block].text, p.at) } else { (0u64, e.doc.blocks[p.block].text.len()) }
+    (Spot { at: lo, ..p }, Spot { at: hi, ..p })
+}
+
+/// Select from what the press took to what is at `p`, both of them whole.
+fn RichEditor.take_to(mut e: RichEditor, p: Spot) {
+    let (lo, hi) = e.unit_at(p)
+    let (a, b) = (e.unit_from, e.unit_to)
+    if is_before(lo, a) {
+        e.doc.go(b, false)
+        e.doc.go(lo, true)
+    } else {
+        e.doc.go(a, false)
+        e.doc.go(if is_before(hi, b) { b } else { hi }, true)
+    }
+}
+
+/// The pointer that pressed is at (`px`, `py`) now, in the text or not.
+/// While it is past an edge, `tick` moves the text on.
+pub fn RichEditor.on_drag(mut e: RichEditor, mut t: ovel.core.Tree, px: f32, py: f32) {
+    if e.drags == ON_FIELD { e.field.on_drag(mut t, px, py) }
+    if e.drags != ON_TEXT { return }
+    e.held = .Some((px, py))
+    let (x, y) = e.to_content(t, px, py)
+    let p = e.spot_at(t, x, y)
+    e.take_to(p)
+    e.after(mut t)
+}
+
+/// The button came up, or the pointer was lost.
+pub fn RichEditor.on_drop(mut e: RichEditor, mut t: ovel.core.Tree) {
+    e.touch.on_release()
+    let was = e.drags
+    e.drags = ON_NONE
+    e.held = .None
+    if was == ON_TEXT { e.place_float(mut t) }
+}
+
+/// A click on a tool of the two bars.
+pub fn RichEditor.on_click(mut e: RichEditor, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    for k in e.tools {
+        if node != k.node && node != k.sign { continue }
+        e.do_act(mut t, mut st, k.act)
+        return true
+    }
+    false
+}
+
+/// The pointer is over `node`.
+pub fn RichEditor.on_hover(mut e: RichEditor, t: ovel.core.Tree, node: u32) { e.touch.on_hover(t, node) }
+
+/// Scroll the text, and leave the caret where it is. Returns whether it
+/// moved: at its end the turn is for `Wheel.outer`.
+pub fn RichEditor.on_wheel(mut e: RichEditor, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer == e.field.layer { return e.field.on_wheel(mut t, w) }
+    if w.layer != e.layer { return false }
+    let was = t.layers[e.layer.to_u64()].scroll_y
+    e.scroll_to(mut t, was + w.dy)
+    t.layers[e.layer.to_u64()].scroll_y != was
+}
+
+/// Move on what moves: the small bar as it comes and goes, the tools under
+/// the pointer, and the text under a selection that is dragged past an edge.
+/// False when nothing does.
+pub fn RichEditor.tick(mut e: RichEditor, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = e.touch.tick(mut t, dt_s)
+    if !e.way.rests() {
+        moves = e.way.step(dt_s) || moves
+        let k = e.way.at
+        t.set_visible(e.float, k > 0.0)
+        t.set_opacity(e.float, k)
+        if e.float_shadow != NO_NODE {
+            t.set_visible(e.float_shadow, k > 0.0)
+            t.set_opacity(e.float_shadow, k)
+        }
+    }
+    let .Some((x, y)) = e.held else { return moves }
+    let v = e.view.to_u64()
+    let o = t.layer_view(t.layer_ids[v])
+    let top = t.y[v] - o.dy
+    if y >= top && y <= top + t.h[v] { return moves }
+    e.held_s = e.held_s + dt_s
+    if e.held_s >= DRAG_S {
+        e.held_s = 0.0
+        e.on_drag(mut t, x, y)
+    }
+    true
+}

@@ -1,0 +1,349 @@
+// The codes of qr.blood: against words and bits that the standard prints, and
+// read back square by square.
+namespace ovel.qr_tests
+
+const NO: u32 = 4294967295u32
+const LEVELS: [ovel.qr.Level; 4] = [ovel.qr.Level.Low, ovel.qr.Level.Medium, ovel.qr.Level.Quartile, ovel.qr.Level.High]
+
+fn made(data: [u8], level: ovel.qr.Level, least: u32) -> ovel.qr.Code {
+    let .Some(c) = ovel.qr.encode_from(data, level, least) else {
+        assert false
+        return ovel.qr.Code { version: 1u32, size: 21u64, level, mask: 0u32, dark: Vec.filled<bool>(441u64, false) }
+    }
+    c
+}
+
+/// What the format squares around the first eye say: level, then mask.
+fn format_of(c: ovel.qr.Code) -> (ovel.qr.Level, u32) {
+    let (v, twin) = (0u32, 0u32)
+    for k in 0..15u64 {
+        let (x, y) = if k < 6u64 { (8u64, k) } else if k < 8u64 { (8u64, k + 1u64) } else if k == 8u64 { (7u64, 8u64) } else { (14u64 - k, 8u64) }
+        if c.dark[y * c.size + x] { v = v | (1u32 << k.to_u32()) }
+        let (x, y) = if k < 8u64 { (c.size - 1u64 - k, 8u64) } else { (8u64, c.size + k - 15u64) }
+        if c.dark[y * c.size + x] { twin = twin | (1u32 << k.to_u32()) }
+    }
+    assert v == twin
+    for l in LEVELS { for m in 0u32..8u32 { if ovel.qr.format_bits(l, m) == v { return (l, m) } } }
+    assert false
+    (.Low, 0u32)
+}
+
+/// Whether a square is for eyes, lines, format or version, worked out square
+/// by square and not as the kit does.
+fn is_fixed(c: ovel.qr.Code, x: u64, y: u64) -> bool {
+    let n = c.size
+    if x == 6u64 || y == 6u64 { return true }
+    if (x < 9u64 && y < 9u64) || (x + 8u64 >= n && y < 9u64) || (x < 9u64 && y + 8u64 >= n) { return true }
+    if c.version >= 7u32 && ((x + 11u64 >= n && y < 6u64) || (y + 11u64 >= n && x < 6u64)) { return true }
+    let at = ovel.qr.alignment(c.version)
+    for ax in at {
+        for ay in at {
+            let corner = (ax == 6u64 && ay == 6u64) || (ax == 6u64 && ay + 7u64 == n) || (ay == 6u64 && ax + 7u64 == n)
+            if !corner && x + 2u64 >= ax && x <= ax + 2u64 && y + 2u64 >= ay && y <= ay + 2u64 { return true }
+        }
+    }
+    false
+}
+
+/// The power of 2 that `n` is, in the field of the standard.
+fn power(n: u64) -> u32 {
+    let v: u32 = 1u32
+    for _ in 0..n { v = if v >= 128u32 { (v * 2u32) ^ 285u32 } else { v * 2u32 } }
+    v
+}
+
+fn product(a: u32, b: u32) -> u32 {
+    let (v, x) = (0u32, a)
+    for k in 0u32..8u32 {
+        if ((b >> k) & 1u32) == 1u32 { v = v ^ x }
+        x = if x >= 128u32 { (x * 2u32) ^ 285u32 } else { x * 2u32 }
+    }
+    v
+}
+
+fn bits(words: [u8], mut at: u64, n: u64) -> u32 {
+    let v: u32 = 0u32
+    for _ in 0..n {
+        v = v * 2u32 + ((words[at / 8u64] >> (7u64 - at % 8u64).to_u8()) & 1u8).to_u32()
+        at = at + 1u64
+    }
+    v
+}
+
+/// Read a code back: take the mask off, put the words in their blocks, look
+/// that each block divides without a rest, and read the characters.
+/// `words` and `count` are what the standard gives for it.
+fn read(c: ovel.qr.Code, words: u64, count: u64) -> Vec<u8> {
+    let (level, mask) = format_of(c)
+    assert level == c.level && mask == c.mask && c.size == 17u64 + 4u64 * c.version.to_u64()
+    let stream = Vec.new<u8>()
+    let (byte, got) = (0u32, 0u64)
+    let x = c.size.to_i64() - 1i64
+    let up = true
+    while x > 0i64 {
+        if x == 6i64 { x = 5i64 }
+        for k in 0..c.size {
+            let y = if up { c.size - 1u64 - k } else { k }
+            for dx in 0i64..2i64 {
+                let xx = (x - dx).to_u64()
+                if is_fixed(c, xx, y) { continue }
+                byte = byte * 2u32 + (if c.dark[y * c.size + xx] != ovel.qr.masked(mask, xx, y) { 1u32 } else { 0u32 })
+                got = got + 1u64
+                if got % 8u64 == 0u64 {
+                    stream.push(byte.to_u8())
+                    byte = 0u32
+                }
+            }
+        }
+        up = !up
+        x = x - 2i64
+    }
+    // The blocks with their words back in a row.
+    let all = stream.len()
+    let data = Vec.new<u8>()
+    let given = all - words * count
+    for b in 0..count {
+        let block = Vec.new<u8>()
+        let short = given / count
+        for k in 0..short { block.push(stream[k * count + b]) }
+        if b >= count - given % count { block.push(stream[short * count + b - (count - given % count)]) }
+        for v in block { data.push(v) }
+        for k in 0..words { block.push(stream[given + k * count + b]) }
+        for r in 0..words {
+            let sum: u32 = 0u32
+            let root = power(r)
+            for v in block { sum = product(sum, root) ^ v.to_u32() }
+            assert sum == 0u32
+        }
+    }
+    let out = Vec.new<u8>()
+    let at: u64 = 0u64
+    let mode = bits(data, mut at, 4u64)
+    let band = if c.version < 10u32 { 0u64 } else if c.version < 27u32 { 1u64 } else { 2u64 }
+    if mode == 4u32 {
+        let n = bits(data, mut at, if band == 0u64 { 8u64 } else { 16u64 })
+        for _ in 0u32..n { out.push(bits(data, mut at, 8u64).to_u8()) }
+    } else if mode == 2u32 {
+        let signs: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $$%*+-./:"
+        let n = bits(data, mut at, 9u64 + 2u64 * band)
+        while n > 1u32 {
+            let v = bits(data, mut at, 11u64)
+            out.push(signs[(v / 45u32).to_u64()])
+            out.push(signs[(v % 45u32).to_u64()])
+            n = n - 2u32
+        }
+        if n == 1u32 { out.push(signs[bits(data, mut at, 6u64).to_u64()]) }
+    } else {
+        assert mode == 1u32
+        let n = bits(data, mut at, 10u64 + 2u64 * band)
+        while n >= 3u32 {
+            let v = bits(data, mut at, 10u64)
+            for d in [v / 100u32, v / 10u32 % 10u32, v % 10u32] { out.push(48u8 + d.to_u8()) }
+            n = n - 3u32
+        }
+        if n == 2u32 {
+            let v = bits(data, mut at, 7u64)
+            out.push(48u8 + (v / 10u32).to_u8())
+            out.push(48u8 + (v % 10u32).to_u8())
+        } else if n == 1u32 { out.push(48u8 + bits(data, mut at, 4u64).to_u8()) }
+    }
+    out
+}
+
+fn plan(c: ovel.qr.Code) -> (u64, u64) { ovel.qr.blocks(c.version, c.level) }
+
+test "correction words: as in the worked example of the standard" {
+    // 01234567 in version 1 at level Medium.
+    let data = [0x10u8, 0x20u8, 0x0Cu8, 0x56u8, 0x61u8, 0x80u8, 0xECu8, 0x11u8, 0xECu8, 0x11u8, 0xECu8, 0x11u8, 0xECu8, 0x11u8, 0xECu8, 0x11u8]
+    assert ovel.qr.data_words("01234567", ovel.qr.Mode.Digits, 1u32, 16u64) == data.to_vec()
+    assert ovel.qr.correction(data, 10u64) == [0xA5u8, 0x24u8, 0xD4u8, 0xC1u8, 0xEDu8, 0x36u8, 0xC7u8, 0x87u8, 0x2Cu8, 0x55u8].to_vec()
+    // And a text of capitals.
+    let words = ovel.qr.data_words("HELLO WORLD", ovel.qr.Mode.Capitals, 1u32, 16u64)
+    assert words == [32u8, 91u8, 11u8, 120u8, 209u8, 114u8, 220u8, 77u8, 67u8, 64u8, 236u8, 17u8, 236u8, 17u8, 236u8, 17u8].to_vec()
+    assert ovel.qr.correction(words, 10u64) == [196u8, 35u8, 39u8, 119u8, 235u8, 215u8, 231u8, 226u8, 93u8, 23u8].to_vec()
+}
+
+test "format and version bits: as the standard prints them" {
+    assert ovel.qr.format_bits(.Medium, 5u32) == 0x40CEu32
+    assert ovel.qr.format_bits(.Low, 0u32) == 0x77C4u32 && ovel.qr.format_bits(.Medium, 0u32) == 0x5412u32
+    assert ovel.qr.format_bits(.Quartile, 0u32) == 0x355Fu32 && ovel.qr.format_bits(.High, 0u32) == 0x1689u32
+    assert ovel.qr.version_bits(7u32) == 0x07C94u32 && ovel.qr.version_bits(40u32) == 0x28C69u32
+}
+
+test "small eyes: where the table of the standard puts them" {
+    assert ovel.qr.alignment(1u32).len() == 0u64 && ovel.qr.alignment(2u32) == [6u64, 18u64].to_vec()
+    assert ovel.qr.alignment(7u32) == [6u64, 22u64, 38u64].to_vec() && ovel.qr.alignment(14u32) == [6u64, 26u64, 46u64, 66u64].to_vec()
+    assert ovel.qr.alignment(32u32) == [6u64, 34u64, 60u64, 86u64, 112u64, 138u64].to_vec()
+    assert ovel.qr.alignment(36u32) == [6u64, 24u64, 50u64, 76u64, 102u64, 128u64, 154u64].to_vec()
+    assert ovel.qr.alignment(40u32) == [6u64, 30u64, 58u64, 86u64, 114u64, 142u64, 170u64].to_vec()
+}
+
+test "how much fits: to the character, and one more is none" {
+    for (level, digits, capitals, bytes) in [(ovel.qr.Level.Low, 7089u64, 4296u64, 2953u64), (ovel.qr.Level.Medium, 5596u64, 3391u64, 2331u64), (ovel.qr.Level.Quartile, 3993u64, 2420u64, 1663u64), (ovel.qr.Level.High, 3057u64, 1852u64, 1273u64)] {
+        for (c, n) in [(55u8, digits), (65u8, capitals), (97u8, bytes)] {
+            let full = Vec.filled<u8>(n, c)
+            assert made(full, level, 1u32).version == 40u32
+            full.push(c)
+            assert ovel.qr.encode(full, level) == Option.None
+        }
+    }
+    for (level, digits, capitals, bytes) in [(ovel.qr.Level.Low, 41u64, 25u64, 17u64), (ovel.qr.Level.High, 17u64, 10u64, 7u64)] {
+        for (c, n) in [(55u8, digits), (65u8, capitals), (97u8, bytes)] {
+            assert made(Vec.filled<u8>(n, c), level, 1u32).version == 1u32 && made(Vec.filled<u8>(n + 1u64, c), level, 1u32).version == 2u32
+        }
+    }
+}
+
+test "every version at every level reads back, whatever the mode" {
+    for v in 1u32..=40u32 {
+        for level in LEVELS {
+            let text = if v % 3u32 == 0u32 { "31415926535897" } else if v % 3u32 == 1u32 { "A-4/$$7:%" } else { "h\u{e9}!" }
+            let c = made(text, level, v)
+            let (words, count) = plan(c)
+            assert c.version == v && read(c, words, count) == std.bytes.of_str(text)
+        }
+    }
+}
+
+test "text of every length up to a few versions reads back" {
+    for i in 0..90u64 {
+        for c in [(48u64 + i * 7u64 % 10u64).to_u8(), (65u64 + i * 11u64 % 26u64).to_u8(), (i * 37u64 % 256u64).to_u8()] {
+            let data = Vec.with_capacity<u8>(i)
+            for k in 0..i { data.push(if k + 1u64 == i { c } else { 48u8 + (k % 10u64).to_u8() }) }
+            let code = made(data, .Quartile, 1u32)
+            let (words, count) = plan(code)
+            assert read(code, words, count) == data
+        }
+    }
+}
+
+test "penalty: by hand, and the mask with the least of it is taken" {
+    let light = Vec.filled<bool>(441u64, false)
+    // 42 lines of 21 alike, 400 blocks, and no dark at all.
+    assert ovel.qr.penalty(light, 21u64) == 42u64 * 19u64 + 1200u64 + 100u64
+    // One row that looks like an eye, with light on both sides of it.
+    let eye = light.clone()
+    for k in [5u64, 7u64, 8u64, 9u64, 11u64] { eye[210u64 + k] = true }
+    let plain = light.clone()
+    for k in [5u64, 7u64, 8u64, 9u64, 12u64] { plain[210u64 + k] = true }
+    assert ovel.qr.penalty(eye, 21u64) >= ovel.qr.penalty(plain, 21u64) + 79u64
+    let c = made("which mask is best?", .Medium, 1u32)
+    let least = ovel.qr.penalty(c.dark, c.size)
+    for m in 0u32..8u32 {
+        // The same code under another mask, its format squares included.
+        let other = c.dark.clone()
+        for y in 0..c.size { for x in 0..c.size { if !is_fixed(c, x, y) && ovel.qr.masked(m, x, y) != ovel.qr.masked(c.mask, x, y) { other[y * c.size + x] = !other[y * c.size + x] } } }
+        let b = ovel.qr.Board { size: c.size, dark: other, set: Vec.filled<bool>(c.size * c.size, false) }
+        b.put_format(c.level, m)
+        assert ovel.qr.penalty(b.dark, c.size) >= least
+    }
+}
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// The picture of a tree, `n` pixels wide and high.
+fn drawn(mut t: ovel.core.Tree, n: u32) -> ovel.render.FrameBuffer {
+    let dl = ovel.render.DrawList.new()
+    let fb = ovel.render.FrameBuffer.new(n, n, 0x808080FFu32)
+    let (_, _) = t.commit_frame()
+    let _ = dl.sync(t)
+    let _ = ovel.render.repaint(mut dl, mut fb, 0x808080FFu32)
+    fb
+}
+
+test "the picture: every square is where the code has it, in two nodes" {
+    let t = ovel.core.Tree.new()
+    t.set_zoom(2.0)
+    let before = t.len()
+    let q = ovel.qr.qr(mut t, NO, 0u16, theme(), "https://example.com/a", .Medium, 0u32, 10.0, 10.0, 70.0)
+    let .Some(c) = q.code else {
+        assert false
+        return
+    }
+    // 25 squares and the quiet zone: four pixels each, and a light rim.
+    assert c.version == 2u32
+    let (plate, ink) = ovel.qr.shades(theme())
+    let (gx, _, wide) = q.grid(t, c.size)
+    assert wide == 2.0 && gx == 20.0
+    let fb = drawn(mut t, 180u32)
+    for y in 0u32..25u32 { for x in 0u32..25u32 {
+        for (dx, dy) in [(0u32, 0u32), (3u32, 3u32)] { assert fb.pixel_at(40u32 + 4u32 * x + dx, 40u32 + 4u32 * y + dy) == (if c.dark[(y * 25u32 + x).to_u64()] { ink } else { plate }) }
+    } }
+    for k in 24u32..156u32 { assert fb.pixel_at(k, 30u32) == plate && fb.pixel_at(30u32, k) == plate }
+    // The same text writes nothing; another one stays in these nodes.
+    let (_, _) = t.commit_frame()
+    assert q.show(mut t, "https://example.com/a") && t.dirty_len() == 0u64
+    assert q.show(mut t, "https://example.com/b") && t.len() >= before + 2u64
+}
+
+test "the picture: squares are whole pixels at every zoom, wherever the plate lies" {
+    for zoom in [2.0f32, 2.5, 3.0, 4.0, 5.0] {
+        for off in [0.0f32, 0.1, 0.25, 0.37, 0.5, 0.83] {
+            let t = ovel.core.Tree.new()
+            // The last is a zoom of 4 on a screen at 125%.
+            if zoom == 5.0 {
+                t.set_zoom(4.0)
+                t.set_scale(1.25)
+            } else { t.set_zoom(zoom) }
+            let q = ovel.qr.qr(mut t, NO, 0u16, theme(), "https://example.com/a/longer/way", .Medium, 0u32, 3.0 + off, 5.0 + 0.7 * off, 77.3)
+            let .Some(c) = q.code else {
+                assert false
+                return
+            }
+            assert t.zoom == zoom
+            let (gx, gy, wide) = q.grid(t, c.size)
+            let (x0, y0, px) = ((gx * zoom).round().to_u32(), (gy * zoom).round().to_u32(), (wide * zoom).round().to_u32())
+            assert (gx * zoom - x0.to_f32()).abs() < 0.001 && (gy * zoom - y0.to_f32()).abs() < 0.001 && (wide * zoom - px.to_f32()).abs() < 0.001 && px >= 4u32
+            let (plate, ink) = ovel.qr.shades(theme())
+            let fb = drawn(mut t, 440u32)
+            let n = c.size.to_u32()
+            for y in 0u32..n * px { for x in 0u32..n * px {
+                assert fb.pixel_at(x0 + x, y0 + y) == (if c.dark[(y / px * n + x / px).to_u64()] { ink } else { plate })
+            } }
+        }
+    }
+}
+
+test "the picture: longer text gets room, too long text leaves the plate empty" {
+    let t = ovel.core.Tree.new()
+    let q = ovel.qr.qr(mut t, NO, 0u16, theme(), "", .Low, 0u32, 0.0, 0.0, 100.0)
+    assert q.code.is_some()
+    for n in 1..60u64 { assert q.show(mut t, Vec.filled<u8>(n * 49u64, 200u8)) }
+    // Sixty codes, and the node of marks was changed a few times only.
+    assert t.len() < 10u64
+    assert !q.show(mut t, Vec.filled<u8>(2954u64, 200u8)) && q.code.is_none()
+    let fb = drawn(mut t, 100u32)
+    for k in 8u32..92u32 { assert fb.pixel_at(k, k) == ovel.qr.shades(theme()).0 }
+    assert q.show(mut t, "back") && !q.show(mut t, Vec.filled<u8>(9000u64, 48u8))
+}
+
+test "a mark in the middle covers what the code can spare, and no more" {
+    for v in 1u32..=40u32 {
+        let c = made("x", .High, v)
+        let n = c.spare()
+        assert n % 2u64 == 1u64 && n >= 3u64 && n * 10u64 <= c.size * 3u64 + 10u64
+    }
+    let t = ovel.core.Tree.new()
+    t.set_zoom(4.0)
+    let q = ovel.qr.qr(mut t, NO, 0u16, theme(), "https://example.com/menu", .Low, ovel.icons.STAR, 0.0, 0.0, 60.0)
+    let .Some(c) = q.code else {
+        assert false
+        return
+    }
+    // The mark asks for the highest level, and its middle has no squares.
+    let m = q.mark.to_u64()
+    assert c.level == ovel.qr.Level.High && t.shown(q.mark)
+    assert std.f32.abs(t.x[m] + 0.5 * t.w[m] - 30.0) < 0.2 && t.w[m] > 5.0
+    for (x, y, w, h) in ovel.qr.covered(c, c.spare()) {
+        let (from, to) = ((c.size - c.spare()) / 2u64, (c.size + c.spare()) / 2u64)
+        assert x + w <= from || x >= to || y + h <= from || y >= to
+    }
+}
+
+test "every look gives a light plate and dark squares, far apart" {
+    for theme in [ovel.visual.Theme.graphite(), ovel.visual.Theme.porcelain(), ovel.visual.Theme.ovel_glass(), ovel.visual.Theme.indigo(), ovel.visual.Theme.daylight(), ovel.visual.Theme.crimson(), ovel.ledger.look(ovel.ledger.SAPPHIRE, false).theme(), ovel.ledger.look(ovel.ledger.HEATHER, true).theme()] {
+        let (plate, ink) = ovel.qr.shades(theme)
+        assert (ovel.qr.light(plate) + 0.05) / (ovel.qr.light(ink) + 0.05) >= 10.0 && (plate & 255u32) == 255u32 && (ink & 255u32) == 255u32
+    }
+    assert ovel.qr.shades(ovel.visual.Theme { text: 0x777777FFu32, ..theme() }) == (0xFFFFFFFFu32, 0x000000FFu32)
+}

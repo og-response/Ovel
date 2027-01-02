@@ -1,0 +1,1879 @@
+/// Ovel Agenda — what happens when: a week with its hours, in which events
+/// are made, moved and stretched; a year of small squares that says how much
+/// there was on each day; and a line of things that happened, the newest
+/// first. None of them knows the time: the app says what now is, and is told
+/// what the user changed.
+namespace ovel.agenda
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// Names no event, no square and no entry.
+pub const NONE: u64 = 18446744073709551615u64
+/// Small text: times, names of days, notes.
+const SMALL: f32 = 0.82
+
+/// `v` from `lo` to `hi`; not a number becomes `lo`.
+fn within(v: f32, lo: f32, hi: f32) -> f32 { if v > lo { std.f32.max(std.f32.min(v, hi), lo) } else { lo } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (within(k, 0.0, 1.0) * 255.0 + 0.5).to_u32()) }
+
+fn lerp(a: f32, b: f32, k: f32) -> f32 { if k >= 1.0 { b } else { a + (b - a) * k } }
+
+/// A line of text in font `f` at `k` times its size, its box at (`x`, `y`).
+fn words(mut t: ovel.core.Tree, parent: u32, layer: u16, f: u64, k: f32, s: str, x: f32, y: f32, ink: u32) -> u32 {
+    let w = t.fonts[t.face(f)].box_w_at(s, k)
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, tall(t, f, 1u64, k), 0u32, ink)
+    t.set_face(id, f)
+    t.set_text_size(id, k)
+    t.set_text(id, s)
+    id
+}
+
+/// How tall a box of `lines` lines in font `f` is at `k` times its size.
+fn tall(t: ovel.core.Tree, f: u64, lines: u64, k: f32) -> f32 { t.fonts[t.face(f)].box_h_at(lines, k) }
+
+/// No text here needs more bytes: a longer one is cut before it is measured.
+const MOST_BYTES: u64 = 2048u64
+
+/// `s` as it fits in `lines` lines of a box `w` wide, in font `f` at `k`
+/// times its size, with an ellipsis where it is cut; and how many lines it takes.
+fn fitted(t: ovel.core.Tree, f: u64, k: f32, s: str, w: f32, lines: u64) -> (str, u64) {
+    let b: [u8] = s
+    let flat = Vec.with_capacity<u8>(std.num.min(b.len(), MOST_BYTES))
+    for i in 0..std.num.min(b.len(), MOST_BYTES) { flat.push(if b[i] < 32u8 { 32u8 } else { b[i] }) }
+    let wraps = Vec.new<ovel.text.WrapLine>()
+    let all = if b.len() > MOST_BYTES { cut(flat, flat.len()) } else { std.text.from_utf8_lossy(flat) }
+    let n = lines_of(t, f, k, all, w, mut wraps)
+    if n <= lines { return (all, n) }
+    // A longer beginning never takes fewer lines, so halving finds the longest.
+    let (lo, hi) = (0u64, flat.len())
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if lines_of(t, f, k, cut(flat, mid), w, mut wraps) <= lines { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { ("", 0u64) } else { (cut(flat, lo), lines) }
+}
+
+fn lines_of(t: ovel.core.Tree, f: u64, k: f32, s: str, w: f32, mut wraps: Vec<ovel.text.WrapLine>) -> u64 {
+    let font = t.fonts[t.face(f)]
+    font.wrap_into(s, std.f32.max(font.inner_w(w), 0.0) / font.size_for(k), mut wraps)
+    wraps.len()
+}
+
+/// The first `n` bytes of `b` or a little less, never half a letter, and an ellipsis.
+fn cut(b: [u8], n: u64) -> str {
+    let end = n
+    while end > 0u64 && end < b.len() && !ovel.text.starts_char(b[end]) { end = end - 1u64 }
+    while end > 0u64 && b[end - 1u64] <= 32u8 { end = end - 1u64 }
+    let head = std.text.from_utf8_lossy(b[0u64..end])
+    "${head}\u{2026}"
+}
+
+// ------------------------------------------------------------------ week schedule
+
+/// Everything that is moved or stretched goes in steps of this many minutes.
+pub const STEP: u32 = 15u32
+const DAY_MIN: u32 = 1440u32
+/// How tall an hour is, and the names of the days.
+const HOUR_H: f32 = 26.0
+const HEAD_H: f32 = 17.0
+/// What the thumb of the scroll has at the right.
+const RAIL: f32 = 5.0
+const MOVE_S: f32 = 0.22
+/// The room of a face whose words are not written yet.
+const UNWRITTEN: (f32, f32) = (-1.0, -1.0)
+/// So near to the upper or the lower edge a drag scrolls, this fast at most.
+const EDGE: f32 = 12.0
+const EDGE_PACE: f32 = 150.0
+
+/// One event. Its day counts from the first one that is shown, and its times
+/// are minutes of that day. Color 0 takes the theme's.
+pub struct Event {
+    title: str
+    day: u64
+    from: u32
+    to: u32
+    color: u32 = 0u32
+}
+
+/// What the user did, for the app to write down. `id` is what the event was
+/// added as: 0, 1, 2 for those that were there from the start.
+@derive(Copy, Eq, Show)
+pub enum Change {
+    /// They want an event here. Its place stays marked until `add` or `refuse`.
+    Add { day: u64, from: u32, to: u32 }
+    /// It was moved or stretched, and stands there already.
+    Move { id: u64, day: u64, from: u32, to: u32 }
+    /// It was pressed, or chosen with Enter.
+    Open { id: u64 }
+    /// Delete was pressed on it. It stays until `remove`.
+    Remove { id: u64 }
+}
+
+@derive(Copy, Eq, Show)
+struct Span {
+    day: u64
+    from: u32
+    to: u32
+}
+
+/// Times inside the day, and the end after the start.
+fn clean(day: u64, from: u32, to: u32) -> Span {
+    let start = std.num.min(from, DAY_MIN - STEP)
+    Span { day, from: start, to: std.num.min(std.num.max(to, start + STEP), DAY_MIN) }
+}
+
+/// The nodes of one event, and the way of its box.
+@derive(Copy)
+struct Face {
+    node: u32
+    bar: u32
+    title: u32
+    time: u32
+    from: ovel.layout.Rect
+    to: ovel.layout.Rect
+    way: ovel.motion.Glide
+    /// How far the texts are below the top of the box.
+    down: f32
+    under: f32
+    /// How much of the box, from its corner, the texts have: the rest may lie
+    /// under others.
+    room: (f32, f32)
+}
+
+struct Slot {
+    event: Event
+    face: Face
+    used: bool
+    /// Where it lies when it is not in front, what is seen of it there, and
+    /// whether its group lies in a cascade.
+    rest: ovel.layout.Rect
+    seen: (f32, f32)
+    cascades: bool
+}
+
+@derive(Copy, Eq)
+enum Hold {
+    Nothing
+    /// A new event, from the step that was pressed.
+    New { day: u64, at: u32 }
+    /// An event, held so many minutes below its start.
+    Carry { id: u64, grab: f32 }
+    Stretch { id: u64 }
+    /// The thumb of the scroll, held so far below its top.
+    Thumb { grab: f32 }
+}
+
+/// Days side by side with their hours, and the events in them. Events at the
+/// same time share the width of the day. Where a share has no room for a word
+/// they lie in a cascade, each over the one before and a little to the right,
+/// and the one under the pointer or with the focus is in front, as wide as
+/// the day: see `on_hover` and `on_focus`.
+///
+/// The app gives the pointer on and takes what came of it:
+///
+///     if week.on_press(mut t, hit, x, y) { st.capture(hit, ovel.input.DRAG_START) }
+///     // for each drag week.drag_to(mut t, d.x, d.y), and at its end week.drop(mut t)
+///     while week.take_change() is .Some(c) { .. }
+///
+/// Tab stops at a place in the hours, which the arrows move and Enter asks a
+/// new event for, and then at one event. See `on_key`.
+pub struct WeekSchedule {
+    node: u32
+    /// What clips the hours, and the layer they scroll in.
+    view: u32
+    layer: u16
+    theme: ovel.visual.Theme
+    slots: Vec<Slot>
+    heads: Vec<u32>
+    /// What the pointer hits where there is no event.
+    room: u32
+    blocks: u32
+    /// Today: the pill behind its name, its column, and the line for now.
+    pill: u32
+    column: u32
+    now: Vec<u32>
+    today: u64
+    /// The place for the keys, and where it is.
+    spot: u32
+    at: Span
+    /// What stands in for the event that is held or asked for.
+    ghost: Face
+    shade: u32
+    /// A picture of the event in front, over all others. The pointer goes
+    /// through it, so that it still finds those that it covers.
+    lifted: Face
+    front: u64
+    /// The event under the pointer, and the one that the keys or a press took.
+    over: u64
+    lead: u64
+    held: Span
+    grip: u32
+    rail: u32
+    thumb: u32
+    chosen: u64
+    hold: Hold
+    began: bool
+    asked: bool
+    changes: Vec<Change>
+    scroll: ovel.motion.Glide
+    scrolled: f32
+    /// Units a second that the edge scrolls, and where the pointer is.
+    pull: f32
+    px: f32
+    py: f32
+    left: f32
+    top: f32
+    wide: f32
+}
+
+/// The week in a box `w` x `h`. `days` are the names over the columns, one to
+/// seven of them, as "Mon 4"; `events` may be empty. It opens at the hour
+/// `first`.
+pub fn week_schedule(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, days: [str], events: [Event], first: u32, x: f32, y: f32, w: f32, h: f32) -> WeekSchedule requires days.len() > 0u64 && days.len() <= 7u64 && w > 0.0 && h > HEAD_H {
+    let r = theme.card_corner(theme.radius + 1.0)
+    let node = ovel.widgets.sheet(mut t, parent, layer, theme, x, y, w, h, r, theme.surface).node_id
+    let gutter = (t.fonts[ovel.core.FONT_UI].box_w_at("00:00", SMALL) + 3.0).ceil()
+    let left = x + gutter
+    let wide = std.f32.max(w - gutter - RAIL, 1.0) / days.len().to_f32()
+    let line = tall(t, ovel.core.FONT_UI, 1u64, SMALL)
+    let pill = t.add_node(node, ovel.core.KIND_BOX, layer, left, y + 0.5 * (HEAD_H - line), 1.0, line, theme.accent, theme.text)
+    t.set_radius(pill, 100.0)
+    t.set_visible(pill, false)
+    let heads = Vec.with_capacity<u32>(days.len())
+    for i in 0..days.len() {
+        let (name, _) = fitted(t, ovel.core.FONT_UI, SMALL, days[i], wide - 4.0, 1u64)
+        let id = words(mut t, node, layer, ovel.core.FONT_UI, SMALL, name, left, y + 0.5 * (HEAD_H - line), theme.text_muted)
+        let k = id.to_u64()
+        t.move_to(id, left + (i.to_f32() + 0.5) * wide - 0.5 * t.w[k], t.y[k])
+        heads.push(id)
+    }
+    let rule = t.add_node(node, ovel.core.KIND_BOX, layer, x, y + HEAD_H - 0.5, w, 0.5, mix(theme.surface, theme.text, 0.1), theme.text)
+    t.set_paint_only(rule, true)
+    let view = t.add_node(node, ovel.core.KIND_SCROLL, layer, x + 1.0, y + HEAD_H, w - 2.0, h - HEAD_H - 1.0, 0u32, theme.text)
+    let inner = t.add_scroll_layer(view)
+    let top = y + HEAD_H
+    let high = 24.0 * HOUR_H
+    let room = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, w - gutter, high, 0u32, theme.text)
+    let column = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, wide, high, mix(theme.surface, theme.text, 0.035), theme.text)
+    t.set_paint_only(column, true)
+    t.set_visible(column, false)
+    // One node for all lines of the hours and the days.
+    let lines = Vec.new<ovel.core.Mark>()
+    let thin = mix(theme.surface, theme.text, 0.09)
+    for i in 1..24u64 { lines.push(ovel.core.box_mark(left - 2.0, top + i.to_f32() * HOUR_H - 0.5, w - gutter - RAIL + 2.0, 0.5, 0.0, thin)) }
+    for i in 0..days.len() { lines.push(ovel.core.box_mark(left + i.to_f32() * wide - 0.5, top, 0.5, high, 0.0, thin)) }
+    let _ = t.add_mark_list(view, inner, lines)
+    for i in 1..24u64 {
+        let id = words(mut t, view, inner, ovel.core.FONT_UI, SMALL, "${i}:00", x, top + i.to_f32() * HOUR_H - 0.5 * line - 0.25, theme.text_muted)
+        let k = id.to_u64()
+        t.move_to(id, left - 3.0 - t.w[k], t.y[k])
+        t.set_paint_only(id, true)
+    }
+    let blocks = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, 0.0, 0.0, 0u32, theme.text)
+    let lifted_face = face(mut t, view, inner, theme)
+    t.set_visible(lifted_face.node, false)
+    for id in [lifted_face.node, lifted_face.bar, lifted_face.title, lifted_face.time] { t.set_paint_only(id, true) }
+    let now = Vec.with_capacity<u32>(3u64)
+    for k in 0..3u64 {
+        let id = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, if k == 2u64 { 4.0 } else { 1.0 }, if k == 0u64 { 0.5 } else if k == 1u64 { 1.0 } else { 4.0 }, if k == 0u64 { ovel.display.with_alpha(theme.danger, 90u32) } else { theme.danger }, theme.text)
+        t.set_paint_only(id, true)
+        t.set_visible(id, false)
+        now.push(id)
+    }
+    t.set_radius(now[2], 100.0)
+    let spot = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, wide, HOUR_H, 0u32, theme.text)
+    t.set_radius(spot, block_radius(theme))
+    t.set_paint_only(spot, true)
+    t.set_focusable(spot, true)
+    let shade = ovel.widgets.shadow(mut t, view, inner, theme.lifted(), left, top, wide, HOUR_H)
+    if shade != NO_NODE { t.set_visible(shade, false) }
+    let ghost = face(mut t, view, inner, theme)
+    t.set_visible(ghost.node, false)
+    for id in [ghost.node, ghost.bar, ghost.title, ghost.time] { t.set_paint_only(id, true) }
+    let grip = t.add_node(view, ovel.core.KIND_BOX, inner, left, top, 8.0, 1.0, mix(theme.surface, theme.text, 0.6), theme.text)
+    t.set_radius(grip, 100.0)
+    t.set_paint_only(grip, true)
+    t.set_visible(grip, false)
+    let rail = t.add_node(view, ovel.core.KIND_BOX, layer, x + w - 5.0, top + 1.0, 4.0, std.f32.max(h - HEAD_H - 4.0, 0.0), 0u32, theme.text)
+    let thumb = t.add_node(rail, ovel.core.KIND_BOX, layer, x + w - 4.0, top + 1.0, 2.0, 1.0, mix(theme.surface, theme.text, 0.28), theme.text)
+    t.set_radius(thumb, 100.0)
+    let from = std.num.min(first, 23u32) * 60u32
+    let s = WeekSchedule {
+        node, view, layer: inner, theme, slots: Vec.with_capacity<Slot>(events.len()), heads, room, blocks
+        pill, column, now, today: NONE
+        spot, at: clean(0u64, from, from + 60u32)
+        ghost, shade, lifted: lifted_face, front: NONE, over: NONE, lead: NONE, held: clean(0u64, 0u32, 0u32), grip, rail, thumb
+        chosen: NONE, hold: .Nothing, began: false, asked: false, changes: Vec.new<Change>()
+        scroll: ovel.motion.glide(0.0, MOVE_S), scrolled: 0.0, pull: 0.0, px: 0.0, py: 0.0
+        left, top, wide
+    }
+    for e in events { let _ = s.put_in(mut t, Event { title: e.title.clone(), day: e.day, from: e.from, to: e.to, color: e.color }) }
+    s.arrange(mut t, true)
+    s.place_spot(mut t)
+    s.scroll.jump(s.kept(t, from.to_f32() / 60.0 * HOUR_H - 5.0))
+    s.place_scroll(mut t)
+    s
+}
+
+fn block_radius(theme: ovel.visual.Theme) -> f32 { std.f32.min(theme.radius, 3.0) }
+
+fn face(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme) -> Face {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.surface, theme.text)
+    t.set_radius(node, block_radius(theme))
+    let bar = t.add_node(node, ovel.core.KIND_BOX, layer, 0.0, 0.0, 0.0, 0.0, theme.level(), theme.text)
+    t.set_radius(bar, 100.0)
+    let title = words(mut t, node, layer, ovel.core.FONT_STRONG, SMALL, "", 0.0, 0.0, theme.text)
+    let time = words(mut t, node, layer, ovel.core.FONT_UI, SMALL, "", 0.0, 0.0, theme.text_muted)
+    Face { node, bar, title, time, from: nowhere(), to: nowhere(), way: ovel.motion.glide(1.0, MOVE_S), down: 0.0, under: 0.0, room: UNWRITTEN }
+}
+
+fn nowhere() -> ovel.layout.Rect { ovel.layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// Where it is now, on its way.
+fn Face.rect(f: Face) -> ovel.layout.Rect {
+    let k = f.way.at
+    ovel.layout.Rect { x: lerp(f.from.x, f.to.x, k), y: lerp(f.from.y, f.to.y, k), w: lerp(f.from.w, f.to.w, k), h: lerp(f.from.h, f.to.h, k) }
+}
+
+/// Be at `r`, or set out for it from where it is.
+fn Face.go(mut f: Face, r: ovel.layout.Rect, at_once: bool) {
+    f.from = if at_once { r } else { f.rect() }
+    f.to = r
+    f.way.jump(if at_once { 1.0 } else { 0.0 })
+    f.way.go(1.0)
+}
+
+fn Face.stand(f: Face, mut t: ovel.core.Tree) {
+    let r = f.rect()
+    let _ = t.set_rect(f.node, r.x, r.y, r.w, r.h)
+    let _ = t.set_rect(f.bar, r.x + 1.5, r.y + 1.5, 1.5, std.f32.max(r.h - 3.0, 0.0))
+    t.move_to(f.title, r.x + 3.0, r.y + f.down)
+    t.move_to(f.time, r.x + 3.0, r.y + f.under)
+}
+
+/// The time of day at minute `m`, as 9:30.
+fn clock(m: u32) -> str {
+    let (h, r) = (m / 60u32, m % 60u32)
+    if r < 10u32 { "${h}:0${r}" } else { "${h}:${r}" }
+}
+
+/// A title for a box `w` wide. A lane may be narrower than a word: then it
+/// has one line, and where an ellipsis would take most of it, its first letters.
+fn titled(t: ovel.core.Tree, k: f32, title: str, w: f32, lines: u64) -> (str, u64) {
+    let strong = ovel.core.FONT_STRONG
+    let font = t.fonts[t.face(strong)]
+    let (all, n) = fitted(t, strong, k, title, w, lines)
+    let from: u64 = 0u64
+    let b: [u8] = all
+    let whole = n > 0u64
+    for i in 0..b.len() + 1u64 {
+        if i < b.len() && b[i] != 32u8 { continue }
+        whole = whole && font.box_w_at(b[from..i], k) <= w
+        from = i + 1u64
+    }
+    if whole { return (all, n) }
+    let (one, _) = fitted(t, strong, k, title, w, 1u64)
+    if one.len() >= 6u64 { return (one, 1u64) }
+    let full: [u8] = title
+    let end: u64 = 0u64
+    for i in 1..std.num.min(full.len(), 12u64) + 1u64 {
+        if i < full.len() && !ovel.text.starts_char(full[i]) { continue }
+        if font.box_w_at(full[0u64..i], k) > w { break }
+        end = i
+    }
+    (std.text.from_utf8_lossy(full[0u64..end]), 1u64)
+}
+
+/// Write the title and the times as they fit where it goes. One without a
+/// title shows its times as one.
+fn Face.write(mut f: Face, mut t: ovel.core.Tree, title: str, s: Span) {
+    // What is covered needs no room between its letters and its edge.
+    let w = f.room.0 - (if f.room.0 < f.to.w { 1.5 } else { 3.0 })
+    let h = f.room.1
+    let time = "${clock(s.from)} – ${clock(s.to)}"
+    let strong = ovel.core.FONT_STRONG
+    let line = tall(t, strong, 1u64, SMALL)
+    // The boxes of the texts overlap: each has room of its own around it.
+    let second = tall(t, strong, 2u64, SMALL) - line
+    let timed = !title.is_empty() && h >= line + second
+    // A short event has less than a line: its letters are smaller.
+    let k = if f.to.h < line { std.f32.max(SMALL * f.to.h / line, 0.6) } else { SMALL }
+    let room = if timed { h - second } else { h }
+    let most: u64 = 1u64
+    while most < 4u64 && tall(t, strong, most + 1u64, SMALL) <= room { most = most + 1u64 }
+    let (head, n) = titled(t, k, if title.is_empty() { time } else { title }, w, most)
+    let high = tall(t, strong, std.num.max(n, 1u64), k)
+    f.down = if f.to.h < line + 3.0 { 0.5 * (f.to.h - high) } else { 0.5 }
+    f.under = f.down + high - line + second
+    t.set_text_size(f.title, k)
+    t.set_text(f.title, head)
+    let _ = t.set_rect(f.title, t.x[f.title.to_u64()], t.y[f.title.to_u64()], std.f32.max(w, 0.0), high)
+    // Where the range has no room its start may have, and half a time says nothing.
+    let small = t.fonts[ovel.core.FONT_UI]
+    let start = clock(s.from)
+    t.set_text(f.time, if !timed { "" } else if small.box_w_at(time, SMALL) <= w { time } else if small.box_w_at(start, SMALL) <= w { start } else { "" })
+    let _ = t.set_rect(f.time, t.x[f.time.to_u64()], t.y[f.time.to_u64()], std.f32.max(w, 0.0), line)
+}
+
+fn WeekSchedule.tint(s: WeekSchedule, mut t: ovel.core.Tree, f: Face, color: u32, lifted: bool) {
+    let hue = if color == 0u32 { s.theme.level() } else { color }
+    let ground = if lifted { s.theme.over(s.theme.surface) } else { s.theme.surface }
+    t.set_bg(f.node, mix(ground, hue, if s.theme.is_dark() { 0.2 } else { 0.14 }))
+    t.set_bg(f.bar, hue)
+    if lifted { t.set_edge(f.node, mix(ground, hue, 0.55)) }
+}
+
+fn WeekSchedule.y_of(s: WeekSchedule, m: f32) -> f32 { s.top + m / 60.0 * HOUR_H }
+
+/// The box for `p` when `of` events share the day's width and it is the `lane`-th.
+fn WeekSchedule.rect_of(s: WeekSchedule, p: Span, lane: u64, of: u64) -> ovel.layout.Rect {
+    let each = (s.wide - 1.5) / of.to_f32()
+    let y = s.y_of(p.from.to_f32())
+    ovel.layout.Rect { x: s.left + p.day.to_f32() * s.wide + 0.5 + lane.to_f32() * each, y: y + 0.25, w: std.f32.max(each - 0.5, 0.0), h: s.y_of(p.to.to_f32()) - y - 1.0 }
+}
+
+/// For each event the lane it has, and how many its group has: a group is
+/// what hangs together by times that overlap. Events outside the days get 0 of 0.
+fn lanes_of(spans: [Span], days: u64) -> Vec<(u64, u64)> {
+    let out = Vec.filled<(u64, u64)>(spans.len(), (0u64, 0u64))
+    let order = Vec.with_capacity<u64>(spans.len())
+    for i in 0..spans.len() { if spans[i].day < days { order.push(i) } }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => before(spans[a], a, spans[b], b) }
+    let ends = Vec.new<u32>()
+    let (first, day, last) = (0u64, NONE, 0u32)
+    for k in 0..order.len() {
+        let p = spans[order[k]]
+        if p.day != day || p.from >= last {
+            for j in first..k { out[order[j]] = (out[order[j]].0, ends.len()) }
+            ends.clear()
+            first = k
+            day = p.day
+            last = 0u32
+        }
+        let lane: u64 = 0u64
+        while lane < ends.len() && ends[lane] > p.from { lane = lane + 1u64 }
+        if lane == ends.len() { ends.push(p.to) } else { ends[lane] = p.to }
+        out[order[k]] = (lane, 0u64)
+        last = std.num.max(last, p.to)
+    }
+    for j in first..order.len() { out[order[j]] = (out[order[j]].0, ends.len()) }
+    out
+}
+
+/// By day and start, the longer one first.
+fn before(a: Span, i: u64, b: Span, j: u64) -> std.Ordering {
+    if a.day != b.day { return a.day.cmp(b.day) }
+    if a.from != b.from { return a.from.cmp(b.from) }
+    if a.to != b.to { return b.to.cmp(a.to) }
+    i.cmp(j)
+}
+
+fn WeekSchedule.span(s: WeekSchedule, id: u64) -> Span {
+    if !s.slots[id].used { return Span { day: NONE, from: 0u32, to: STEP } }
+    Span { day: s.slots[id].event.day, from: s.slots[id].event.from, to: s.slots[id].event.to }
+}
+
+/// Let every event go to where it belongs now. One that stays writes nothing.
+fn WeekSchedule.arrange(mut s: WeekSchedule, mut t: ovel.core.Tree, at_once: bool) {
+    s.lay_out(mut t)
+    for i in 0..s.slots.len() {
+        t.set_visible(s.slots[i].face.node, s.shows(i))
+        if s.shows(i) { s.seat(mut t, i, at_once) }
+    }
+    if s.chosen == NONE || !s.shows(s.chosen) { s.choose(mut t, s.beside(NONE, true)) }
+    s.bring(mut t)
+    if s.front != NONE { s.place_top(mut t) }
+}
+
+/// Where each event lies at rest. A group shares the day's width in lanes, or
+/// lies in a cascade where a lane would be narrower than a word.
+fn WeekSchedule.lay_out(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    let strong = t.fonts[t.face(ovel.core.FONT_STRONG)]
+    let (word, strip) = (strong.box_w_at("Notes", SMALL) + 3.0, strong.box_w_at("Not", SMALL) + 1.5)
+    let line = tall(t, ovel.core.FONT_STRONG, 1u64, SMALL)
+    let spans = Vec.with_capacity<Span>(s.slots.len())
+    for i in 0..s.slots.len() { spans.push(s.span(i)) }
+    let lanes = lanes_of(spans, s.heads.len())
+    let order = Vec.new<u64>()
+    for i in 0..spans.len() {
+        let (lane, of) = lanes[i]
+        if of == 0u64 { continue }
+        let rest = s.rect_of(spans[i], lane, of)
+        let cascades = of > 1u64 && rest.w < word
+        if cascades {
+            let all = s.rect_of(spans[i], 0u64, 1u64)
+            let in_by = lane.to_f32() * std.f32.min(strip, all.w / of.to_f32())
+            rest = ovel.layout.Rect { x: all.x + in_by, w: all.w - in_by, ..all }
+            order.push(i)
+        }
+        s.slots[i].rest = rest
+        s.slots[i].seen = (rest.w, rest.h)
+        s.slots[i].cascades = cascades
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => before(spans[a], a, spans[b], b) }
+    let in_order = true
+    for k in 0..order.len() {
+        let i = order[k]
+        let (x, y) = (s.slots[i].rest.x, s.slots[i].rest.y)
+        // Those that start beside its first line leave it a strip, and those
+        // further down all lines above them.
+        let (edge, foot) = (x + s.slots[i].rest.w, s.slots[i].rest.h)
+        for lower in [false, true] {
+            for m in k + 1u64..order.len() {
+                let j = order[m]
+                if spans[j].day != spans[i].day || spans[j].from >= spans[i].to { break }
+                let (jx, down) = (s.slots[j].rest.x, s.slots[j].rest.y - y)
+                if jx < x {
+                    // It took a lane that was free again: it ends where this one starts.
+                    s.slots[j].rest.w = std.f32.min(s.slots[j].rest.w, x - jx - 0.5)
+                    s.slots[j].seen.0 = s.slots[j].rest.w
+                    continue
+                }
+                in_order = in_order && t.place_of(s.slots[i].face.node) < t.place_of(s.slots[j].face.node)
+                if !lower && down < line { edge = std.f32.min(edge, jx) }
+                if lower && down >= line && jx < edge { foot = std.f32.min(foot, down) }
+            }
+        }
+        s.slots[i].seen = (std.f32.min(edge - x, s.slots[i].rest.w), foot)
+    }
+    if !in_order { s.restack(mut t, order) }
+}
+
+/// Paint the events of `order` in that order, in the places that they have
+/// among all nodes. The ids stay, and so does the focus. All that is seen is
+/// drawn again, so this is for when an event came or went out of turn only.
+fn WeekSchedule.restack(s: WeekSchedule, mut t: ovel.core.Tree, order: [u64]) {
+    let ids = Vec.with_capacity<u32>(4u64 * order.len())
+    for i in order { for id in nodes_of(s.slots[i].face) { ids.push(id) } }
+    t.restack(ids)
+}
+
+fn nodes_of(f: Face) -> [u32; 4] { [f.node, f.bar, f.title, f.time] }
+
+/// Let event `i` go to its place: as wide as the day when the keys brought it
+/// to the front, so that what shows the focus goes round all of it.
+fn WeekSchedule.seat(mut s: WeekSchedule, mut t: ovel.core.Tree, i: u64, at_once: bool) {
+    let f = s.slots[i].face
+    let wide = i == s.front && i == s.lead
+    let to = if wide { s.rect_of(s.span(i), 0u64, 1u64) } else { s.slots[i].rest }
+    let room = if wide { (to.w, to.h) } else { s.slots[i].seen }
+    s.edge(mut t, f, s.slots[i].event.color, s.slots[i].cascades)
+    if to == f.to && room == f.room { return }
+    if to != f.to { f.go(to, at_once || f.to.h == 0.0) }
+    f.room = room
+    f.write(mut t, s.slots[i].event.title, s.span(i))
+    f.stand(mut t)
+    s.slots[i].face = f
+}
+
+/// Events that lie on each other have an edge, which keeps them apart.
+fn WeekSchedule.edge(s: WeekSchedule, mut t: ovel.core.Tree, f: Face, color: u32, on: bool) {
+    let hue = if color == 0u32 { s.theme.level() } else { color }
+    t.set_edge(f.node, if on { mix(s.theme.surface, hue, 0.5) } else { 0u32 })
+}
+
+/// Have the right event in front: the one under the pointer, or else the one
+/// the keys are on. Only an event of a cascade comes there, and none in a drag.
+fn WeekSchedule.bring(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    let to = NONE
+    for id in [s.lead, s.over] { if !s.began && s.shows(id) && s.slots[id].cascades { to = id } }
+    let was = s.front
+    if to == was { return }
+    s.front = to
+    if to != NONE {
+        // It grows out of what is seen of it.
+        s.lifted.go(s.slots[to].face.rect(), true)
+        s.tint(mut t, s.lifted, s.slots[to].event.color, true)
+        t.set_visible(s.lifted.node, true)
+        s.seat(mut t, to, false)
+        s.place_top(mut t)
+    } else if s.began || !s.shows(was) {
+        t.set_visible(s.lifted.node, false)
+    } else {
+        // Back to its place, and there `tick` takes the picture away.
+        let f = s.lifted
+        f.go(s.slots[was].rest, false)
+        f.room = s.slots[was].seen
+        f.write(mut t, s.slots[was].event.title, s.span(was))
+        f.stand(mut t)
+        s.lifted = f
+    }
+    if was != NONE && s.shows(was) { s.seat(mut t, was, false) }
+}
+
+/// The picture of the event in front is as wide as the day.
+fn WeekSchedule.place_top(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    let p = s.span(s.front)
+    let f = s.lifted
+    let to = s.rect_of(p, 0u64, 1u64)
+    if to != f.to { f.go(to, false) }
+    f.room = (to.w, to.h)
+    s.tint(mut t, f, s.slots[s.front].event.color, true)
+    f.write(mut t, s.slots[s.front].event.title, p)
+    f.stand(mut t)
+    s.lifted = f
+}
+
+/// Whether `id` is an event on a day that is shown.
+fn WeekSchedule.shows(s: WeekSchedule, id: u64) -> bool { id < s.slots.len() && s.slots[id].used && s.slots[id].event.day < s.heads.len() }
+
+/// A slot for `e`, one that is free before a new one. `arrange` puts it in its place.
+fn WeekSchedule.put_in(mut s: WeekSchedule, mut t: ovel.core.Tree, move e: Event) -> u64 {
+    let p = clean(e.day, e.from, e.to)
+    let event = Event { title: e.title.clone(), day: p.day, from: p.from, to: p.to, color: e.color }
+    let id: u64 = 0u64
+    while id < s.slots.len() && s.slots[id].used { id = id + 1u64 }
+    if id == s.slots.len() {
+        let first = t.len().to_u32()
+        // Over the other events, and under what was added after them.
+        let under = if id == 0u64 { s.blocks } else { s.slots[id - 1u64].face.time }
+        let f = face(mut t, s.blocks, s.layer, s.theme)
+        t.paint_after(first, under)
+        s.slots.push(Slot { event, face: f, used: true, rest: nowhere(), seen: UNWRITTEN, cascades: false })
+    } else {
+        s.slots[id].event = event
+        s.slots[id].used = true
+    }
+    let f = s.slots[id].face
+    f.to = nowhere()
+    f.room = UNWRITTEN
+    s.slots[id].face = f
+    t.set_opacity(f.node, 1.0)
+    s.tint(mut t, f, s.slots[id].event.color, false)
+    id
+}
+
+/// Add an event, as an answer to `Change.Add` or unasked, and get its id. The
+/// id of an event that was removed is given out again.
+pub fn WeekSchedule.add(mut s: WeekSchedule, mut t: ovel.core.Tree, move e: Event) -> u64 {
+    let id = s.put_in(mut t, e)
+    if s.asked {
+        // It grows out of the place that was marked for it.
+        let f = s.slots[id].face
+        f.go(s.ghost.rect(), true)
+        s.slots[id].face = f
+        s.choose(mut t, id)
+        s.lead = id
+    }
+    s.refuse(mut t)
+    s.arrange(mut t, false)
+    id
+}
+
+/// No event for the place that was asked about: its mark goes.
+pub fn WeekSchedule.refuse(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    if !s.asked { return }
+    s.asked = false
+    s.hide_ghost(mut t)
+}
+
+/// Give event `id` another title, place or color, as after the app refused a
+/// move. An id that names no event changes nothing.
+pub fn WeekSchedule.set(mut s: WeekSchedule, mut t: ovel.core.Tree, id: u64, move e: Event) {
+    if id >= s.slots.len() || !s.slots[id].used { return }
+    let p = clean(e.day, e.from, e.to)
+    s.slots[id].event = Event { title: e.title.clone(), day: p.day, from: p.from, to: p.to, color: e.color }
+    let f = s.slots[id].face
+    s.tint(mut t, f, e.color, false)
+    f.room = UNWRITTEN
+    s.slots[id].face = f
+    s.arrange(mut t, false)
+}
+
+pub fn WeekSchedule.remove(mut s: WeekSchedule, mut t: ovel.core.Tree, id: u64) {
+    if id >= s.slots.len() || !s.slots[id].used { return }
+    if s.holds(id) { let _ = s.cancel(mut t) }
+    let next = s.beside(id, true)
+    if next == NONE { next = s.beside(id, false) }
+    s.slots[id].used = false
+    if s.over == id { s.over = NONE }
+    if s.lead == id { s.lead = NONE }
+    t.set_visible(s.grip, false)
+    if s.chosen == id { s.choose(mut t, next) }
+    s.arrange(mut t, false)
+}
+
+fn WeekSchedule.holds(s: WeekSchedule, id: u64) -> bool {
+    match s.hold {
+        Hold.Carry { id: k, grab: _ } => k == id,
+        Hold.Stretch { id: k } => k == id,
+        _ => false,
+    }
+}
+
+/// The event after `id` in time, or before it; the first or the last one
+/// for `NONE`, and `NONE` where there is no other.
+fn WeekSchedule.beside(s: WeekSchedule, id: u64, after: bool) -> u64 {
+    let best = NONE
+    for i in 0..s.slots.len() {
+        if i == id || !s.shows(i) { continue }
+        let p = s.span(i)
+        let far = id == NONE || before(p, i, s.span(id), id) == (if after { std.Ordering.Greater } else { std.Ordering.Less })
+        let near = best == NONE || before(p, i, s.span(best), best) == (if after { std.Ordering.Less } else { std.Ordering.Greater })
+        if far && near { best = i }
+    }
+    best
+}
+
+/// The event of the nearest day on that side which is nearest in time.
+fn WeekSchedule.across(s: WeekSchedule, id: u64, right: bool) -> u64 {
+    let at = s.span(id)
+    let (best, least) = (NONE, 0u64)
+    for i in 0..s.slots.len() {
+        if !s.shows(i) { continue }
+        let p = s.span(i)
+        if (if right { p.day <= at.day } else { p.day >= at.day }) { continue }
+        let days = if right { p.day - at.day } else { at.day - p.day }
+        let far = days * 10000u64 + (if p.from > at.from { p.from - at.from } else { at.from - p.from }).to_u64()
+        if best == NONE || far < least {
+            best = i
+            least = far
+        }
+    }
+    best
+}
+
+fn WeekSchedule.choose(mut s: WeekSchedule, mut t: ovel.core.Tree, id: u64) {
+    if s.chosen == id { return }
+    if s.chosen != NONE { t.set_focusable(s.slots[s.chosen].face.node, false) }
+    if id != NONE { t.set_focusable(s.slots[id].face.node, true) }
+    s.chosen = id
+}
+
+/// The node of event `id`, for the focus after `add` or `remove`; `NO_NODE`
+/// for none.
+pub fn WeekSchedule.node_of(s: WeekSchedule, id: u64) -> u32 { if s.shows(id) { s.slots[id].face.node } else { NO_NODE } }
+
+/// The event that `node` is part of, or `NONE`.
+pub fn WeekSchedule.event_at(s: WeekSchedule, t: ovel.core.Tree, node: u32) -> u64 {
+    if node == NO_NODE || node == s.room { return NONE }
+    for i in 0..s.slots.len() { if s.slots[i].used && ovel.cards.is_in(t, node, s.slots[i].face.node) { return i } }
+    NONE
+}
+
+/// What the user did and the app has not taken yet, the oldest first.
+pub fn WeekSchedule.take_change(mut s: WeekSchedule) -> Option<Change> {
+    if s.changes.len() == 0u64 { return .None }
+    let c = s.changes[0]
+    let _ = s.changes.remove(0u64) ?? c
+    .Some(c)
+}
+
+/// Tell the app. A new word about the same takes the place of the old one,
+/// so that an app which does not listen costs no memory.
+fn WeekSchedule.tell(mut s: WeekSchedule, c: Change) {
+    for i in 0..s.changes.len() {
+        let same = match (s.changes[i], c) {
+            (Change.Add { .. }, Change.Add { .. }) => true,
+            (Change.Move { id: a, .. }, Change.Move { id: b, .. }) => a == b,
+            (Change.Open { id: a }, Change.Open { id: b }) => a == b,
+            (Change.Remove { id: a }, Change.Remove { id: b }) => a == b,
+            _ => false,
+        }
+        if same {
+            let _ = s.changes.remove(i) ?? c
+            break
+        }
+    }
+    s.changes.push(c)
+}
+
+/// It is `minute` of day `day`: a line is drawn there and the day's name
+/// stands out. A day that is not shown has neither.
+pub fn WeekSchedule.set_now(mut s: WeekSchedule, mut t: ovel.core.Tree, day: u64, minute: f32) {
+    let on = day < s.heads.len()
+    if day != s.today {
+        if s.today < s.heads.len() { t.set_fg(s.heads[s.today], s.theme.text_muted) }
+        s.today = day
+        if on {
+            let k = s.heads[day].to_u64()
+            t.set_fg(s.heads[day], s.theme.accent_ink())
+            let _ = t.set_rect(s.pill, t.x[k] - 2.0, t.y[k], t.w[k] + 4.0, t.h[k])
+            t.move_to(s.column, s.left + day.to_f32() * s.wide, s.top)
+        }
+        t.set_visible(s.pill, on)
+        t.set_visible(s.column, on)
+    }
+    let lit = on && minute >= 0.0 && minute < DAY_MIN.to_f32()
+    for id in s.now { t.set_visible(id, lit) }
+    if !lit { return }
+    let (x, y) = (s.left + day.to_f32() * s.wide, s.y_of(minute))
+    let _ = t.set_rect(s.now[0], s.left, y - 0.25, s.heads.len().to_f32() * s.wide, 0.5)
+    let _ = t.set_rect(s.now[1], x, y - 0.5, s.wide, 1.0)
+    t.move_to(s.now[2], x - 2.0, y - 2.0)
+}
+
+// ------------------------------------------------------------------ the hours go by
+
+/// `y` as far as the hours can be scrolled, on a whole pixel.
+fn WeekSchedule.kept(s: WeekSchedule, t: ovel.core.Tree, y: f32) -> f32 {
+    (within(y, 0.0, std.f32.max(24.0 * HOUR_H - t.h[s.view.to_u64()], 0.0)) * t.zoom).round() / t.zoom
+}
+
+/// Scroll to where `scroll` is, and put the thumb there.
+fn WeekSchedule.place_scroll(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    let y = s.kept(t, s.scroll.at)
+    if y != s.scrolled { t.scroll_layer(s.layer, 0.0, y - s.scrolled) }
+    s.scrolled = y
+    let (v, r) = (s.view.to_u64(), s.rail.to_u64())
+    let all = 24.0 * HOUR_H
+    t.set_visible(s.rail, t.h[v] < all)
+    if t.h[v] >= all { return }
+    let high = std.f32.min(std.f32.max(t.h[r] * t.h[v] / all, 8.0), t.h[r])
+    let _ = t.set_rect(s.thumb, t.x[r] + 1.0, t.y[r] + (t.h[r] - high) * y / (all - t.h[v]), 2.0, high)
+}
+
+/// Returns whether it moved: at its end the turn is for `Wheel.outer`.
+pub fn WeekSchedule.on_wheel(mut s: WeekSchedule, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if w.layer != s.layer { return false }
+    let to = s.kept(t, s.scroll.at + w.dy)
+    if to == s.scrolled { return false }
+    s.scroll.jump(to)
+    s.place_scroll(mut t)
+    true
+}
+
+/// Glide to where the time `minute` is near the top.
+pub fn WeekSchedule.scroll_to(mut s: WeekSchedule, t: ovel.core.Tree, minute: u32) {
+    s.scroll.go(s.kept(t, std.num.min(minute, DAY_MIN).to_f32() / 60.0 * HOUR_H - 5.0))
+}
+
+/// Scroll as far as it takes to see `p`, its start before its end.
+fn WeekSchedule.reveal(mut s: WeekSchedule, t: ovel.core.Tree, p: Span) {
+    let h = t.h[s.view.to_u64()]
+    let (a, b) = (s.y_of(p.from.to_f32()) - s.top - 4.0, s.y_of(p.to.to_f32()) - s.top + 4.0)
+    let at = s.scroll.goal
+    if b > at + h { at = b - h }
+    if a < at { at = a }
+    s.scroll.go(s.kept(t, at))
+}
+
+// ------------------------------------------------------------------ the pointer
+
+/// The day and the minute under the pointer, both inside the week.
+fn WeekSchedule.point(s: WeekSchedule, t: ovel.core.Tree) -> (u64, f32) {
+    let v = t.layer_view(s.layer)
+    let n = s.heads.len()
+    let day = within((s.px + v.dx - s.left) / s.wide, 0.0, n.to_f32()).to_u64()
+    (std.num.min(day, n - 1u64), within((s.py + v.dy - s.top) / HOUR_H * 60.0, 0.0, DAY_MIN.to_f32()))
+}
+
+/// The step that minute `m` is in, or that it is nearest to.
+fn step_of(m: f32) -> u32 { std.num.min((m / STEP.to_f32()).to_u32() * STEP, DAY_MIN - STEP) }
+
+fn nearest(m: f32) -> u32 { (within(m, 0.0, DAY_MIN.to_f32()) / STEP.to_f32()).round().to_u32() * STEP }
+
+/// Whether a press at `py` on event `id` would stretch it: for the shape of
+/// the pointer.
+pub fn WeekSchedule.stretches(s: WeekSchedule, t: ovel.core.Tree, id: u64, py: f32) -> bool {
+    if !s.shows(id) { return false }
+    let r = s.slots[id].face.to
+    py + t.layer_view(s.layer).dy > r.y + r.h - std.f32.min(4.0, 0.35 * r.h)
+}
+
+/// The pointer is over `hit`, `NO_NODE` for nothing: a grip shows at the lower
+/// edge of an event, and one of a cascade comes to the front. What the pointer
+/// finds stays as the cascade lies, so it goes from one to the next.
+pub fn WeekSchedule.on_hover(mut s: WeekSchedule, mut t: ovel.core.Tree, hit: u32) {
+    let id = s.event_at(t, hit)
+    let on = id != NONE && !s.began
+    s.over = if on { id } else { NONE }
+    s.bring(mut t)
+    if on {
+        let r = if s.front == id { s.lifted.to } else { s.slots[id].face.to }
+        let w = std.f32.min(8.0, 0.4 * r.w)
+        let _ = t.set_rect(s.grip, r.x + 0.5 * (r.w - w), r.y + r.h - 1.75, w, 1.0)
+    }
+    t.set_visible(s.grip, on)
+}
+
+/// The focus went to `node`, as with Tab: an event of a cascade comes to the
+/// front, and goes back when the focus leaves it. Keys and presses say so
+/// themselves.
+pub fn WeekSchedule.on_focus(mut s: WeekSchedule, mut t: ovel.core.Tree, node: u32) { s.take_lead(mut t, s.event_at(t, node)) }
+
+fn WeekSchedule.take_lead(mut s: WeekSchedule, mut t: ovel.core.Tree, id: u64) {
+    if id == s.lead { return }
+    s.lead = id
+    let was = s.front
+    s.bring(mut t)
+    // One that the pointer had brought there already gets its full width now.
+    if was != NONE && was == s.front { s.seat(mut t, was, false) }
+}
+
+/// A button went down at (`px`, `py`) on `hit`. True when it is here: give
+/// the pointer to `hit` then. Nothing moves before the first `drag_to`; a
+/// place that was asked about and not answered is let go. A press elsewhere, as
+/// in a field for the new event's name, leaves it.
+pub fn WeekSchedule.on_press(mut s: WeekSchedule, mut t: ovel.core.Tree, hit: u32, px: f32, py: f32) -> bool {
+    let _ = s.cancel(mut t)
+    if hit == NO_NODE || !ovel.cards.is_in(t, hit, s.view) { return false }
+    s.refuse(mut t)
+    s.px = px
+    s.py = py
+    let (day, m) = s.point(t)
+    if hit == s.rail || hit == s.thumb {
+        let k = s.thumb.to_u64()
+        let in_it = py + t.layer_view(t.layer_ids[k]).dy - t.y[k]
+        s.hold = .Thumb { grab: if in_it >= 0.0 && in_it <= t.h[k] { in_it } else { 0.5 * t.h[k] } }
+        return true
+    }
+    if hit == s.room {
+        s.take_lead(mut t, NONE)
+        s.hold = .New { day, at: step_of(m) }
+        return true
+    }
+    let id = s.event_at(t, hit)
+    if id == NONE { return false }
+    s.choose(mut t, id)
+    s.take_lead(mut t, id)
+    s.hold = if s.stretches(t, id, py) { .Stretch { id } } else { .Carry { id, grab: m - s.slots[id].event.from.to_f32() } }
+    true
+}
+
+/// The pointer that was pressed here is at (`px`, `py`) now.
+pub fn WeekSchedule.drag_to(mut s: WeekSchedule, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    if s.hold == Hold.Nothing { return false }
+    s.px = px
+    s.py = py
+    if s.hold is .Thumb { grab } {
+        let (v, r, k) = (s.view.to_u64(), s.rail.to_u64(), s.thumb.to_u64())
+        let free = t.h[r] - t.h[k]
+        if free > 0.0 { s.scroll.jump(s.kept(t, (py + t.layer_view(t.layer_ids[r]).dy - grab - t.y[r]) / free * (24.0 * HOUR_H - t.h[v]))) }
+        s.place_scroll(mut t)
+        return true
+    }
+    // Near an edge of the view the hours come along: `tick` moves them.
+    let v = s.view.to_u64()
+    let y = py + t.layer_view(t.layer_ids[v]).dy - t.y[v]
+    s.pull = (within(y - t.h[v] + EDGE, 0.0, EDGE) - within(EDGE - y, 0.0, EDGE)) / EDGE * EDGE_PACE
+    s.follow(mut t)
+    true
+}
+
+/// Put what is held where the pointer is, in whole steps.
+fn WeekSchedule.follow(mut s: WeekSchedule, mut t: ovel.core.Tree) {
+    let (day, m) = s.point(t)
+    match s.hold {
+        Hold.New { day: d, at } => {
+            let now = step_of(m)
+            s.show_ghost(mut t, clean(d, std.num.min(at, now), std.num.max(at, now) + STEP), NONE, false)
+        },
+        Hold.Carry { id, grab } => {
+            let long = s.slots[id].event.to - s.slots[id].event.from
+            let from = std.num.min(nearest(m - grab), (DAY_MIN - long) / STEP * STEP)
+            s.show_ghost(mut t, Span { day, from, to: from + long }, id, true)
+        },
+        Hold.Stretch { id } => s.show_ghost(mut t, s.stretched(id, nearest(m)), id, false),
+        _ => {},
+    }
+}
+
+/// Event `id` with its end at `to`, or a step after its start.
+fn WeekSchedule.stretched(s: WeekSchedule, id: u64, to: u32) -> Span { clean(s.slots[id].event.day, s.slots[id].event.from, to) }
+
+/// Show the ghost at `p`, for event `id` or for a new one. A carried one is as
+/// wide as the day; one that is stretched stays in its lane, if it has one.
+fn WeekSchedule.show_ghost(mut s: WeekSchedule, mut t: ovel.core.Tree, p: Span, id: u64, carried: bool) {
+    let first = !s.began
+    if !first && p == s.held { return }
+    s.held = p
+    s.began = true
+    let r = s.rect_of(p, 0u64, 1u64)
+    let f = s.ghost
+    if id != NONE {
+        let own = s.slots[id].rest
+        if !carried && !s.slots[id].cascades { r = ovel.layout.Rect { x: own.x, w: own.w, ..r } }
+        if first { f.go(if s.front == id { s.lifted.rect() } else { s.slots[id].face.rect() }, true) }
+    }
+    if first {
+        t.set_visible(s.grip, false)
+        // What is held is in front of all.
+        s.over = NONE
+        s.bring(mut t)
+        if id == NONE { f.go(r, true) } else { t.set_opacity(s.slots[id].face.node, 0.35) }
+        s.tint(mut t, f, if id == NONE { 0u32 } else { s.slots[id].event.color }, true)
+        t.set_visible(f.node, true)
+        if s.shade != NO_NODE { t.set_visible(s.shade, true) }
+    }
+    f.go(r, id == NONE)
+    f.room = (r.w, r.h)
+    f.write(mut t, if id == NONE { "" } else { s.slots[id].event.title }, p)
+    s.ghost = f
+    s.stand_ghost(mut t)
+}
+
+fn WeekSchedule.stand_ghost(s: WeekSchedule, mut t: ovel.core.Tree) {
+    s.ghost.stand(mut t)
+    let r = s.ghost.rect()
+    ovel.widgets.place_shadow(mut t, s.shade, r.x, r.y, r.w, r.h)
+}
+
+fn WeekSchedule.hide_ghost(s: WeekSchedule, mut t: ovel.core.Tree) {
+    t.set_visible(s.ghost.node, false)
+    if s.shade != NO_NODE { t.set_visible(s.shade, false) }
+}
+
+/// The button came up after a drag: what was held stays there and the app is
+/// told. True when there was a drag of something here.
+pub fn WeekSchedule.drop(mut s: WeekSchedule, mut t: ovel.core.Tree) -> bool {
+    let (hold, began) = (s.hold, s.began)
+    s.hold = .Nothing
+    s.began = false
+    s.pull = 0.0
+    if hold is .Thumb { grab: _ } { return true }
+    if !began { return false }
+    let id = match hold {
+        Hold.Carry { id, grab: _ } => id,
+        Hold.Stretch { id } => id,
+        _ => NONE,
+    }
+    if id == NONE {
+        let p = s.held
+        s.ask(mut t, p)
+        return true
+    }
+    s.hide_ghost(mut t)
+    let f = s.slots[id].face
+    t.set_opacity(f.node, 1.0)
+    f.go(s.ghost.rect(), true)
+    // Its words and its nodes are still where it was, even if this is its place.
+    f.room = UNWRITTEN
+    s.slots[id].face = f
+    s.put(mut t, id, s.held)
+    true
+}
+
+/// The event is there from now on. The app hears of it if that is new.
+fn WeekSchedule.put(mut s: WeekSchedule, mut t: ovel.core.Tree, id: u64, p: Span) {
+    let is_new = p != s.span(id)
+    s.slots[id].event.day = p.day
+    s.slots[id].event.from = p.from
+    s.slots[id].event.to = p.to
+    s.arrange(mut t, false)
+    if is_new { s.tell(.Move { id, day: p.day, from: p.from, to: p.to }) }
+}
+
+/// Mark `p` and ask the app for an event there.
+fn WeekSchedule.ask(mut s: WeekSchedule, mut t: ovel.core.Tree, p: Span) {
+    s.show_ghost(mut t, p, NONE, false)
+    s.began = false
+    s.asked = true
+    s.bring(mut t)
+    s.at = p
+    s.place_spot(mut t)
+    s.tell(.Add { day: p.day, from: p.from, to: p.to })
+}
+
+/// Let go of what is held and leave it as it was, as on Escape or when the
+/// window loses the pointer. True when something was on its way.
+pub fn WeekSchedule.cancel(mut s: WeekSchedule, mut t: ovel.core.Tree) -> bool {
+    let (hold, began) = (s.hold, s.began)
+    s.hold = .Nothing
+    s.began = false
+    s.pull = 0.0
+    if !began { return false }
+    s.hide_ghost(mut t)
+    for i in 0..s.slots.len() { if s.slots[i].used { t.set_opacity(s.slots[i].face.node, 1.0) } }
+    s.bring(mut t)
+    hold != Hold.Nothing
+}
+
+/// A click without a drag: on an event it opens it, on empty room it puts the
+/// place for the keys there.
+pub fn WeekSchedule.on_click(mut s: WeekSchedule, mut t: ovel.core.Tree, node: u32) -> bool {
+    let id = s.event_at(t, node)
+    let hold = s.hold
+    s.hold = .Nothing
+    if id != NONE {
+        s.choose(mut t, id)
+        s.tell(.Open { id })
+        return true
+    }
+    if hold is .New { day, at } {
+        s.at = clean(day, at, at + 60u32)
+        s.place_spot(mut t)
+        return true
+    }
+    node != NO_NODE && (node == s.rail || node == s.thumb)
+}
+
+// ------------------------------------------------------------------ the keys
+
+fn WeekSchedule.place_spot(s: WeekSchedule, mut t: ovel.core.Tree) {
+    let r = s.rect_of(s.at, 0u64, 1u64)
+    let _ = t.set_rect(s.spot, r.x, r.y, r.w, r.h)
+}
+
+/// `p` a key further: Left and Right by a day, Up and Down by a step, the
+/// page keys by an hour; with `longer` its end alone goes up and down.
+fn WeekSchedule.moved(s: WeekSchedule, p: Span, key: u32, longer: bool) -> Option<Span> {
+    let long = p.to - p.from
+    if key == ovel.input.KEY_LEFT && !longer { return .Some(Span { day: std.num.max(p.day, 1u64) - 1u64, ..p }) }
+    if key == ovel.input.KEY_RIGHT && !longer { return .Some(Span { day: std.num.min(p.day + 1u64, s.heads.len() - 1u64), ..p }) }
+    let up = key == ovel.input.KEY_UP || key == ovel.input.KEY_PAGE_UP
+    if !up && key != ovel.input.KEY_DOWN && key != ovel.input.KEY_PAGE_DOWN { return .None }
+    let by = if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN { STEP } else { 60u32 }
+    // To the next whole step: an event may start between two.
+    let of = if longer { p.to } else { p.from }
+    let to = if up { (std.num.max(of, by) - by + STEP - 1u32) / STEP * STEP } else { (of + by) / STEP * STEP }
+    if longer { return .Some(clean(p.day, p.from, to)) }
+    let from = std.num.min(to, DAY_MIN - long)
+    .Some(Span { day: p.day, from, to: from + long })
+}
+
+/// On the place in the hours the arrows move it, the page keys by an hour,
+/// Shift with Up and Down makes it longer, and Enter asks for an event there.
+/// On an event the arrows go to the others, Alt with an arrow moves it, Shift
+/// with Up and Down stretches it, Enter opens it and Delete asks to remove
+/// it. Escape ends a drag.
+pub fn WeekSchedule.on_key(mut s: WeekSchedule, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    if s.hold != Hold.Nothing && s.began { return key == ovel.input.KEY_ESCAPE && s.cancel(mut t) }
+    if st.focused == NO_NODE { return false }
+    let enter = (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) && mods == 0u8
+    let longer = mods == ovel.input.MOD_SHIFT
+    if st.focused == s.spot {
+        s.take_lead(mut t, NONE)
+        if enter {
+            s.refuse(mut t)
+            let p = s.at
+            s.ask(mut t, p)
+            return true
+        }
+        if mods != 0u8 && !longer { return false }
+        let .Some(p) = s.moved(s.at, key, longer) else { return false }
+        s.at = p
+        s.place_spot(mut t)
+        s.reveal(t, p)
+        return true
+    }
+    let id = s.chosen
+    if id == NONE || st.focused != s.slots[id].face.node { return false }
+    s.take_lead(mut t, id)
+    if enter {
+        s.tell(.Open { id })
+        return true
+    }
+    if (key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE) && mods == 0u8 {
+        s.tell(.Remove { id })
+        return true
+    }
+    if mods == ovel.input.MOD_ALT || longer {
+        let .Some(p) = s.moved(s.span(id), key, longer) else { return false }
+        s.put(mut t, id, p)
+        s.reveal(t, p)
+        return true
+    }
+    if mods != 0u8 { return false }
+    let to = if key == ovel.input.KEY_UP { s.beside(id, false) } else if key == ovel.input.KEY_DOWN { s.beside(id, true) } else if key == ovel.input.KEY_HOME { s.beside(NONE, true) } else if key == ovel.input.KEY_END { s.beside(NONE, false) } else if key == ovel.input.KEY_LEFT { s.across(id, false) } else if key == ovel.input.KEY_RIGHT { s.across(id, true) } else { return false }
+    if to == NONE { return true }
+    s.choose(mut t, to)
+    s.take_lead(mut t, to)
+    st.focus(s.slots[to].face.node)
+    s.reveal(t, s.span(to))
+    true
+}
+
+/// Move what is on its way. True while something is, or while a drag at an
+/// edge scrolls.
+pub fn WeekSchedule.tick(mut s: WeekSchedule, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    if !s.scroll.rests() {
+        moves = s.scroll.step(dt_s)
+        s.place_scroll(mut t)
+    }
+    if s.pull != 0.0 && s.began {
+        let to = within(s.scroll.at + s.pull * std.f32.min(dt_s, 0.1), 0.0, std.f32.max(24.0 * HOUR_H - t.h[s.view.to_u64()], 0.0))
+        if to != s.scroll.at {
+            s.scroll.jump(to)
+            s.place_scroll(mut t)
+            s.follow(mut t)
+            moves = true
+        }
+    }
+    for i in 0..s.slots.len() {
+        let f = s.slots[i].face
+        if f.way.rests() { continue }
+        moves = f.way.step(dt_s) || moves
+        f.stand(mut t)
+        s.slots[i].face = f
+    }
+    if !s.lifted.way.rests() {
+        let f = s.lifted
+        moves = f.way.step(dt_s) || moves
+        f.stand(mut t)
+        s.lifted = f
+        if s.front == NONE && f.way.rests() { t.set_visible(f.node, false) }
+    }
+    if !s.ghost.way.rests() {
+        let f = s.ghost
+        moves = f.way.step(dt_s) || moves
+        s.ghost = f
+        s.stand_ghost(mut t)
+    }
+    moves
+}
+
+// ------------------------------------------------------------------ heatmap
+
+/// The side of a day and its gap, at least and at most.
+const PITCH_LEAST: f32 = 3.0
+const PITCH_MOST: f32 = 12.0
+const SQUARE: f32 = 0.8
+const SHOW_S: f32 = 0.3
+/// From one week to the next, when the squares change.
+const WAVE_S: f32 = 0.012
+const WEEK: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+/// Five: none, and four quarters.
+pub const LEVELS: u64 = 5u64
+
+/// How much there was on each day, as a square a day and a column a week. All
+/// squares are marks of one node, so a year costs as many nodes as it has
+/// names, and a change writes only the squares that change their level.
+pub struct Heatmap {
+    node: u32
+    squares: u32
+    theme: ovel.visual.Theme
+    values: Vec<f32>
+    unit: str
+    /// The level of each day, and the one it had before.
+    levels: Vec<u8>
+    was: Vec<u8>
+    time: f32
+    inks: [u32; 5]
+    first: (u32, u32, u32)
+    /// Days before the first that its week has, and days that had no room.
+    skip: u64
+    left_out: u64
+    /// The day for the keys, which a square of its own shows, and the one
+    /// whose words are on screen.
+    chosen: u64
+    told: u64
+    over: u64
+    spot: u32
+    tip: u32
+    words: u32
+    x: f32
+    y: f32
+    pitch: f32
+    right: f32
+}
+
+/// `values` from the day `year`-`month`-`day` on, in a box `w` wide. `unit`
+/// comes after a value, as "tasks"; "" for none. Where not all weeks have
+/// room the latest do. What is no number or not above 0 counts as nothing.
+pub fn heatmap(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, values: [f32], unit: str, year: u32, month: u32, day: u32, x: f32, y: f32, w: f32) -> Heatmap requires values.len() > 0u64 && year > 0u32 && month >= 1u32 && month <= 12u32 && day >= 1u32 && day <= ovel.pickers.days_in_month(year, month) {
+    let line = tall(t, ovel.core.FONT_UI, 1u64, SMALL)
+    let gutter = (t.fonts[ovel.core.FONT_UI].box_w_at("Wed", SMALL) + 2.0).ceil()
+    let skip = ovel.pickers.weekday(year, month, day).to_u64()
+    let weeks = (skip + values.len() + 6u64) / 7u64
+    let most = std.num.max(((w - gutter) / PITCH_LEAST).to_u64(), 1u64)
+    let left_out: u64 = 0u64
+    if weeks > most {
+        left_out = (weeks - most) * 7u64 - skip
+        skip = 0u64
+        weeks = most
+    }
+    let pitch = within((w - gutter) / weeks.to_f32(), PITCH_LEAST, PITCH_MOST)
+    let n = values.len() - left_out
+    let (gx, gy) = (x + gutter, y + line)
+    let wide = weeks.to_f32() * pitch
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, gutter + wide, line + 7.0 * pitch + 2.0 + line, 0u32, theme.text)
+    let none = mix(theme.surface, theme.text, if theme.is_dark() { 0.09 } else { 0.07 })
+    let full = theme.level()
+    let inks = [none, mix(none, full, 0.3), mix(none, full, 0.53), mix(none, full, 0.76), full]
+    for k in [0u64, 2u64, 4u64] { let _ = words(mut t, node, layer, ovel.core.FONT_UI, SMALL, WEEK[k], x, gy + (k.to_f32() + 0.5 * SQUARE) * pitch - 0.5 * line, theme.text_muted) }
+    let squares = t.add_marks(node, layer, n + LEVELS, gx - 1.0, gy - 1.0, wide + 2.0, 7.0 * pitch + 3.0 + line)
+    // The key: the five levels between two words, at the right end.
+    let foot = gy + 7.0 * pitch + 2.0
+    let side = std.f32.min(SQUARE * pitch, 6.0)
+    let more = words(mut t, node, layer, ovel.core.FONT_UI, SMALL, "More", x, foot, theme.text_muted)
+    let right = std.f32.max(gx + wide - 0.2 * pitch, gx + 2.0)
+    t.move_to(more, right - t.w[more.to_u64()], foot)
+    let key = t.x[more.to_u64()] - 1.0 - 5.0 * 1.25 * side
+    let less = words(mut t, node, layer, ovel.core.FONT_UI, SMALL, "Less", x, foot, theme.text_muted)
+    t.move_to(less, key - 1.0 - t.w[less.to_u64()], foot)
+    let list = t.marks_of(squares)
+    let _ = t.set_rect(squares, std.f32.min(gx, key) - 1.0, gy - 1.0, std.f32.max(wide, right - key) + 2.0, 7.0 * pitch + 3.0 + line)
+    for k in 0..LEVELS { t.put_mark(list, n + k, ovel.core.box_mark(key + k.to_f32() * 1.25 * side, foot + 0.5 * (line - side), side, side, 0.22 * side, inks[k])) }
+    let h = Heatmap {
+        node, squares, theme, values: Vec.with_capacity<f32>(n), unit: unit.clone(), levels: Vec.filled<u8>(n, 0u8), was: Vec.filled<u8>(n, 0u8), time: 1.0e9, inks
+        first: later((year, month, day), left_out), skip, left_out, chosen: n - 1u64, told: NONE, over: NONE, spot: NO_NODE, tip: NO_NODE, words: NO_NODE
+        x: gx, y: gy, pitch, right: std.f32.max(x + w, gx + wide)
+    }
+    for i in left_out..values.len() { h.values.push(values[i]) }
+    h.grade()
+    h.name_months(mut t, layer)
+    for i in 0..n { h.put(mut t, list, i, h.inks[h.levels[i].to_u64()]) }
+    t.end_marks(squares, list)
+    h.spot = t.add_node(node, ovel.core.KIND_BOX, layer, gx, gy, SQUARE * pitch, SQUARE * pitch, 0u32, theme.text)
+    t.set_radius(h.spot, 0.22 * SQUARE * pitch)
+    t.set_focusable(h.spot, true)
+    let (fill, ink) = theme.hint_pair()
+    h.tip = t.add_node(node, ovel.core.KIND_BOX, layer, gx, gy, 1.0, line + 2.0, fill, ink)
+    t.set_radius(h.tip, std.f32.min(theme.radius, 4.0))
+    t.set_edge(h.tip, theme.edge())
+    t.set_paint_only(h.tip, true)
+    h.words = words(mut t, h.tip, layer, ovel.core.FONT_UI, SMALL, "", gx, gy, ink)
+    t.set_paint_only(h.words, true)
+    t.set_visible(h.tip, false)
+    h.stand_spot(mut t)
+    h
+}
+
+/// The day `n` days after `d`.
+fn later(d: (u32, u32, u32), n: u64) -> (u32, u32, u32) {
+    let (y, m) = (d.0, d.1)
+    let left = n + d.2.to_u64()
+    while left > ovel.pickers.days_in_month(y, m).to_u64() {
+        left = left - ovel.pickers.days_in_month(y, m).to_u64()
+        m = m + 1u32
+        if m == 13u32 {
+            m = 1u32
+            y = y + 1u32
+        }
+    }
+    (y, m, left.to_u32())
+}
+
+/// The names of the months over the weeks in which they begin.
+fn Heatmap.name_months(h: Heatmap, mut t: ovel.core.Tree, layer: u16) {
+    let (y, m, d) = h.first
+    let (at, free) = (0u64, h.x - 1.0)
+    while at < h.levels.len() {
+        let name = ovel.pickers.month_name(m)
+        let short = std.text.from_utf8_lossy(name[0u64..3u64])
+        let week = (h.skip + at + (if at == 0u64 { 0u64 } else { 6u64 })) / 7u64
+        let x = h.x + week.to_f32() * h.pitch - 1.0
+        let w = t.fonts[ovel.core.FONT_UI].box_w_at(short, SMALL)
+        // A month that only ends here has less room than its name.
+        let rest = (ovel.pickers.days_in_month(y, m) - d).to_u64() + 1u64
+        let fits = at > 0u64 || rest >= 14u64 || rest >= h.levels.len()
+        if fits && x >= free && x + w <= h.right {
+            let _ = words(mut t, h.node, layer, ovel.core.FONT_UI, SMALL, short, x, h.y - tall(t, ovel.core.FONT_UI, 1u64, SMALL), h.theme.text_muted)
+            free = x + w
+        }
+        at = at + rest
+        d = 1u32
+        m = m + 1u32
+        if m == 13u32 {
+            m = 1u32
+            y = y + 1u32
+        }
+    }
+}
+
+/// The level of each value: 0 for nothing, then a level for each quarter of
+/// the value that nineteen in twenty of the days with any stay under. So one
+/// day far above the rest does not make all others pale.
+fn Heatmap.grade(mut h: Heatmap) {
+    let some = Vec.new<f32>()
+    for v in h.values { if v > 0.0 { some.push(v) } }
+    some.sort_by { (a: f32, b: f32) -> std.Ordering => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    let top = if some.len() == 0u64 { 1.0 } else { some[(some.len() * 19u64 - 1u64) / 20u64] }
+    for i in 0..h.values.len() {
+        let v = h.values[i]
+        h.levels[i] = if v > 0.0 { if v >= top { 4u8 } else { std.num.min((v / top * 4.0).ceil().to_u64(), 4u64).to_u8() } } else { 0u8 }
+    }
+}
+
+fn Heatmap.put(h: Heatmap, mut t: ovel.core.Tree, list: u64, i: u64, ink: u32) {
+    let (x, y) = h.corner(i)
+    let side = SQUARE * h.pitch
+    t.put_mark(list, i, ovel.core.box_mark(x, y, side, side, 0.22 * side, ink))
+}
+
+fn Heatmap.corner(h: Heatmap, i: u64) -> (f32, f32) {
+    let k = h.skip + i
+    (h.x + (k / 7u64).to_f32() * h.pitch, h.y + (k % 7u64).to_f32() * h.pitch)
+}
+
+/// Other values for the same days: the squares that change do so week by week.
+pub fn Heatmap.set_values(mut h: Heatmap, mut t: ovel.core.Tree, values: [f32]) requires values.len() == h.values.len() + h.left_out {
+    h.finish(mut t)
+    for i in 0..h.values.len() {
+        h.values[i] = values[h.left_out + i]
+        h.was[i] = h.levels[i]
+    }
+    h.grade()
+    h.time = 0.0
+    if h.told != NONE {
+        let i = h.told
+        h.told = NONE
+        h.tell(mut t, i)
+    }
+}
+
+/// Let the squares come in again, from nothing.
+pub fn Heatmap.replay(mut h: Heatmap, mut t: ovel.core.Tree) {
+    for i in 0..h.was.len() { h.was[i] = 0u8 }
+    h.time = 0.0
+    h.paint(mut t, 0.0, true)
+}
+
+/// Be done with the change at once.
+pub fn Heatmap.finish(mut h: Heatmap, mut t: ovel.core.Tree) {
+    while h.tick(mut t, 1.0) {}
+}
+
+/// Write the squares that are on their way between the moments `from` and
+/// `h.time`; all that change with `all`.
+fn Heatmap.paint(h: Heatmap, mut t: ovel.core.Tree, from: f32, all: bool) {
+    let list = t.marks_of(h.squares)
+    let wrote = false
+    for i in 0..h.levels.len() {
+        if h.levels[i] == h.was[i] { continue }
+        let start = ((h.skip + i) / 7u64).to_f32() * WAVE_S
+        if !all && (h.time <= start || from >= start + SHOW_S) { continue }
+        let k = within((h.time - start) / SHOW_S, 0.0, 1.0)
+        h.put(mut t, list, i, mix(h.inks[h.was[i].to_u64()], h.inks[h.levels[i].to_u64()], k))
+        wrote = true
+    }
+    if wrote { t.end_marks(h.squares, list) }
+}
+
+pub fn Heatmap.tick(mut h: Heatmap, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let end = ((h.skip + h.levels.len()) / 7u64).to_f32() * WAVE_S + SHOW_S
+    if h.time >= end { return false }
+    let from = h.time
+    h.time = h.time + dt_s
+    h.paint(mut t, from, false)
+    h.time < end
+}
+
+/// The year, month and day of day `i` of those that are shown.
+pub fn Heatmap.date(h: Heatmap, i: u64) -> (u32, u32, u32) { later(h.first, i) }
+
+/// What day `i` tells: its date and its value.
+fn Heatmap.words_of(h: Heatmap, i: u64) -> str {
+    let (y, m, d) = h.date(i)
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_str("${WEEK[((h.skip + i) % 7u64)]} ${d} ${ovel.pickers.month_name(m)} ${y}: ")
+    let v = h.values[i]
+    // Above this a value has no digits after its point, and all its own fit.
+    ovel.charts.push_number(mut out, if v > 0.0 { std.f32.min(v, 1.0e15) } else { 0.0 }, 1u32, false)
+    if !h.unit.is_empty() { out.push_str(" ${h.unit}") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Show the words of day `i`, or none for `NONE`.
+fn Heatmap.tell(mut h: Heatmap, mut t: ovel.core.Tree, i: u64) {
+    if i == h.told { return }
+    h.told = i
+    t.set_visible(h.tip, i != NONE)
+    t.set_edge(h.spot, if i == NONE { 0u32 } else { h.theme.text })
+    h.stand_spot(mut t)
+    if i == NONE { return }
+    let (x, y) = h.corner(i)
+    let side = t.x[h.node.to_u64()]
+    let most = std.f32.max(h.right - side, 1.0)
+    let (s, _) = fitted(t, ovel.core.FONT_UI, SMALL, h.words_of(i), most - 4.0, 1u64)
+    let w = t.fonts[ovel.core.FONT_UI].box_w_at(s, SMALL) + 4.0
+    let high = t.h[h.tip.to_u64()]
+    let left = within(x + 0.5 * SQUARE * h.pitch - 0.5 * w, side, h.right - w)
+    // Above the square, or under it in the first rows.
+    let up = y - high - 2.0
+    let at = if up >= h.y - high { up } else { y + SQUARE * h.pitch + 2.0 }
+    let _ = t.set_rect(h.tip, left, at, w, high)
+    let _ = t.set_rect(h.words, left + 2.0, at + 1.0, w - 4.0, high - 2.0)
+    t.set_text(h.words, s)
+}
+
+/// The square for the keys is on the day that tells, or on the chosen one.
+fn Heatmap.stand_spot(h: Heatmap, mut t: ovel.core.Tree) {
+    let (x, y) = h.corner(if h.told == NONE { h.chosen } else { h.told })
+    t.move_to(h.spot, x, y)
+}
+
+/// The pointer is at (`px`, `py`) of the window: the day under it tells its
+/// date and value. True when it is over a day.
+pub fn Heatmap.on_move(mut h: Heatmap, mut t: ovel.core.Tree, px: f32, py: f32) -> bool {
+    let i = h.day_under(t, px, py)
+    // What the keys show stays while the pointer is elsewhere and still is.
+    if i != h.over { h.tell(mut t, i) }
+    h.over = i
+    i != NONE
+}
+
+fn Heatmap.day_under(h: Heatmap, t: ovel.core.Tree, px: f32, py: f32) -> u64 {
+    let v = t.layer_view(t.layer_ids[h.node.to_u64()])
+    if !(px >= v.x0 && px < v.x1 && py >= v.y0 && py < v.y1) { return NONE }
+    let (x, y) = ((px + v.dx - h.x) / h.pitch, (py + v.dy - h.y) / h.pitch)
+    let weeks = (h.skip + h.levels.len() + 6u64) / 7u64
+    if x < 0.0 || y < 0.0 || y >= 7.0 || x >= weeks.to_f32() { return NONE }
+    let k = x.to_u64() * 7u64 + y.to_u64()
+    if k < h.skip || k - h.skip >= h.levels.len() { NONE } else { k - h.skip }
+}
+
+/// A click on a day: `chosen` is that day then. The pointer has to have been
+/// told of with `on_move`.
+pub fn Heatmap.on_click(mut h: Heatmap, mut t: ovel.core.Tree, node: u32) -> bool {
+    if h.over == NONE || node == NO_NODE || !ovel.cards.is_in(t, node, h.node) { return false }
+    h.chosen = h.over
+    h.stand_spot(mut t)
+    true
+}
+
+/// Up and Down go by a day, Left and Right by a week, the page keys by four
+/// weeks, Home and End to the first and the last day; Escape hides the words.
+pub fn Heatmap.on_key(mut h: Heatmap, mut t: ovel.core.Tree, focused: u32, key: u32) -> bool {
+    if focused == NO_NODE || focused != h.spot { return false }
+    if key == ovel.input.KEY_ESCAPE {
+        let told = h.told != NONE
+        h.tell(mut t, NONE)
+        return told
+    }
+    let last = h.levels.len() - 1u64
+    let i = h.chosen
+    let by: u64 = if key == ovel.input.KEY_UP || key == ovel.input.KEY_DOWN { 1u64 } else if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_RIGHT { 7u64 } else { 28u64 }
+    let to = if key == ovel.input.KEY_HOME {
+        0u64
+    } else if key == ovel.input.KEY_END {
+        last
+    } else if key == ovel.input.KEY_UP || key == ovel.input.KEY_LEFT || key == ovel.input.KEY_PAGE_UP {
+        // A week back from the first one stays on its day.
+        if i >= by { i - by } else if by == 7u64 { i } else { 0u64 }
+    } else if key == ovel.input.KEY_DOWN || key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_PAGE_DOWN {
+        if i + by <= last { i + by } else if by == 7u64 { i } else { last }
+    } else {
+        return false
+    }
+    h.chosen = to
+    h.tell(mut t, to)
+    true
+}
+
+// ------------------------------------------------------------------ event feed
+
+/// Where the texts of an entry begin, and the room between two entries.
+const TEXT_X: f32 = 17.0
+const BETWEEN: f32 = 6.0
+const DISC: f32 = 12.0
+const SPECK: f32 = 5.0
+const FEED_S: f32 = 0.34
+/// How far above its place a new entry starts.
+const FALL: f32 = 14.0
+
+/// Something that happened. `day` is the name over the entries of one day, as
+/// "Today"; `time` stands at the right. Leave `note`, `more` or `time` empty
+/// for none. `icon` is one of `ovel.icons`, or 0 for a dot, and color 0 takes
+/// a quiet one.
+pub struct Entry {
+    title: str
+    note: str = ""
+    more: str = ""
+    time: str = ""
+    day: str = ""
+    icon: u32 = 0u32
+    color: u32 = 0u32
+}
+
+/// The nodes of an entry, and where it is.
+struct Row {
+    node: u32
+    /// The name of its day, seen over the first entry of a day.
+    head: u32
+    line: u32
+    disc: u32
+    icon: u32
+    title: u32
+    time: u32
+    note: u32
+    chevron: u32
+    more: u32
+    day: str
+    has_more: bool
+    /// Its own height shut, and what being open adds.
+    high: f32
+    extra: f32
+    y: ovel.motion.Glide
+    there: ovel.motion.Glide
+    open: ovel.motion.Glide
+}
+
+/// What happened, the newest first, on a line that goes from dot to dot. An
+/// entry with more to say opens at a press. It is as tall as its entries
+/// (`height`): put it in a layer that scrolls when that may be too much.
+pub struct EventFeed {
+    node: u32
+    layer: u16
+    theme: ovel.visual.Theme
+    /// The newest first, and those that left: their nodes are used again.
+    rows: Vec<Row>
+    spare: Vec<Row>
+    keep: u64
+    chosen: u64
+    over: u64
+    x: f32
+    y: f32
+    w: f32
+}
+
+/// A feed `w` wide of `entries`, the newest first. It keeps `keep` of them:
+/// for each one after that the oldest goes.
+pub fn event_feed(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, entries: [Entry], keep: u64, x: f32, y: f32, w: f32) -> EventFeed requires keep > 0u64 && w > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, 0.0, 0u32, theme.text)
+    let n = std.num.min(entries.len(), keep)
+    let f = EventFeed { node, layer, theme, rows: Vec.with_capacity<Row>(n), spare: Vec.new<Row>(), keep, chosen: NONE, over: NONE, x, y, w }
+    for i in 0..n {
+        let r = f.blank(mut t)
+        f.fill(mut t, mut r, entries[i])
+        f.rows.push(r)
+    }
+    f.aim(mut t, true)
+    f.choose(mut t, if n > 0u64 { 0u64 } else { NONE })
+    f
+}
+
+/// An entry's nodes, without words.
+fn EventFeed.blank(f: EventFeed, mut t: ovel.core.Tree) -> Row {
+    let (l, h) = (f.layer, f.theme)
+    let node = t.add_node(f.node, ovel.core.KIND_BOX, l, f.x, f.y, f.w, 0.0, 0u32, h.text)
+    t.set_radius(node, std.f32.min(h.radius, 5.0))
+    let head = words(mut t, f.node, l, ovel.core.FONT_STRONG, SMALL, "", f.x, f.y, h.text_muted)
+    let line = t.add_node(f.node, ovel.core.KIND_BOX, l, f.x, f.y, 0.75, 0.0, mix(h.surface, h.text, 0.16), h.text)
+    let disc = t.add_node(node, ovel.core.KIND_BOX, l, f.x, f.y, DISC, DISC, 0u32, h.text)
+    t.set_radius(disc, 100.0)
+    let icon = t.add_node(node, ovel.core.KIND_PATH, l, f.x, f.y, 7.0, 7.0, 0u32, h.text)
+    let title = words(mut t, node, l, ovel.core.FONT_STRONG, 1.0, "", f.x, f.y, h.text)
+    let time = words(mut t, node, l, ovel.core.FONT_UI, SMALL, "", f.x, f.y, h.text_muted)
+    let note = words(mut t, node, l, ovel.core.FONT_UI, SMALL, "", f.x, f.y, h.text_muted)
+    let chevron = ovel.display.smooth_icon(mut t, node, l, ovel.icons.CHEVRON_RIGHT, f.x, f.y, 6.0, h.text_muted)
+    let more = words(mut t, node, l, ovel.core.FONT_UI, SMALL, "", f.x, f.y, h.text)
+    let still = ovel.motion.glide(0.0, FEED_S)
+    Row { node, head, line, disc, icon, title, time, note, chevron, more, day: "", has_more: false, high: 0.0, extra: 0.0, y: still, there: ovel.motion.glide(1.0, FEED_S), open: still }
+}
+
+/// Write `e` into a row, and work out how tall it is.
+fn EventFeed.fill(f: EventFeed, mut t: ovel.core.Tree, mut r: Row, e: Entry) {
+    let (ui, strong) = (ovel.core.FONT_UI, ovel.core.FONT_STRONG)
+    let h = f.theme
+    let most = std.f32.max(f.w - TEXT_X - 2.0, 1.0)
+    let (day, _) = fitted(t, strong, SMALL, e.day, most, 1u64)
+    put_words(mut t, r.head, strong, SMALL, day)
+    r.day = e.day.clone()
+    r.has_more = !e.more.is_empty()
+    let (time, _) = fitted(t, ui, SMALL, e.time, 0.5 * most, 1u64)
+    put_words(mut t, r.time, ui, SMALL, time)
+    let side = (if time.is_empty() { 0.0 } else { t.w[r.time.to_u64()] }) + (if r.has_more { 7.0 } else { 0.0 })
+    let (title, _) = fitted(t, strong, 1.0, e.title, std.f32.max(most - side, 1.0), 1u64)
+    put_words(mut t, r.title, strong, 1.0, title)
+    let (note, n) = fitted(t, ui, SMALL, e.note, most, 2u64)
+    let note_h = if n == 0u64 { 0.0 } else { tall(t, ui, n, SMALL) }
+    t.set_text(r.note, note)
+    let _ = t.set_rect(r.note, f.x, f.y, most, note_h)
+    let (more, m) = fitted(t, ui, SMALL, e.more, most, 12u64)
+    let more_h = if m == 0u64 { 0.0 } else { tall(t, ui, m, SMALL) }
+    t.set_text(r.more, more)
+    let _ = t.set_rect(r.more, f.x, f.y, most, more_h)
+    // The boxes of the texts have room around them, which lines of one text do not.
+    r.high = tall(t, strong, 1u64, 1.0) + (if n == 0u64 { 0.0 } else { note_h - 1.5 })
+    r.extra = if m == 0u64 { 0.0 } else { more_h + 0.5 }
+    let drawn = ovel.icons.shape(e.icon, 7.0)
+    let own = if e.color == 0u32 { h.text_muted } else { e.color }
+    t.set_path(r.icon, if drawn is .Some(p) { p } else { ovel.path.Path.new() })
+    t.set_fg(r.icon, own)
+    let big = ovel.icons.shape(e.icon, 7.0) is .Some(_)
+    let size = if big { DISC } else { SPECK }
+    let _ = t.set_rect(r.disc, f.x, f.y, size, size)
+    t.set_bg(r.disc, if big { mix(h.surface, own, 0.18) } else { own })
+    t.set_visible(r.chevron, r.has_more)
+    ovel.display.set_smooth_icon(mut t, r.chevron, ovel.icons.CHEVRON_RIGHT)
+    t.set_visible(r.node, true)
+    r.open.jump(0.0)
+    r.there.jump(1.0)
+    t.set_bg(r.node, 0u32)
+}
+
+fn put_words(mut t: ovel.core.Tree, id: u32, f: u64, k: f32, s: str) {
+    let i = id.to_u64()
+    let w = if s.is_empty() { 0.0 } else { t.fonts[t.face(f)].box_w_at(s, k) }
+    let (x, y, h) = (t.x[i], t.y[i], t.h[i])
+    let _ = t.set_rect(id, x, y, w, h)
+    t.set_text(id, s)
+}
+
+/// Whether entry `i` is the first of its day.
+fn EventFeed.leads(f: EventFeed, i: u64) -> bool { !f.rows[i].day.is_empty() && (i == 0u64 || f.rows[i].day != f.rows[i - 1u64].day) }
+
+/// Where each entry goes: at once, or gliding.
+fn EventFeed.aim(mut f: EventFeed, mut t: ovel.core.Tree, at_once: bool) {
+    let y = f.y
+    for i in 0..f.rows.len() {
+        let lead = f.leads(i)
+        t.set_visible(f.rows[i].head, lead)
+        if lead { y = y + tall(t, ovel.core.FONT_STRONG, 1u64, SMALL) + (if i == 0u64 { 1.0 } else { 3.0 }) }
+        let g = f.rows[i].y
+        if at_once { g.jump(y) } else { g.go(y) }
+        f.rows[i].y = g
+        y = y + f.rows[i].high + (if f.rows[i].open.goal > 0.0 { f.rows[i].extra } else { 0.0 }) + BETWEEN
+    }
+    let _ = t.set_rect(f.node, f.x, f.y, f.w, std.f32.max(y - f.y - BETWEEN, 0.0))
+    for i in 0..f.rows.len() { f.stand(mut t, i) }
+}
+
+/// How tall all of it is, once nothing moves.
+pub fn EventFeed.height(f: EventFeed, t: ovel.core.Tree) -> f32 { t.h[f.node.to_u64()] }
+
+/// Entry `i` and its line down to the next one, where they are now.
+fn EventFeed.stand(f: EventFeed, mut t: ovel.core.Tree, i: u64) {
+    let (x, y) = (f.x, f.rows[i].y.at)
+    let (open, there) = (f.rows[i].open.at, f.rows[i].there.at)
+    let r = f.rows[i].node
+    let shut = f.rows[i].high
+    let _ = t.set_rect(r, x, y - 1.0, f.w, shut + open * f.rows[i].extra + 2.0)
+    t.set_opacity(r, there)
+    let first = tall(t, ovel.core.FONT_STRONG, 1u64, 1.0)
+    let head = f.rows[i].head
+    t.move_to(head, x + 0.5 * DISC - 3.0, y - tall(t, ovel.core.FONT_STRONG, 1u64, SMALL) - 1.0)
+    t.set_opacity(head, there)
+    let mid = y + 0.5 * first
+    let size = t.w[f.rows[i].disc.to_u64()]
+    t.move_to(f.rows[i].disc, x + 0.5 * (DISC - size), mid - 0.5 * size)
+    t.move_to(f.rows[i].icon, x + 0.5 * (DISC - 7.0), mid - 3.5)
+    t.move_to(f.rows[i].title, x + TEXT_X, y)
+    let right = x + f.w - 2.0 - (if f.rows[i].has_more { 7.0 } else { 0.0 })
+    let time = f.rows[i].time
+    t.move_to(time, right - t.w[time.to_u64()], mid - 0.5 * t.h[time.to_u64()])
+    t.move_to(f.rows[i].chevron, x + f.w - 8.0, mid - 3.0)
+    t.move_to(f.rows[i].note, x + TEXT_X, y + first - 1.5)
+    let more = f.rows[i].more
+    t.move_to(more, x + TEXT_X, y + shut - 0.5)
+    // The words wait until there is room for them.
+    t.set_visible(more, open > 0.0)
+    t.set_opacity(more, within(2.0 * open - 1.0, 0.0, 1.0))
+    let line = f.rows[i].line
+    let on = i + 1u64 < f.rows.len() && !f.leads(i + 1u64)
+    if !on {
+        t.set_visible(line, false)
+        return
+    }
+    let below = f.rows[i + 1u64].y.at + 0.5 * first - 0.5 * t.w[f.rows[i + 1u64].disc.to_u64()] - 1.5
+    let top = mid + 0.5 * size + 1.5
+    // Less than this between two icons would be a dot, not a line.
+    t.set_visible(line, below - top >= 2.5)
+    let _ = t.set_rect(line, x + 0.5 * DISC - 0.375, top, 0.75, std.f32.max(below - top, 0.0))
+    t.set_opacity(line, std.f32.min(there, f.rows[i + 1u64].there.at))
+}
+
+/// Something new happened: it glides in at the top and the others make room.
+pub fn EventFeed.add(mut f: EventFeed, mut t: ovel.core.Tree, e: Entry) {
+    if f.rows.len() >= f.keep { f.drop_last(mut t) }
+    let r = f.spare.pop() ?? f.blank(mut t)
+    f.fill(mut t, mut r, e)
+    r.there.jump(0.0)
+    r.there.go(1.0)
+    f.rows.insert(0u64, r) ?? ()
+    if f.chosen != NONE { f.chosen = f.chosen + 1u64 }
+    if f.over != NONE { f.over = f.over + 1u64 }
+    f.aim(mut t, false)
+    let g = f.rows[0].y
+    let to = g.goal
+    g.jump(to - FALL)
+    g.go(to)
+    f.rows[0].y = g
+    f.stand(mut t, 0u64)
+    if f.chosen == NONE { f.choose(mut t, 0u64) }
+}
+
+/// The oldest goes, and its nodes wait for another.
+fn EventFeed.drop_last(mut f: EventFeed, mut t: ovel.core.Tree) {
+    let i = f.rows.len() - 1u64
+    if f.chosen == i { f.choose(mut t, if i > 0u64 { i - 1u64 } else { NONE }) }
+    if f.over == i { f.over = NONE }
+    for id in [f.rows[i].node, f.rows[i].head, f.rows[i].line] { t.set_visible(id, false) }
+    let r = f.rows.pop() ?? f.blank(mut t)
+    f.spare.push(r)
+}
+
+/// How many entries there are.
+pub fn EventFeed.count(f: EventFeed) -> u64 { f.rows.len() }
+
+/// The node of entry `i`, the newest being 0; `NO_NODE` for none.
+pub fn EventFeed.node_of(f: EventFeed, i: u64) -> u32 { if i < f.rows.len() { f.rows[i].node } else { NO_NODE } }
+
+pub fn EventFeed.is_open(f: EventFeed, i: u64) -> bool { i < f.rows.len() && f.rows[i].open.goal > 0.0 }
+
+/// Open entry `i` or shut it. One with nothing more to say stays as it is.
+pub fn EventFeed.set_open(mut f: EventFeed, mut t: ovel.core.Tree, i: u64, on: bool) {
+    if i >= f.rows.len() || !f.rows[i].has_more || f.is_open(i) == on { return }
+    let g = f.rows[i].open
+    g.go(if on { 1.0 } else { 0.0 })
+    f.rows[i].open = g
+    ovel.display.set_smooth_icon(mut t, f.rows[i].chevron, if on { ovel.icons.CHEVRON_DOWN } else { ovel.icons.CHEVRON_RIGHT })
+    f.aim(mut t, false)
+}
+
+fn EventFeed.choose(mut f: EventFeed, mut t: ovel.core.Tree, i: u64) {
+    if f.chosen != NONE && f.chosen < f.rows.len() { t.set_focusable(f.rows[f.chosen].node, false) }
+    f.chosen = i
+    if i != NONE { t.set_focusable(f.rows[i].node, true) }
+}
+
+/// The entry that `node` is part of, or `NONE`.
+pub fn EventFeed.entry_at(f: EventFeed, t: ovel.core.Tree, node: u32) -> u64 {
+    if node == NO_NODE { return NONE }
+    for i in 0..f.rows.len() { if ovel.cards.is_in(t, node, f.rows[i].node) { return i } }
+    NONE
+}
+
+/// The pointer is over `node`: an entry that can open has a faint ground.
+pub fn EventFeed.on_hover(mut f: EventFeed, mut t: ovel.core.Tree, node: u32) {
+    let i = f.entry_at(t, node)
+    if i != NONE && !f.rows[i].has_more { i = NONE }
+    if i == f.over { return }
+    if f.over != NONE { t.set_bg(f.rows[f.over].node, 0u32) }
+    if i != NONE { t.set_bg(f.rows[i].node, ovel.display.with_alpha(f.theme.text, 14u32)) }
+    f.over = i
+}
+
+/// A click on an entry chooses it, and opens or shuts it when it has more.
+pub fn EventFeed.on_click(mut f: EventFeed, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = f.entry_at(t, node)
+    if i == NONE { return false }
+    f.choose(mut t, i)
+    f.set_open(mut t, i, !f.is_open(i))
+    true
+}
+
+/// Up, Down, Home and End go from entry to entry; Enter and Space open and
+/// shut one, and Right and Left do one of the two.
+pub fn EventFeed.on_key(mut f: EventFeed, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let i = f.chosen
+    if i == NONE || st.focused != f.rows[i].node { return false }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        f.set_open(mut t, i, !f.is_open(i))
+        return true
+    }
+    if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_LEFT {
+        f.set_open(mut t, i, key == ovel.input.KEY_RIGHT)
+        return true
+    }
+    let last = f.rows.len() - 1u64
+    let to = if key == ovel.input.KEY_UP { std.num.max(i, 1u64) - 1u64 } else if key == ovel.input.KEY_DOWN { std.num.min(i + 1u64, last) } else if key == ovel.input.KEY_HOME { 0u64 } else if key == ovel.input.KEY_END { last } else { return false }
+    f.choose(mut t, to)
+    st.focus(f.rows[to].node)
+    true
+}
+
+/// Move what is on its way. True while something is.
+pub fn EventFeed.tick(mut f: EventFeed, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let moves = false
+    for i in 0..f.rows.len() {
+        let (y, there, open) = (f.rows[i].y, f.rows[i].there, f.rows[i].open)
+        let rests = y.rests() && there.rests() && open.rests()
+        if !rests {
+            let a = y.step(dt_s)
+            let b = there.step(dt_s)
+            let c = open.step(dt_s)
+            moves = moves || a || b || c
+            f.rows[i].y = y
+            f.rows[i].there = there
+            f.rows[i].open = open
+            f.stand(mut t, i)
+        }
+        // The line over this one ends at it.
+        if i > 0u64 && !rests { f.stand(mut t, i - 1u64) }
+    }
+    moves
+}
