@@ -1,0 +1,255 @@
+// The stream of cards and the bell with its panel, of notices.blood.
+namespace ovel.notices_tests
+
+const NO: u32 = 4294967295u32
+const NONE: u64 = ovel.notices.NONE
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+/// Nodes that wait to be written, after which none do.
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn notice(title: str) -> ovel.notices.Notice { ovel.notices.Notice { title: title.clone(), body: "One line of it.", when: "9:14" } }
+
+fn item(title: str, day: str) -> ovel.notices.Item { ovel.notices.Item { notice: notice(title), day: day.clone() } }
+
+fn stream(mut t: ovel.core.Tree) -> ovel.notices.NotificationStream {
+    ovel.notices.notification_stream(mut t, NO, 0u16, theme(), 10.0, 10.0, 180.0, 170.0)
+}
+
+fn run(mut s: ovel.notices.NotificationStream, mut t: ovel.core.Tree, n: u64) { for _ in 0..n { let _ = s.tick(mut t, 0.016) } }
+
+fn center(mut t: ovel.core.Tree) -> ovel.notices.NotificationCenter {
+    ovel.notices.notification_center(mut t, NO, 0u16, theme(), 200.0, 4.0, 160.0, 150.0)
+}
+
+fn settle(mut c: ovel.notices.NotificationCenter, mut t: ovel.core.Tree) { for _ in 0..120u64 { let _ = c.tick(mut t, 0.016) } }
+
+fn ids(c: ovel.notices.NotificationCenter) -> str {
+    let out = ""
+    for i in c.order { out = if out.is_empty() { "${c.rows[i].id}" } else { "${out} ${c.rows[i].id}" } }
+    out
+}
+
+/// The middle of node `id` as it is on the screen.
+fn middle(t: ovel.core.Tree, id: u32) -> (f32, f32) {
+    let i = id.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    (t.x[i] + 0.5 * t.w[i] - v.dx, t.y[i] + 0.5 * t.h[i] - v.dy)
+}
+
+test "stream: a burst arrives one by one, and the older cards go down and shrink" {
+    let t = ovel.core.Tree.new()
+    let s = stream(mut t)
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    for i in 0..3u64 { let _ = s.push(notice("n${i}")) }
+    let _ = s.tick(mut t, 0.016)
+    assert s.count() == 1u64 && s.waiting_count() == 2u64
+    run(mut s, mut t, 120u64)
+    assert s.count() == 3u64 && s.id_at(0u64) == 2u64 && s.id_at(2u64) == 0u64 && s.id_at(3u64) == NONE
+    let (new, old) = (s.cards[s.order[0u64]], s.cards[s.order[2u64]])
+    let (a, b) = (new.face.to_u64(), old.face.to_u64())
+    assert t.w[a] == 180.0 && t.y[a] == 10.0 && t.w[b] < 170.0 && t.h[b] < t.h[a] && t.y[b] > 80.0
+    assert t.opacity[old.root.to_u64()] < t.opacity[new.root.to_u64()]
+    // The newest is painted over the others.
+    assert t.place_of(new.face) > t.place_of(old.face)
+}
+
+test "stream: four are seen, and a fifth sends the oldest away" {
+    let t = ovel.core.Tree.new()
+    let s = stream(mut t)
+    s.set_stay(0.0)
+    for i in 0..6u64 { let _ = s.push(notice("n${i}")) }
+    run(mut s, mut t, 400u64)
+    assert s.count() == 4u64 && s.id_at(3u64) == 2u64 && s.node_of(0u64) == NO
+    // At rest nothing is written, and no frame is asked for.
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    assert s.cards.len() == 6u64
+}
+
+test "stream: a frame of a push writes only the nodes of the cards" {
+    let t = ovel.core.Tree.new()
+    let s = stream(mut t)
+    s.set_stay(0.0)
+    for i in 0..4u64 { let _ = s.push(notice("n${i}")) }
+    run(mut s, mut t, 400u64)
+    let _ = s.push(notice("five"))
+    let _ = s.tick(mut t, 0.016)
+    let _ = written(mut t)
+    let _ = s.tick(mut t, 0.016)
+    // Eleven nodes a card, and six cards at most.
+    assert written(mut t) <= 66u64
+}
+
+test "stream: cards leave in their time, but not under the pointer or the focus" {
+    let t = ovel.core.Tree.new()
+    let s = stream(mut t)
+    s.set_stay(1.0)
+    let _ = s.push(notice("a"))
+    run(mut s, mut t, 30u64)
+    s.on_hover(mut t, s.node_of(0u64))
+    assert s.is_paused()
+    let _ = s.push(notice("b"))
+    run(mut s, mut t, 200u64)
+    assert s.count() == 1u64 && s.waiting_count() == 1u64
+    let _ = written(mut t)
+    assert !s.tick(mut t, 0.016) && written(mut t) == 0u64
+    s.on_hover(mut t, NO)
+    run(mut s, mut t, 200u64)
+    assert s.count() == 0u64 && s.waiting_count() == 0u64 && !s.tick(mut t, 0.016)
+    let _ = s.push(notice("c"))
+    run(mut s, mut t, 10u64)
+    s.on_focus(mut t, s.node_of(2u64))
+    run(mut s, mut t, 200u64)
+    assert s.count() == 1u64
+}
+
+test "stream: a click opens, the cross and the keys take away" {
+    let t = ovel.core.Tree.new()
+    let s = stream(mut t)
+    s.set_stay(0.0)
+    for i in 0..3u64 { let _ = s.push(notice("n${i}")) }
+    run(mut s, mut t, 300u64)
+    let (x, y) = middle(t, s.node_of(1u64))
+    let hit = ovel.input.hit_test(t, x, y)
+    assert s.on_click(mut t, hit) && s.take_opened() is .Some(1u64) && s.take_opened() is .None
+    s.on_hover(mut t, hit)
+    let close = s.cards[s.order[1u64]].close
+    assert t.shown(close)
+    let (cx, cy) = middle(t, close)
+    assert s.on_click(mut t, ovel.input.hit_test(t, cx, cy)) && s.count() == 2u64 && s.node_of(1u64) == NO
+    assert !s.is_paused()
+    let st = ovel.input.InputState.new()
+    assert !s.on_key(mut t, mut st, ovel.input.KEY_DELETE)
+    st.focus(s.node_of(2u64))
+    s.on_focus(mut t, st.focused)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DOWN) && st.focused == s.node_of(0u64)
+    assert t.can_focus(st.focused) && !t.can_focus(s.node_of(2u64))
+    assert s.on_key(mut t, mut st, ovel.input.KEY_ENTER) && s.take_opened() is .Some(0u64)
+    assert s.on_key(mut t, mut st, ovel.input.KEY_DELETE) && st.focused == s.node_of(2u64) && s.count() == 1u64
+    assert s.on_key(mut t, mut st, ovel.input.KEY_BACKSPACE) && st.focused == NO && s.count() == 0u64
+    assert !s.is_paused()
+}
+
+test "stream: finish arrives at once, hidden it waits, and hostile input is safe" {
+    let t = ovel.core.Tree.new()
+    let s = ovel.notices.notification_stream(mut t, NO, 0u16, theme(), 0.0, 0.0, 0.0f32 / 0.0, -3.0)
+    let long = "z\u{e9}"
+    for _ in 0..12u64 { long = "${long}${long}" }
+    for i in 0..40u64 { let _ = s.push(ovel.notices.Notice { title: long.clone(), body: long.clone(), when: long.clone(), icon: 0u32, tint: 1u32 }) }
+    assert s.waiting_count() == 16u64
+    s.set_stay(0.0f32 / 0.0)
+    s.finish(mut t)
+    assert s.count() == 1u64 && s.waiting_count() == 0u64 && s.id_at(0u64) == 39u64
+    assert !s.tick(mut t, 0.0f32 / 0.0)
+    s.dismiss(mut t, 123u64)
+    s.clear(mut t)
+    run(mut s, mut t, 100u64)
+    assert s.count() == 0u64
+    t.set_visible(s.node, false)
+    let _ = s.push(notice("later"))
+    assert !s.tick(mut t, 0.016) && s.waiting_count() == 1u64
+}
+
+test "center: the count, the panel, days and the empty state" {
+    let t = ovel.core.Tree.new()
+    let c = center(mut t)
+    assert c.count() == 0u64 && !t.shown(c.rim) && !t.shown(c.panel)
+    let _ = c.add(mut t, item("old", "Yesterday"))
+    let _ = c.add(mut t, item("new", "Today"))
+    let _ = c.add(mut t, item("newer", "Today"))
+    assert c.unread() == 3u64 && t.text_str(c.count) == "3"
+    settle(mut c, mut t)
+    let _ = written(mut t)
+    assert !c.tick(mut t, 0.016) && written(mut t) == 0u64
+    assert !t.can_focus(c.node_of(2u64))
+    assert c.on_click(mut t, c.bell_icon) && c.is_open()
+    settle(mut c, mut t)
+    let (top, mid, low) = (c.rows[c.order[0u64]], c.rows[c.order[1u64]], c.rows[c.order[2u64]])
+    assert t.shown(top.head) && !t.shown(mid.head) && t.shown(low.head) && !t.shown(c.empty)
+    assert t.can_focus(top.root) && !t.can_focus(mid.root)
+    let (x, y) = middle(t, mid.title)
+    assert c.on_click(mut t, ovel.input.hit_test(t, x, y))
+    assert c.take_told() is .Some(ovel.notices.Told.Opened(1u64)) && c.unread() == 2u64
+    let (ax, ay) = middle(t, c.all)
+    assert c.on_click(mut t, ovel.input.hit_test(t, ax, ay)) && c.unread() == 0u64 && !t.shown(c.rim)
+    assert c.take_told() is .Some(ovel.notices.Told.AllRead) && c.take_told() is .None
+    // A click on nothing shuts it and is left for others.
+    assert !c.on_click(mut t, NO) && !c.is_open() && c.take_told() is .Some(ovel.notices.Told.Shut)
+    settle(mut c, mut t)
+    assert !t.shown(c.panel) && !c.tick(mut t, 0.016)
+}
+
+test "center: keys open, move, take away and bring back, and Escape goes to the bell" {
+    let t = ovel.core.Tree.new()
+    let c = center(mut t)
+    for (name, action) in [("a", ""), ("b", "Accept"), ("c", "")] {
+        let _ = c.add(mut t, ovel.notices.Item { notice: notice(name), day: "Today", action: action.clone() })
+    }
+    let st = ovel.input.InputState.new()
+    st.focus(c.bell_node())
+    assert c.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8) && st.focused == c.node_of(2u64)
+    assert c.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8) && st.focused == c.node_of(1u64)
+    // Tab goes on to the button of the row.
+    let _ = st.tab_focus(t, false)
+    c.on_focus(mut t, st.focused)
+    assert st.focused == c.rows[c.order[1u64]].act
+    assert c.on_key(mut t, mut st, ovel.input.KEY_ENTER, 0u8) && c.take_told() is .Some(ovel.notices.Told.Acted { id: 1u64, button: 0u64 })
+    assert c.on_key(mut t, mut st, ovel.input.KEY_DELETE, 0u8) && c.count() == 2u64 && st.focused == c.node_of(0u64)
+    assert c.take_told() is .Some(ovel.notices.Told.Dismissed(1u64))
+    assert c.on_key(mut t, mut st, 122u32, ovel.input.MOD_CTRL) && c.count() == 3u64
+    assert c.take_told() is .Some(ovel.notices.Told.Restored(1u64)) && ids(c) == "2 1 0"
+    assert c.on_key(mut t, mut st, ovel.input.KEY_ESCAPE, 0u8) && !c.is_open() && st.focused == c.bell_node()
+    assert !c.on_key(mut t, mut st, ovel.input.KEY_DOWN, 0u8)
+}
+
+test "center: a swipe takes a row away, a short one does not, and undo runs out" {
+    let t = ovel.core.Tree.new()
+    let c = center(mut t)
+    let _ = c.add(mut t, item("a", "Today"))
+    let _ = c.add(mut t, item("b", "Today"))
+    c.set_open(mut t, true)
+    settle(mut c, mut t)
+    let node = c.node_of(1u64)
+    let (x, y) = middle(t, node)
+    let st = ovel.input.InputState.new()
+    for (far, left) in [(20.0f32, 2u64), (90.0, 1u64)] {
+        let _ = st.pointer_down(t, x, y, ovel.input.PointerButton.Left, 0u8, 0u32)
+        assert c.on_press(t, mut st, node)
+        let .DragStart(d) = st.pointer_move(t, x + far, y) else { assert false
+            return }
+        assert c.on_drag(mut t, d) && t.x[node.to_u64()] > far - 1.0
+        let .Drop(end) = st.pointer_up(t, x + far, y, ovel.input.PointerButton.Left) else { assert false
+            return }
+        assert c.on_drop(mut t, end)
+        settle(mut c, mut t)
+        assert c.count() == left
+    }
+    assert t.shown(c.bar) && t.h[c.view.to_u64()] < 120.0
+    assert c.take_back(mut t) && c.count() == 2u64 && !t.shown(c.bar)
+    c.dismiss(mut t, 0u64)
+    for _ in 0..40u64 { let _ = c.tick(mut t, 0.2) }
+    assert !t.shown(c.bar) && !c.take_back(mut t) && c.count() == 1u64 && !c.tick(mut t, 0.016)
+}
+
+test "center: full it drops the oldest read one, scrolls, and survives bad input" {
+    let t = ovel.core.Tree.new()
+    let c = ovel.notices.notification_center(mut t, NO, 0u16, theme(), 0.0, 0.0, 0.0f32 / 0.0, -1.0)
+    for i in 0..40u64 { let _ = c.add(mut t, ovel.notices.Item { notice: notice("n${i}"), day: "Today", unread: i != 3u64 }) }
+    assert c.count() == 24u64 && c.node_of(15u64) == NO && c.node_of(16u64) != NO && c.unread() == 24u64
+    c.set_open(mut t, true)
+    c.finish(mut t)
+    assert c.on_wheel(mut t, ovel.input.Wheel { layer: c.layer, view: c.view, dx: 0.0, dy: 100000.0 })
+    assert !c.on_wheel(mut t, ovel.input.Wheel { layer: c.layer, view: c.view, dx: 0.0, dy: 5.0 })
+    let _ = c.tick(mut t, 0.0f32 / 0.0)
+    c.dismiss(mut t, 999u64)
+    c.read_all(mut t)
+    let _ = c.add(mut t, item("one more", ""))
+    assert c.count() == 24u64 && c.unread() == 1u64
+}

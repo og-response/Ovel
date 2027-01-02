@@ -1,0 +1,607 @@
+/// Ovel Globe — a globe of dots that turns slowly and can be spun, with places
+/// named on it and arcs of light that rise between them. The land is rough
+/// shapes drawn for this kit: coarse, enough to know where one looks. The dots
+/// are one node of marks, made once; a turn moves marks and builds nothing.
+namespace ovel.globe
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+pub const MOST_PLACES: u64 = 16u64
+pub const MOST_HOPS: u64 = 12u64
+
+/// Degrees between two rows of dots, and between two dots of a row.
+const STEP: f32 = 3.4
+const RADIANS: f32 = 0.017453293
+/// Dots this near the rim are not drawn: they would only smear into a line.
+const RIM: f32 = 0.06
+const SHADES: u64 = 16u64
+/// Pieces of an arc, how much of it its light covers, and its round in seconds.
+const ARC: u64 = 44u64
+const COMET: f32 = 0.34
+const FLY_S: f32 = 2.4
+const ROUND_S: f32 = 3.6
+/// The slow turn, in degrees a second, and how soon a spin comes back to it.
+const IDLE: f32 = -6.0
+const FASTEST: f32 = 240.0
+const TILT: f32 = 22.0
+const MOST_TILT: f32 = 65.0
+/// Seconds after one was turned to a place before the globe goes on.
+const LINGER_S: f32 = 2.5
+
+/// Rough shapes of the land: x is degrees east, y degrees north.
+const LAND: [str; 7] = [
+    "M-168 66 L-157 71 -141 70 -115 68 -96 69 -93 72 -82 69 -94 62 -93 58 -85 55 -82 52 -79 55 -78 62 -70 61 -64 60 -56 52 -66 50 -64 45 -70 43 -74 40 -76 35 -81 31 -80 25 -83 29 -90 30 -97 28 -97 22 -95 18 -91 21 -87 21 -88 16 -83 15 -83 10 -78 9 -80 7 -86 11 -92 14 -106 20 -113 31 -110 23 -115 28 -118 34 -124 40 -124 48 -131 55 -138 59 -147 61 -153 59 -165 55 -158 59 -165 61 Z M-53 66 L-56 72 -70 77 -60 82 -33 83 -18 80 -20 73 -26 69 -40 65 -45 60 -50 62 Z M-80 74 L-68 70 -62 66 -72 63 -79 69 -90 71 Z M-95 77 L-80 83 -62 82 -79 76 Z M-118 73 L-102 73 -101 69 -117 70 Z M-85 22 L-79 23 -73 20 -78 20 Z",
+    "M-78 8 L-72 12 -62 11 -52 5 -50 0 -35 -5 -35 -9 -39 -14 -41 -22 -48 -26 -53 -34 -58 -35 -62 -39 -65 -42 -66 -47 -69 -51 -67 -55 -74 -53 -76 -46 -73 -37 -71 -30 -70 -18 -76 -14 -81 -6 -80 0 -77 4 Z",
+    "M-17 15 L-17 21 -13 28 -6 36 3 37 10 37 11 33 19 30 23 33 32 31 34 28 37 20 43 12 51 12 48 5 41 -2 39 -8 41 -15 35 -21 33 -26 28 -33 19 -35 15 -27 12 -17 13 -8 9 -1 9 4 5 6 -4 5 -9 4 -13 8 Z M44 -25 L47 -25 50 -15 49 -12 44 -17 Z",
+    "M-9 43 L-2 44 -1 47 -5 48 2 51 8 54 8 57 11 55 19 54 22 57 24 59 30 60 23 60 21 63 24 66 18 63 19 60 16 56 13 55 11 59 7 58 5 59 5 62 13 67 19 70 28 71 41 67 45 69 61 69 61 50 49 46 48 43 40 43 38 47 33 46 30 46 28 43 29 41 23 40 24 37 22 37 19 42 13 46 18 40 16 38 12 42 8 44 3 43 0 39 -2 37 -6 36 -9 37 Z M-5 50 L1 51 2 53 -2 56 -3 59 -6 58 -5 54 -3 53 -5 52 Z M-10 52 L-6 52 -6 55 -10 54 Z M-24 65 L-22 67 -14 66 -15 64 -22 63 Z",
+    "M60 69 L69 73 81 73 104 78 113 74 140 73 160 70 180 69 180 65 170 60 163 60 157 51 156 57 163 62 155 59 143 59 135 55 141 52 133 43 129 35 126 35 125 40 121 40 118 39 122 37 119 35 122 31 121 28 114 22 108 21 106 18 109 12 105 9 100 13 99 9 104 1 101 3 98 8 98 16 94 17 91 22 87 21 80 15 80 10 77 8 73 16 72 21 67 24 62 25 57 26 50 30 48 30 56 24 60 23 55 17 44 12 39 21 35 28 35 36 30 36 27 37 26 40 29 41 35 42 41 41 50 40 49 37 54 37 53 45 49 46 61 50 Z M130 31 L132 34 136 34 140 35 142 40 145 44 141 45 140 41 137 37 133 36 129 33 Z",
+    "M95 6 L100 3 106 -3 106 -6 101 -3 Z M105 -6 L115 -8 114 -9 106 -8 Z M109 2 L117 7 119 1 116 -4 110 -3 Z M119 2 L125 2 122 -1 123 -6 119 -5 Z M131 -1 L141 -3 151 -10 143 -9 138 -8 Z M120 18 L122 18 126 6 122 7 120 14 Z M114 -22 L122 -18 130 -12 137 -12 135 -15 140 -18 142 -11 146 -19 153 -25 150 -37 144 -39 138 -35 132 -32 124 -33 115 -35 113 -26 Z M172 -34 L179 -38 175 -42 173 -39 Z M166 -46 L172 -41 174 -42 171 -45 168 -47 Z",
+    "M-180 -78 L-150 -76 -100 -73 -65 -64 -58 -63 -61 -75 -20 -74 0 -70 40 -68 90 -66 140 -66 170 -72 180 -78 180 -90 -180 -90 Z",
+]
+
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+fn sane(v: f32, most: f32) -> f32 { if v == v { std.f32.clamp(v, -most, most) } else { 0.0 } }
+
+/// `a` brought to between -180 and 180.
+fn wrapped(a: f32) -> f32 { a - 360.0 * ((a + 180.0) / 360.0).floor() }
+
+/// Whether (`lon`, `lat`) is inside one of the contours of `p`.
+fn inside(p: ovel.path.Poly, lon: f32, lat: f32) -> bool {
+    let from: u64 = 0u64
+    for c in 0..p.ends.len() {
+        let to = p.ends[c]
+        let odd = false
+        let j = to - 1u64
+        for i in from..to {
+            let (ax, ay) = (p.pts[2u64 * i], p.pts[2u64 * i + 1u64])
+            let (bx, by) = (p.pts[2u64 * j], p.pts[2u64 * j + 1u64])
+            if (ay > lat) != (by > lat) && lon < ax + (lat - ay) * (bx - ax) / (by - ay) { odd = !odd }
+            j = i
+        }
+        if odd { return true }
+        from = to
+    }
+    false
+}
+
+/// The point of a globe of radius 1 at (`lat`, `lon`): x east, y north, z to
+/// the eye when one faces (0, 0).
+fn unit(lat: f32, lon: f32) -> (f32, f32, f32) {
+    let (a, o) = (lat * RADIANS, lon * RADIANS)
+    (std.f32.cos(a) * std.f32.sin(o), std.f32.sin(a), std.f32.cos(a) * std.f32.cos(o))
+}
+
+/// The land as points of the globe, three numbers each.
+fn land() -> Vec<f32> {
+    let shapes = Vec.with_capacity<ovel.path.Poly>(7u64)
+    for d in LAND {
+        let p = ovel.path.Poly.new()
+        ovel.path.parse(d).flatten(1.0, 0.0, 0.0, mut p)
+        shapes.push(p)
+    }
+    let out = Vec.with_capacity<f32>(3600u64)
+    let rows = (180.0 / STEP).floor().to_u64()
+    for row in 0..rows {
+        let lat = -90.0 + (row.to_f32() + 0.5) * 180.0 / rows.to_f32()
+        let n = std.num.max((360.0 * std.f32.cos(lat * RADIANS) / STEP).round().to_u64(), 1u64)
+        for k in 0..n {
+            let lon = -180.0 + (k.to_f32() + (if row % 2u64 == 0u64 { 0.25 } else { 0.75 })) * 360.0 / n.to_f32()
+            for s in 0..shapes.len() {
+                if inside(shapes[s], lon, lat) {
+                    let p = unit(lat, lon)
+                    out.push(p.0)
+                    out.push(p.1)
+                    out.push(p.2)
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A named point of the globe.
+pub struct Place {
+    name: str
+    lat: f32
+    lon: f32
+    /// Of its dot; 0 takes the theme's.
+    color: u32 = 0u32
+}
+
+/// An arc from one place to another, by their places in the list.
+@derive(Copy)
+pub struct Hop {
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+struct Pin {
+    at: (f32, f32, f32)
+    lat: f32
+    lon: f32
+    color: u32
+    tag: u32
+    words: u32
+    wide: f32
+    shown: bool
+}
+
+/// Where the globe faces, turned into its sines and cosines.
+@derive(Copy)
+struct View {
+    cy: f32
+    sy: f32
+    cp: f32
+    sp: f32
+}
+
+fn View.turn(v: View, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let x1 = x * v.cy - z * v.sy
+    let z1 = x * v.sy + z * v.cy
+    (x1, y * v.cp - z1 * v.sp, y * v.sp + z1 * v.cp)
+}
+
+fn view_of(yaw: f32, pitch: f32) -> View {
+    View { cy: std.f32.cos(yaw * RADIANS), sy: std.f32.sin(yaw * RADIANS), cp: std.f32.cos(pitch * RADIANS), sp: std.f32.sin(pitch * RADIANS) }
+}
+
+/// A globe that turns.
+pub struct Globe {
+    node: u32
+    disc: u32
+    dots: u32
+    arcs: u32
+    marks: u32
+    land: Vec<f32>
+    pins: Vec<Pin>
+    hops: Vec<Hop>
+    /// `ARC` + 1 points of each arc, three numbers each, lifted off the globe.
+    flights: Vec<f32>
+    /// Seconds of the arcs' round.
+    time: f32
+    cx: f32
+    cy: f32
+    r: f32
+    /// Degrees: the meridian that faces the eye, and the parallel.
+    yaw: f32
+    pitch: f32
+    /// Degrees a second.
+    speed: f32
+    /// Where the land was painted.
+    seen: (f32, f32)
+    /// On the way to a place: springs for yaw and pitch.
+    aiming: bool
+    swing: ovel.visual.Spring
+    nod: ovel.visual.Spring
+    linger: f32
+    held: bool
+    /// Degrees dragged since the last frame.
+    dragged: f32
+    moving: bool
+    chosen: u64
+    ground: u32
+    ball: u32
+    ink: u32
+    accent: u32
+    shades: Vec<u32>
+    home: (f32, f32)
+    picked: Option<u64>
+}
+
+/// A globe in a box `w` x `h`, which takes the focus and the keys. `behind` is
+/// the plain color that it is on. Places past `MOST_PLACES`, hops past
+/// `MOST_HOPS` and hops that do not join two places are left out.
+pub fn globe(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, places: [Place], hops: [Hop], x: f32, y: f32, w: f32, h: f32, behind: u32) -> Globe requires w > 0.0 && h > 0.0 {
+    let r = std.f32.max(0.5 * std.f32.min(w, h) - 7.0, 8.0)
+    let (cx, cy) = (x + 0.5 * w, y + 0.5 * h)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let dark = theme.is_dark()
+    let ball = mix(theme.surface, theme.text, if dark { 0.035 } else { 0.015 })
+    let ink = mix(theme.text_muted, theme.accent, 0.18)
+    // A shadow under it and a faint air round it give it its place in the room.
+    let shade = t.add_node(node, ovel.core.KIND_BOX, layer, cx - 0.6 * r, cy + 0.9 * r, 1.2 * r, 0.14 * r, if theme.shadow != 0u32 { theme.shadow } else { 0x00000040u32 }, theme.text)
+    t.set_soft(shade, std.f32.min(0.12 * r, 10.0))
+    // The light falls from the upper left: the rim is brightest there.
+    let air = mix(behind, theme.accent, 0.2)
+    halo(mut t, node, layer, cx, cy, r + 0.9, 3u64, 1.8, behind, air)
+    let disc = t.add_node(node, ovel.core.KIND_PATH, layer, cx - r, cy - r, 2.0 * r, 2.0 * r, 0u32, ball)
+    let shape = ovel.path.Path.new()
+    shape.sector(r, r, 0.0, r, 0.0, 1.0)
+    t.set_path(disc, shape)
+    // A ring of focus takes its corners from here.
+    t.set_radius(disc, r)
+    t.set_focusable(disc, true)
+    halo(mut t, disc, layer, cx, cy, r - 1.1, 5u64, -1.9, ball, mix(ball, theme.accent, if dark { 0.26 } else { 0.16 }))
+    let points = land()
+    // Arcs rise past the rim, so the marks have room around the disc.
+    let pad = 0.4 * r
+    let (mx, side) = (cx - r - pad, 2.0 * (r + pad))
+    let n = std.num.min(places.len(), MOST_PLACES)
+    let joins = Vec.new<Hop>()
+    for hop in hops { if joins.len() < MOST_HOPS && hop.from < n && hop.to < n && hop.from != hop.to { joins.push(hop) } }
+    let dots = t.add_marks(node, layer, points.len() / 3u64, mx, cy - r - pad, side, side)
+    let arcs = t.add_marks(node, layer, joins.len() * 2u64 * ARC, mx, cy - r - pad, side, side)
+    let marks = t.add_marks(node, layer, n * 3u64, mx, cy - r - pad, side, side)
+    let shades = Vec.with_capacity<u32>(SHADES)
+    for k in 0..SHADES {
+        let depth = k.to_f32() / (SHADES - 1u64).to_f32()
+        shades.push(mix(ball, mix(ink, theme.text, if dark { 0.25 } else { 0.1 }), 0.22 + 0.72 * depth))
+    }
+    let start = (if n > 0u64 { wrapped(sane(places[0].lon, 360.0) + 12.0) } else { 0.0 }, TILT)
+    let g = Globe { node, disc, dots, arcs, marks, land: points, pins: Vec.with_capacity<Pin>(n), hops: joins, flights: Vec.new<f32>(), time: 0.0, cx, cy, r, yaw: start.0, pitch: start.1, speed: IDLE, seen: (1.0e9, 0.0), aiming: false, swing: ovel.cards.spring(0.0, 0.9, 0.08), nod: ovel.cards.spring(0.0, 0.9, 0.08), linger: 0.0, held: false, dragged: 0.0, moving: true, chosen: 0u64, ground: behind, ball, ink: theme.text, accent: theme.level(), shades, home: start, picked: .None }
+    for i in 0..n {
+        let (lat, lon) = (sane(places[i].lat, 90.0), wrapped(sane(places[i].lon, 100000.0)))
+        let words = ovel.widgets.ellipsized(t, places[i].name, 64.0)
+        let wide = ovel.widgets.face_width(t, ovel.core.FONT_UI, words) + 5.0
+        let line = ovel.widgets.text_height(t, 1u64)
+        let tag = t.add_node(node, ovel.core.KIND_BOX, layer, cx, cy, wide, line + 1.0, theme.over(theme.surface), theme.text)
+        t.set_radius(tag, std.f32.min(theme.radius + 1.0, 0.5 * line))
+        t.set_edge(tag, theme.edge())
+        let id = ovel.widgets.label(mut t, tag, layer, theme, words, cx + 2.5, cy + 0.5).node_id
+        t.set_visible(tag, false)
+        g.pins.push(Pin { at: unit(lat, lon), lat, lon, color: if places[i].color != 0u32 { places[i].color } else { theme.level() }, tag, words: id, wide, shown: false })
+    }
+    for hop in g.hops { fly(mut g.flights, g.pins[hop.from].at, g.pins[hop.to].at) }
+    g.paint(mut t)
+    g
+}
+
+/// `rings` circles, one beside the other from radius `from`, each `pitch` on
+/// from the last (inwards when it is below 0), fading from `ink` to `ground`.
+/// The side away from the light stays fainter. Opaque strokes, so that they
+/// lie on each other without beads; they are drawn once.
+fn halo(mut t: ovel.core.Tree, parent: u32, layer: u16, cx: f32, cy: f32, from: f32, rings: u64, pitch: f32, ground: u32, ink: u32) {
+    let pieces: u64 = 72u64
+    let marks = Vec.with_capacity<ovel.core.Mark>(rings * pieces)
+    // The outermost first, so that a stronger ring lies on a fainter one.
+    for n in 0..rings {
+        let k = rings - 1u64 - n
+        let radius = from + k.to_f32() * pitch
+        let fade = 1.0 - k.to_f32() / rings.to_f32()
+        for j in 0..pieces {
+            let (ax, ay) = ovel.path.on_circle(cx, cy, radius, j.to_f32() / pieces.to_f32())
+            let (bx, by) = ovel.path.on_circle(cx, cy, radius, (j + 1u64).to_f32() / pieces.to_f32())
+            // -45 degrees from the top is where the light comes from.
+            let toward = std.f32.cos(((j.to_f32() + 0.5) / pieces.to_f32() + 0.125) * ovel.path.TURN)
+            let lit = 0.45 + 0.55 * std.f32.max(toward, 0.0)
+            marks.push(ovel.core.line_mark(ax, ay, bx, by, std.f32.abs(pitch) + 0.5, mix(ground, ink, fade * fade * lit)))
+        }
+    }
+    let _ = t.add_mark_list(parent, layer, marks)
+}
+
+/// The arc from `a` to `b` the short way round, highest in the middle, the
+/// higher the further it goes.
+fn fly(mut out: Vec<f32>, a: (f32, f32, f32), b: (f32, f32, f32)) {
+    let dot = std.f32.clamp(a.0 * b.0 + a.1 * b.1 + a.2 * b.2, -1.0, 1.0)
+    let angle = std.f32.acos(dot)
+    let far = std.f32.sin(angle)
+    let lift = 0.05 + 0.25 * angle / 3.14159265
+    for k in 0..ARC + 1u64 {
+        let u = k.to_f32() / ARC.to_f32()
+        // Two places opposite each other have no short way: over the pole then.
+        let (p, q) = if far > 0.001 { (std.f32.sin((1.0 - u) * angle) / far, std.f32.sin(u * angle) / far) } else { (1.0 - u, u) }
+        let up = 1.0 + lift * std.f32.sin(u * 3.14159265)
+        let (x, y, z) = (p * a.0 + q * b.0, p * a.1 + q * b.1, p * a.2 + q * b.2)
+        let long = std.f32.max(std.f32.sqrt(x * x + y * y + z * z), 0.001)
+        out.push(x / long * up)
+        out.push(y / long * up)
+        out.push(z / long * up)
+    }
+}
+
+fn Globe.paint(mut g: Globe, mut t: ovel.core.Tree) {
+    g.paint_land(mut t)
+    g.paint_arcs(mut t)
+    g.paint_pins(mut t)
+}
+
+fn Globe.paint_land(mut g: Globe, mut t: ovel.core.Tree) {
+    g.seen = (g.yaw, g.pitch)
+    let v = view_of(g.yaw, g.pitch)
+    let list = t.marks_of(g.dots)
+    let size = 0.027 * g.r
+    for i in 0..g.land.len() / 3u64 {
+        let (x, y, z) = v.turn(g.land[3u64 * i], g.land[3u64 * i + 1u64], g.land[3u64 * i + 2u64])
+        if z <= RIM {
+            if t.mark_at(list, i) != ovel.core.NO_MARK { t.put_mark(list, i, ovel.core.NO_MARK) }
+            continue
+        }
+        let (px, py) = (g.cx + g.r * x, g.cy - g.r * y)
+        let shade = std.num.min((z * SHADES.to_f32()).to_u64(), SHADES - 1u64)
+        // A stroke of no length is a round dot that moves by a sixteenth of a pixel.
+        t.put_mark(list, i, ovel.core.line_mark(px, py, px + 0.02, py, size * (0.55 + 0.45 * z), g.shades[shade]))
+    }
+    t.end_marks(g.dots, list)
+}
+
+/// Whether a point over the globe is seen: in front of it, or a little way round
+/// the back and past its rim.
+fn seen(x: f32, y: f32, z: f32) -> bool { z > 0.0 || (z > -0.3 && x * x + y * y > 1.0) }
+
+fn Globe.paint_arcs(mut g: Globe, mut t: ovel.core.Tree) {
+    if g.hops.len() == 0u64 { return }
+    let v = view_of(g.yaw, g.pitch)
+    let list = t.marks_of(g.arcs)
+    let trail = mix(g.ball, g.accent, if g.moving { 0.34 } else { 0.7 })
+    let head_ink = mix(g.accent, g.ink, 0.3)
+    for h in 0..g.hops.len() {
+        let base = 3u64 * (ARC + 1u64) * h
+        // The light's head, as a share of the way; past 1 its tail runs in.
+        let head = g.head_of(h)
+        let (x0, y0, z0) = v.turn(g.flights[base], g.flights[base + 1u64], g.flights[base + 2u64])
+        let (px, py, pz) = (x0, y0, z0)
+        for k in 0..ARC {
+            let at = base + 3u64 * (k + 1u64)
+            let (x, y, z) = v.turn(g.flights[at], g.flights[at + 1u64], g.flights[at + 2u64])
+            let on = seen(px, py, pz) && seen(x, y, z)
+            let (ax, ay) = (g.cx + g.r * px, g.cy - g.r * py)
+            let (bx, by) = (g.cx + g.r * x, g.cy - g.r * y)
+            let under = if on { ovel.core.line_mark(ax, ay, bx, by, 0.55, trail) } else { ovel.core.NO_MARK }
+            let behind = head - (k.to_f32() + 0.5) / ARC.to_f32()
+            let lit = if on && g.moving && behind >= 0.0 && behind < COMET {
+                let share = 1.0 - behind / COMET
+                ovel.core.line_mark(ax, ay, bx, by, 0.6 + 1.0 * share, if share > 0.9 { head_ink } else { mix(trail, g.accent, share * (2.0 - share)) })
+            } else { ovel.core.NO_MARK }
+            let slot = h * 2u64 * ARC + k
+            if t.mark_at(list, slot) != under { t.put_mark(list, slot, under) }
+            if t.mark_at(list, slot + ARC) != lit { t.put_mark(list, slot + ARC, lit) }
+            px = x
+            py = y
+            pz = z
+        }
+    }
+    t.end_marks(g.arcs, list)
+}
+
+/// How far the light of hop `h` is, as a share of its way; it goes on past 1.
+fn Globe.head_of(g: Globe, h: u64) -> f32 {
+    // Each starts in its own time, so they do not fly in step.
+    let own = g.time / ROUND_S + h.to_f32() * 0.618
+    let s = (own - own.floor()) * ROUND_S / FLY_S
+    // Slow off the ground, fast on top, slow in.
+    if s < 1.0 { s * s * (3.0 - 2.0 * s) * 0.6 + 0.4 * s } else { s }
+}
+
+/// The places and their names.
+fn Globe.paint_pins(mut g: Globe, mut t: ovel.core.Tree) {
+    if g.pins.len() == 0u64 { return }
+    let v = view_of(g.yaw, g.pitch)
+    let list = t.marks_of(g.marks)
+    let taken = Vec.with_capacity<(f32, f32, f32, f32)>(g.pins.len())
+    let line = ovel.widgets.text_height(t, 1u64)
+    // The chosen place has the first claim on room for its name.
+    for k in 0..g.pins.len() {
+        let i = (g.chosen + k) % g.pins.len()
+        let p = g.pins[i].at
+        let (x, y, z) = v.turn(p.0, p.1, p.2)
+        let (px, py) = (g.cx + g.r * x, g.cy - g.r * y)
+        let front = z > 0.12
+        // A light that has just landed spreads a ring where it did.
+        let ring: f32 = 0.0
+        if g.moving {
+            for h in 0..g.hops.len() {
+                let past = g.head_of(h) - 1.0
+                if g.hops[h].to == i && past >= 0.0 && past < 0.34 { ring = 1.0 - past / 0.34 }
+            }
+        }
+        let halo = if front && ring > 0.0 {
+            let d = 3.4 + 5.0 * (1.0 - ring)
+            ovel.core.box_mark(px - 0.5 * d, py - 0.5 * d, d, d, 0.5 * d, ovel.display.with_alpha(g.pins[i].color, (110.0 * ring).to_u32()))
+        } else { ovel.core.NO_MARK }
+        let (rim, core) = if front {
+            let d: f32 = if i == g.chosen { 4.4 } else { 3.6 }
+            (ovel.core.line_mark(px, py, px + 0.02, py, d, g.ball), ovel.core.line_mark(px, py, px + 0.02, py, d - 1.4, g.pins[i].color))
+        } else { (ovel.core.NO_MARK, ovel.core.NO_MARK) }
+        for (slot, m) in [(0u64, halo), (1u64, rim), (2u64, core)] {
+            if t.mark_at(list, 3u64 * i + slot) != m { t.put_mark(list, 3u64 * i + slot, m) }
+        }
+        // The name goes outwards, away from the middle of the globe.
+        let wide = g.pins[i].wide
+        // It stays inside the box of the part.
+        let (from, to) = (t.x[g.node.to_u64()], t.x[g.node.to_u64()] + t.w[g.node.to_u64()] - wide)
+        let left = std.f32.max(std.f32.min(if x >= 0.0 { px + 4.0 } else { px - 4.0 - wide }, to), from)
+        let top = py - 0.5 * line - 0.5
+        let on = z > 0.35
+        for other in taken {
+            on = on && !(left < other.0 + other.2 && other.0 < left + wide && top < other.1 + other.3 && other.1 < top + line + 1.0)
+        }
+        if on {
+            taken.push((left, top, wide, line + 1.0))
+            let tag = g.pins[i].tag
+            let q = 2.0 * t.zoom
+            let (tx, ty) = ((left * q).round() / q, (top * q).round() / q)
+            let (dx, dy) = (tx - t.x[tag.to_u64()], ty - t.y[tag.to_u64()])
+            if dx != 0.0 || dy != 0.0 {
+                let words = g.pins[i].words
+                t.move_to(tag, tx, ty)
+                t.move_to(words, t.x[words.to_u64()] + dx, t.y[words.to_u64()] + dy)
+            }
+        }
+        if on != g.pins[i].shown {
+            g.pins[i].shown = on
+            t.set_visible(g.pins[i].tag, on)
+        }
+    }
+    t.end_marks(g.marks, list)
+}
+
+/// The node that takes the focus and the drag.
+pub fn Globe.focus_node(g: Globe) -> u32 { g.disc }
+
+/// Where the globe faces: degrees east and north.
+pub fn Globe.facing(g: Globe) -> (f32, f32) { (wrapped(g.yaw), g.pitch) }
+
+/// The place whose dot or name node `on` is; the number of places for none.
+fn Globe.place_at(g: Globe, t: ovel.core.Tree, on: u32) -> u64 {
+    if on != NO_NODE {
+        for i in 0..g.pins.len() { if ovel.cards.is_in(t, on, g.pins[i].tag) { return i } }
+    }
+    g.pins.len()
+}
+
+fn Globe.head_for(mut g: Globe, yaw: f32, pitch: f32) {
+    if !g.aiming {
+        g.swing.value = g.yaw
+        g.swing.velocity = g.speed
+        g.nod.value = g.pitch
+        g.nod.velocity = 0.0
+    }
+    // The short way round from where it is.
+    g.swing.set_target(g.swing.value + wrapped(yaw - g.swing.value))
+    g.nod.set_target(std.f32.clamp(pitch, -MOST_TILT, MOST_TILT))
+    g.aiming = true
+    g.speed = 0.0
+    g.linger = LINGER_S
+}
+
+/// Turn to place `i`; one past the end changes nothing.
+pub fn Globe.show(mut g: Globe, mut t: ovel.core.Tree, i: u64) {
+    if i >= g.pins.len() { return }
+    g.chosen = i
+    g.head_for(g.pins[i].lon, 0.7 * g.pins[i].lat)
+    if !g.moving { g.arrive(mut t) }
+}
+
+fn Globe.arrive(mut g: Globe, mut t: ovel.core.Tree) {
+    ovel.launch.settle(mut g.swing)
+    ovel.launch.settle(mut g.nod)
+    g.yaw = wrapped(g.swing.value)
+    g.pitch = g.nod.value
+    g.aiming = false
+    g.paint(mut t)
+}
+
+/// A press on a name turns to its place; `take_picked` says which.
+pub fn Globe.on_click(mut g: Globe, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = g.place_at(t, node)
+    if i >= g.pins.len() { return false }
+    g.picked = .Some(i)
+    g.show(mut t, i)
+    true
+}
+
+/// The place that was pressed or turned to with Enter since the last call.
+pub fn Globe.take_picked(mut g: Globe) -> Option<u64> { std.mem.replace(mut g.picked, .None) }
+
+/// A button went down on `node`: the globe is held, and a drag spins it.
+pub fn Globe.on_press(mut g: Globe, t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    if node == NO_NODE || !ovel.cards.is_in(t, node, g.disc) { return false }
+    st.capture(node, 1.5)
+    g.held = true
+    g.aiming = false
+    g.speed = 0.0
+    g.dragged = 0.0
+    true
+}
+
+/// The held globe follows the pointer.
+pub fn Globe.on_drag(mut g: Globe, mut t: ovel.core.Tree, e: ovel.input.Drag) -> bool {
+    if !g.held { return false }
+    let per = 1.0 / (g.r * RADIANS)
+    let across = -sane(e.dx, 4000.0) * per
+    g.yaw = wrapped(g.yaw + across)
+    g.pitch = std.f32.clamp(g.pitch + sane(e.dy, 4000.0) * per, -MOST_TILT, MOST_TILT)
+    g.dragged = g.dragged + across
+    g.paint(mut t)
+    true
+}
+
+/// Let go: it keeps the speed it was thrown with and slows to its own.
+pub fn Globe.on_drop(mut g: Globe) -> bool {
+    if !g.held { return false }
+    g.held = false
+    if !g.moving { g.speed = 0.0 }
+    true
+}
+
+/// Nobody let go.
+pub fn Globe.cancel(mut g: Globe) {
+    g.held = false
+    g.speed = 0.0
+}
+
+/// The arrows turn it, Home brings it back, Enter and Space go to the next place.
+pub fn Globe.on_key(mut g: Globe, mut t: ovel.core.Tree, st: ovel.input.InputState, key: u32) -> bool {
+    if st.focused != g.disc { return false }
+    // Quick presses add up: the way starts from where the last one leads.
+    let (yaw, pitch) = if g.aiming { (g.swing.target, g.nod.target) } else { (g.yaw, g.pitch) }
+    if key == ovel.input.KEY_LEFT { g.head_for_far(yaw + 25.0, pitch) }
+    else if key == ovel.input.KEY_RIGHT { g.head_for_far(yaw - 25.0, pitch) }
+    else if key == ovel.input.KEY_UP { g.head_for_far(yaw, pitch - 15.0) }
+    else if key == ovel.input.KEY_DOWN { g.head_for_far(yaw, pitch + 15.0) }
+    else if key == ovel.input.KEY_HOME { g.head_for(g.home.0, g.home.1) }
+    else if (key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE) && g.pins.len() > 0u64 {
+        let next = (g.chosen + 1u64) % g.pins.len()
+        g.picked = .Some(next)
+        g.show(mut t, next)
+        return true
+    } else {
+        return false
+    }
+    if !g.moving { g.arrive(mut t) }
+    true
+}
+
+/// `head_for` a goal that may be more than half a turn off, as presses add up.
+fn Globe.head_for_far(mut g: Globe, yaw: f32, pitch: f32) {
+    let before = if g.aiming { g.swing.target } else { g.yaw }
+    let step = yaw - before
+    g.head_for(if g.aiming { g.swing.value } else { g.yaw }, pitch)
+    g.swing.set_target(before + step)
+}
+
+/// Let `dt_s` pass. True while something moves. While the globe is not shown
+/// nothing is written and no frame is asked for.
+pub fn Globe.tick(mut g: Globe, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !t.shown(g.node) { return false }
+    let dt = std.f32.clamp(sane(dt_s, 1.0), 0.0, 0.1)
+    if g.held {
+        // The speed of the hand, smoothed: what a throw keeps.
+        if dt > 0.0 {
+            g.speed = std.f32.clamp(g.speed + (g.dragged / dt - g.speed) * std.f32.min(14.0 * dt, 1.0), -FASTEST, FASTEST)
+            g.dragged = 0.0
+        }
+    } else if g.aiming {
+        let across = ovel.cards.step(mut g.swing, dt, 0.05)
+        let over = ovel.cards.step(mut g.nod, dt, 0.05)
+        g.yaw = wrapped(g.swing.value)
+        // The spring counts on past half a turn, and its goal with it.
+        g.pitch = g.nod.value
+        g.aiming = across || over
+    } else if g.moving {
+        if g.linger > 0.0 {
+            g.linger = g.linger - dt
+        } else {
+            g.speed = g.speed + (IDLE - g.speed) * std.f32.min(1.4 * dt, 1.0)
+            g.yaw = wrapped(g.yaw + g.speed * dt)
+        }
+    }
+    if g.moving { g.time = g.time + dt }
+    if g.time >= ROUND_S * 1000.0 { g.time = 0.0 }
+    // The land is painted again when it moved by a third of a pixel.
+    let step = 0.33 / (g.r * t.zoom * RADIANS)
+    let turned = std.f32.abs(wrapped(g.yaw - g.seen.0)) >= step || std.f32.abs(g.pitch - g.seen.1) >= step
+    if turned { g.paint_land(mut t) }
+    if turned || g.moving {
+        g.paint_arcs(mut t)
+        g.paint_pins(mut t)
+    }
+    g.moving || g.aiming || g.held
+}
+
+/// The app turned motion off: it stands still, its arcs drawn whole. The hand
+/// and the keys still turn it, at once.
+pub fn Globe.finish(mut g: Globe, mut t: ovel.core.Tree) {
+    g.moving = false
+    g.speed = 0.0
+    if g.aiming { g.arrive(mut t) } else { g.paint(mut t) }
+}
+
+/// Motion is on again.
+pub fn Globe.play(mut g: Globe) { g.moving = true }

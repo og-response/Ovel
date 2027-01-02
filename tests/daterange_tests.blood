@@ -1,0 +1,213 @@
+// The date range of daterange.blood.
+namespace ovel.daterange_tests
+
+const NO: u32 = 4294967295u32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn made(mut t: ovel.core.Tree) -> ovel.daterange.DateRange {
+    ovel.daterange.date_range(mut t, NO, 0u16, theme(), 4.0, 4.0, 240.0, (2027u32, 3u32, 18u32))
+}
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn runs(mut t: ovel.core.Tree, mut r: ovel.daterange.DateRange) {
+    for _ in 0..200u64 { let _ = r.tick(mut t, 0.016) }
+}
+
+/// The node of `day` of `month` in one of the two months that show.
+fn day(t: ovel.core.Tree, r: ovel.daterange.DateRange, month: u32, day: u32) -> u32 {
+    let first = ovel.daterange.day_number((2027u32, month, 1u32))
+    for s in r.slots {
+        for k in 0..42u32 {
+            let id = s.days + k
+            if t.shown(id) && r.day_at(id) is .Some(n) && n == first + day.to_i32() - 1i32 {
+                let i = id.to_u64()
+                let x = t.x[i] - t.layer_view(r.strip).dx
+                if x >= t.x[r.view.to_u64()] - 1.0 && x < t.x[r.view.to_u64()] + t.w[r.view.to_u64()] { return id }
+            }
+        }
+    }
+    NO
+}
+
+test "day numbers go there and back, over leap years and the ends of time" {
+    assert ovel.daterange.day_number((1u32, 1u32, 1u32)) == 0i32
+    for d in [(2027u32, 12u32, 31u32), (2028u32, 2u32, 29u32), (2000u32, 2u32, 29u32), (1900u32, 3u32, 1u32), (1u32, 12u32, 31u32), (9999u32, 12u32, 31u32)] {
+        assert ovel.daterange.date_of(ovel.daterange.day_number(d)) == d
+    }
+    assert (ovel.daterange.day_number((2027u32, 3u32, 18u32)) % 7i32).to_u32() == ovel.pickers.weekday(2027u32, 3u32, 18u32)
+    assert ovel.daterange.date_of(ovel.daterange.day_number((2027u32, 2u32, 99u32))) == (2027u32, 2u32, 28u32)
+    assert ovel.daterange.date_of(-7i32) == (1u32, 1u32, 1u32) && ovel.daterange.date_of(2000000000i32) == (9999u32, 12u32, 31u32)
+    assert ovel.daterange.day_number((0u32, 0u32, 0u32)) == 0i32
+}
+
+test "date range: a first press, the span follows, a second press takes it" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    assert !r.is_open() && r.days() == 0u32 && r.iso() == "" && t.text_str(r.text_id) == "Choose dates"
+    assert r.on_click(mut t, r.text_id) && r.is_open()
+    runs(mut t, mut r)
+    // February and March: today is in the right one.
+    assert t.text_str(r.slots[0u64].title) == "February 2027"
+    assert r.on_click(mut t, day(t, r, 3u32, 5u32)) && r.range() is .None
+    assert t.text_str(r.status) == "From 5 Mar — now the last day"
+    r.on_hover(mut t, day(t, r, 3u32, 11u32))
+    assert t.text_str(r.count.view) == "" && r.said_count == 7i32
+    // Between two days it stays.
+    r.on_hover(mut t, r.panel)
+    assert r.said_count == 7i32
+    assert r.on_click(mut t, day(t, r, 3u32, 11u32)) && r.take_chosen() && !r.take_chosen()
+    assert r.range() == .Some(((2027u32, 3u32, 5u32), (2027u32, 3u32, 11u32))) && r.days() == 7u32
+    assert r.iso() == "2027-03-05/2027-03-11" && t.text_str(r.text_id) == "5 Mar – 11 Mar 2027" && t.text_str(r.chip) == "7 days"
+    // The span is seen for a moment, then the panel goes.
+    assert r.is_open()
+    runs(mut t, mut r)
+    assert !r.is_open() && !t.shown(r.panel)
+    let _ = written(mut t)
+    assert !r.tick(mut t, 0.016) && written(mut t) == 0u64
+}
+
+test "date range: a span taken backwards is put in order, and a press outside closes" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.closes = false
+    r.set_open(mut t, true)
+    let _ = r.on_click(mut t, day(t, r, 3u32, 9u32))
+    let _ = r.on_click(mut t, day(t, r, 2u32, 26u32))
+    assert r.iso() == "2027-02-26/2027-03-09" && r.days() == 12u32 && r.is_open()
+    let _ = r.on_click(mut t, day(t, r, 3u32, 1u32))
+    assert r.on_click(mut t, r.panel) && r.is_open()
+    // A span that was begun is given up when the panel closes.
+    assert !r.on_click(mut t, NO) && !r.is_open() && r.iso() == "2027-02-26/2027-03-09" && r.anchor is .None
+}
+
+test "date range: ready spans, and the pill goes to the one that is chosen" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.closes = false
+    r.set_open(mut t, true)
+    assert !t.shown(r.pill)
+    assert r.on_click(mut t, r.presets[1u64])
+    assert r.iso() == "2027-03-12/2027-03-18" && r.days() == 7u32 && t.shown(r.pill) && r.preset == 1u64
+    let _ = r.on_click(mut t, r.presets[4u64])
+    assert r.iso() == "2027-02-01/2027-02-28"
+    runs(mut t, mut r)
+    let row = r.presets[4u64].to_u64()
+    assert std.f32.abs(t.y[r.pill.to_u64()] - t.y[row]) < 0.05
+    let _ = r.on_click(mut t, r.presets[5u64])
+    assert r.iso() == "2027-01-01/2027-03-18"
+}
+
+test "date range: the months slide, and a slide writes no node" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.set_open(mut t, true)
+    runs(mut t, mut r)
+    assert r.on_click(mut t, r.next)
+    assert t.text_str(r.slots[1u64].title) == "March 2027" && t.text_str(r.slots[2u64].title) == "April 2027"
+    let _ = written(mut t)
+    assert r.tick(mut t, 0.016)
+    let mid = r.scrolled
+    assert mid > 0.0 && mid < 115.0 && written(mut t) == 0u64
+    runs(mut t, mut r)
+    assert r.scrolled == 115.0 && day(t, r, 4u32, 30u32) != NO && day(t, r, 2u32, 3u32) == NO
+    assert r.on_click(mut t, r.prev)
+    assert r.scrolled == 115.0
+    r.finish(mut t)
+    assert r.scrolled == 0.0 && day(t, r, 2u32, 3u32) != NO
+}
+
+test "date range: the keys open, move, take, turn and leave" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.closes = false
+    let st = ovel.input.InputState.new()
+    assert !r.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+    st.focus(r.node)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ENTER) && r.is_open()
+    assert st.focused == day(t, r, 3u32, 18u32) && t.can_focus(st.focused)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_UP) && r.on_key(mut t, mut st, ovel.input.KEY_LEFT)
+    assert st.focused == day(t, r, 3u32, 10u32)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ENTER)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_END) && st.focused == day(t, r, 3u32, 14u32)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_SPACE) && r.iso() == "2027-03-10/2027-03-14"
+    assert r.on_key(mut t, mut st, ovel.input.KEY_PAGE_DOWN) && t.can_focus(st.focused)
+    r.finish(mut t)
+    assert r.cursor_node() == st.focused && st.focused == day(t, r, 4u32, 14u32)
+    // Escape gives up a span first, then closes.
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ENTER) && r.anchor is .Some(_)
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ESCAPE) && r.anchor is .None && r.is_open()
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ESCAPE) && !r.is_open() && st.focused == r.node
+    // The ready spans are gone through with Up and Down.
+    assert r.on_key(mut t, mut st, ovel.input.KEY_DOWN)
+    st.focus(r.presets[0u64])
+    assert r.on_key(mut t, mut st, ovel.input.KEY_UP) && st.focused == r.presets[5u64]
+    assert t.can_focus(st.focused) && !t.can_focus(r.presets[0u64])
+    assert r.on_key(mut t, mut st, ovel.input.KEY_ENTER) && r.days() == 77u32
+    assert !r.on_key(mut t, mut st, ovel.input.KEY_TAB)
+}
+
+test "date range: barred days cannot be ends, and a span does not cross them" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.closes = false
+    r.bar_after(mut t, (2027u32, 3u32, 18u32))
+    r.bar_days(mut t, [(2027u32, 3u32, 9u32)])
+    r.set_open(mut t, true)
+    assert r.is_barred((2027u32, 3u32, 9u32)) && r.is_barred((2027u32, 3u32, 19u32))
+    assert r.on_click(mut t, day(t, r, 3u32, 9u32)) && r.anchor is .None
+    let _ = r.on_click(mut t, day(t, r, 3u32, 3u32))
+    r.on_hover(mut t, day(t, r, 3u32, 15u32))
+    assert r.said_count == 6i32
+    let _ = r.on_click(mut t, day(t, r, 3u32, 15u32))
+    assert r.range() is .None
+    let _ = r.on_click(mut t, day(t, r, 3u32, 8u32))
+    assert r.iso() == "2027-03-03/2027-03-08"
+    // Last 30 days crosses the taken day.
+    let _ = r.on_click(mut t, r.presets[2u64])
+    assert r.iso() == "2027-03-03/2027-03-08" && t.fg[r.presets[2u64].to_u64()] == r.faint
+    r.spans_barred = true
+    let _ = r.on_click(mut t, r.presets[2u64])
+    assert r.days() == 30u32
+    r.bar_weekdays(mut t, 96u8)
+    assert r.is_barred((2027u32, 3u32, 6u32)) && !r.is_barred((2027u32, 3u32, 5u32))
+}
+
+test "date range: hostile values and a narrow field" {
+    let t = ovel.core.Tree.new()
+    let r = ovel.daterange.date_range(mut t, NO, 0u16, theme(), 0.0f32 / 0.0, 0.0, -5.0, (0u32, 99u32, 99u32))
+    assert r.w == 60.0 && r.x == 0.0
+    r.set_open(mut t, true)
+    r.turn(mut t, -2000000000i32)
+    r.finish(mut t)
+    assert r.left == 1i32
+    r.turn(mut t, 2000000000i32)
+    r.finish(mut t)
+    assert t.text_str(r.slots[1u64].title) != ""
+    r.set_range(mut t, (9999u32, 12u32, 31u32), (1u32, 1u32, 1u32))
+    assert r.days() == 3652059u32
+    assert !t.shown(r.chip)
+    let _ = r.tick(mut t, 0.0f32 / 0.0)
+    let none: Vec<(u32, u32, u32)> = []
+    r.bar_days(mut t, none)
+}
+
+test "date range: without motion all is where it goes at once, and rests" {
+    let t = ovel.core.Tree.new()
+    let r = made(mut t)
+    r.set_open(mut t, true)
+    r.finish(mut t)
+    assert t.shown(r.panel) && !r.tick(mut t, 0.016)
+    let _ = r.on_click(mut t, r.next)
+    r.finish(mut t)
+    let _ = written(mut t)
+    assert !r.tick(mut t, 0.016) && written(mut t) == 0u64
+    let _ = r.on_click(mut t, r.presets[0u64])
+    r.finish(mut t)
+    assert !r.is_open() && !t.shown(r.panel) && !r.tick(mut t, 0.016)
+}

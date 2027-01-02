@@ -1,0 +1,786 @@
+/// Ovel Shine — light that has a place: a beam that goes round the edge of a
+/// card or a button, cards that a soft light behind the pointer shows, and a
+/// button that leans to the pointer. The light comes from the theme, so it
+/// is ivory or colored on a dark ground and a tint on a white one.
+///
+/// What moves writes only its own few nodes. A part at rest writes nothing
+/// and its `tick` returns false. `finish` is for a user who wants no motion.
+namespace ovel.shine
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+/// Not a number and endless become 0.
+fn sane(v: f32) -> f32 { if v > -100000.0 && v < 100000.0 { v } else { 0.0 } }
+
+fn size(v: f32) -> f32 { std.f32.max(sane(v), 0.0) }
+
+fn unit(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (unit(k) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * unit(k) + 0.5).to_u32()) }
+
+/// `top`, as see-through as it is, laid on `base`: one solid color.
+fn over(base: u32, top: u32) -> u32 { mix(base | 255u32, top | 255u32, (top & 255u32).to_f32() / 255.0) }
+
+/// How much color a color has, apart from how light it is.
+fn hue_in(c: u32) -> u32 {
+    let (r, g, b) = (c >> 24u32, (c >> 16u32) & 255u32, (c >> 8u32) & 255u32)
+    std.num.max(r, std.num.max(g, b)) - std.num.min(r, std.num.min(g, b))
+}
+
+/// The color of the light. A near-black accent would not light a white page,
+/// so there the second color of the theme does it.
+fn light_of(theme: ovel.visual.Theme) -> u32 {
+    if theme.is_dark() || hue_in(theme.accent) >= 60u32 || hue_in(theme.accent_2) < 60u32 { theme.accent | 255u32 } else { theme.accent_2 | 255u32 }
+}
+
+const DOTS: [u32; 16] = [0u32, 8u32, 2u32, 10u32, 12u32, 4u32, 14u32, 6u32, 3u32, 11u32, 1u32, 9u32, 15u32, 7u32, 13u32, 5u32]
+
+/// A round light as pixels: `w` by `h` of them, each `cell` units, with its
+/// middle at (`cx`, `cy`). It is `peak` of 255 there and gone at `reach`.
+/// The pattern of small steps keeps a faint light free of rings.
+fn light(w: u64, h: u64, cell_w: f32, cell_h: f32, cx: f32, cy: f32, reach: f32, color: u32, peak: f32) -> Vec<u32> {
+    let px = Vec.with_capacity<u32>(w * h)
+    let rgb = color & 0xFFFFFF00u32
+    let far = 1.0 / (reach * reach)
+    for j in 0..h {
+        let dy = (j.to_f32() + 0.5) * cell_h - cy
+        for i in 0..w {
+            let dx = (i.to_f32() + 0.5) * cell_w - cx
+            let k = unit(1.0 - (dx * dx + dy * dy) * far)
+            let a = peak * k * k
+            let step = (DOTS[(j % 4u64) * 4u64 + i % 4u64].to_f32() + 0.5) / 16.0
+            let alpha = if a > 0.0 { std.num.min((a + step).to_u32(), 255u32) } else { 0u32 }
+            px.push(rgb | alpha)
+        }
+    }
+    px
+}
+
+// ------------------------------------------------------------------ outline
+
+/// A rounded box's edge as a line all the way round, clockwise from the left
+/// end of its top, and how far along it each point is.
+struct Outline {
+    xs: Vec<f32>
+    ys: Vec<f32>
+    ways: Vec<f32>
+}
+
+/// The middle of an edge one unit wide, inside the box.
+fn outline(x: f32, y: f32, w: f32, h: f32, r: f32) -> Outline {
+    let (x, y) = (sane(x) + 0.5, sane(y) + 0.5)
+    let (w, h) = (std.f32.max(size(w) - 1.0, 0.0), std.f32.max(size(h) - 1.0, 0.0))
+    let r = std.f32.min(std.f32.max(size(r) - 0.5, 0.0), 0.5 * std.f32.min(w, h))
+    let o = Outline { xs: Vec.with_capacity<f32>(37u64), ys: Vec.with_capacity<f32>(37u64), ways: Vec.with_capacity<f32>(37u64) }
+    // Each corner is a quarter of a circle in eight chords; the sides are
+    // what is left between them.
+    for (k, cx, cy) in [(3u64, x + r, y + r), (0u64, x + w - r, y + r), (1u64, x + w - r, y + h - r), (2u64, x + r, y + h - r)] {
+        for s in 0..9u64 {
+            let (px, py) = ovel.path.on_circle(cx, cy, r, (k.to_f32() + s.to_f32() / 8.0) * 0.25)
+            o.point(px, py)
+        }
+    }
+    o.point(o.xs[0], o.ys[0])
+    o
+}
+
+fn Outline.point(mut o: Outline, x: f32, y: f32) {
+    let n = o.xs.len()
+    let way: f32 = 0.0
+    if n > 0u64 {
+        let (dx, dy) = (x - o.xs[n - 1u64], y - o.ys[n - 1u64])
+        way = o.ways[n - 1u64] + (dx * dx + dy * dy).sqrt()
+    }
+    o.xs.push(x)
+    o.ys.push(y)
+    o.ways.push(way)
+}
+
+/// How far it is round.
+fn Outline.around(o: Outline) -> f32 { o.ways[o.ways.len() - 1u64] }
+
+/// The point `way` units along.
+fn Outline.at(o: Outline, way: f32) -> (f32, f32) {
+    let all = o.around()
+    if all <= 0.0 { return (o.xs[0], o.ys[0]) }
+    let way = way - (way / all).floor() * all
+    for i in 1..o.ways.len() {
+        if o.ways[i] >= way {
+            let long = o.ways[i] - o.ways[i - 1u64]
+            let k = if long > 0.0 { (way - o.ways[i - 1u64]) / long } else { 0.0 }
+            return (o.xs[i - 1u64] + k * (o.xs[i] - o.xs[i - 1u64]), o.ys[i - 1u64] + k * (o.ys[i] - o.ys[i - 1u64]))
+        }
+    }
+    (o.xs[0], o.ys[0])
+}
+
+// -------------------------------------------------------------- border beam
+
+/// Seconds for one round, how much of the way round the beam is long, but no
+/// longer than this, and of how many strokes it is made.
+const ROUND_S: f32 = 4.2
+const SHARE: f32 = 0.34
+const LONGEST: f32 = 120.0
+const STROKES: u64 = 36u64
+/// How wide it is at its front and at its end.
+const HEAD_W: f32 = 1.75
+const TAIL_W: f32 = 1.0
+/// The light around its front: how wide, and the pixels of its picture.
+const GLOW: f32 = 34.0
+const GLOW_PX: u64 = 24u64
+/// Where a beam that does not move stands, in rounds from the left top.
+const STILL_AT: f32 = 0.12
+
+/// A beam of light that goes round the rounded edge of a box for as long as
+/// it is on: on the one card or button of a view that should be seen first.
+pub struct Beam {
+    /// What it was put under; for a card of its own, the card.
+    node: u32
+    glow: u32
+    picture: u32
+    strokes: Vec<u32>
+    edge: Outline
+    /// The edge as it is without light, the light, and its front.
+    rest: u32
+    color: u32
+    front: u32
+    on: bool
+    still: bool
+    at: f32
+    power: ovel.visual.Spring
+}
+
+/// A card with a beam round it. Put what it holds under `node`.
+pub fn beam_card(mut t: ovel.core.Tree, mut images: ovel.image.Images, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> Beam {
+    let (x, y, w, h) = (sane(x), sane(y), size(w), size(h))
+    let r = std.f32.min(theme.card_corner(theme.radius + 6.0), 0.5 * std.f32.min(w, h))
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let under = over(theme.bg, theme.surface)
+    if theme.shadow != 0u32 {
+        // Inside the card at the sides, so its square corners are not seen.
+        let s = t.add_node(node, ovel.core.KIND_BOX, layer, x + 2.0, y + 10.0, std.f32.max(w - 4.0, 0.0), h, theme.shadow, theme.text)
+        t.set_soft(s, 11.0)
+    }
+    let face = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, under, theme.text)
+    t.set_radius(face, r)
+    t.set_edge(face, theme.edge())
+    t.set_sheen(face, theme.sheen)
+    beam(mut t, mut images, node, layer, theme, x, y, w, h, r, under)
+}
+
+/// The beam alone, round the edge of a box that is there already, as a
+/// button: `r` are its corners and `under` is what it is filled with.
+pub fn beam(mut t: ovel.core.Tree, mut images: ovel.image.Images, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32, r: f32, under: u32) -> Beam {
+    let (x, y, w, h) = (sane(x), sane(y), size(w), size(h))
+    let solid = over(theme.bg, under)
+    let color = light_of(theme)
+    let front = if theme.is_dark() { mix(color, 0xFFFFFFFFu32, 0.55) } else { color }
+    let cell = GLOW / GLOW_PX.to_f32()
+    let peak: f32 = if theme.is_dark() { 46.0 } else { 36.0 }
+    let picture = images.add(GLOW_PX.to_u32(), GLOW_PX.to_u32(), light(GLOW_PX, GLOW_PX, cell, cell, 0.5 * GLOW, 0.5 * GLOW, 0.5 * GLOW, color, peak))
+    let glow = t.add_node(parent, ovel.core.KIND_IMAGE, layer, x, y, GLOW, GLOW, 0u32, 0xFFFFFFFFu32)
+    t.set_image(glow, picture)
+    t.set_paint_only(glow, true)
+    let c = Beam {
+        node: parent, glow, picture, strokes: Vec.with_capacity<u32>(STROKES), edge: outline(x, y, w, h, r), rest: over(solid, theme.edge()), color, front
+        on: true, still: false, at: 0.0, power: ovel.cards.spring(1.0, 0.7, 0.0)
+    }
+    for _ in 0..STROKES {
+        let id = t.add_node(parent, ovel.core.KIND_LINE, layer, x, y, 0.0, 0.0, 0u32, color)
+        t.set_paint_only(id, true)
+        c.strokes.push(id)
+    }
+    c.draw(mut t)
+    c
+}
+
+/// The box has another place, size or corners; the next `draw` follows.
+pub fn Beam.fit(mut c: Beam, x: f32, y: f32, w: f32, h: f32, r: f32) { c.edge = outline(x, y, w, h, r) }
+
+/// The beam comes or goes softly.
+pub fn Beam.set(mut c: Beam, on: bool) {
+    c.on = on
+    c.power.set_target(if on { 1.0 } else { 0.0 })
+}
+
+/// For a user who wants no motion: a light that stands on the top edge, and
+/// no more frames. `resume` lets it go again.
+pub fn Beam.finish(mut c: Beam, mut t: ovel.core.Tree) {
+    c.still = true
+    c.at = STILL_AT
+    ovel.launch.settle(mut c.power)
+    c.draw(mut t)
+}
+
+pub fn Beam.resume(mut c: Beam) { c.still = false }
+
+/// Give its picture back when the part is thrown away.
+pub fn Beam.release(mut c: Beam, mut images: ovel.image.Images) { let _ = images.remove(c.picture) }
+
+/// Let `dt_s` pass. True while it wants more frames: never while the part is
+/// hidden or scrolled out of view, and never after `finish`.
+pub fn Beam.tick(mut c: Beam, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !c.in_view(t) { return false }
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let dt = if dt == dt { dt } else { 0.0 }
+    let moves = ovel.cards.step(mut c.power, dt, 0.004)
+    // Still, or gone out: it stands where it is.
+    if c.still || (!c.on && !moves) {
+        c.draw(mut t)
+        return moves
+    }
+    c.at = c.at + dt / ROUND_S
+    c.at = c.at - c.at.floor()
+    c.draw(mut t)
+    true
+}
+
+fn Beam.in_view(c: Beam, t: ovel.core.Tree) -> bool {
+    if c.node != NO_NODE && !t.shown(c.node) { return false }
+    // The first point of each corner tells where the sides are.
+    let v = t.layer_view(t.layer_ids[c.strokes[0].to_u64()])
+    let (left, top, right, bottom) = (c.edge.xs[0] - v.dx, c.edge.ys[9] - v.dy, c.edge.xs[17] - v.dx, c.edge.ys[26] - v.dy)
+    right >= v.x0 && left < v.x1 && bottom >= v.y0 && top < v.y1
+}
+
+/// The strokes and the glow where they are now.
+fn Beam.draw(c: Beam, mut t: ovel.core.Tree) {
+    let power = unit(c.power.value)
+    let all = c.edge.around()
+    let on = power > 0.0 && all > 0.0
+    t.set_visible(c.glow, on)
+    for id in c.strokes { t.set_visible(id, on) }
+    if !on { return }
+    let long = std.f32.min(all * SHARE, LONGEST) / STROKES.to_f32()
+    let front = c.at * all
+    let (ax, ay) = c.edge.at(front)
+    for k in 0..STROKES {
+        let id = c.strokes[k]
+        let (bx, by) = c.edge.at(front - (k + 1u64).to_f32() * long)
+        let p = (k.to_f32() + 0.5) / STROKES.to_f32()
+        // Solid colors that go over into the edge: the ends of the strokes
+        // lie over each other and are not seen.
+        t.set_line(id, ax, ay, bx, by, HEAD_W + (TAIL_W - HEAD_W) * p)
+        let hot = mix(c.color, c.front, unit(1.0 - p * 5.0))
+        t.set_bg(id, mix(c.rest, hot, power * (1.0 - p) * (1.0 - p * p * 0.4)))
+        ax = bx
+        ay = by
+    }
+    let (gx, gy) = c.edge.at(front - 4.0 * long)
+    let _ = t.set_rect(c.glow, gx - 0.5 * GLOW, gy - 0.5 * GLOW, GLOW, GLOW)
+    t.set_opacity(c.glow, power)
+}
+
+// ---------------------------------------------------------- spotlight cards
+
+/// How far the light reaches on the edges and on the faces, the units to one
+/// pixel of a face's picture and to one stroke of an edge, and the most cards
+/// in a set.
+const REACH: f32 = 92.0
+const GLOW_REACH: f32 = 60.0
+const CELL: f32 = 3.0
+const PIECE: f32 = 6.0
+const MOST_CARDS: u64 = 48u64
+
+@derive(Copy)
+struct Lit {
+    node: u32
+    /// The edge, and the light on the face. The light on the edge is the
+    /// `pieces` strokes from `first` on.
+    base: u32
+    wash: u32
+    picture: u32
+    first: u64
+    pieces: u64
+    x: f32
+    y: f32
+}
+
+/// Cards in rows that one soft light shows: it follows the pointer, over the
+/// gaps too, and their edges catch it. With the keys it goes to the card that
+/// has the focus.
+pub struct Spotlight {
+    node: u32
+    cards: Vec<Lit>
+    /// The strokes of all the edges, and the middle of each from the corner
+    /// of its card.
+    strokes: Vec<u32>
+    mids: Vec<(f32, f32)>
+    cols: u64
+    w: f32
+    h: f32
+    x: ovel.visual.Spring
+    y: ovel.visual.Spring
+    power: ovel.visual.Spring
+    /// The pointer is over the set, so the light is its.
+    inside: bool
+    /// The one card that Tab stops at.
+    current: u64
+    focused: bool
+    picked: u64
+    /// Where and how strong the light of the pictures is; not a number first.
+    shown: (f32, f32, f32)
+    /// The edge at rest, that of a card with the focus, and the light.
+    edge: u32
+    held: u32
+    color: u32
+    rim_peak: f32
+    wash_peak: f32
+}
+
+/// `count` cards, `cols` in a row, in the box of `w` by `h`, `gap` apart. Put
+/// what a card holds under `card(i)`, at the place that `rect(i)` tells.
+pub fn spotlight(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, cols: u64, count: u64, x: f32, y: f32, w: f32, h: f32, gap: f32) -> Spotlight {
+    let (x, y, w, h, gap) = (sane(x), sane(y), size(w), size(h), size(gap))
+    let count = std.num.min(count, MOST_CARDS)
+    let cols = std.num.max(std.num.min(cols, count), 1u64)
+    let rows = std.num.max((count + cols - 1u64) / cols, 1u64)
+    let cw = std.f32.max((w - gap * (cols - 1u64).to_f32()) / cols.to_f32(), 4.0)
+    let ch = std.f32.max((h - gap * (rows - 1u64).to_f32()) / rows.to_f32(), 4.0)
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let dark = theme.is_dark()
+    let face = over(theme.bg, theme.surface)
+    let r = std.f32.min(theme.card_corner(theme.radius + 5.0), 0.5 * std.f32.min(cw, ch))
+    let color = light_of(theme)
+    let s = Spotlight {
+        node, cards: Vec.with_capacity<Lit>(count), strokes: [], mids: [], cols, w: cw, h: ch
+        x: ovel.cards.spring(0.0, 0.28, 0.0), y: ovel.cards.spring(0.0, 0.28, 0.0), power: ovel.cards.spring(0.0, 0.45, 0.0)
+        inside: false, current: 0u64, focused: false, picked: MOST_CARDS, shown: (0.0, 0.0, 0.0)
+        edge: over(face, theme.edge()), held: mix(over(face, theme.edge()), color, 0.6), color
+        rim_peak: if dark { 1.0 } else { 0.92 }, wash_peak: if dark { 30.0 } else { 24.0 }
+    }
+    for i in 0..count {
+        let cx = x + (i % cols).to_f32() * (cw + gap)
+        let cy = y + (i / cols).to_f32() * (ch + gap)
+        let card = t.add_node(node, ovel.core.KIND_BOX, layer, cx, cy, cw, ch, 0u32, theme.text)
+        t.set_radius(card, r)
+        t.set_focusable(card, i == 0u64)
+        if theme.shadow != 0u32 {
+            let shade = t.add_node(card, ovel.core.KIND_BOX, layer, cx + 2.0, cy + 8.0, std.f32.max(cw - 4.0, 0.0), ch, faded(theme.shadow, 0.7), theme.text)
+            t.set_soft(shade, 8.0)
+        }
+        // The edge is what shows of this box around the face.
+        let base = t.add_node(card, ovel.core.KIND_BOX, layer, cx, cy, cw, ch, s.edge, theme.text)
+        t.set_radius(base, r)
+        let plate = t.add_node(card, ovel.core.KIND_BOX, layer, cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, face, theme.text)
+        t.set_radius(plate, std.f32.max(r - 1.0, 0.0))
+        t.set_sheen(plate, theme.sheen)
+        let wash = t.add_node(card, ovel.core.KIND_IMAGE, layer, cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, 0u32, 0xFFFFFFFFu32)
+        t.set_radius(wash, std.f32.max(r - 1.0, 0.0))
+        t.set_paint_only(wash, true)
+        t.set_visible(wash, false)
+        let edge = outline(cx, cy, cw, ch, r)
+        let first = s.strokes.len()
+        for k in 1..edge.xs.len() {
+            let (ax, ay) = (edge.xs[k - 1u64], edge.ys[k - 1u64])
+            let (dx, dy) = (edge.xs[k] - ax, edge.ys[k] - ay)
+            // The chords of a corner are short as they are; a side is cut,
+            // so that its light can change along it.
+            let parts = std.num.min(std.num.max(((edge.ways[k] - edge.ways[k - 1u64]) / PIECE).ceil().to_u64(), 1u64), 48u64)
+            for part in 0..parts {
+                let (p, q) = (part.to_f32() / parts.to_f32(), (part + 1u64).to_f32() / parts.to_f32())
+                let line = t.add_node(card, ovel.core.KIND_LINE, layer, cx, cy, 0.0, 0.0, 0u32, color)
+                t.set_line(line, ax + p * dx, ay + p * dy, ax + q * dx, ay + q * dy, 1.0)
+                t.set_paint_only(line, true)
+                t.set_visible(line, false)
+                s.strokes.push(line)
+                s.mids.push((ax + 0.5 * (p + q) * dx - cx, ay + 0.5 * (p + q) * dy - cy))
+            }
+        }
+        let pieces = s.strokes.len() - first
+        s.cards.push(Lit { node: card, base, wash, picture: ovel.image.NO_IMAGE, first, pieces, x: cx, y: cy })
+    }
+    s
+}
+
+/// The node of card `i`, or none.
+pub fn Spotlight.card(s: Spotlight, i: u64) -> u32 { if i < s.cards.len() { s.cards[i].node } else { NO_NODE } }
+
+/// The left, top, width and height of card `i`.
+pub fn Spotlight.rect(s: Spotlight, i: u64) -> (f32, f32, f32, f32) {
+    if i >= s.cards.len() { return (0.0, 0.0, 0.0, 0.0) }
+    (s.cards[i].x, s.cards[i].y, s.w, s.h)
+}
+
+/// The card that was clicked or taken with Enter or Space, once.
+pub fn Spotlight.take_pick(mut s: Spotlight) -> Option<u64> {
+    let p = s.picked
+    s.picked = MOST_CARDS
+    if p < s.cards.len() { .Some(p) } else { .None }
+}
+
+/// The pointer is at (`px`, `py`) on the screen. A few units around the set
+/// count too, so the light does not flicker at its border.
+pub fn Spotlight.on_move(mut s: Spotlight, t: ovel.core.Tree, px: f32, py: f32) {
+    let i = s.node.to_u64()
+    let v = t.layer_view(t.layer_ids[i])
+    let (x, y) = (px + v.dx, py + v.dy)
+    let near: f32 = 16.0
+    if !(x >= t.x[i] - near && x < t.x[i] + t.w[i] + near && y >= t.y[i] - near && y < t.y[i] + t.h[i] + near) {
+        s.on_leave()
+        return
+    }
+    s.inside = true
+    s.aim(x, y)
+}
+
+/// The pointer left. The light stays with a card that has the focus.
+pub fn Spotlight.on_leave(mut s: Spotlight) {
+    if !s.inside { return }
+    s.inside = false
+    if !s.focused { s.power.set_target(0.0) }
+}
+
+fn Spotlight.aim(mut s: Spotlight, x: f32, y: f32) {
+    // A light that is out comes up where it is wanted, not from where it was.
+    if s.power.value <= 0.0 {
+        s.x.value = x
+        s.y.value = y
+    }
+    s.x.set_target(x)
+    s.y.set_target(y)
+    s.power.set_target(1.0)
+}
+
+/// The focus is on node `focused` now. While the pointer is over the set, the
+/// light stays with the pointer.
+pub fn Spotlight.on_focus(mut s: Spotlight, mut t: ovel.core.Tree, focused: u32) {
+    let had = s.focused
+    s.focused = false
+    // The edges may change their color: light them again.
+    s.shown = (s.shown.0, s.shown.1, -1.0)
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        let on = focused != NO_NODE && ovel.cards.is_in(t, focused, c.node)
+        t.set_bg(c.base, if on && !s.inside { s.held } else { s.edge })
+        if !on { continue }
+        s.focused = true
+        s.choose(mut t, i)
+        if !s.inside { s.aim(c.x + 0.5 * s.w, c.y + 0.5 * s.h) }
+    }
+    if had && !s.focused && !s.inside { s.power.set_target(0.0) }
+}
+
+fn Spotlight.choose(mut s: Spotlight, mut t: ovel.core.Tree, i: u64) {
+    t.set_focusable(s.cards[s.current].node, false)
+    t.set_focusable(s.cards[i].node, true)
+    s.current = i
+}
+
+/// A click on a card picks it and takes the focus there. True when it was on
+/// one.
+pub fn Spotlight.on_click(mut s: Spotlight, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) -> bool {
+    if node == NO_NODE { return false }
+    for i in 0..s.cards.len() {
+        if !ovel.cards.is_in(t, node, s.cards[i].node) { continue }
+        s.choose(mut t, i)
+        st.focus(s.cards[i].node)
+        s.picked = i
+        return true
+    }
+    false
+}
+
+/// The arrows, Home and End go to another card; Enter and Space pick it.
+pub fn Spotlight.on_key(mut s: Spotlight, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let n = s.cards.len()
+    if n == 0u64 || st.focused != s.cards[s.current].node { return false }
+    let i = s.current
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        s.picked = i
+        return true
+    }
+    let to = if key == ovel.input.KEY_LEFT { if i > 0u64 { i - 1u64 } else { 0u64 } }
+        else if key == ovel.input.KEY_RIGHT { std.num.min(i + 1u64, n - 1u64) }
+        else if key == ovel.input.KEY_UP { if i >= s.cols { i - s.cols } else { i } }
+        else if key == ovel.input.KEY_DOWN { if i + s.cols < n { i + s.cols } else { i } }
+        else if key == ovel.input.KEY_HOME { 0u64 }
+        else if key == ovel.input.KEY_END { n - 1u64 }
+        else { return false }
+    // The keys take the light over from a pointer that rests on the set.
+    s.inside = false
+    st.focus(s.cards[to].node)
+    s.on_focus(mut t, st.focused)
+    true
+}
+
+/// Let `dt_s` pass. True while the light is on its way.
+pub fn Spotlight.tick(mut s: Spotlight, mut t: ovel.core.Tree, mut images: ovel.image.Images, dt_s: f32) -> bool {
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let dt = if dt == dt { dt } else { 0.0 }
+    let a = ovel.cards.step(mut s.x, dt, 0.05)
+    let b = ovel.cards.step(mut s.y, dt, 0.05)
+    let c = ovel.cards.step(mut s.power, dt, 0.004)
+    s.draw(mut t, mut images)
+    a || b || c
+}
+
+/// The light where it goes, at once: for a user who wants no motion.
+pub fn Spotlight.finish(mut s: Spotlight, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    ovel.launch.settle(mut s.x)
+    ovel.launch.settle(mut s.y)
+    ovel.launch.settle(mut s.power)
+    s.draw(mut t, mut images)
+}
+
+/// Give its pictures back when the part is thrown away.
+pub fn Spotlight.release(mut s: Spotlight, mut images: ovel.image.Images) {
+    for c in s.cards { let _ = images.remove(c.picture) }
+}
+
+/// Light the edges and the faces that the light reaches, and no others.
+fn Spotlight.draw(mut s: Spotlight, mut t: ovel.core.Tree, mut images: ovel.image.Images) {
+    let power = unit(s.power.value)
+    let now = (s.x.value, s.y.value, power)
+    if now == s.shown { return }
+    s.shown = now
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        let (lx, ly) = (s.x.value - c.x, s.y.value - c.y)
+        // From the light to the nearest point of the card.
+        let (dx, dy) = (lx - std.f32.clamp(lx, 0.0, s.w), ly - std.f32.clamp(ly, 0.0, s.h))
+        let reached = power > 0.0 && dx * dx + dy * dy < REACH * REACH
+        s.light_edge(mut t, c, lx, ly, if reached { power } else { 0.0 })
+        s.cards[i] = s.light_face(mut t, mut images, c, lx - 1.0, ly - 1.0, power)
+    }
+}
+
+/// The strokes of a card's edge, from the color of the edge to the light.
+fn Spotlight.light_edge(s: Spotlight, mut t: ovel.core.Tree, c: Lit, lx: f32, ly: f32, power: f32) {
+    let rest = t.bg[c.base.to_u64()]
+    for k in c.first..c.first + c.pieces {
+        let (mx, my) = s.mids[k]
+        let near = unit(1.0 - ((mx - lx) * (mx - lx) + (my - ly) * (my - ly)) / (REACH * REACH))
+        let lit = near * near * power * s.rim_peak
+        let line = s.strokes[k]
+        // A share too small to be seen is no stroke at all.
+        t.set_visible(line, lit > 0.01)
+        if lit > 0.01 { t.set_bg(line, mix(rest, s.color, lit)) }
+    }
+}
+
+/// A picture of the light on the part of a card's face that it reaches.
+fn Spotlight.light_face(s: Spotlight, mut t: ovel.core.Tree, mut images: ovel.image.Images, c: Lit, lx: f32, ly: f32, power: f32) -> Lit {
+    let (wide, tall) = (std.f32.max(s.w - 2.0, 0.0), std.f32.max(s.h - 2.0, 0.0))
+    let (x0, y0) = (std.f32.clamp((lx - GLOW_REACH).floor(), 0.0, wide), std.f32.clamp((ly - GLOW_REACH).floor(), 0.0, tall))
+    let (x1, y1) = (std.f32.clamp((lx + GLOW_REACH).ceil(), 0.0, wide), std.f32.clamp((ly + GLOW_REACH).ceil(), 0.0, tall))
+    let reached = power > 0.0 && x1 - x0 >= 1.0 && y1 - y0 >= 1.0
+    t.set_visible(c.wash, reached)
+    if !reached { return c }
+    let nx = std.num.max(((x1 - x0) / CELL).ceil().to_u64(), 2u64)
+    let ny = std.num.max(((y1 - y0) / CELL).ceil().to_u64(), 2u64)
+    let _ = images.remove(c.picture)
+    let picture = images.add(nx.to_u32(), ny.to_u32(), light(nx, ny, (x1 - x0) / nx.to_f32(), (y1 - y0) / ny.to_f32(), lx - x0, ly - y0, GLOW_REACH, s.color, s.wash_peak * power))
+    let _ = t.set_rect(c.wash, c.x + 1.0 + x0, c.y + 1.0 + y0, x1 - x0, y1 - y0)
+    t.set_image(c.wash, picture)
+    Lit { picture, ..c }
+}
+
+// ---------------------------------------------------------- magnetic button
+
+/// How near the pointer has to be for the button to lean, what share of the
+/// way to the pointer it goes, how far at most, and how much further the
+/// words go.
+const PULL_REACH: f32 = 30.0
+const PULL: f32 = 0.3
+const PULL_MOST: f32 = 8.0
+const FURTHER: f32 = 1.4
+/// How long a key holds it down, in seconds, and how much smaller it is then.
+const DIP_S: f32 = 0.11
+const GIVE: f32 = 0.05
+
+/// A button that leans to a pointer that comes near, on a spring, its words a
+/// little further than its body. It is pressed and takes keys like any button.
+pub struct MagneticButton {
+    /// Where it rests: what is pressed and takes the focus.
+    node: u32
+    body: u32
+    shade: u32
+    words: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    tx: f32
+    ty: f32
+    fill: u32
+    press_fill: u32
+    shadow: u32
+    across: ovel.visual.Spring
+    along: ovel.visual.Spring
+    word_across: ovel.visual.Spring
+    word_along: ovel.visual.Spring
+    down: ovel.visual.Spring
+    near: ovel.visual.Spring
+    held: bool
+    dip: f32
+    pressed: bool
+    still: bool
+}
+
+/// A button with its resting place at (`x`, `y`). `main` fills it as the one
+/// main button of a view; else it is quiet.
+pub fn magnetic_button(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, label: str, x: f32, y: f32, main: bool) -> MagneticButton {
+    let (x, y) = (sane(x), sane(y))
+    let strong = ovel.core.FONT_STRONG
+    let label = ovel.widgets.ellipsized(t, label, 220.0)
+    let tall = ovel.widgets.text_height(t, 1u64)
+    let wide = ovel.widgets.face_width(t, strong, label)
+    let (w, h) = ((wide + 34.0).round(), (tall + 15.0).round())
+    let r = std.f32.min(std.f32.max(theme.radius, 0.0) * 2.5, 0.5 * h)
+    let fill = if main { theme.main_fill() | 255u32 } else { over(theme.bg, theme.surface_alt) }
+    let ink = if main { theme.main_ink() } else { theme.text }
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    t.set_focusable(node, true)
+    t.set_radius(node, r)
+    let shadow = if theme.shadow != 0u32 { theme.shadow } else { faded(0x000000FFu32, if theme.is_dark() { 0.4 } else { 0.14 }) }
+    let shade = t.add_node(node, ovel.core.KIND_BOX, layer, x + 3.0, y + 8.0, std.f32.max(w - 6.0, 0.0), h, shadow, theme.text)
+    t.set_soft(shade, 9.0)
+    let body = t.add_node(node, ovel.core.KIND_BOX, layer, x, y, w, h, fill, theme.text)
+    t.set_radius(body, r)
+    t.set_sheen(body, std.num.max(theme.sheen, if main { 34u8 } else { 16u8 }))
+    t.set_edge(body, if main { faded(theme.glass_edge(), 0.6) } else { theme.edge() })
+    let tx = x + 0.5 * (w - wide) - t.fonts[t.face(strong)].pad
+    let ty = y + 0.5 * (h - tall)
+    let words = ovel.widgets.label_in(mut t, node, layer, theme, strong, label, tx, ty).node_id
+    t.set_fg(words, ink)
+    let slow = ovel.cards.spring(0.0, 0.46, 0.4)
+    let quick = ovel.cards.spring(0.0, 0.36, 0.38)
+    let b = MagneticButton {
+        node, body, shade, words, x, y, w, h, tx: t.x[words.to_u64()], ty, fill, press_fill: mix(fill, ink | 255u32, 0.08), shadow
+        across: quick, along: quick, word_across: slow, word_along: slow
+        down: ovel.cards.spring(0.0, 0.2, 0.3), near: ovel.cards.spring(0.0, 0.4, 0.0), held: false, dip: 0.0, pressed: false, still: false
+    }
+    b.stand(mut t)
+    b
+}
+
+/// How far (`px`, `py`) of the screen is from the place where it rests, and
+/// from its middle.
+fn MagneticButton.away(b: MagneticButton, t: ovel.core.Tree, px: f32, py: f32) -> (f32, f32, f32) {
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let (x, y) = (px + v.dx - (b.x + 0.5 * b.w), py + v.dy - (b.y + 0.5 * b.h))
+    let dx = std.f32.max(std.f32.abs(x) - 0.5 * b.w, 0.0)
+    let dy = std.f32.max(std.f32.abs(y) - 0.5 * b.h, 0.0)
+    ((dx * dx + dy * dy).sqrt(), x, y)
+}
+
+/// The pointer is at (`px`, `py`) on the screen.
+pub fn MagneticButton.on_move(mut b: MagneticButton, t: ovel.core.Tree, px: f32, py: f32) {
+    let (far, x, y) = b.away(t, px, py)
+    if b.still || !(far < PULL_REACH) {
+        b.on_leave()
+        return
+    }
+    // The pull grows smoothly from nothing at the edge of its reach.
+    let q = 1.0 - far / PULL_REACH
+    let strong = q * q * (3.0 - 2.0 * q)
+    let (dx, dy) = (x * PULL * strong, y * PULL * strong)
+    let long = (dx * dx + dy * dy).sqrt()
+    let k = if long > PULL_MOST { PULL_MOST / long } else { 1.0 }
+    b.across.set_target(dx * k)
+    b.along.set_target(dy * k)
+    b.word_across.set_target(dx * k * FURTHER)
+    b.word_along.set_target(dy * k * FURTHER)
+    b.near.set_target(strong)
+}
+
+/// The pointer left: it springs back.
+pub fn MagneticButton.on_leave(mut b: MagneticButton) {
+    b.across.set_target(0.0)
+    b.along.set_target(0.0)
+    b.word_across.set_target(0.0)
+    b.word_along.set_target(0.0)
+    b.near.set_target(0.0)
+}
+
+/// The pointer's button went down on `hit`. True when it is on this one: send
+/// it `on_release` when it comes up.
+pub fn MagneticButton.on_press(mut b: MagneticButton, t: ovel.core.Tree, hit: u32) -> bool {
+    if hit == NO_NODE || !ovel.cards.is_in(t, hit, b.node) { return false }
+    b.held = true
+    b.dip = 0.0
+    b.down.set_target(1.0)
+    true
+}
+
+/// It came up at (`px`, `py`). A press counts when that is still on the button.
+pub fn MagneticButton.on_release(mut b: MagneticButton, t: ovel.core.Tree, px: f32, py: f32) {
+    if !b.held { return }
+    b.cancel()
+    let v = t.layer_view(t.layer_ids[b.node.to_u64()])
+    let i = b.body.to_u64()
+    let (x, y) = (px + v.dx, py + v.dy)
+    let (far, _, _) = b.away(t, px, py)
+    if far == 0.0 || (x >= t.x[i] && x < t.x[i] + t.w[i] && y >= t.y[i] && y < t.y[i] + t.h[i]) { b.pressed = true }
+}
+
+/// Something took the pointer: nothing was pressed.
+pub fn MagneticButton.cancel(mut b: MagneticButton) {
+    if !b.held { return }
+    b.held = false
+    b.down.set_target(0.0)
+}
+
+/// Enter or Space on the focused button. True when it was pressed.
+pub fn MagneticButton.on_key(mut b: MagneticButton, focused: u32, key: u32) -> bool {
+    if focused != b.node || (key != ovel.input.KEY_ENTER && key != ovel.input.KEY_SPACE) { return false }
+    b.pressed = true
+    b.dip = DIP_S
+    b.down.set_target(1.0)
+    true
+}
+
+/// True once after it was pressed.
+pub fn MagneticButton.take_press(mut b: MagneticButton) -> bool {
+    let p = b.pressed
+    b.pressed = false
+    p
+}
+
+/// True while it moves.
+pub fn MagneticButton.tick(mut b: MagneticButton, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    let dt = std.f32.clamp(dt_s, 0.0, 0.1)
+    let dt = if dt == dt { dt } else { 0.0 }
+    if b.dip > 0.0 {
+        b.dip = b.dip - dt
+        if b.dip <= 0.0 && !b.held { b.down.set_target(0.0) }
+    }
+    let moves = ovel.cards.step(mut b.across, dt, 0.02)
+    let c = ovel.cards.step(mut b.along, dt, 0.02)
+    let d = ovel.cards.step(mut b.word_across, dt, 0.02)
+    let e = ovel.cards.step(mut b.word_along, dt, 0.02)
+    let f = ovel.cards.step(mut b.down, dt, 0.004)
+    let g = ovel.cards.step(mut b.near, dt, 0.004)
+    b.stand(mut t)
+    moves || c || d || e || f || g || b.dip > 0.0
+}
+
+/// For a user who wants no motion: it stands at rest from now on and does not
+/// lean. A press still shows.
+pub fn MagneticButton.finish(mut b: MagneticButton, mut t: ovel.core.Tree) {
+    b.still = true
+    b.on_leave()
+    ovel.launch.settle(mut b.across)
+    ovel.launch.settle(mut b.along)
+    ovel.launch.settle(mut b.word_across)
+    ovel.launch.settle(mut b.word_along)
+    ovel.launch.settle(mut b.near)
+    ovel.launch.settle(mut b.down)
+    b.stand(mut t)
+}
+
+fn MagneticButton.stand(b: MagneticButton, mut t: ovel.core.Tree) {
+    let (dx, dy) = (b.across.value, b.along.value)
+    let down = b.down.value
+    let (sx, sy) = (0.5 * b.w * GIVE * down, 0.5 * b.h * GIVE * down)
+    let _ = t.set_rect(b.body, b.x + dx + sx, b.y + dy + sy, b.w - 2.0 * sx, b.h - 2.0 * sy)
+    t.set_bg(b.body, mix(b.fill, b.press_fill, down))
+    // It comes up off the page as the pointer nears, and back down under it.
+    let lift = unit(b.near.value) * (1.0 - unit(down))
+    let _ = t.set_rect(b.shade, b.x + 3.0 + 0.6 * dx, b.y + 8.0 + 0.6 * dy + 2.5 * lift, std.f32.max(b.w - 6.0, 0.0), b.h)
+    t.set_bg(b.shade, faded(b.shadow, 0.75 + 0.25 * lift - 0.35 * unit(down)))
+    t.move_to(b.words, b.tx + b.word_across.value, b.ty + b.word_along.value)
+}

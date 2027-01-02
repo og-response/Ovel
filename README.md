@@ -178,10 +178,10 @@ Without a window the library alone is enough, and it can be a git dependency: `o
 | [`src/core/`](src/core) | the tree, layout, input, themes, the host without a window |
 | [`src/text/`](src/text) | fonts, TrueType, wrapping and editing, icons |
 | [`src/render/`](src/render) | instances, damage, the CPU rasterizer, the glyph atlas, paths, images, PNG, glass, depth |
-| [`src/widgets/`](src/widgets) | buttons, fields, pickers, menus, lists, tables, dialogs, sidebar, dock, files and signatures |
-| [`src/content/`](src/content) | charts, dashboard, chat, Markdown, editors of text and code, diff, assistant, sheet, week, board, cards with links, pictures |
+| [`src/widgets/`](src/widgets) | buttons, fields, pickers, menus, lists, tables, dialogs, sidebar, dock, files and signatures, ranges of days, notices |
+| [`src/content/`](src/content) | charts, dashboard, chat, Markdown, editors of text and code, diff, assistant, sheet, week, board, cards with links, pictures, a terminal, a showcase grid, radar, funnel and treemap |
 | [`src/ledger/`](src/ledger) | an app about money: figures, tiles, bars and rings against time, a keypad |
-| [`src/effects/`](src/effects) | moving backgrounds, cards in depth, living text, player, map, a tour |
+| [`src/effects/`](src/effects) | moving backgrounds, cards in depth, living text, player, map, a tour, light round borders, beams, a globe |
 | [`src/demo/`](src/demo) | whole scenes the tests and the benchmarks run |
 | [`tests/`](tests) | the tests, one file for each part |
 | [`window/`](window) | a window on Windows, macOS and Linux, one C file for each |

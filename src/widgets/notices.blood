@@ -1,0 +1,1366 @@
+/// Ovel Notices — what an app has to tell: a stream of cards that arrive one
+/// by one and push the older ones down, and a bell with a panel that keeps
+/// them until they are dealt with. Neither knows the time: the app writes on
+/// each notice when it was, and is told what the user did.
+namespace ovel.notices
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+/// Names no notice.
+pub const NONE: u64 = 18446744073709551615u64
+/// Small text: times, second lines, days.
+const SMALL: f32 = 0.82
+/// No text here needs more bytes: a longer one is cut before it is measured.
+const MOST_BYTES: u64 = 512u64
+
+/// Item `i` of `v`, taken out; `.None` past the end.
+fn taken<T>(mut v: Vec<T>, i: u64) -> Option<T> {
+    try { .Some(v.remove(i)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// One thing to tell. `when` is written as it is; `tint` is the color of its
+/// icon's tile, 0 for the theme's accent.
+pub struct Notice {
+    pub title: str
+    pub body: str
+    pub when: str = ""
+    pub icon: u32 = 57358u32
+    pub tint: u32 = 0u32
+}
+
+fn copy_of(n: Notice) -> Notice { Notice { title: n.title.clone(), body: n.body.clone(), when: n.when.clone(), icon: n.icon, tint: n.tint } }
+
+/// `v` from `lo` to `hi`; not a number becomes `lo`.
+fn within(v: f32, lo: f32, hi: f32) -> f32 { if v > lo { std.f32.min(v, hi) } else { lo } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (within(k, 0.0, 1.0) * 255.0 + 0.5).to_u32()) }
+
+fn faded(c: u32, k: f32) -> u32 { ovel.display.with_alpha(c, ((c & 255u32).to_f32() * within(k, 0.0, 1.0) + 0.5).to_u32()) }
+
+fn width(t: ovel.core.Tree, f: u64, k: f32, s: str) -> f32 { t.fonts[t.face(f)].box_w_at(s, k) }
+
+fn line_h(t: ovel.core.Tree, f: u64, k: f32) -> f32 { t.fonts[t.face(f)].box_h_at(1u64, k) }
+
+/// `s` on one line no wider than `w`, with an ellipsis where it is cut.
+fn fitted(t: ovel.core.Tree, f: u64, k: f32, s: str, w: f32) -> str {
+    let b: [u8] = s
+    let flat = Vec.with_capacity<u8>(std.num.min(b.len(), MOST_BYTES))
+    for i in 0..std.num.min(b.len(), MOST_BYTES) { flat.push(if b[i] < 32u8 { 32u8 } else { b[i] }) }
+    if b.len() <= MOST_BYTES {
+        let all = std.text.from_utf8_lossy(flat)
+        if width(t, f, k, all) <= w { return all }
+    }
+    // A longer beginning is never narrower, so halving finds the longest.
+    let (lo, hi) = (0u64, flat.len())
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if width(t, f, k, cut(flat, mid)) <= w { lo = mid } else { hi = mid - 1u64 }
+    }
+    if lo == 0u64 { "" } else { cut(flat, lo) }
+}
+
+/// The first `n` bytes of `b`, never inside a character, and an ellipsis.
+fn cut(b: [u8], n: u64) -> str {
+    let end = n
+    while end > 0u64 && end < b.len() && (b[end] & 192u8) == 128u8 { end = end - 1u64 }
+    while end > 0u64 && b[end - 1u64] == 32u8 { end = end - 1u64 }
+    let out = Vec.with_capacity<u8>(end + 3u64)
+    for i in 0..end { out.push(b[i]) }
+    let dots: [u8] = "\u{2026}"
+    for c in dots { out.push(c) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A line of text in font `f` at `k` times its size, its box at (`x`, `y`)
+/// and `w` wide. It is empty until `write`.
+fn words(mut t: ovel.core.Tree, parent: u32, layer: u16, f: u64, k: f32, x: f32, y: f32, w: f32, ink: u32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_TEXT, layer, x, y, w, line_h(t, f, k), 0u32, ink)
+    t.set_face(id, f)
+    t.set_text_size(id, k)
+    id
+}
+
+/// Write `s` in a node from `words`, cut to `w`; and how wide it then is.
+fn write(mut t: ovel.core.Tree, id: u32, s: str, w: f32) -> f32 {
+    let i = id.to_u64()
+    let f = t.font_of(i)
+    let k = t.text_size(i)
+    let shown = fitted(t, f, k, s, w)
+    let wide = width(t, f, k, shown)
+    let _ = t.set_rect(id, t.x[i], t.y[i], wide, t.h[i])
+    t.set_text(id, shown)
+    wide
+}
+
+fn box_at(mut t: ovel.core.Tree, parent: u32, layer: u16, x: f32, y: f32, w: f32, h: f32, fill: u32, radius: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, fill, 0u32)
+    t.set_radius(id, radius)
+    id
+}
+
+/// A soft shadow under a rect, falling a little.
+fn soft(mut t: ovel.core.Tree, parent: u32, layer: u16, ink: u32, x: f32, y: f32, w: f32, h: f32, reach: f32) -> u32 {
+    let id = t.add_node(parent, ovel.core.KIND_BOX, layer, x - reach, y - reach + 0.4 * reach, w + 2.0 * reach, h + 2.0 * reach, ink, ink)
+    t.set_soft(id, 2.0 * reach)
+    id
+}
+
+/// The tile of a notice's icon and the ink on it, for a card of fill `card`.
+fn tile_pair(theme: ovel.visual.Theme, card: u32, tint: u32) -> (u32, u32) {
+    let c = if tint == 0u32 { theme.level() } else { tint | 255u32 }
+    // On a light card a pale color alone is hard to see: a little of the text's.
+    let ink = if theme.is_dark() { c } else { mix(c, theme.text, 0.22) }
+    (mix(card | 255u32, c, 0.17), ink)
+}
+
+// ------------------------------------------------------------------ stream
+
+/// How tall a card of the stream is.
+pub const CARD_H: f32 = 34.0
+const GAP: f32 = 5.0
+/// How much smaller and fainter each older card is.
+const SHRINK: f32 = 0.045
+const FADES: [f32; 4] = [1.0, 0.9, 0.72, 0.5]
+/// A burst arrives one card in this long.
+const STAGGER_S: f32 = 0.55
+/// How long a card stays unless the app says otherwise.
+const STAY_S: f32 = 7.0
+/// Notices that wait for their turn, at most: the oldest gives way.
+const MOST_WAITING: u64 = 16u64
+const GLINT_S: f32 = 1.4
+/// How far a card's shadow reaches.
+const SHADE: f32 = 6.0
+
+const FREE: u8 = 0u8
+const LIVE: u8 = 1u8
+const LEAVING: u8 = 2u8
+
+@derive(Copy)
+struct Card {
+    root: u32
+    shade: u32
+    face: u32
+    glint: u32
+    tile: u32
+    icon: u32
+    title: u32
+    when: u32
+    body: u32
+    close: u32
+    cross: u32
+    id: u64
+    state: u8
+    ink: u32
+    age: f32
+    lit: f32
+    /// Where its top belongs under the top of the stream, and how old it looks.
+    top: ovel.visual.Spring
+    rank: ovel.visual.Spring
+    /// 0 as it arrives, 1 when it has landed.
+    land: ovel.visual.Spring
+    slide: ovel.visual.Spring
+    there: ovel.motion.Glide
+}
+
+/// Cards that arrive at the top one by one. The older ones move down, shrink,
+/// fade and at last leave. Nothing moves or leaves while the pointer or the
+/// focus is on them.
+pub struct NotificationStream {
+    node: u32
+    cards: Vec<Card>
+    /// The cards that are there, the newest first, as places in `cards`.
+    order: Vec<u64>
+    waiting: Vec<(u64, Notice)>
+    next_id: u64
+    wait: f32
+    stay: f32
+    most: u64
+    x: f32
+    y: f32
+    w: f32
+    /// The card under the pointer and the one with the focus, as places.
+    over: u64
+    held: u64
+    opened: u64
+    theme: ovel.visual.Theme
+}
+
+/// A stream `w` wide in a room `h` high: as many cards as fit, four at most.
+pub fn notification_stream(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> NotificationStream {
+    let lifted = theme.lifted()
+    let wide = within(w, 80.0, 4000.0)
+    let most: u64 = 1u64
+    while most < 4u64 && top_of(most + 1u64) - GAP <= h { most = most + 1u64 }
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, wide, std.f32.max(h, CARD_H), 0u32, lifted.text)
+    let s = NotificationStream { node, cards: Vec.with_capacity<Card>(most + 2u64), order: Vec.with_capacity<u64>(most + 2u64), waiting: Vec.new<(u64, Notice)>(), next_id: 0u64, wait: 0.0, stay: STAY_S, most, x, y, w: wide, over: NONE, held: NONE, opened: NONE, theme: lifted }
+    // Two more than are seen: those that are on their way out.
+    for _ in 0..most + 2u64 { s.cards.push(card(mut t, node, layer, lifted, x, y, wide)) }
+    s
+}
+
+/// The top of the card at rank `r`, under the top of the stream.
+fn top_of(r: u64) -> f32 {
+    let at: f32 = 0.0
+    for k in 0..r { at = at + CARD_H * (1.0 - SHRINK * k.to_f32()) + GAP }
+    at
+}
+
+fn card(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32) -> Card {
+    let radius = std.f32.min(theme.card_corner(7.0), 0.5 * CARD_H)
+    let root = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, CARD_H, 0u32, theme.text)
+    let shade = soft(mut t, root, layer, theme.over_shadow(theme.shadow), x, y, w, CARD_H, SHADE)
+    let face = box_at(mut t, root, layer, x, y, w, CARD_H, theme.over(theme.surface), radius)
+    t.set_edge(face, theme.edge())
+    t.set_sheen(face, theme.sheen)
+    // A thread of the notice's color on the top edge, while it is new.
+    let glint = box_at(mut t, root, layer, x + 0.3 * w, y, 0.4 * w, 0.75, 0u32, 0.0)
+    let tile = box_at(mut t, root, layer, x + 7.0, y + 8.0, 18.0, 18.0, theme.surface_alt, std.f32.min(0.8 * radius, 6.0))
+    let icon = ovel.display.smooth_icon(mut t, root, layer, ovel.icons.BELL, x + 11.0, y + 12.0, 10.0, theme.text)
+    let title = words(mut t, root, layer, ovel.core.FONT_STRONG, 1.0, x + 30.0, y + 5.0, 0.0, theme.text)
+    let when = words(mut t, root, layer, ovel.core.FONT_UI, SMALL, x + w - 8.0, y + 6.5, 0.0, theme.text_muted)
+    let body = words(mut t, root, layer, ovel.core.FONT_UI, SMALL, x + 30.0, y + 18.5, 0.0, theme.text_muted)
+    let close = box_at(mut t, root, layer, x + w - 17.0, y + 4.0, 13.0, 13.0, theme.surface_alt, 6.5)
+    let cross = ovel.display.smooth_icon(mut t, close, layer, ovel.icons.CLOSE, x + w - 13.75, y + 7.25, 6.5, theme.text)
+    t.set_visible(close, false)
+    t.set_visible(root, false)
+    let still = ovel.cards.spring(0.0, 0.42, 0.16)
+    Card { root, shade, face, glint, tile, icon, title, when, body, close, cross, id: NONE, state: FREE, ink: 0u32, age: 0.0, lit: GLINT_S, top: still, rank: still, land: ovel.cards.spring(1.0, 0.4, 0.22), slide: ovel.cards.spring(0.0, 0.34, 0.0), there: ovel.motion.glide(0.0, 0.3) }
+}
+
+/// How long a card stays, in seconds; 0 or less keeps it until newer ones
+/// push it out.
+pub fn NotificationStream.set_stay(mut s: NotificationStream, seconds: f32) {
+    s.stay = within(seconds, 0.0, 86400.0)
+}
+
+/// Put a notice in line, and its number. It arrives at a later `tick`, each a
+/// short while after the one before it.
+pub fn NotificationStream.push(mut s: NotificationStream, n: Notice) -> u64 {
+    if s.waiting.len() >= MOST_WAITING { let _ = taken(mut s.waiting, 0u64) }
+    let id = s.next_id
+    s.next_id = id + 1u64
+    s.waiting.push((id, copy_of(n)))
+    id
+}
+
+/// How many cards are in the stream now, and how many wait for their turn.
+pub fn NotificationStream.count(s: NotificationStream) -> u64 { s.order.len() }
+pub fn NotificationStream.waiting_count(s: NotificationStream) -> u64 { s.waiting.len() }
+
+/// The number of the card at rank `r`, 0 the newest; `NONE` past the end.
+pub fn NotificationStream.id_at(s: NotificationStream, r: u64) -> u64 { if r < s.order.len() { s.cards[s.order[r]].id } else { NONE } }
+
+/// The node of the card `id` that takes the focus, or `NO_NODE`.
+pub fn NotificationStream.node_of(s: NotificationStream, id: u64) -> u32 {
+    for i in s.order { if s.cards[i].id == id { return s.cards[i].face } }
+    NO_NODE
+}
+
+/// True while the pointer or the focus is on a card: then no card arrives,
+/// grows older or leaves.
+pub fn NotificationStream.is_paused(s: NotificationStream) -> bool { s.over != NONE || s.held != NONE }
+
+/// The number of the card that the user opened, once.
+pub fn NotificationStream.take_opened(mut s: NotificationStream) -> Option<u64> {
+    if s.opened == NONE { return .None }
+    let id = s.opened
+    s.opened = NONE
+    .Some(id)
+}
+
+fn NotificationStream.arrive(mut s: NotificationStream, mut t: ovel.core.Tree, id: u64, n: Notice) {
+    // A free card, else the one that has all but gone.
+    let i: u64 = NONE
+    for k in 0..s.cards.len() {
+        if s.cards[k].state == FREE { i = k
+            break }
+        if s.cards[k].state == LEAVING && (i == NONE || s.cards[k].there.at < s.cards[i].there.at) { i = k }
+    }
+    if i == NONE { return }
+    let c = s.cards[i]
+    let (tile, ink) = tile_pair(s.theme, s.theme.over(s.theme.surface), n.tint)
+    t.set_bg(c.tile, tile)
+    t.set_fg(c.icon, ink)
+    ovel.display.set_smooth_icon(mut t, c.icon, n.icon)
+    // Lines are cut to fit the narrowest card that is seen.
+    let least = s.w * (1.0 - SHRINK * (s.most - 1u64).to_f32())
+    let wide = write(mut t, c.when, n.when, 0.3 * s.w)
+    let _ = write(mut t, c.title, n.title, least - 30.0 - std.f32.max(wide + 13.0, 20.0))
+    let _ = write(mut t, c.body, n.body, least - 38.0)
+    c.id = id
+    c.state = LIVE
+    c.ink = ink
+    c.age = 0.0
+    c.lit = 0.0
+    c.top.value = -9.0
+    c.top.velocity = 0.0
+    c.rank.value = 0.0
+    c.rank.velocity = 0.0
+    c.land.value = 0.0
+    c.land.velocity = 0.0
+    c.land.target = 1.0
+    c.slide.value = 0.0
+    c.slide.velocity = 0.0
+    c.slide.target = 0.0
+    c.there.jump(0.0)
+    s.cards[i] = c
+    t.set_visible(c.root, true)
+    t.set_visible(c.close, false)
+    t.set_visible(c.when, true)
+    s.order.insert(0u64, i) ?? ()
+    if s.order.len() > s.most {
+        if taken(mut s.order, s.most) is .Some(last) { s.leave(last) }
+    }
+    s.aim(mut t)
+    s.stand(mut t, i)
+    s.restack(mut t)
+}
+
+/// Paint the cards from the oldest to the newest, so that a card that arrives
+/// lies over those that it pushes down.
+fn NotificationStream.restack(s: NotificationStream, mut t: ovel.core.Tree) {
+    let all = Vec.with_capacity<u32>(s.cards.len() * 11u64)
+    for i in 0..s.cards.len() { if s.cards[i].state != LIVE { s.cards[i].nodes_into(mut all) } }
+    let r = s.order.len()
+    while r > 0u64 {
+        r = r - 1u64
+        s.cards[s.order[r]].nodes_into(mut all)
+    }
+    t.restack(all)
+}
+
+fn Card.nodes_into(c: Card, mut all: Vec<u32>) {
+    for id in [c.root, c.shade, c.face, c.glint, c.tile, c.icon, c.title, c.when, c.body, c.close, c.cross] { all.push(id) }
+}
+
+/// Send every card towards where its rank puts it.
+fn NotificationStream.aim(mut s: NotificationStream, mut t: ovel.core.Tree) {
+    for r in 0..s.order.len() {
+        let i = s.order[r]
+        let c = s.cards[i]
+        c.top.set_target(top_of(r))
+        c.rank.set_target(r.to_f32())
+        c.there.go(FADES[std.num.min(r, 3u64)])
+        s.cards[i] = c
+    }
+    s.roving(mut t)
+}
+
+/// One card takes the Tab key: the focused one, else the newest.
+fn NotificationStream.roving(s: NotificationStream, mut t: ovel.core.Tree) {
+    let lead = if s.held != NONE && s.cards[s.held].state == LIVE { s.held } else if s.order.is_empty() { NONE } else { s.order[0u64] }
+    for i in 0..s.cards.len() { t.set_focusable(s.cards[i].face, i == lead) }
+}
+
+/// The card in place `i` is on its way out. It is not in `order` any more.
+fn NotificationStream.leave(mut s: NotificationStream, i: u64) {
+    let c = s.cards[i]
+    c.state = LEAVING
+    c.there.go(0.0)
+    c.rank.set_target(c.rank.target + 1.4)
+    c.top.set_target(c.top.target + 3.0)
+    s.cards[i] = c
+}
+
+/// Take the card `id` away, or the notice if it still waits.
+pub fn NotificationStream.dismiss(mut s: NotificationStream, mut t: ovel.core.Tree, id: u64) {
+    for k in 0..s.waiting.len() {
+        let (w, _) = s.waiting[k]
+        if w == id {
+            let _ = taken(mut s.waiting, k)
+            return
+        }
+    }
+    for r in 0..s.order.len() {
+        let i = s.order[r]
+        if s.cards[i].id != id { continue }
+        let _ = taken(mut s.order, r)
+        s.leave(i)
+        let c = s.cards[i]
+        c.slide.set_target(0.35 * s.w)
+        s.cards[i] = c
+        t.set_focusable(c.face, false)
+        s.aim(mut t)
+        return
+    }
+}
+
+/// Take all cards and all that waits away.
+pub fn NotificationStream.clear(mut s: NotificationStream, mut t: ovel.core.Tree) {
+    s.waiting.clear()
+    for i in s.order { s.leave(i) }
+    s.order.clear()
+    s.roving(mut t)
+}
+
+/// The place of the live card that node `on` is in, or `NONE`.
+fn NotificationStream.place_of(s: NotificationStream, t: ovel.core.Tree, on: u32) -> u64 {
+    for i in s.order { if ovel.cards.is_in(t, on, s.cards[i].root) { return i } }
+    NONE
+}
+
+/// The close button of the card that is pointed at or focused takes the
+/// place of its time.
+fn NotificationStream.mark(s: NotificationStream, mut t: ovel.core.Tree) {
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        if c.state != LIVE { continue }
+        let on = i == s.over || i == s.held
+        t.set_visible(c.close, on)
+        t.set_visible(c.when, !on)
+        t.set_edge(c.face, if i == s.held { s.theme.level() } else { s.theme.edge() })
+    }
+}
+
+/// The pointer is over node `on`: over a card it holds the stream still.
+pub fn NotificationStream.on_hover(mut s: NotificationStream, mut t: ovel.core.Tree, on: u32) {
+    let i = s.place_of(t, on)
+    if i == s.over { return }
+    s.over = i
+    s.mark(mut t)
+}
+
+/// The focus went to node `on`.
+pub fn NotificationStream.on_focus(mut s: NotificationStream, mut t: ovel.core.Tree, on: u32) {
+    let i = s.place_of(t, on)
+    if i == s.held { return }
+    s.held = i
+    s.roving(mut t)
+    s.mark(mut t)
+}
+
+/// A click on a card opens it; on its cross it takes it away.
+pub fn NotificationStream.on_click(mut s: NotificationStream, mut t: ovel.core.Tree, node: u32) -> bool {
+    let i = s.place_of(t, node)
+    if i == NONE { return false }
+    let c = s.cards[i]
+    if ovel.cards.is_in(t, node, c.close) {
+        s.over = NONE
+        s.dismiss(mut t, c.id)
+    } else {
+        s.opened = c.id
+    }
+    true
+}
+
+/// On a focused card: Up and Down, Home and End go between cards, Enter opens
+/// it, Delete and Backspace take it away.
+pub fn NotificationStream.on_key(mut s: NotificationStream, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let n = s.order.len()
+    let r: u64 = 0u64
+    while r < n && s.cards[s.order[r]].face != st.focused { r = r + 1u64 }
+    if r == n { return false }
+    let to = r
+    if key == ovel.input.KEY_UP { to = if r == 0u64 { 0u64 } else { r - 1u64 } }
+    else if key == ovel.input.KEY_DOWN { to = std.num.min(r + 1u64, n - 1u64) }
+    else if key == ovel.input.KEY_HOME { to = 0u64 }
+    else if key == ovel.input.KEY_END { to = n - 1u64 }
+    else if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        s.opened = s.cards[s.order[r]].id
+        return true
+    } else if key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE {
+        s.dismiss(mut t, s.cards[s.order[r]].id)
+        s.held = NONE
+        let next = if s.order.is_empty() { NO_NODE } else { s.cards[s.order[std.num.min(r, s.order.len() - 1u64)]].face }
+        st.focus(next)
+        s.on_focus(mut t, next)
+        return true
+    } else {
+        return false
+    }
+    let node = s.cards[s.order[to]].face
+    st.focus(node)
+    s.on_focus(mut t, node)
+    true
+}
+
+/// Lay card `i` as it is now. An older card is narrower and lower, and its
+/// lines close up; its letters keep their size, so none is drawn anew.
+fn NotificationStream.stand(s: NotificationStream, mut t: ovel.core.Tree, i: u64) {
+    let c = s.cards[i]
+    let k = within(1.0 - SHRINK * c.rank.value - 0.07 * (1.0 - c.land.value), 0.5, 1.1)
+    let (w, h) = (s.w * k, CARD_H * k)
+    let x = s.x + 0.5 * (s.w - w) + c.slide.value
+    let y = s.y + c.top.value
+    let _ = t.set_rect(c.root, x, y, w, h)
+    let _ = t.set_rect(c.shade, x - SHADE, y - SHADE + 0.4 * SHADE, w + 2.0 * SHADE, h + 2.0 * SHADE)
+    let _ = t.set_rect(c.face, x, y, w, h)
+    let _ = t.set_rect(c.glint, x + 0.3 * w, y, 0.4 * w, 0.75)
+    let _ = t.set_rect(c.tile, x + 7.0, y + 0.5 * (h - 18.0), 18.0, 18.0)
+    t.move_to(c.icon, x + 11.0, y + 0.5 * h - 5.0)
+    t.move_to(c.title, x + 30.0, y + 5.0 * k - 0.5 * (1.0 - k) * CARD_H * 0.2)
+    t.move_to(c.when, x + w - 8.0 - t.w[c.when.to_u64()], y + 6.5 * k - 0.5 * (1.0 - k) * CARD_H * 0.2)
+    t.move_to(c.body, x + 30.0, y + 18.5 * k - 0.5 * (1.0 - k) * CARD_H * 0.2)
+    t.move_to(c.close, x + w - 17.0, y + 4.0)
+    t.move_to(c.cross, x + w - 13.75, y + 7.25)
+    // It shows fast, before it has landed.
+    let there = if c.state == LIVE && c.rank.target == 0.0 { within(2.5 * c.land.value, 0.0, 1.0) } else { c.there.at }
+    t.set_opacity(c.root, there)
+    t.set_bg(c.glint, if c.lit >= GLINT_S { 0u32 } else { faded(c.ink, 0.65 * (1.0 - c.lit / GLINT_S)) })
+}
+
+/// Let `dt_s` pass. True while something moves or a card still has time to
+/// live; false, and nothing done, while the stream is not shown.
+pub fn NotificationStream.tick(mut s: NotificationStream, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !t.shown(s.node) { return false }
+    let dt = within(dt_s, 0.0, 0.25)
+    let paused = s.is_paused()
+    s.wait = std.f32.max(s.wait - dt, 0.0)
+    if !paused && s.wait == 0.0 && !s.waiting.is_empty() {
+        if taken(mut s.waiting, 0u64) is .Some(next) {
+            let (id, n) = next
+            s.arrive(mut t, id, n)
+            s.wait = STAGGER_S
+        }
+    }
+    if !paused && s.stay > 0.0 {
+        let gone = false
+        let r = s.order.len()
+        while r > 0u64 {
+            r = r - 1u64
+            let i = s.order[r]
+            let c = s.cards[i]
+            c.age = c.age + dt
+            s.cards[i] = c
+            if c.age >= s.stay {
+                let _ = taken(mut s.order, r)
+                s.leave(i)
+                gone = true
+            }
+        }
+        if gone { s.aim(mut t) }
+    }
+    let moves = false
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        if c.state == FREE { continue }
+        let a = ovel.cards.step(mut c.top, dt, 0.03)
+        let b = ovel.cards.step(mut c.rank, dt, 0.003)
+        let d = ovel.cards.step(mut c.land, dt, 0.002)
+        let e = ovel.cards.step(mut c.slide, dt, 0.03)
+        let f = c.there.step(dt)
+        let lights = c.lit < GLINT_S
+        c.lit = std.f32.min(c.lit + dt, GLINT_S)
+        let busy = a || b || d || e || f || lights
+        if c.state == LEAVING && c.there.rests() {
+            c.state = FREE
+            c.id = NONE
+            s.cards[i] = c
+            t.set_visible(c.root, false)
+            continue
+        }
+        s.cards[i] = c
+        if busy { s.stand(mut t, i) }
+        moves = moves || busy
+    }
+    moves || (!paused && (!s.waiting.is_empty() || (s.stay > 0.0 && !s.order.is_empty())))
+}
+
+/// Put all where it is going at once, for an app that shows no motion. What
+/// waits arrives now.
+pub fn NotificationStream.finish(mut s: NotificationStream, mut t: ovel.core.Tree) {
+    while !s.waiting.is_empty() {
+        if taken(mut s.waiting, 0u64) is .Some(next) {
+            let (id, n) = next
+            s.arrive(mut t, id, n)
+        }
+    }
+    for i in 0..s.cards.len() {
+        let c = s.cards[i]
+        if c.state == FREE { continue }
+        c.top.value = c.top.target
+        c.top.velocity = 0.0
+        c.rank.value = c.rank.target
+        c.rank.velocity = 0.0
+        c.land.value = 1.0
+        c.land.velocity = 0.0
+        c.slide.value = c.slide.target
+        c.slide.velocity = 0.0
+        c.there.jump(c.there.goal)
+        c.lit = GLINT_S
+        if c.state == LEAVING {
+            c.state = FREE
+            c.id = NONE
+            t.set_visible(c.root, false)
+        }
+        s.cards[i] = c
+        if c.state == LIVE { s.stand(mut t, i) }
+    }
+}
+
+// ------------------------------------------------------------------ center
+
+/// How wide and high the bell is.
+pub const BELL_SIZE: f32 = 20.0
+/// Notices the panel keeps, at most: the oldest read one gives way.
+pub const MOST_KEPT: u64 = 24u64
+const HEAD_H: f32 = 22.0
+const DAY_H: f32 = 12.0
+const ROW_H: f32 = 27.0
+const ACT_H: f32 = 12.0
+const UNDO_S: f32 = 5.0
+/// A row that is pulled this far of its width goes.
+const SWIPE: f32 = 0.32
+
+/// A notice that the panel keeps. `day` heads it with those of the same day,
+/// so keep them next to each other; `action` and `other` are buttons on it,
+/// none when empty.
+pub struct Item {
+    pub notice: Notice
+    pub day: str
+    pub action: str = ""
+    pub other: str = ""
+    pub unread: bool = true
+}
+
+/// What the user did in the panel.
+@derive(Copy, Eq, Show)
+pub enum Told {
+    Opened(u64)
+    /// Button 0 is `action`, 1 is `other`.
+    Acted { id: u64, button: u64 }
+    Dismissed(u64)
+    Restored(u64)
+    AllRead
+    Shut
+}
+
+@derive(Copy)
+struct Row {
+    head: u32
+    root: u32
+    dot: u32
+    tile: u32
+    icon: u32
+    title: u32
+    when: u32
+    body: u32
+    act: u32
+    act_text: u32
+    alt: u32
+    alt_text: u32
+    close: u32
+    cross: u32
+    id: u64
+    used: bool
+    gone: bool
+    unread: bool
+    leads: bool
+    act_w: f32
+    alt_w: f32
+    when_w: f32
+    top: ovel.motion.Glide
+    pull: ovel.motion.Glide
+}
+
+/// A bell with a count of what is unread, and the panel that it opens.
+pub struct NotificationCenter {
+    bell: u32
+    bell_icon: u32
+    rim: u32
+    badge: u32
+    count: u32
+    panel: u32
+    shade: u32
+    back: u32
+    all: u32
+    all_text: u32
+    view: u32
+    layer: u16
+    rows: Vec<Row>
+    /// The rows that are there, the newest first, as places in `rows`.
+    order: Vec<u64>
+    empty: u32
+    bar: u32
+    undo: u32
+    fuse: u32
+    /// What was taken away and can come back: the last is the newest.
+    removed: Vec<u64>
+    told: Vec<Told>
+    next_id: u64
+    open: bool
+    show: ovel.visual.Spring
+    swing: ovel.visual.Spring
+    pop: ovel.visual.Spring
+    scroll: ovel.motion.Glide
+    scrolled: f32
+    tall: f32
+    undo_left: f32
+    /// The row under the pointer, the one with the focus, and the one pulled.
+    over: u64
+    held: u64
+    pulled: u64
+    bx: f32
+    by: f32
+    px: f32
+    py: f32
+    pw: f32
+    ph: f32
+    theme: ovel.visual.Theme
+}
+
+/// A bell at (`x`, `y`), and under it a panel `w` x `h` whose right edge is
+/// the bell's. Make it after what the panel covers.
+pub fn notification_center(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, h: f32) -> NotificationCenter {
+    let wide = within(w, 110.0, 4000.0)
+    let high = within(h, 80.0, 4000.0)
+    let bell = box_at(mut t, parent, layer, x, y, BELL_SIZE, BELL_SIZE, theme.surface_alt, std.f32.min(theme.card_corner(7.0), 10.0))
+    t.set_edge(bell, theme.edge())
+    t.set_focusable(bell, true)
+    let bell_icon = ovel.display.smooth_icon(mut t, bell, layer, ovel.icons.BELL, x + 4.5, y + 4.5, 11.0, theme.text)
+    let rim = box_at(mut t, bell, layer, x + 11.0, y - 4.0, 13.0, 11.0, theme.bg | 255u32, 5.5)
+    let (fill, ink) = (theme.level(), theme.ink_on(theme.level()))
+    let badge = box_at(mut t, rim, layer, x + 12.0, y - 3.0, 11.0, 9.0, fill, 4.5)
+    let count = words(mut t, rim, layer, ovel.core.FONT_STRONG, 0.68, x + 12.0, y - 3.0, 0.0, ink)
+    t.set_visible(rim, false)
+
+    let lifted = theme.lifted()
+    let px = std.f32.max(x + BELL_SIZE - wide, 0.0)
+    let py = y + BELL_SIZE + 5.0
+    let radius = std.f32.min(lifted.card_corner(8.0), 14.0)
+    let ground = lifted.over(lifted.surface) | 255u32
+    let panel = t.add_node(parent, ovel.core.KIND_BOX, layer, px, py, wide, high, 0u32, lifted.text)
+    let shade = soft(mut t, panel, layer, lifted.over_shadow(lifted.shadow), px, py, wide, high, 10.0)
+    let back = box_at(mut t, panel, layer, px, py, wide, high, ground, radius)
+    t.set_edge(back, lifted.edge())
+    t.set_sheen(back, lifted.sheen)
+    let title = words(mut t, panel, layer, ovel.core.FONT_STRONG, 1.0, px + 9.0, py + 6.0, 0.0, lifted.text)
+    let _ = write(mut t, title, "Notifications", wide - 18.0)
+    let aw = std.f32.min(width(t, ovel.core.FONT_UI, SMALL, "Mark all read") + 8.0, 0.5 * wide)
+    let all = box_at(mut t, panel, layer, px + wide - aw - 5.0, py + 5.0, aw, 13.0, 0u32, 4.0)
+    let all_text = words(mut t, all, layer, ovel.core.FONT_UI, SMALL, px + wide - aw - 1.0, py + 7.0, 0.0, lifted.text_muted)
+    let _ = write(mut t, all_text, "Mark all read", aw - 8.0)
+    let _ = box_at(mut t, panel, layer, px + 1.0, py + HEAD_H, wide - 2.0, 0.5, faded(lifted.text, 0.12), 0.0)
+    let view = box_at(mut t, panel, layer, px + 1.0, py + HEAD_H + 1.0, wide - 2.0, high - HEAD_H - 4.0, 0u32, 0.0)
+    let list = t.add_scroll_layer(view)
+
+    let c = NotificationCenter { bell, bell_icon, rim, badge, count, panel, shade, back, all, all_text, view, layer: list, rows: Vec.with_capacity<Row>(MOST_KEPT), order: Vec.with_capacity<u64>(MOST_KEPT), empty: NO_NODE, bar: NO_NODE, undo: NO_NODE, fuse: NO_NODE, removed: Vec.with_capacity<u64>(MOST_KEPT), told: Vec.new<Told>(), next_id: 0u64, open: false, show: ovel.cards.spring(0.0, 0.3, 0.12), swing: ovel.cards.spring(0.0, 0.3, 0.78), pop: ovel.cards.spring(1.0, 0.3, 0.55), scroll: ovel.motion.glide(0.0, 0.25), scrolled: 0.0, tall: 0.0, undo_left: 0.0, over: NONE, held: NONE, pulled: NONE, bx: x, by: y, px, py, pw: wide, ph: high, theme: lifted }
+    for _ in 0..MOST_KEPT { c.rows.push(row(mut t, view, list, lifted, px + 4.0, py + HEAD_H + 1.0, wide - 8.0, ground)) }
+
+    let cy = py + HEAD_H + 0.5 * (high - HEAD_H)
+    c.empty = t.add_node(panel, ovel.core.KIND_BOX, layer, px, py + HEAD_H, wide, high - HEAD_H, 0u32, lifted.text)
+    let _ = box_at(mut t, c.empty, layer, px + 0.5 * wide - 15.0, cy - 28.0, 30.0, 30.0, lifted.surface_alt, 15.0)
+    let _ = ovel.display.smooth_icon(mut t, c.empty, layer, ovel.icons.CHECK, px + 0.5 * wide - 7.0, cy - 20.0, 14.0, lifted.text_muted)
+    for (s, f, k, dy, ink) in [("All caught up", ovel.core.FONT_STRONG, 1.0f32, 8.0f32, lifted.text), ("New things show up here.", ovel.core.FONT_UI, SMALL, 20.0, lifted.text_muted)] {
+        let id = words(mut t, c.empty, layer, f, k, px, cy + dy, 0.0, ink)
+        let wide = write(mut t, id, s, wide - 10.0)
+        t.move_to(id, px + 0.5 * (wide - wide), cy + dy)
+    }
+
+    // The bar to undo with lies over the rows.
+    let (ux, uy, uw) = (px + 6.0, py + high - 22.0, wide - 12.0)
+    c.bar = box_at(mut t, panel, layer, ux, uy, uw, 17.0, mix(ground, lifted.text, 0.9), 5.0)
+    let word = words(mut t, c.bar, layer, ovel.core.FONT_UI, SMALL, ux + 7.0, uy + 4.0, 0.0, ground)
+    let _ = write(mut t, word, "Removed", 0.5 * uw)
+    c.undo = box_at(mut t, c.bar, layer, ux + uw - 30.0, uy + 2.5, 27.0, 12.0, 0u32, 3.5)
+    let back_word = words(mut t, c.undo, layer, ovel.core.FONT_STRONG, SMALL, ux + uw - 26.0, uy + 4.0, 0.0, ground)
+    let _ = write(mut t, back_word, "Undo", 21.0)
+    c.fuse = box_at(mut t, c.bar, layer, ux + 5.0, uy + 15.5, uw - 10.0, 0.75, faded(ground, 0.45), 0.0)
+    t.set_visible(c.bar, false)
+    t.set_visible(panel, false)
+    c.settle(mut t)
+    c
+}
+
+fn row(mut t: ovel.core.Tree, view: u32, layer: u16, theme: ovel.visual.Theme, x: f32, y: f32, w: f32, ground: u32) -> Row {
+    let head = words(mut t, view, layer, ovel.core.FONT_UI, SMALL, x + 5.0, y, 0.0, theme.text_muted)
+    let root = box_at(mut t, view, layer, x, y, w, ROW_H, ground, 6.0)
+    let dot = box_at(mut t, root, layer, x, y, 3.0, 3.0, theme.level(), 1.5)
+    let tile = box_at(mut t, root, layer, x, y, 16.0, 16.0, theme.surface_alt, 5.0)
+    let icon = ovel.display.smooth_icon(mut t, root, layer, ovel.icons.BELL, x, y, 9.0, theme.text)
+    let title = words(mut t, root, layer, ovel.core.FONT_STRONG, SMALL, x, y, 0.0, theme.text)
+    let when = words(mut t, root, layer, ovel.core.FONT_UI, SMALL, x, y, 0.0, theme.text_muted)
+    let body = words(mut t, root, layer, ovel.core.FONT_UI, SMALL, x, y, 0.0, theme.text_muted)
+    let (main, main_ink) = (theme.main_fill(), theme.main_ink())
+    let act = box_at(mut t, root, layer, x, y, 20.0, ACT_H, main, 4.0)
+    let act_text = words(mut t, act, layer, ovel.core.FONT_STRONG, SMALL, x, y, 0.0, main_ink)
+    let alt = box_at(mut t, root, layer, x, y, 20.0, ACT_H, theme.surface_alt, 4.0)
+    let alt_text = words(mut t, alt, layer, ovel.core.FONT_UI, SMALL, x, y, 0.0, theme.text)
+    let close = box_at(mut t, root, layer, x, y, 12.0, 12.0, theme.surface_alt, 6.0)
+    let cross = ovel.display.smooth_icon(mut t, close, layer, ovel.icons.CLOSE, x, y, 6.0, theme.text)
+    t.set_visible(head, false)
+    t.set_visible(root, false)
+    Row { head, root, dot, tile, icon, title, when, body, act, act_text, alt, alt_text, close, cross, id: NONE, used: false, gone: false, unread: false, leads: false, act_w: 0.0, alt_w: 0.0, when_w: 0.0, top: ovel.motion.glide(0.0, 0.26), pull: ovel.motion.glide(0.0, 0.24) }
+}
+
+fn Row.height(r: Row) -> f32 { if r.act_w > 0.0 || r.alt_w > 0.0 { ROW_H + ACT_H + 3.0 } else { ROW_H } }
+
+/// The place of notice `id`, or `NONE`.
+fn NotificationCenter.find(c: NotificationCenter, id: u64) -> u64 {
+    for i in c.order { if c.rows[i].id == id { return i } }
+    NONE
+}
+
+/// Put a notice at the top, and its number. When the panel is full, the
+/// oldest one that was read gives way, else the oldest.
+pub fn NotificationCenter.add(mut c: NotificationCenter, mut t: ovel.core.Tree, item: Item) -> u64 {
+    let i: u64 = NONE
+    for k in 0..c.rows.len() { if !c.rows[k].used || c.rows[k].gone { i = k
+        break } }
+    if i == NONE {
+        let r = c.order.len() - 1u64
+        let back = r + 1u64
+        while back > 0u64 {
+            back = back - 1u64
+            if !c.rows[c.order[back]].unread { r = back
+                break }
+        }
+        i = c.order[r]
+        let _ = taken(mut c.order, r)
+    }
+    // A slot that is taken again can no longer come back.
+    for k in 0..c.removed.len() { if c.removed[k] == i { let _ = taken(mut c.removed, k)
+            break } }
+    let id = c.next_id
+    c.next_id = id + 1u64
+    let r = c.rows[i]
+    let n = item.notice
+    let w = c.pw - 8.0
+    let (tile, ink) = tile_pair(c.theme, c.theme.over(c.theme.surface), n.tint)
+    t.set_bg(r.tile, tile)
+    t.set_fg(r.icon, ink)
+    ovel.display.set_smooth_icon(mut t, r.icon, n.icon)
+    let _ = write(mut t, r.head, item.day, w - 10.0)
+    r.when_w = write(mut t, r.when, n.when, 0.3 * w)
+    let _ = write(mut t, r.title, n.title, w - 28.0 - std.f32.max(r.when_w, 10.0) - 10.0)
+    let _ = write(mut t, r.body, n.body, w - 36.0)
+    let most = 0.5 * (w - 34.0)
+    r.act_w = if item.action.is_empty() { 0.0 } else { write(mut t, r.act_text, item.action, most - 10.0) + 10.0 }
+    r.alt_w = if item.other.is_empty() { 0.0 } else { write(mut t, r.alt_text, item.other, most - 10.0) + 10.0 }
+    r.id = id
+    r.used = true
+    r.gone = false
+    r.unread = item.unread
+    r.pull.jump(0.0)
+    r.top.jump(-r.height())
+    c.rows[i] = r
+    c.order.insert(0u64, i) ?? ()
+    // A new one rings the bell.
+    if item.unread {
+        c.swing.velocity = 260.0
+        c.pop.value = 1.45
+    }
+    c.arrange(mut t, !c.open)
+    c.badge_now(mut t)
+    id
+}
+
+/// Take notice `id` away; the bar at the foot can bring it back.
+pub fn NotificationCenter.dismiss(mut c: NotificationCenter, mut t: ovel.core.Tree, id: u64) {
+    let i = c.find(id)
+    if i == NONE { return }
+    for r in 0..c.order.len() { if c.order[r] == i { let _ = taken(mut c.order, r)
+            break } }
+    let one = c.rows[i]
+    one.gone = true
+    c.rows[i] = one
+    c.removed.push(i)
+    c.undo_left = UNDO_S
+    if c.over == i { c.over = NONE }
+    if c.held == i { c.held = NONE }
+    t.set_visible(one.root, false)
+    t.set_visible(one.head, false)
+    c.set_bar(mut t, true)
+    c.told.push(Told.Dismissed(id))
+    c.arrange(mut t, false)
+    c.badge_now(mut t)
+}
+
+/// Bring back what was taken away last, while its bar is there.
+pub fn NotificationCenter.take_back(mut c: NotificationCenter, mut t: ovel.core.Tree) -> bool {
+    if c.undo_left <= 0.0 { return false }
+    if c.removed.is_empty() { return false }
+    let i = c.removed[c.removed.len() - 1u64]
+    let _ = taken(mut c.removed, c.removed.len() - 1u64)
+    let one = c.rows[i]
+    one.gone = false
+    one.pull.jump(c.pw)
+    one.pull.go(0.0)
+    c.rows[i] = one
+    // It goes where it was: numbers only grow towards the top.
+    let r: u64 = 0u64
+    while r < c.order.len() && c.rows[c.order[r]].id > one.id { r = r + 1u64 }
+    c.order.insert(r, i) ?? ()
+    c.undo_left = if c.removed.is_empty() { 0.0 } else { UNDO_S }
+    c.set_bar(mut t, !c.removed.is_empty())
+    c.told.push(Told.Restored(one.id))
+    c.arrange(mut t, false)
+    c.badge_now(mut t)
+    true
+}
+
+/// Mark all as read.
+pub fn NotificationCenter.read_all(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    if c.unread() == 0u64 { return }
+    for i in c.order {
+        let one = c.rows[i]
+        one.unread = false
+        c.rows[i] = one
+        c.paint(mut t, i)
+    }
+    c.told.push(Told.AllRead)
+    c.badge_now(mut t)
+}
+
+pub fn NotificationCenter.unread(c: NotificationCenter) -> u64 {
+    let n: u64 = 0u64
+    for i in c.order { if c.rows[i].unread { n = n + 1u64 } }
+    n
+}
+
+pub fn NotificationCenter.count(c: NotificationCenter) -> u64 { c.order.len() }
+pub fn NotificationCenter.is_open(c: NotificationCenter) -> bool { c.open }
+pub fn NotificationCenter.bell_node(c: NotificationCenter) -> u32 { c.bell }
+
+/// The node of notice `id` that takes the focus, or `NO_NODE`.
+pub fn NotificationCenter.node_of(c: NotificationCenter, id: u64) -> u32 {
+    let i = c.find(id)
+    if i == NONE { NO_NODE } else { c.rows[i].root }
+}
+
+/// What the user did, one thing a call, the oldest first.
+pub fn NotificationCenter.take_told(mut c: NotificationCenter) -> Option<Told> {
+    taken(mut c.told, 0u64)
+}
+
+fn NotificationCenter.badge_now(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    let n = c.unread()
+    t.set_visible(c.rim, n > 0u64)
+    if n > 0u64 {
+        let s = if n > 99u64 { "99+" } else { "${n}" }
+        let _ = write(mut t, c.count, s, 40.0)
+        c.stand_badge(mut t)
+    }
+    t.set_fg(c.all_text, if n > 0u64 { c.theme.text } else { faded(c.theme.text_muted, 0.6) })
+}
+
+/// The badge about the bell's top right corner, as large as `pop` has it.
+fn NotificationCenter.stand_badge(c: NotificationCenter, mut t: ovel.core.Tree) {
+    let cw = t.w[c.count.to_u64()]
+    let h: f32 = 9.0
+    let w = std.f32.max(cw + 4.0, h)
+    let k = within(c.pop.value, 0.2, 2.0)
+    let (cx, cy) = (c.bx + BELL_SIZE - 2.0, c.by + 2.0)
+    let _ = t.set_rect(c.rim, cx - 0.5 * w * k - 1.0, cy - 0.5 * h * k - 1.0, w * k + 2.0, h * k + 2.0)
+    t.set_radius(c.rim, 0.5 * (h * k + 2.0))
+    let _ = t.set_rect(c.badge, cx - 0.5 * w * k, cy - 0.5 * h * k, w * k, h * k)
+    t.set_radius(c.badge, 0.5 * h * k)
+    t.move_to(c.count, cx - 0.5 * cw, cy - 0.5 * t.h[c.count.to_u64()])
+}
+
+/// Show or hide the bar to undo with. The list ends above it, so that no row
+/// is seen in part under it.
+fn NotificationCenter.set_bar(c: NotificationCenter, mut t: ovel.core.Tree, on: bool) {
+    t.set_visible(c.bar, on)
+    c.stand_panel(mut t)
+}
+
+/// Where each row belongs; glide there, or be there at once.
+fn NotificationCenter.arrange(mut c: NotificationCenter, mut t: ovel.core.Tree, at_once: bool) {
+    let at: f32 = 2.0
+    let day = NO_NODE
+    for i in c.order {
+        let one = c.rows[i]
+        one.leads = day == NO_NODE || t.text_str(day) != t.text_str(one.head)
+        day = one.head
+        if one.leads { at = at + DAY_H }
+        if at_once { one.top.jump(at) } else { one.top.go(at) }
+        c.rows[i] = one
+        t.set_visible(one.root, true)
+        t.set_visible(one.head, one.leads)
+        at = at + one.height() + 1.0
+    }
+    c.tall = at + 2.0
+    t.set_visible(c.empty, c.order.is_empty())
+    if c.scroll.goal > c.most_scroll(t) { c.scroll.go(c.most_scroll(t)) }
+    for i in c.order {
+        c.place(mut t, i)
+        c.paint(mut t, i)
+    }
+    c.roving(mut t)
+}
+
+/// Lay every node of row `i`.
+fn NotificationCenter.place(c: NotificationCenter, mut t: ovel.core.Tree, i: u64) {
+    let r = c.rows[i]
+    let (x0, w) = (c.px + 4.0, c.pw - 8.0)
+    let y = c.py + HEAD_H + 1.0 + r.top.at
+    let x = x0 + r.pull.at
+    let _ = t.set_rect(r.root, x, y, w, r.height())
+    t.set_opacity(r.root, 1.0 - within(std.f32.abs(r.pull.at) / w, 0.0, 1.0))
+    t.move_to(r.head, x0 + 5.0, y - DAY_H + 1.0)
+    t.move_to(r.dot, x + 2.5, y + 12.0)
+    t.move_to(r.tile, x + 8.0, y + 5.5)
+    t.move_to(r.icon, x + 11.5, y + 9.0)
+    t.move_to(r.title, x + 28.0, y + 3.5)
+    t.move_to(r.when, x + w - 5.0 - r.when_w, y + 3.5)
+    t.move_to(r.body, x + 28.0, y + 14.0)
+    let ax = x + 28.0
+    if r.act_w > 0.0 {
+        let _ = t.set_rect(r.act, ax, y + ROW_H, r.act_w, ACT_H)
+        t.move_to(r.act_text, ax + 5.0, y + ROW_H + 1.5)
+        ax = ax + r.act_w + 4.0
+    }
+    if r.alt_w > 0.0 {
+        let _ = t.set_rect(r.alt, ax, y + ROW_H, r.alt_w, ACT_H)
+        t.move_to(r.alt_text, ax + 5.0, y + ROW_H + 1.5)
+    }
+    t.move_to(r.close, x + w - 16.0, y + 2.5)
+    t.move_to(r.cross, x + w - 13.0, y + 5.5)
+}
+
+/// The looks of row `i`: read or not, pointed at or not.
+fn NotificationCenter.paint(c: NotificationCenter, mut t: ovel.core.Tree, i: u64) {
+    let r = c.rows[i]
+    let on = i == c.over || i == c.held || i == c.pulled
+    let ground = c.theme.over(c.theme.surface) | 255u32
+    t.set_bg(r.root, if on { mix(ground, c.theme.text, 0.07) } else if r.unread { mix(ground, c.theme.text, 0.03) } else { ground })
+    t.set_edge(r.root, if i == c.held { c.theme.level() } else { 0u32 })
+    t.set_visible(r.dot, r.unread)
+    t.set_fg(r.title, if r.unread { c.theme.text } else { mix(c.theme.text_muted, c.theme.text, 0.35) })
+    t.set_visible(r.close, on)
+    t.set_visible(r.when, !on)
+    t.set_visible(r.act, r.act_w > 0.0)
+    t.set_visible(r.alt, r.alt_w > 0.0)
+}
+
+/// Tab stops at one row and its buttons: the focused one, else the first.
+/// While the panel is shut it stops at none of what is in it.
+fn NotificationCenter.roving(c: NotificationCenter, mut t: ovel.core.Tree) {
+    let lead = if !c.open || c.order.is_empty() { NONE } else if c.held != NONE { c.held } else { c.order[0u64] }
+    for i in 0..c.rows.len() {
+        let r = c.rows[i]
+        for id in [r.root, r.act, r.alt] { t.set_focusable(id, i == lead) }
+    }
+    t.set_focusable(c.all, c.open && c.unread() > 0u64)
+    t.set_focusable(c.undo, c.open && !c.removed.is_empty())
+}
+
+fn NotificationCenter.most_scroll(c: NotificationCenter, t: ovel.core.Tree) -> f32 { std.f32.max(c.tall - t.h[c.view.to_u64()], 0.0) }
+
+fn NotificationCenter.place_scroll(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    let y = (within(c.scroll.at, 0.0, c.most_scroll(t)) * t.zoom).round() / t.zoom
+    if y != c.scrolled { t.scroll_layer(c.layer, 0.0, y - c.scrolled) }
+    c.scrolled = y
+}
+
+/// Scroll as far as it takes to see row `i` whole.
+fn NotificationCenter.reveal(mut c: NotificationCenter, t: ovel.core.Tree, i: u64) {
+    let r = c.rows[i]
+    let h = t.h[c.view.to_u64()]
+    let a = r.top.goal - (if r.leads { DAY_H } else { 0.0 }) - 2.0
+    let b = r.top.goal + r.height() + 2.0
+    let at = c.scroll.goal
+    if b > at + h { at = b - h }
+    if a < at { at = a }
+    c.scroll.go(within(at, 0.0, c.most_scroll(t)))
+}
+
+/// Open or shut the panel.
+pub fn NotificationCenter.set_open(mut c: NotificationCenter, mut t: ovel.core.Tree, on: bool) {
+    if on == c.open { return }
+    c.open = on
+    c.show.set_target(if on { 1.0 } else { 0.0 })
+    if on {
+        c.scroll.jump(0.0)
+        c.place_scroll(mut t)
+        t.set_visible(c.panel, true)
+    } else {
+        c.over = NONE
+        c.held = NONE
+        c.told.push(Told.Shut)
+    }
+    c.stand_panel(mut t)
+    for i in c.order { c.paint(mut t, i) }
+    c.roving(mut t)
+}
+
+/// The panel as far open as it is: it unrolls from under the bell as it
+/// comes into sight.
+fn NotificationCenter.stand_panel(c: NotificationCenter, mut t: ovel.core.Tree) {
+    let p = within(c.show.value, 0.0, 1.0)
+    let h = c.ph * (0.8 + 0.2 * c.show.value)
+    let _ = t.set_rect(c.panel, c.px, c.py, c.pw, h)
+    let _ = t.set_rect(c.shade, c.px - 10.0, c.py - 6.0, c.pw + 20.0, h + 20.0)
+    let _ = t.set_rect(c.back, c.px, c.py, c.pw, h)
+    let v = c.view.to_u64()
+    let under: f32 = if t.shown(c.bar) { 25.0 } else { 4.0 }
+    let _ = t.set_rect(c.view, t.x[v], t.y[v], t.w[v], std.f32.max(h - HEAD_H - under, 0.0))
+    t.set_opacity(c.panel, p)
+}
+
+/// The row that node `on` is in, or `NONE`.
+fn NotificationCenter.row_of(c: NotificationCenter, t: ovel.core.Tree, on: u32) -> u64 {
+    for i in c.order { if ovel.cards.is_in(t, on, c.rows[i].root) { return i } }
+    NONE
+}
+
+pub fn NotificationCenter.on_hover(mut c: NotificationCenter, mut t: ovel.core.Tree, on: u32) {
+    let i = if c.open { c.row_of(t, on) } else { NONE }
+    if i == c.over { return }
+    let was = c.over
+    c.over = i
+    for k in [was, i] { if k != NONE && !c.rows[k].gone { c.paint(mut t, k) } }
+}
+
+/// The focus went to node `on`.
+pub fn NotificationCenter.on_focus(mut c: NotificationCenter, mut t: ovel.core.Tree, on: u32) {
+    t.set_edge(c.bell, if on == c.bell { c.theme.level() } else { c.theme.edge() })
+    t.set_edge(c.all, if on == c.all { c.theme.level() } else { 0u32 })
+    t.set_edge(c.undo, if on == c.undo { c.theme.level() } else { 0u32 })
+    let i = if c.open { c.row_of(t, on) } else { NONE }
+    if i == c.held { return }
+    let was = c.held
+    c.held = i
+    for k in [was, i] { if k != NONE && !c.rows[k].gone { c.paint(mut t, k) } }
+    if i != NONE { c.reveal(t, i) }
+    c.roving(mut t)
+}
+
+fn NotificationCenter.open_row(mut c: NotificationCenter, mut t: ovel.core.Tree, i: u64) {
+    let one = c.rows[i]
+    one.unread = false
+    c.rows[i] = one
+    c.paint(mut t, i)
+    c.badge_now(mut t)
+    c.told.push(Told.Opened(one.id))
+}
+
+fn NotificationCenter.act_on(mut c: NotificationCenter, mut t: ovel.core.Tree, i: u64, button: u64) {
+    let one = c.rows[i]
+    one.unread = false
+    c.rows[i] = one
+    c.paint(mut t, i)
+    c.badge_now(mut t)
+    c.told.push(Told.Acted { id: one.id, button })
+}
+
+/// True when the click was for the bell or the panel. A click elsewhere shuts
+/// the panel and is not used up: pass `NO_NODE` for a click on nothing.
+pub fn NotificationCenter.on_click(mut c: NotificationCenter, mut t: ovel.core.Tree, node: u32) -> bool {
+    if node != NO_NODE && ovel.cards.is_in(t, node, c.bell) {
+        c.set_open(mut t, !c.open)
+        return true
+    }
+    if !c.open { return false }
+    if node == NO_NODE || !ovel.cards.is_in(t, node, c.panel) {
+        c.set_open(mut t, false)
+        return false
+    }
+    if ovel.cards.is_in(t, node, c.all) { c.read_all(mut t) }
+    if ovel.cards.is_in(t, node, c.undo) { let _ = c.take_back(mut t) }
+    let i = c.row_of(t, node)
+    if i != NONE {
+        let r = c.rows[i]
+        if ovel.cards.is_in(t, node, r.close) { c.dismiss(mut t, r.id) }
+        else if ovel.cards.is_in(t, node, r.act) { c.act_on(mut t, i, 0u64) }
+        else if ovel.cards.is_in(t, node, r.alt) { c.act_on(mut t, i, 1u64) }
+        else { c.open_row(mut t, i) }
+    }
+    true
+}
+
+/// A press on a row: it may be pulled aside.
+pub fn NotificationCenter.on_press(mut c: NotificationCenter, t: ovel.core.Tree, mut st: ovel.input.InputState, hit: u32) -> bool {
+    if !c.open || hit == NO_NODE { return false }
+    let i = c.row_of(t, hit)
+    if i == NONE { return ovel.cards.is_in(t, hit, c.panel) }
+    st.capture(c.rows[i].root, ovel.input.DRAG_START)
+    true
+}
+
+pub fn NotificationCenter.on_drag(mut c: NotificationCenter, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    let i: u64 = NONE
+    for k in c.order { if c.rows[k].root == d.node { i = k } }
+    if i == NONE { return false }
+    c.pulled = i
+    let r = c.rows[i]
+    r.pull.jump(within(d.x - d.x0, -c.pw, c.pw))
+    c.rows[i] = r
+    c.paint(mut t, i)
+    c.place(mut t, i)
+    true
+}
+
+/// Let go: far enough aside it goes, else it springs back.
+pub fn NotificationCenter.on_drop(mut c: NotificationCenter, mut t: ovel.core.Tree, d: ovel.input.Drag) -> bool {
+    let _ = d
+    let i = c.pulled
+    if i == NONE { return false }
+    c.pulled = NONE
+    let r = c.rows[i]
+    if std.f32.abs(r.pull.at) >= SWIPE * c.pw {
+        c.dismiss(mut t, r.id)
+    } else {
+        r.pull.go(0.0)
+        c.rows[i] = r
+        c.paint(mut t, i)
+    }
+    true
+}
+
+/// Nobody let go: the row goes back.
+pub fn NotificationCenter.cancel(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    let i = c.pulled
+    if i == NONE { return }
+    c.pulled = NONE
+    let r = c.rows[i]
+    r.pull.go(0.0)
+    c.rows[i] = r
+    c.paint(mut t, i)
+}
+
+/// Returns whether the list moved.
+pub fn NotificationCenter.on_wheel(mut c: NotificationCenter, mut t: ovel.core.Tree, w: ovel.input.Wheel) -> bool {
+    if !c.open || w.layer != c.layer { return false }
+    let to = within(c.scroll.at + w.dy, 0.0, c.most_scroll(t))
+    if to == c.scroll.at { return false }
+    c.scroll.jump(to)
+    c.place_scroll(mut t)
+    true
+}
+
+/// Enter or Space on the bell opens and shuts the panel, and Escape shuts it,
+/// with the focus back on the bell. On a row, Up and Down, Home and End go
+/// between rows, Enter opens, Delete and Backspace take it away. Ctrl or
+/// Command with Z brings back what was taken.
+pub fn NotificationCenter.on_key(mut c: NotificationCenter, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32, mods: u8) -> bool {
+    let enter = key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE
+    if st.focused == c.bell && enter {
+        c.set_open(mut t, !c.open)
+        if c.open && !c.order.is_empty() { c.focus_on(mut t, mut st, c.rows[c.order[0u64]].root) }
+        return true
+    }
+    if !c.open { return false }
+    if key == ovel.input.KEY_ESCAPE {
+        c.cancel(mut t)
+        c.set_open(mut t, false)
+        c.focus_on(mut t, mut st, c.bell)
+        return true
+    }
+    if (key == 122u32 || key == 90u32) && (mods & (ovel.input.MOD_CTRL | ovel.input.MOD_META)) != 0u8 {
+        if !c.take_back(mut t) { return false }
+        c.focus_on(mut t, mut st, c.rows[c.order[0u64]].root)
+        return true
+    }
+    if enter && st.focused == c.all {
+        c.read_all(mut t)
+        return true
+    }
+    if enter && st.focused == c.undo {
+        let _ = c.take_back(mut t)
+        if !c.order.is_empty() { c.focus_on(mut t, mut st, c.rows[c.order[0u64]].root) }
+        return true
+    }
+    let n = c.order.len()
+    let r: u64 = 0u64
+    while r < n && !ovel.cards.is_in(t, st.focused, c.rows[c.order[r]].root) { r = r + 1u64 }
+    if st.focused == NO_NODE || r == n { return false }
+    let i = c.order[r]
+    let to = r
+    if key == ovel.input.KEY_UP { to = if r == 0u64 { 0u64 } else { r - 1u64 } }
+    else if key == ovel.input.KEY_DOWN { to = std.num.min(r + 1u64, n - 1u64) }
+    else if key == ovel.input.KEY_HOME { to = 0u64 }
+    else if key == ovel.input.KEY_END { to = n - 1u64 }
+    else if enter {
+        if st.focused == c.rows[i].act { c.act_on(mut t, i, 0u64) }
+        else if st.focused == c.rows[i].alt { c.act_on(mut t, i, 1u64) }
+        else { c.open_row(mut t, i) }
+        return true
+    } else if key == ovel.input.KEY_DELETE || key == ovel.input.KEY_BACKSPACE {
+        c.dismiss(mut t, c.rows[i].id)
+        // To its neighbour; with none left, to the button that brings it back.
+        let next = if c.order.is_empty() { c.undo } else { c.rows[c.order[std.num.min(r, c.order.len() - 1u64)]].root }
+        c.focus_on(mut t, mut st, next)
+        return true
+    } else {
+        return false
+    }
+    c.focus_on(mut t, mut st, c.rows[c.order[to]].root)
+    true
+}
+
+fn NotificationCenter.focus_on(mut c: NotificationCenter, mut t: ovel.core.Tree, mut st: ovel.input.InputState, node: u32) {
+    st.focus(node)
+    c.on_focus(mut t, node)
+}
+
+/// Let `dt_s` pass. True while something moves or the bar to undo with counts
+/// down.
+pub fn NotificationCenter.tick(mut c: NotificationCenter, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !t.shown(c.bell) { return false }
+    let dt = within(dt_s, 0.0, 0.25)
+    let moves = false
+    if c.swing.value != c.swing.target || c.swing.velocity != 0.0 {
+        moves = ovel.cards.step(mut c.swing, dt, 0.05) || moves
+        t.move_to(c.bell_icon, c.bx + 4.5 + 0.12 * c.swing.value, c.by + 4.5)
+    }
+    if c.pop.value != c.pop.target || c.pop.velocity != 0.0 {
+        moves = ovel.cards.step(mut c.pop, dt, 0.005) || moves
+        if c.unread() > 0u64 { c.stand_badge(mut t) }
+    }
+    if c.show.value != c.show.target || c.show.velocity != 0.0 {
+        moves = ovel.cards.step(mut c.show, dt, 0.003) || moves
+        c.stand_panel(mut t)
+        if !c.open && c.show.value <= 0.02 {
+            c.show.value = 0.0
+            c.show.velocity = 0.0
+            t.set_visible(c.panel, false)
+        }
+    }
+    for i in c.order {
+        let r = c.rows[i]
+        if r.top.rests() && (r.pull.rests() || i == c.pulled) { continue }
+        let a = r.top.step(dt)
+        let b = r.pull.step(dt)
+        c.rows[i] = r
+        c.place(mut t, i)
+        moves = moves || a || b
+    }
+    if !c.scroll.rests() {
+        moves = c.scroll.step(dt) || moves
+        c.place_scroll(mut t)
+    }
+    // The time to undo runs only while the panel is there to do it in.
+    if c.open && c.undo_left > 0.0 {
+        c.undo_left = std.f32.max(c.undo_left - dt, 0.0)
+        let f = c.fuse.to_u64()
+        let _ = t.set_rect(c.fuse, t.x[f], t.y[f], (c.pw - 22.0) * c.undo_left / UNDO_S, t.h[f])
+        if c.undo_left == 0.0 {
+            c.removed.clear()
+            c.set_bar(mut t, false)
+            c.scroll.go(within(c.scroll.goal, 0.0, c.most_scroll(t)))
+            c.roving(mut t)
+        }
+        moves = moves || c.undo_left > 0.0
+    }
+    moves
+}
+
+/// Put all where it is going at once, for an app that shows no motion.
+pub fn NotificationCenter.finish(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    c.swing.value = 0.0
+    c.swing.velocity = 0.0
+    c.pop.value = 1.0
+    c.pop.velocity = 0.0
+    c.show.value = c.show.target
+    c.show.velocity = 0.0
+    c.stand_panel(mut t)
+    t.set_visible(c.panel, c.open)
+    if c.unread() > 0u64 { c.stand_badge(mut t) }
+    for i in c.order {
+        let r = c.rows[i]
+        r.top.jump(r.top.goal)
+        r.pull.jump(r.pull.goal)
+        c.rows[i] = r
+        c.place(mut t, i)
+    }
+    c.scroll.jump(c.scroll.goal)
+    c.place_scroll(mut t)
+}
+
+/// Fill the panel's settled state at the start.
+fn NotificationCenter.settle(mut c: NotificationCenter, mut t: ovel.core.Tree) {
+    c.stand_panel(mut t)
+    c.arrange(mut t, true)
+    c.badge_now(mut t)
+}

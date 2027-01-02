@@ -1,0 +1,488 @@
+/// Ovel Beam — round tiles joined by curved hairlines, and light that travels
+/// along them from the one that gives to the one that takes. The app says what
+/// flows where; the part only shows it. The hairlines are one node of marks and
+/// the light is another, so a frame writes the light and hardly anything else.
+namespace ovel.beam
+
+const NO_NODE: u32 = ovel.core.NO_NODE
+
+pub const MOST_STOPS: u64 = 24u64
+pub const MOST_WIRES: u64 = 32u64
+/// Radius of a tile that names none, and the limits of one that does.
+const ROUND: f32 = 12.0
+const LEAST_ROUND: f32 = 4.0
+const MOST_ROUND: f32 = 40.0
+/// Pieces of a hairline, and pieces of the tail of one light.
+const PIECES: u64 = 28u64
+const TAIL: u64 = 14u64
+/// The marks of one light: its tail and the faint halo of its head.
+const LIGHT: u64 = TAIL + 1u64
+const HAIR: f32 = 0.7
+/// Units a light goes in a second, how long its tail is, and the dark between two.
+const SPEED: f32 = 62.0
+const REACH: f32 = 34.0
+const REST_S: f32 = 0.55
+/// How long the rim of a tile stays lit after a light comes in.
+const FLASH_S: f32 = 0.55
+const LIFT: f32 = 1.2
+
+fn clamp01(v: f32) -> f32 { if v > 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+
+fn mix(a: u32, b: u32, k: f32) -> u32 { ovel.render.lerp_rgba(a, b, (clamp01(k) * 255.0 + 0.5).to_u32()) }
+
+/// `v`, or `other` for not a number, and never past `most` either way.
+fn sane(v: f32, most: f32, other: f32) -> f32 { if v == v { std.f32.clamp(v, -most, most) } else { other } }
+
+/// One tile. Its middle is at (`x`, `y`) from the corner of the part.
+pub struct Stop {
+    x: f32
+    y: f32
+    /// Radius; 0 takes the usual one.
+    r: f32 = 0.0
+    /// A code of `ovel.icons`, or 0 to show `mark`, a letter or two.
+    icon: u32 = 0u32
+    mark: str = ""
+    /// Said under the tile; empty for none.
+    name: str = ""
+    /// Ink of the icon or the letters; 0 takes the text's.
+    color: u32 = 0u32
+}
+
+/// Which way light goes on a wire.
+@derive(Copy, Eq, Show)
+pub enum Flow {
+    Still
+    /// From `from` to `to`.
+    Forward
+    /// From `to` to `from`.
+    Back
+    Both
+}
+
+/// A hairline between two stops, by their places in the list.
+@derive(Copy)
+pub struct Wire {
+    from: u64
+    to: u64
+    flow: Flow
+    /// How far the middle is pushed aside, in units: to the right of the way
+    /// from `from` to `to` on the screen.
+    bend: f32 = 0.0
+}
+
+@derive(Copy)
+struct Tile {
+    face: u32
+    shade: u32
+    inner: u32
+    name: u32
+    cx: f32
+    cy: f32
+    r: f32
+    /// 1 while the pointer or the focus is on it.
+    lit: ovel.motion.Glide
+    /// Seconds left of the light that came in.
+    flash: f32
+    /// The flash and the light as they were painted, in steps.
+    rim: u32
+}
+
+/// The way of one wire as points, and how far along it each of them is.
+struct Way {
+    from: u64
+    to: u64
+    flow: Flow
+    points: Vec<(f32, f32)>
+    far: Vec<f32>
+    /// Seconds into its round.
+    time: f32
+    /// How lit its hairline was painted, and how dim.
+    lit: f32
+    dim: f32
+}
+
+/// Tiles and the light between them.
+pub struct Beam {
+    node: u32
+    tiles: Vec<Tile>
+    ways: Vec<Way>
+    hairs: u32
+    lights: u32
+    chosen: u64
+    over: u64
+    focus: u64
+    picked: Option<u64>
+    /// False when the app turned motion off.
+    moving: bool
+    /// The light has to be painted again although nothing moved.
+    stale: bool
+    behind: u32
+    hair: u32
+    accent: u32
+    head: u32
+    edge: u32
+    ink: u32
+    faint: u32
+}
+
+/// Tiles for `stops` in a box `w` x `h`, joined by `wires`. `behind` is the
+/// plain color that they are on. A wire that names a stop that is not there,
+/// or one stop twice, is left out.
+pub fn beam(mut t: ovel.core.Tree, parent: u32, layer: u16, theme: ovel.visual.Theme, stops: [Stop], wires: [Wire], x: f32, y: f32, w: f32, h: f32, behind: u32) -> Beam requires w > 0.0 && h > 0.0 {
+    let node = t.add_node(parent, ovel.core.KIND_BOX, layer, x, y, w, h, 0u32, theme.text)
+    let n = std.num.min(stops.len(), MOST_STOPS)
+    let b = Beam { node, tiles: Vec.with_capacity<Tile>(n), ways: Vec.new<Way>(), hairs: 0u32, lights: 0u32, chosen: 0u64, over: n, focus: n, picked: .None, moving: true, stale: false, behind, hair: mix(behind, theme.text, 0.17), accent: theme.level(), head: mix(theme.level(), theme.text, 0.3), edge: theme.edge(), ink: theme.text, faint: theme.text_muted }
+    let mids = Vec.with_capacity<(f32, f32, f32)>(n)
+    for i in 0..n {
+        let r0 = sane(stops[i].r, MOST_ROUND, 0.0)
+        let r = if r0 > 0.0 { std.f32.max(r0, LEAST_ROUND) } else { ROUND }
+        mids.push((x + sane(stops[i].x, 4000.0, 0.0), y + sane(stops[i].y, 4000.0, 0.0), r))
+    }
+    for wire in wires {
+        if b.ways.len() == MOST_WIRES { break }
+        if wire.from >= n || wire.to >= n || wire.from == wire.to { continue }
+        let (ax, ay, _) = mids[wire.from]
+        let (bx, by, _) = mids[wire.to]
+        let (points, far) = curve((ax, ay), (bx, by), sane(wire.bend, 400.0, 0.0))
+        let k = b.ways.len().to_f32()
+        let long = far[far.len() - 1u64]
+        // Each starts at its own point of the round: lights do not march in step.
+        let time = part_of(k * 0.381) * round_s(long)
+        b.ways.push(Way { from: wire.from, to: wire.to, flow: wire.flow, points, far, time, lit: 0.0, dim: 0.0 })
+    }
+    let count = b.ways.len()
+    // The marks may reach past the box by what a bend and a halo take.
+    let pad: f32 = 48.0
+    b.hairs = t.add_marks(node, layer, count * PIECES, x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad)
+    b.lights = t.add_marks(node, layer, count * 2u64 * LIGHT, x - pad, y - pad, w + 2.0 * pad, h + 2.0 * pad)
+    for i in 0..count { b.draw_hair(mut t, i) }
+    let shadow = if theme.shadow != 0u32 { theme.shadow } else { 0x00000038u32 }
+    let fill = theme.over(theme.surface)
+    for i in 0..n {
+        let (cx, cy, r) = mids[i]
+        let shade = t.add_node(node, ovel.core.KIND_BOX, layer, cx - r, cy - r + 2.5, 2.0 * r, 2.0 * r, shadow, theme.text)
+        t.set_radius(shade, r)
+        t.set_soft(shade, std.f32.min(0.45 * r, 7.0))
+        let face = t.add_node(node, ovel.core.KIND_BOX, layer, cx - r, cy - r, 2.0 * r, 2.0 * r, fill, theme.text)
+        t.set_radius(face, r)
+        t.set_edge(face, b.edge)
+        t.set_sheen(face, theme.sheen)
+        t.set_focusable(face, i == 0u64)
+        let ink = if stops[i].color != 0u32 { stops[i].color } else { theme.text }
+        let inner = if stops[i].icon != 0u32 {
+            let side = (1.05 * r).round()
+            ovel.display.smooth_icon(mut t, face, layer, stops[i].icon, cx - 0.5 * side, cy - 0.5 * side, side, ink)
+        } else {
+            let f = ovel.core.FONT_STRONG
+            let words = ovel.widgets.ellipsized(t, stops[i].mark, 2.0 * r - 2.0)
+            let wide = ovel.widgets.face_width(t, f, words)
+            let id = ovel.widgets.label_in(mut t, face, layer, theme, f, words, cx - 0.5 * wide, cy - 0.5 * t.fonts[t.face(f)].box_h(1u64)).node_id
+            t.set_fg(id, ink)
+            id
+        }
+        let name = if stops[i].name.is_empty() { NO_NODE } else {
+            let words = ovel.widgets.ellipsized(t, stops[i].name, std.f32.max(4.0 * r, 48.0))
+            let id = ovel.widgets.label(mut t, node, layer, theme, words, cx - 0.5 * ovel.widgets.face_width(t, ovel.core.FONT_UI, words), cy + r + 2.0).node_id
+            t.set_fg(id, theme.text_muted)
+            id
+        }
+        b.tiles.push(Tile { face, shade, inner, name, cx, cy, r, lit: ovel.motion.glide(0.0, 0.22), flash: 0.0, rim: 0u32 })
+    }
+    b.draw_lights(mut t)
+    b
+}
+
+fn part_of(v: f32) -> f32 { v - v.floor() }
+
+/// How long one light and the dark after it take on a way `long` units.
+fn round_s(long: f32) -> f32 { (long + REACH) / SPEED + REST_S }
+
+/// A curve that leaves and arrives along the longer of the two axes.
+fn curve(a: (f32, f32), b: (f32, f32), bend: f32) -> (Vec<(f32, f32)>, Vec<f32>) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let across = std.f32.abs(dx) >= std.f32.abs(dy)
+    let one = if across { (a.0 + 0.55 * dx, a.1) } else { (a.0, a.1 + 0.55 * dy) }
+    let two = if across { (b.0 - 0.55 * dx, b.1) } else { (b.0, b.1 - 0.55 * dy) }
+    let long = std.f32.max(std.f32.sqrt(dx * dx + dy * dy), 0.001)
+    // Both handles moved by 4/3 of the bend put the middle `bend` aside.
+    let (ox, oy) = (-dy / long * bend * 1.3333, dx / long * bend * 1.3333)
+    let points = Vec.with_capacity<(f32, f32)>(PIECES + 1u64)
+    let far = Vec.with_capacity<f32>(PIECES + 1u64)
+    let total: f32 = 0.0
+    for k in 0..PIECES + 1u64 {
+        let u = k.to_f32() / PIECES.to_f32()
+        let v = 1.0 - u
+        let (p0, p1, p2, p3) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u)
+        let p = (p0 * a.0 + p1 * (one.0 + ox) + p2 * (two.0 + ox) + p3 * b.0, p0 * a.1 + p1 * (one.1 + oy) + p2 * (two.1 + oy) + p3 * b.1)
+        if k > 0u64 {
+            let q = points[k - 1u64]
+            total = total + std.f32.sqrt((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1))
+        }
+        points.push(p)
+        far.push(total)
+    }
+    (points, far)
+}
+
+/// The point `d` units along way `i`.
+fn Beam.along(b: Beam, i: u64, d: f32) -> (f32, f32) {
+    let (lo, hi) = (0u64, PIECES)
+    while hi - lo > 1u64 {
+        let mid = (lo + hi) / 2u64
+        if b.ways[i].far[mid] <= d { lo = mid } else { hi = mid }
+    }
+    let (from, to) = (b.ways[i].far[lo], b.ways[i].far[hi])
+    let u = if to > from { clamp01((d - from) / (to - from)) } else { 0.0 }
+    let (p, q) = (b.ways[i].points[lo], b.ways[i].points[hi])
+    (p.0 + (q.0 - p.0) * u, p.1 + (q.1 - p.1) * u)
+}
+
+fn Beam.hair_ink(b: Beam, i: u64) -> u32 {
+    let lit = mix(b.hair, b.accent, 0.6 * b.ways[i].lit)
+    mix(lit, b.behind, 0.55 * b.ways[i].dim)
+}
+
+fn Beam.draw_hair(b: Beam, mut t: ovel.core.Tree, i: u64) {
+    let list = t.marks_of(b.hairs)
+    let ink = b.hair_ink(i)
+    let thick = HAIR + 0.35 * b.ways[i].lit
+    for k in 0..PIECES {
+        let (p, q) = (b.ways[i].points[k], b.ways[i].points[k + 1u64])
+        t.put_mark(list, i * PIECES + k, ovel.core.line_mark(p.0, p.1, q.0, q.1, thick, ink))
+    }
+    t.end_marks(b.hairs, list)
+}
+
+/// Where the head of the light of way `i` is, in units from its start, and
+/// whether it goes back.
+fn Beam.head_of(b: Beam, i: u64, second: bool) -> (f32, bool) {
+    let long = b.ways[i].far[PIECES]
+    let whole = round_s(long)
+    let flow = b.ways[i].flow
+    let back = flow == Flow.Back || (flow == Flow.Both && second)
+    // The two of a wire that goes both ways are half a round apart.
+    let at = if second { part_of(b.ways[i].time / whole + 0.5) * whole } else { b.ways[i].time }
+    // With motion off a light stands in the middle and still shows its way.
+    (if b.moving { at * SPEED } else { 0.5 * (long + REACH) }, back)
+}
+
+fn Beam.draw_lights(mut b: Beam, mut t: ovel.core.Tree) {
+    b.stale = false
+    let list = t.marks_of(b.lights)
+    for i in 0..b.ways.len() {
+        let flow = b.ways[i].flow
+        let long = b.ways[i].far[PIECES]
+        let under = b.hair_ink(i)
+        let dim = 0.7 * b.ways[i].dim
+        for side in 0..2u64 {
+            let base = (2u64 * i + side) * LIGHT
+            let shows = flow != Flow.Still && (side == 0u64 || flow == Flow.Both)
+            let (head, back) = b.head_of(i, side == 1u64)
+            for k in 0..TAIL {
+                let near = head - REACH * k.to_f32() / TAIL.to_f32()
+                let far = head - REACH * (k + 1u64).to_f32() / TAIL.to_f32()
+                let (lo, hi) = (std.f32.max(far, 0.0), std.f32.min(near, long))
+                let m = if shows && hi > lo {
+                    let share = 1.0 - k.to_f32() / TAIL.to_f32()
+                    let p = b.along(i, if back { long - lo } else { lo })
+                    let q = b.along(i, if back { long - hi } else { hi })
+                    let ink = if k == 0u64 { mix(b.accent, b.head, 1.0) } else { mix(under, b.accent, share * (2.0 - share)) }
+                    ovel.core.line_mark(p.0, p.1, q.0, q.1, HAIR + 0.9 * share, mix(ink, b.behind, dim))
+                } else { ovel.core.NO_MARK }
+                if t.mark_at(list, base + k) != m { t.put_mark(list, base + k, m) }
+            }
+            let halo = if shows && head > 0.0 && head < long {
+                let p = b.along(i, if back { long - head } else { head })
+                ovel.core.line_mark(p.0, p.1, p.0 + 0.02, p.1, 4.6, ovel.display.with_alpha(b.accent, (46.0 * (1.0 - dim)).to_u32()))
+            } else { ovel.core.NO_MARK }
+            if t.mark_at(list, base + TAIL) != halo { t.put_mark(list, base + TAIL, halo) }
+        }
+    }
+    t.end_marks(b.lights, list)
+}
+
+/// The rim of tile `i` after a light came in, and under the pointer.
+fn Beam.paint_rim(mut b: Beam, mut t: ovel.core.Tree, i: u64) {
+    let flash = clamp01(b.tiles[i].flash / FLASH_S)
+    let k = std.f32.max(flash, b.tiles[i].lit.at)
+    let rim = (k * 16.0 + 0.5).to_u32()
+    if rim == b.tiles[i].rim { return }
+    b.tiles[i].rim = rim
+    let s = rim.to_f32() / 16.0
+    t.set_edge(b.tiles[i].face, if b.edge == 0u32 { ovel.display.with_alpha(b.accent, (220.0 * s).to_u32()) } else { mix(b.edge, b.accent, s) })
+}
+
+/// Lift the tile, and light or dim the wires by where the pointer is.
+fn Beam.paint_light(mut b: Beam, mut t: ovel.core.Tree) {
+    let any: f32 = 0.0
+    for i in 0..b.tiles.len() {
+        any = std.f32.max(any, b.tiles[i].lit.at)
+        let (face, up) = (b.tiles[i].face, LIFT * b.tiles[i].lit.at)
+        let (x, y) = (b.tiles[i].cx - b.tiles[i].r, b.tiles[i].cy - b.tiles[i].r - up)
+        let down = y - t.y[face.to_u64()]
+        if down != 0.0 {
+            t.move_to(face, x, y)
+            let inner = b.tiles[i].inner
+            t.move_to(inner, t.x[inner.to_u64()], t.y[inner.to_u64()] + down)
+        }
+        if b.tiles[i].name != NO_NODE { t.set_fg(b.tiles[i].name, mix(b.faint, b.ink, b.tiles[i].lit.at)) }
+        b.paint_rim(mut t, i)
+    }
+    for i in 0..b.ways.len() {
+        let lit = std.f32.max(b.tiles[b.ways[i].from].lit.at, b.tiles[b.ways[i].to].lit.at)
+        let dim = std.f32.max(any - lit, 0.0)
+        if lit == b.ways[i].lit && dim == b.ways[i].dim { continue }
+        b.ways[i].lit = lit
+        b.ways[i].dim = dim
+        b.stale = true
+        b.draw_hair(mut t, i)
+    }
+}
+
+/// The stop that node `on` is of; the number of them for none.
+pub fn Beam.stop_at(b: Beam, t: ovel.core.Tree, on: u32) -> u64 {
+    if on != NO_NODE {
+        for i in 0..b.tiles.len() { if ovel.cards.is_in(t, on, b.tiles[i].face) || on == b.tiles[i].name { return i } }
+    }
+    b.tiles.len()
+}
+
+/// The node of stop `i`, which takes the focus.
+pub fn Beam.node_of(b: Beam, i: u64) -> u32 requires i < b.tiles.len() { b.tiles[i].face }
+
+fn Beam.aim(mut b: Beam) {
+    for i in 0..b.tiles.len() {
+        let to: f32 = if i == b.over || i == b.focus { 1.0 } else { 0.0 }
+        b.tiles[i].lit.go(to)
+    }
+}
+
+/// The pointer is over node `on`: the wires of the tile there light up.
+pub fn Beam.on_hover(mut b: Beam, t: ovel.core.Tree, on: u32) {
+    let i = b.stop_at(t, on)
+    if i == b.over { return }
+    b.over = i
+    b.aim()
+}
+
+/// The focus is on node `on` now.
+pub fn Beam.on_focus(mut b: Beam, mut t: ovel.core.Tree, on: u32) {
+    let i = b.stop_at(t, on)
+    if i < b.tiles.len() { b.rove(mut t, i) }
+    if i == b.focus { return }
+    b.focus = i
+    b.aim()
+}
+
+fn Beam.rove(mut b: Beam, mut t: ovel.core.Tree, i: u64) {
+    if i == b.chosen { return }
+    t.set_focusable(b.tiles[b.chosen].face, false)
+    t.set_focusable(b.tiles[i].face, true)
+    b.chosen = i
+}
+
+/// A press on a tile: `take_picked` says which.
+pub fn Beam.on_click(mut b: Beam, t: ovel.core.Tree, node: u32) -> bool {
+    let i = b.stop_at(t, node)
+    if i >= b.tiles.len() { return false }
+    b.picked = .Some(i)
+    true
+}
+
+/// The stop that was pressed since the last call.
+pub fn Beam.take_picked(mut b: Beam) -> Option<u64> { std.mem.replace(mut b.picked, .None) }
+
+/// The arrows, Home and End go from tile to tile; Enter and Space press.
+pub fn Beam.on_key(mut b: Beam, mut t: ovel.core.Tree, mut st: ovel.input.InputState, key: u32) -> bool {
+    let n = b.tiles.len()
+    if n == 0u64 || st.focused != b.tiles[b.chosen].face { return false }
+    if key == ovel.input.KEY_ENTER || key == ovel.input.KEY_SPACE {
+        b.picked = .Some(b.chosen)
+        return true
+    }
+    let i = if key == ovel.input.KEY_LEFT || key == ovel.input.KEY_UP { (b.chosen + n - 1u64) % n }
+        else if key == ovel.input.KEY_RIGHT || key == ovel.input.KEY_DOWN { (b.chosen + 1u64) % n }
+        else if key == ovel.input.KEY_HOME { 0u64 }
+        else if key == ovel.input.KEY_END { n - 1u64 }
+        else { return false }
+    let face = b.tiles[i].face
+    st.focus(face)
+    b.on_focus(mut t, face)
+    true
+}
+
+/// What goes on wire `i` from now on; one that is not there changes nothing.
+pub fn Beam.set_flow(mut b: Beam, i: u64, flow: Flow) {
+    if i >= b.ways.len() || b.ways[i].flow == flow { return }
+    b.ways[i].flow = flow
+    b.stale = true
+}
+
+fn Beam.flows(b: Beam) -> bool {
+    for i in 0..b.ways.len() { if b.ways[i].flow != Flow.Still { return true } }
+    false
+}
+
+/// Let `dt_s` pass. True while light travels or something settles; false while
+/// the part is not shown, and then nothing is written.
+pub fn Beam.tick(mut b: Beam, mut t: ovel.core.Tree, dt_s: f32) -> bool {
+    if !t.shown(b.node) { return false }
+    let dt = std.f32.clamp(sane(dt_s, 1.0, 0.0), 0.0, 0.1)
+    let turns = false
+    let settles = false
+    for i in 0..b.tiles.len() {
+        if b.tiles[i].lit.rests() { continue }
+        turns = true
+        settles = b.tiles[i].lit.step(dt) || settles
+    }
+    if turns { b.paint_light(mut t) }
+    let flowing = b.moving && b.flows()
+    if flowing {
+        for i in 0..b.ways.len() {
+            let long = b.ways[i].far[PIECES]
+            let flow = b.ways[i].flow
+            if flow == Flow.Still { continue }
+            let whole = round_s(long)
+            let (first, back) = b.head_of(i, false)
+            let (second, _) = b.head_of(i, true)
+            let time = b.ways[i].time + dt
+            b.ways[i].time = if time >= whole { time - whole } else { time }
+            // A light comes in when its head reaches the rim of the tile.
+            b.arrived(i, first, b.head_of(i, false).0, back)
+            if flow == Flow.Both { b.arrived(i, second, b.head_of(i, true).0, true) }
+        }
+    }
+    let fades = false
+    for i in 0..b.tiles.len() {
+        if b.tiles[i].flash <= 0.0 && b.tiles[i].rim == 0u32 { continue }
+        b.tiles[i].flash = std.f32.max(b.tiles[i].flash - dt, 0.0)
+        b.paint_rim(mut t, i)
+        fades = fades || b.tiles[i].flash > 0.0
+    }
+    if flowing || b.stale { b.draw_lights(mut t) }
+    flowing || settles || fades
+}
+
+fn Beam.arrived(mut b: Beam, i: u64, was: f32, now: f32, back: bool) {
+    let to = if back { b.ways[i].from } else { b.ways[i].to }
+    let edge = b.ways[i].far[PIECES] - b.tiles[to].r
+    if was < edge && now >= edge { b.tiles[to].flash = FLASH_S }
+}
+
+/// The app turned motion off: the lights stand where they show their way, and
+/// what was settling is where it goes.
+pub fn Beam.finish(mut b: Beam, mut t: ovel.core.Tree) {
+    b.moving = false
+    for i in 0..b.tiles.len() {
+        b.tiles[i].lit.jump(b.tiles[i].lit.goal)
+        b.tiles[i].flash = 0.0
+    }
+    b.paint_light(mut t)
+    b.draw_lights(mut t)
+}
+
+/// Motion is on again.
+pub fn Beam.play(mut b: Beam) {
+    b.moving = true
+    b.stale = true
+}

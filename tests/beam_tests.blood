@@ -1,0 +1,117 @@
+// Tiles and the light between them.
+namespace ovel.beam_tests
+
+const NO: u32 = 4294967295u32
+const BG: u32 = 0x15161AFFu32
+
+fn theme() -> ovel.visual.Theme { ovel.visual.Theme.graphite() }
+
+fn written(mut t: ovel.core.Tree) -> u64 {
+    let n = t.dirty_len()
+    let (_, _) = t.commit_frame()
+    n
+}
+
+fn three(mut t: ovel.core.Tree) -> ovel.beam.Beam {
+    let stops = [
+        ovel.beam.Stop { x: 20.0, y: 20.0, mark: "A", name: "Alder" },
+        ovel.beam.Stop { x: 20.0, y: 80.0, icon: ovel.icons.MAIL },
+        ovel.beam.Stop { x: 140.0, y: 50.0, r: 18.0, icon: ovel.icons.BOLT },
+    ]
+    ovel.beam.beam(mut t, NO, 0u16, theme(), stops, [ovel.beam.Wire { from: 0u64, to: 2u64, flow: .Forward }, ovel.beam.Wire { from: 2u64, to: 1u64, flow: .Both }], 10.0, 10.0, 160.0, 100.0, BG)
+}
+
+fn settle(mut b: ovel.beam.Beam, mut t: ovel.core.Tree) {
+    for _ in 0..40u64 { let _ = b.tick(mut t, 0.016) }
+}
+
+test "beam: a frame writes the light and few other nodes" {
+    let t = ovel.core.Tree.new()
+    let b = three(mut t)
+    let _ = written(mut t)
+    let most = 0u64
+    for _ in 0..200u64 {
+        assert b.tick(mut t, 0.016)
+        most = std.num.max(most, written(mut t))
+    }
+    // The light, and at most the rims that a light came in to.
+    assert most >= 1u64 && most <= 3u64
+}
+
+test "beam: nothing that flows, nothing shown and no motion ask for no frames" {
+    let t = ovel.core.Tree.new()
+    let b = three(mut t)
+    t.set_visible(b.node, false)
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    t.set_visible(b.node, true)
+    let _ = written(mut t)
+    b.set_flow(0u64, .Still)
+    b.set_flow(1u64, .Still)
+    b.set_flow(9u64, .Both)
+    assert !b.tick(mut t, 0.016)
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    b.set_flow(0u64, .Forward)
+    b.finish(mut t)
+    let _ = written(mut t)
+    assert !b.tick(mut t, 0.016) && written(mut t) == 0u64
+    b.play()
+    assert b.tick(mut t, 0.016)
+}
+
+test "beam: a light comes in and the rim of the taker flashes" {
+    let t = ovel.core.Tree.new()
+    let b = three(mut t)
+    let taker = b.tiles[2].face
+    let flashed = false
+    for _ in 0..300u64 {
+        let _ = b.tick(mut t, 0.016)
+        flashed = flashed || b.tiles[2].flash > 0.0
+    }
+    assert flashed && t.can_focus(b.tiles[0].face) && taker == b.node_of(2u64)
+}
+
+test "beam: the pointer lights the wires of a tile and dims the others" {
+    let t = ovel.core.Tree.new()
+    let b = three(mut t)
+    assert b.stop_at(t, b.tiles[1].inner) == 1u64 && b.stop_at(t, NO) == 3u64
+    b.on_hover(t, b.node_of(0u64))
+    settle(mut b, mut t)
+    assert b.ways[0].lit == 1.0 && b.ways[0].dim == 0.0 && b.ways[1].lit == 0.0 && b.ways[1].dim == 1.0
+    assert t.y[b.node_of(0u64).to_u64()] < t.y[b.tiles[0].shade.to_u64()] - 2.5
+    b.on_hover(t, NO)
+    settle(mut b, mut t)
+    assert b.ways[0].lit == 0.0 && b.ways[1].dim == 0.0
+}
+
+test "beam: a press and the keys choose a tile" {
+    let t = ovel.core.Tree.new()
+    let b = three(mut t)
+    assert b.on_click(t, b.tiles[2].inner) && b.take_picked() == .Some(2u64) && b.take_picked() is .None
+    assert !b.on_click(t, b.node)
+    let st = ovel.input.InputState.new()
+    assert !b.on_key(mut t, mut st, ovel.input.KEY_RIGHT)
+    st.focus(b.node_of(0u64))
+    assert b.on_key(mut t, mut st, ovel.input.KEY_RIGHT) && st.focused == b.node_of(1u64) && !t.can_focus(b.node_of(0u64))
+    assert b.on_key(mut t, mut st, ovel.input.KEY_END) && st.focused == b.node_of(2u64)
+    assert b.on_key(mut t, mut st, ovel.input.KEY_ENTER) && b.take_picked() == .Some(2u64)
+    assert !b.on_key(mut t, mut st, ovel.input.KEY_TAB)
+}
+
+test "beam: wrong input stays harmless" {
+    let t = ovel.core.Tree.new()
+    let nan = 0.0f32 / 0.0
+    let none = ovel.beam.beam(mut t, NO, 0u16, theme(), [], [ovel.beam.Wire { from: 0u64, to: 1u64, flow: .Both }], 0.0, 0.0, 10.0, 10.0, BG)
+    assert none.ways.len() == 0u64 && !none.tick(mut t, nan)
+    let stops = Vec.new<ovel.beam.Stop>()
+    for i in 0..40u64 { stops.push(ovel.beam.Stop { x: nan, y: 1.0e30, r: nan, mark: "a very long word of a mark ${i}" }) }
+    let wires = Vec.new<ovel.beam.Wire>()
+    for i in 0..60u64 { wires.push(ovel.beam.Wire { from: i % 30u64, to: (i + 1u64) % 30u64, flow: .Both, bend: nan }) }
+    wires.push(ovel.beam.Wire { from: 1u64, to: 1u64, flow: .Forward })
+    let b = ovel.beam.beam(mut t, NO, 0u16, theme(), stops, wires, 0.0, 0.0, 100.0, 100.0, BG)
+    assert b.tiles.len() == ovel.beam.MOST_STOPS && b.ways.len() == ovel.beam.MOST_WIRES
+    for _ in 0..10u64 { let _ = b.tick(mut t, 1.0e9) }
+    let _ = b.tick(mut t, nan)
+    let (_, _) = t.commit_frame()
+}
