@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://og-response.github.io/ovel-site/"><b>Site</b></a> &nbsp;·&nbsp;
-  <a href="https://og-response.github.io/ovel-site/components/"><b>117 components, live</b></a> &nbsp;·&nbsp;
+  <a href="https://og-response.github.io/ovel-site/components/"><b>149 components, live</b></a> &nbsp;·&nbsp;
   <a href="https://og-response.github.io/ovel-site/#film"><b>Film</b></a> &nbsp;·&nbsp;
   <a href="docs/guide.md"><b>How it works</b></a> &nbsp;·&nbsp;
   <a href="docs/benchmarks.md"><b>Every number</b></a>
@@ -76,7 +76,7 @@ Organza is retained too. In its own scenes Ovel's median frame is 2.8× to 16.6�
 
 ## Components
 
-117 of them, from a checkbox to a code editor. Each one runs live [on the site](https://og-response.github.io/ovel-site/components/), with the code that builds it.
+149 of them, from a checkbox to a code editor. Each one runs live [on the site](https://og-response.github.io/ovel-site/components/), with the code that builds it.
 
 <table>
   <tr>
